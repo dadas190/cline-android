@@ -60,7 +60,7 @@ This package is standalone (not yet in the root workspace), with its own lockfil
 cd android/host
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 69 tests, no device or emulator needed
+bun test            # 90 tests, no device or emulator needed
 ```
 
 Under WSL the `.bin` shims are Windows executables, so run the compiler through bun
@@ -96,16 +96,52 @@ first screen:
 Auto-approval defaults here are stricter than the VS Code host: reads are allowed, edits
 and command execution require the user to opt in.
 
+## Host entry point
+
+`createAndroidHost()` is the composition root the Javet/Kotlin layer calls. The transport is
+an interface, so the whole host runs and is tested on plain JS:
+
+```ts
+const host = createAndroidHost({
+  transport: {
+    postFrame: (frame) => nativeBridge.postMessage(JSON.stringify(frame)),
+    onMessage: (handler) => { nativeBridge.onMessage = handler; return () => { nativeBridge.onMessage = null; }; },
+  },
+  seed: { platform: "android", version: BuildConfig.VERSION_NAME, workspaceRoot: "/sdcard/projects/app" },
+});
+
+// Once ClineCore is wired in:
+host.bridge.attachAgent(
+  createClineCoreAgent({ core, store: host.bridge.store, tracker: host.bridge.tracker, buildConfig }),
+);
+```
+
+The agent transcript comes from `core.readDisplayMessages()`, which returns the SDK's own
+display projection; `src/agent/display-mapping.ts` turns that into `clineMessages` with the
+unique-`ts` / monotonic-`seq` / `epoch` stamps the webview merges on. **Tool blocks are not
+rendered yet** — they are counted and logged once rather than dropped silently, so a chat
+that looks empty because the turn was all tool calls is visible in logs instead of mysterious.
+
+### Two `@cline/core` signature traps
+
+Verified against the source, both of which would have failed at wiring time:
+
+- `ClineCore` exposes **`stop(sessionId)`**; `stopSession` is the `RuntimeHost` method it wraps.
+- `send` takes a **single** `SendSessionInput` (`{ sessionId, prompt, userImages?, delivery? }`).
+  The JSDoc example on `ClineCore.send` shows `(sessionId, { type: "user_message", text })` —
+  that example is stale; the type is the source of truth.
+
 ## Status
 
 - **Done:** execution abstraction, Termux backend (stat/read/write/search/exec), payload
   chunking, frame protocol, ToolExecutors adapter, webview RPC router, boot-path RPC
-  services (state snapshot stream + UI event streams), and the executable fake-target test
-  suite.
-- **Next:** `src/agent/cline-core-adapter.ts` (the only file that imports `@cline/core`;
-  excluded from `tsconfig.json` until the SDK dependency is wired in) to replace the parked
-  message stream with real turn state, the Kotlin shell with Javet + the broadcast receiver,
-  then streaming tool output and approval prompts.
+  services (state snapshot stream + UI event streams), task lifecycle over the `AgentClient`
+  port, the `ClineCore` adapter and transcript mapping, the `createAndroidHost` composition
+  root, and the executable fake-target test suite.
+- **Next:** add `@cline/core` to this package (`bun run build:sdk` first) and construct it in
+  the app; tool-block rendering in the transcript; approval prompts as `ask` rows with
+  `awaiting_approval` anchoring; MCP host integration; then the Kotlin shell with Javet +
+  the broadcast receiver.
 
 ## Constraints worth knowing
 

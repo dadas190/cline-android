@@ -31,6 +31,8 @@ export interface HostBridge {
 	 * "no agent client attached" error instead of pretending a task started.
 	 */
 	attachAgent(agent: AgentClient | null): void;
+	/** The currently attached agent, for lifecycle owners that must dispose it. */
+	currentAgent(): AgentClient | null;
 }
 
 const consoleLogger: BridgeLogger = {
@@ -69,6 +71,7 @@ export function registerBootServices(
 		attachAgent: (next) => {
 			agent = next;
 		},
+		currentAgent: () => agent,
 	};
 }
 
