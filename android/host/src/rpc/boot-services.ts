@@ -8,9 +8,12 @@
  * receiving an error frame — and logs once at registration so the gap stays visible.
  */
 
+import { TurnTracker } from "../agent/turn-tracker";
+import type { AgentClient } from "../agent/agent-client";
 import { HostStateStore, type HostStateSeed } from "./host-state";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
+import { registerTaskService } from "./services/task-service";
 import { registerUiService } from "./services/ui-service";
 import { UiEventBus } from "./ui-events";
 
@@ -21,6 +24,13 @@ export interface BridgeLogger {
 export interface HostBridge {
 	store: HostStateStore;
 	events: UiEventBus;
+	tracker: TurnTracker;
+	tasks: ReturnType<typeof registerTaskService>;
+	/**
+	 * Installs the SDK-backed agent. Until then, task RPCs answer with a clear
+	 * "no agent client attached" error instead of pretending a task started.
+	 */
+	attachAgent(agent: AgentClient | null): void;
 }
 
 const consoleLogger: BridgeLogger = {
@@ -34,9 +44,16 @@ export function registerBootServices(
 ): HostBridge {
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
+	const tracker = new TurnTracker(store);
+	let agent: AgentClient | null = null;
 
 	registerStateService(router, store);
 	registerUiService(router, events);
+	const tasks = registerTaskService(router, {
+		store,
+		tracker,
+		getAgent: () => agent,
+	});
 
 	// Message streaming belongs to the SDK turn-state adapter; until it lands the webview
 	// simply receives no partial messages.
@@ -44,7 +61,15 @@ export function registerBootServices(
 	// No MCP servers are managed by the host yet.
 	parkStream(router, "McpService", "subscribeToMcpServers", logger, "no MCP host integration yet");
 
-	return { store, events };
+	return {
+		store,
+		events,
+		tracker,
+		tasks,
+		attachAgent: (next) => {
+			agent = next;
+		},
+	};
 }
 
 function parkStream(router: RpcRouter, service: string, method: string, logger: BridgeLogger, reason: string): void {

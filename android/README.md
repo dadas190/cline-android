@@ -60,7 +60,7 @@ This package is standalone (not yet in the root workspace), with its own lockfil
 cd android/host
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 59 tests, no device or emulator needed
+bun test            # 69 tests, no device or emulator needed
 ```
 
 Under WSL the `.bin` shims are Windows executables, so run the compiler through bun
@@ -82,6 +82,16 @@ first screen:
 - Parked streams: `subscribeToPartialMessage` and `subscribeToMcpServers` stay open and
   emit nothing (the webview keeps its defaults instead of getting an error frame), and log
   once at registration so the gap stays visible until the turn-state and MCP adapters land.
+- `TaskService.newTask` / `cancelTask` / `clearTask` / `askResponse` drive an `AgentClient`
+  port (`src/agent/agent-client.ts`). The only implementation that imports `@cline/core`
+  will be `cline-core-adapter.ts`, so everything else — RPC services included — runs and is
+  tested without the SDK installed. With no agent attached, task RPCs fail with
+  "No agent client attached" rather than pretending a task started; cloud targets are
+  refused outright instead of silently running locally.
+- `TurnTracker` owns `ExtensionState.turnState`, which is what the webview renders
+  Thinking/Cancel/Resume from (not the tail of `clineMessages`). Every transition carries a
+  strictly increasing `seq`, because the webview keeps the highest seq and ignores older
+  ones — a reused or reset seq freezes the spinner or hides Cancel.
 
 Auto-approval defaults here are stricter than the VS Code host: reads are allowed, edits
 and command execution require the user to opt in.
