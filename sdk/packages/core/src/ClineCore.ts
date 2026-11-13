@@ -339,9 +339,9 @@ export class ClineCore {
 	 *
 	 * @example
 	 * ```ts
-	 * await cline.send(sessionId, {
-	 *   type: "user_message",
-	 *   text: "Please implement the login feature",
+	 * await cline.send({
+	 *   sessionId,
+	 *   prompt: "Please implement the login feature",
 	 * });
 	 * ```
 	 */
