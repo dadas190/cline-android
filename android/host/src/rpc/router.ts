@@ -132,3 +132,16 @@ export class RpcRouter {
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+
+/**
+ * Resolves when `signal` aborts (immediately if it already has). Subscription handlers
+ * await this so the router keeps a stream open until the webview cancels it.
+ */
+export function untilAborted(signal: AbortSignal): Promise<void> {
+	if (signal.aborted) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve) => {
+		signal.addEventListener("abort", () => resolve(), { once: true });
+	});
+}

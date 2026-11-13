@@ -60,17 +60,42 @@ This package is standalone (not yet in the root workspace), with its own lockfil
 cd android/host
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 43 tests, no device or emulator needed
+bun test            # 59 tests, no device or emulator needed
 ```
+
+Under WSL the `.bin` shims are Windows executables, so run the compiler through bun
+directly: `bun ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit`.
+
+## Boot-path RPC services
+
+`registerBootServices(router, seed)` installs what the reused webview needs to paint a
+first screen:
+
+- `StateService.subscribeToState` — sends `{ stateJson }` immediately, then on every host
+  state change. The webview replaces its whole state object with each snapshot (not a
+  merge), so `HostStateStore` always emits a complete `ExtensionState`; a missing field
+  silently becomes `undefined` in the UI. `test/state-contract-drift.test.ts` guards that
+  contract by diffing the snapshot against the webview's own initial state.
+- `UiService.initializeWebview`, `scrollToSettings`, `onDidShowAnnouncement`, and the
+  navigation event streams (`subscribeToHistoryButtonClicked`, …) fed by `UiEventBus`, so
+  the Kotlin layer can post navigation events without touching protos.
+- Parked streams: `subscribeToPartialMessage` and `subscribeToMcpServers` stay open and
+  emit nothing (the webview keeps its defaults instead of getting an error frame), and log
+  once at registration so the gap stays visible until the turn-state and MCP adapters land.
+
+Auto-approval defaults here are stricter than the VS Code host: reads are allowed, edits
+and command execution require the user to opt in.
 
 ## Status
 
 - **Done:** execution abstraction, Termux backend (stat/read/write/search/exec), payload
-  chunking, frame protocol, ToolExecutors adapter, webview RPC router, and the executable
-  fake-target test suite.
+  chunking, frame protocol, ToolExecutors adapter, webview RPC router, boot-path RPC
+  services (state snapshot stream + UI event streams), and the executable fake-target test
+  suite.
 - **Next:** `src/agent/cline-core-adapter.ts` (the only file that imports `@cline/core`;
-  excluded from `tsconfig.json` until the SDK dependency is wired in), the Kotlin shell with
-  Javet + the broadcast receiver, then streaming tool output and approval prompts.
+  excluded from `tsconfig.json` until the SDK dependency is wired in) to replace the parked
+  message stream with real turn state, the Kotlin shell with Javet + the broadcast receiver,
+  then streaming tool output and approval prompts.
 
 ## Constraints worth knowing
 

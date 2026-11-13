@@ -14,3 +14,8 @@ export * from "./exec/channel";
 export * from "./exec/termux";
 export * from "./exec/tool-executors";
 export * from "./rpc/router";
+export * from "./rpc/host-state";
+export * from "./rpc/ui-events";
+export * from "./rpc/services/state-service";
+export * from "./rpc/services/ui-service";
+export * from "./rpc/boot-services";

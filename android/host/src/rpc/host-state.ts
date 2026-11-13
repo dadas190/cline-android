@@ -1,0 +1,262 @@
+/**
+ * Host-side extension state.
+ *
+ * The webview applies each snapshot with `setState({ ...stateData })` — a wholesale
+ * replace, not a merge (see ExtensionStateContext.tsx). A snapshot that omits a field
+ * therefore erases whatever the UI had for it, so this store always produces a
+ * *complete* ExtensionState: defaults first, then host overrides, then patches.
+ */
+
+export type HostMode = "plan" | "act";
+
+/** Mirrors `AutoApprovalSettings` from the extension's shared types. */
+export interface HostAutoApprovalSettings {
+	version: number;
+	enabled: boolean;
+	favorites: string[];
+	maxRequests: number;
+	actions: {
+		readFiles: boolean;
+		readFilesExternally?: boolean;
+		editFiles: boolean;
+		editFilesExternally?: boolean;
+		executeSafeCommands?: boolean;
+		executeAllCommands?: boolean;
+		useBrowser: boolean;
+		useMcp: boolean;
+	};
+	enableNotifications: boolean;
+}
+
+/** Mirrors `BrowserSettings`. */
+export interface HostBrowserSettings {
+	viewport: { width: number; height: number };
+	remoteBrowserHost?: string;
+	remoteBrowserEnabled?: boolean;
+	chromeExecutablePath?: string;
+	disableToolUse?: boolean;
+	customArgs?: string;
+}
+
+/** The state shape posted to the webview. Field names must match `ExtensionState`. */
+export interface HostExtensionState {
+	version: string;
+	clineMessages: unknown[];
+	queuedPrompts: unknown[];
+	taskHistory: unknown[];
+	shouldShowAnnouncement: boolean;
+	autoApprovalSettings: HostAutoApprovalSettings;
+	browserSettings: HostBrowserSettings;
+	preferredLanguage: string;
+	mode: HostMode;
+	platform: string;
+	hostName?: string;
+	environment?: "production" | "staging" | "local" | "selfHosted";
+	telemetrySetting: string;
+	distinctId: string;
+	planActSeparateModelsSetting: boolean;
+	enableCheckpointsSetting: boolean;
+	mcpDisplayMode: string;
+	globalClineRulesToggles: Record<string, boolean>;
+	localClineRulesToggles: Record<string, boolean>;
+	localCursorRulesToggles: Record<string, boolean>;
+	localWindsurfRulesToggles: Record<string, boolean>;
+	localAgentsRulesToggles: Record<string, boolean>;
+	localWorkflowToggles: Record<string, boolean>;
+	globalWorkflowToggles: Record<string, boolean>;
+	shellIntegrationTimeout: number;
+	terminalReuseEnabled: boolean;
+	vscodeTerminalExecutionMode: string;
+	defaultTerminalProfile: string;
+	isNewUser: boolean;
+	welcomeViewCompleted: boolean;
+	mcpResponsesCollapsed: boolean;
+	useAutoCondense: boolean;
+	compactionStrategy: string;
+	webSearchEnabled: boolean;
+	subagentsEnabled: boolean;
+	worktreesEnabled: { user: boolean; featureFlag: boolean };
+	cloudSessionsAvailable: boolean;
+	cloudSessionsEnabled: boolean;
+	favoritedModelIds: string[];
+	lastDismissedInfoBannerVersion: number;
+	lastDismissedModelBannerVersion: number;
+	lastDismissedCliBannerVersion: number;
+	optOutOfRemoteConfig: boolean;
+	remoteConfigAvailable: boolean;
+	remoteConfigSettings: Record<string, unknown>;
+	backgroundCommandRunning: boolean;
+	foregroundCommandRunning: boolean;
+	backgroundEditEnabled: boolean;
+	showFeatureTips: boolean;
+	globalSkillsToggles: Record<string, boolean>;
+	localSkillsToggles: Record<string, boolean>;
+	workspaceRoots: Array<{ path: string; id?: string }>;
+	primaryRootIndex: number;
+	isMultiRootWorkspace: boolean;
+	multiRootSetting: { user: boolean; featureFlag: boolean };
+	hooksEnabled: boolean;
+	/** Stamped by the store on every snapshot; the webview drops stale versions. */
+	stateVersion?: number;
+	epoch?: number;
+	[key: string]: unknown;
+}
+
+const DEFAULT_AUTO_APPROVAL_SETTINGS: HostAutoApprovalSettings = {
+	version: 1,
+	enabled: true,
+	favorites: [],
+	maxRequests: 20,
+	actions: {
+		readFiles: true,
+		readFilesExternally: false,
+		editFiles: false,
+		editFilesExternally: false,
+		// Deliberately stricter than the VS Code host: on a phone nothing edits files or
+		// runs commands until the user turns those capabilities on in settings.
+		executeSafeCommands: false,
+		executeAllCommands: false,
+		useBrowser: false,
+		useMcp: false,
+	},
+	enableNotifications: true,
+};
+
+const DEFAULT_BROWSER_SETTINGS: HostBrowserSettings = {
+	viewport: { width: 900, height: 600 },
+	remoteBrowserEnabled: false,
+	remoteBrowserHost: "http://localhost:9222",
+	chromeExecutablePath: "",
+	disableToolUse: true,
+	customArgs: "",
+};
+
+export interface HostStateSeed {
+	/** Version string shown in settings; the app passes BuildConfig versionName. */
+	version?: string;
+	/** `process.platform`-style id; the app passes "android". */
+	platform?: string;
+	hostName?: string;
+	/** Absolute workspace root on the execution target. */
+	workspaceRoot?: string;
+	mode?: HostMode;
+}
+
+
+function buildSeed(seed: HostStateSeed): HostExtensionState {
+	return {
+		version: seed.version ?? "",
+		clineMessages: [],
+		queuedPrompts: [],
+		taskHistory: [],
+		shouldShowAnnouncement: false,
+		autoApprovalSettings: DEFAULT_AUTO_APPROVAL_SETTINGS,
+		browserSettings: DEFAULT_BROWSER_SETTINGS,
+		preferredLanguage: "English",
+		mode: seed.mode ?? "act",
+		platform: seed.platform ?? "unknown",
+		hostName: seed.hostName ?? "Cline for Android",
+		environment: "production",
+		telemetrySetting: "unset",
+		distinctId: "",
+		planActSeparateModelsSetting: false,
+		enableCheckpointsSetting: false,
+		mcpDisplayMode: "collapsed",
+		globalClineRulesToggles: {},
+		localClineRulesToggles: {},
+		localCursorRulesToggles: {},
+		localWindsurfRulesToggles: {},
+		localAgentsRulesToggles: {},
+		localWorkflowToggles: {},
+		globalWorkflowToggles: {},
+		shellIntegrationTimeout: 4000,
+		terminalReuseEnabled: true,
+		vscodeTerminalExecutionMode: "backgroundExec",
+		defaultTerminalProfile: "default",
+		isNewUser: true,
+		welcomeViewCompleted: false,
+		mcpResponsesCollapsed: false,
+		useAutoCondense: true,
+		compactionStrategy: "basic",
+		webSearchEnabled: false,
+		subagentsEnabled: false,
+		worktreesEnabled: { user: false, featureFlag: false },
+		cloudSessionsAvailable: false,
+		cloudSessionsEnabled: false,
+		favoritedModelIds: [],
+		lastDismissedInfoBannerVersion: 0,
+		lastDismissedModelBannerVersion: 0,
+		lastDismissedCliBannerVersion: 0,
+		optOutOfRemoteConfig: true,
+		remoteConfigAvailable: false,
+		remoteConfigSettings: {},
+		backgroundCommandRunning: false,
+		foregroundCommandRunning: false,
+		backgroundEditEnabled: false,
+		showFeatureTips: false,
+		globalSkillsToggles: {},
+		localSkillsToggles: {},
+		workspaceRoots: seed.workspaceRoot ? [{ path: seed.workspaceRoot, id: seed.workspaceRoot }] : [],
+		primaryRootIndex: 0,
+		isMultiRootWorkspace: false,
+		multiRootSetting: { user: false, featureFlag: false },
+		hooksEnabled: false,
+	};
+}
+
+export type StateListener = (snapshotJson: string) => void;
+
+/**
+ * Holds the host state and notifies subscribers with a serialized snapshot.
+ *
+ * `subscribeToState` carries JSON (`State.state_json`) rather than a structured proto
+ * message, so serializing once per change and sharing the string across subscribers is
+ * both cheaper and identical to what the extension does.
+ */
+export class HostStateStore {
+	private state: HostExtensionState;
+	private version = 0;
+	private readonly listeners = new Set<StateListener>();
+
+	constructor(seed: HostStateSeed = {}) {
+		this.state = buildSeed(seed);
+	}
+
+	/** A deep copy, so callers cannot mutate stored state through a returned reference. */
+	get(): HostExtensionState {
+		return structuredClone(this.state);
+	}
+
+	/** The exact string subscribers receive. */
+	snapshotJson(): string {
+		return JSON.stringify(this.get());
+	}
+
+	/** Shallow-merge top-level fields, bump `stateVersion`, and notify. Returns the version. */
+	patch(changes: Partial<HostExtensionState>): number {
+		const next: HostExtensionState = { ...this.state, ...changes };
+		this.version += 1;
+		next.stateVersion = this.version;
+		next.epoch = next.epoch ?? 1;
+		this.state = next;
+		this.notify();
+		return this.version;
+	}
+
+	subscribe(listener: StateListener): () => void {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+
+	private notify(): void {
+		if (this.listeners.size === 0) {
+			return;
+		}
+		const snapshot = this.snapshotJson();
+		for (const listener of this.listeners) {
+			listener(snapshot);
+		}
+	}
+}
