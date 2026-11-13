@@ -1,0 +1,14 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"types": []
+	},
+	"include": [
+		"src/agent/agent-client.ts",
+		"src/agent/turn-tracker.ts",
+		"src/agent/display-mapping.ts",
+		"src/agent/cline-core-adapter.ts",
+		"src/agent/cline-core-conformance.ts"
+	],
+	"exclude": ["dist", "node_modules"]
+}

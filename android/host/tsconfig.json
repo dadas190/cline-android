@@ -15,5 +15,9 @@
 		"noEmit": true
 	},
 	"include": ["src/**/*.ts", "test/**/*.ts"],
-	"exclude": ["dist", "node_modules", "src/agent/cline-core-adapter.ts"]
+	"exclude": [
+		"dist",
+		"node_modules",
+		"src/agent/cline-core-conformance.ts"
+	]
 }
