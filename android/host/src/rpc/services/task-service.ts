@@ -7,6 +7,7 @@
  */
 
 import { NoAgentError, type AgentClient } from "../../agent/agent-client";
+import type { AskCoordinator } from "../../agent/approvals";
 import type { TurnTracker } from "../../agent/turn-tracker";
 import type { HostStateStore } from "../host-state";
 import type { RpcRouter } from "../router";
@@ -16,6 +17,8 @@ export interface TaskServiceDeps {
 	tracker: TurnTracker;
 	/** Null until an agent is attached; task RPCs then fail with a clear message. */
 	getAgent: () => AgentClient | null;
+	/** Pending approval/ask prompts, if the host enabled interactive approvals. */
+	interactions?: AskCoordinator | undefined;
 }
 
 export class TaskService {
@@ -58,6 +61,9 @@ export class TaskService {
 	}
 
 	async cancelTask(): Promise<Record<string, never>> {
+		// Settle a pending prompt first: the agent loop is blocked on it, and after cancel the
+		// user can no longer answer it.
+		this.deps.interactions?.cancelPending("The task was cancelled before this request was answered.");
 		const agent = this.deps.getAgent();
 		if (agent && this.sessionId) {
 			await agent.abortTask(this.sessionId);
@@ -67,6 +73,7 @@ export class TaskService {
 	}
 
 	async clearTask(): Promise<Record<string, never>> {
+		this.deps.interactions?.cancelPending("The task was cleared before this request was answered.");
 		const agent = this.deps.getAgent();
 		if (agent && this.sessionId) {
 			await agent.stopTask(this.sessionId);
@@ -79,16 +86,27 @@ export class TaskService {
 
 	/** `AskResponseRequest`: an approval button or a typed answer to a pending ask. */
 	async askResponse(request: { responseType?: string; text?: string; images?: string[] }): Promise<Record<string, never>> {
+		const responseType = request?.responseType;
+		const text = request?.text;
+
+		// An approval/question in flight owns the reply. `resolvePending` returns false for a
+		// typed message (the prompt stays open) so its text still falls through to the agent as
+		// an ordinary follow-up, matching how the extension routes queued messages.
+		const settled = this.deps.interactions?.resolvePending(responseType, text) ?? false;
+		if (settled) {
+			return {};
+		}
+
 		const agent = this.deps.getAgent();
 		if (!agent) {
 			throw new NoAgentError("TaskService.askResponse");
 		}
 		if (!this.sessionId) {
-			throw new Error(`Cannot respond to an ask (${request?.responseType ?? "unknown"}) with no active session`);
+			throw new Error(`Cannot respond to an ask (${responseType ?? "unknown"}) with no active session`);
 		}
 		// Any answer hands the turn back to the agent, streaming or not; the adapter sets
 		// awaiting_approval/awaiting_followup again when the next ask arrives.
-		await agent.sendInput(this.sessionId, request?.text ?? request?.responseType ?? "");
+		await agent.sendInput(this.sessionId, text ?? responseType ?? "");
 		this.deps.tracker.turnStarted();
 		return {};
 	}

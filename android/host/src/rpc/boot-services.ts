@@ -9,6 +9,7 @@
  */
 
 import { TurnTracker } from "../agent/turn-tracker";
+import { AskCoordinator } from "../agent/approvals";
 import type { AgentClient } from "../agent/agent-client";
 import { HostStateStore, type HostStateSeed } from "./host-state";
 import { untilAborted, type RpcRouter } from "./router";
@@ -26,6 +27,12 @@ export interface HostBridge {
 	events: UiEventBus;
 	tracker: TurnTracker;
 	tasks: ReturnType<typeof registerTaskService>;
+	/**
+	 * Pending approval/question prompts. Pass `bridge.interactions.requestToolApproval` (and
+	 * `.askQuestion`) into `ClineCore`'s capabilities so tool gating renders in the webview;
+	 * `TaskService.askResponse` settles them.
+	 */
+	interactions: AskCoordinator;
 	/**
 	 * Installs the SDK-backed agent. Until then, task RPCs answer with a clear
 	 * "no agent client attached" error instead of pretending a task started.
@@ -47,6 +54,11 @@ export function registerBootServices(
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
 	const tracker = new TurnTracker(store);
+	const interactions = new AskCoordinator({
+		store,
+		tracker,
+		log: (message) => logger.warn(`[approvals] ${message}`),
+	});
 	let agent: AgentClient | null = null;
 
 	registerStateService(router, store);
@@ -55,6 +67,7 @@ export function registerBootServices(
 		store,
 		tracker,
 		getAgent: () => agent,
+		interactions,
 	});
 
 	// Message streaming belongs to the SDK turn-state adapter; until it lands the webview
@@ -68,6 +81,7 @@ export function registerBootServices(
 		events,
 		tracker,
 		tasks,
+		interactions,
 		attachAgent: (next) => {
 			agent = next;
 		},

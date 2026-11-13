@@ -1,0 +1,301 @@
+import { describe, expect, it } from "bun:test";
+import type { AgentClient } from "../src/agent/agent-client";
+import { AskCoordinator, buildToolApprovalAskMessage, parseMcpToolName } from "../src/agent/approvals";
+import type { HostClineMessage } from "../src/agent/display-mapping";
+import { TurnTracker } from "../src/agent/turn-tracker";
+import { registerBootServices } from "../src/rpc/boot-services";
+import { HostStateStore } from "../src/rpc/host-state";
+import { RpcRouter } from "../src/rpc/router";
+import type { HostOutbound } from "../src/protocol";
+
+function setup() {
+	const store = new HostStateStore({ platform: "android" });
+	const tracker = new TurnTracker(store);
+	const logs: string[] = [];
+	const coordinator = new AskCoordinator({ store, tracker, log: (message) => logs.push(message) });
+	const messages = () => store.get().clineMessages as HostClineMessage[];
+	const turnState = () => store.get().turnState as { phase: string; anchorTs?: number; seq: number } | undefined;
+	return { store, tracker, coordinator, messages, turnState, logs };
+}
+
+const approvalRequest = (overrides: Record<string, unknown> = {}) => ({
+	toolCallId: "call-1",
+	toolName: "write_file",
+	input: { path: "/repo/app.ts", content: "export const a = 1;" },
+	policy: { autoApprove: false },
+	...overrides,
+});
+
+describe("buildToolApprovalAskMessage", () => {
+	it("renders shell tools as a command row with joined commands", () => {
+		const message = buildToolApprovalAskMessage("run_commands", { commands: ["ls", "pwd"] }, 100);
+
+		expect(message).toEqual({ ts: 100, type: "ask", ask: "command", text: "ls && pwd", partial: false });
+	});
+
+	it("renders MCP tools as a use_mcp_server row with the server/tool split", () => {
+		expect(parseMcpToolName("github__create_issue")).toEqual({ serverName: "github", toolName: "create_issue" });
+		expect(parseMcpToolName("read_files")).toBeUndefined();
+
+		const message = buildToolApprovalAskMessage("github__create_issue", { title: "Bug" }, 101);
+		expect(message.ask).toBe("use_mcp_server");
+		expect(JSON.parse(message.text ?? "{}")).toEqual({
+			type: "use_mcp_tool",
+			serverName: "github",
+			toolName: "create_issue",
+			arguments: JSON.stringify({ title: "Bug" }),
+		});
+	});
+
+	it("maps known tools onto a ClineSayTool payload", () => {
+		const read = JSON.parse(buildToolApprovalAskMessage("read_file", { path: "/a.ts", start_line: 3, end_line: 9 }, 1).text ?? "{}");
+		expect(read).toEqual({ tool: "readFile", path: "/a.ts", readLineStart: 3, readLineEnd: 9 });
+
+		const search = JSON.parse(buildToolApprovalAskMessage("search_files", { path: "src", regex: "foo" }, 1).text ?? "{}");
+		expect(search.tool).toBe("searchFiles");
+
+		const write = JSON.parse(buildToolApprovalAskMessage("write_file", { path: "/a.ts", content: "x" }, 1).text ?? "{}");
+		expect(write).toEqual({ tool: "newFileCreated", path: "/a.ts", content: "x" });
+	});
+
+	it("falls back to the more alarming label for unknown tools", () => {
+		// Mislabeling a change as a read could get it approved unseen; over-warning is safer.
+		const payload = JSON.parse(buildToolApprovalAskMessage("mystery_tool", { path: "/a.ts" }, 1).text ?? "{}");
+		expect(payload).toEqual({ tool: "editedExistingFile", path: "/a.ts" });
+	});
+});
+
+describe("AskCoordinator.requestToolApproval", () => {
+	it("auto-approves without opening a prompt", async () => {
+		const { coordinator, messages, turnState } = setup();
+
+		await expect(coordinator.requestToolApproval(approvalRequest({ policy: { autoApprove: true } }))).resolves.toEqual({
+			approved: true,
+		});
+
+		expect(messages()).toEqual([]);
+		expect(turnState()).toBeUndefined();
+	});
+
+	it("emits an ask row and anchors awaiting_approval to its ts", async () => {
+		const { coordinator, messages, turnState } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+
+		const row = messages()[0];
+		expect(row?.type).toBe("ask");
+		expect(row?.ask).toBe("tool");
+		expect(turnState()).toEqual({ phase: "awaiting_approval", anchorTs: row?.ts, seq: 1 });
+
+		coordinator.resolvePending("yesButtonClicked");
+		await expect(pending).resolves.toEqual({ approved: true });
+	});
+
+	it("settles for a reply delivered from inside the state notification", async () => {
+		const { store, coordinator, turnState } = setup();
+		// Subscribers run synchronously inside patch(), so this answers while the ask row is
+		// still being posted. A resolver installed after the emit would hang the agent loop.
+		const unsubscribe = store.subscribe(() => {
+			if ((store.get().clineMessages as HostClineMessage[]).length === 1) {
+				coordinator.resolvePending("yesButtonClicked");
+			}
+		});
+
+		await expect(coordinator.requestToolApproval(approvalRequest())).resolves.toEqual({ approved: true });
+		// The answer must not be overwritten back to awaiting_approval by the emitting path.
+		expect(turnState()?.phase).toBe("streaming");
+		unsubscribe();
+	});
+});
+
+describe("AskCoordinator.resolvePending", () => {
+	it("denies with a reason that says the call did not run, and records the feedback", async () => {
+		const { coordinator, messages, turnState } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest({ toolName: "editor" }));
+		await Promise.resolve();
+
+		expect(coordinator.resolvePending("noButtonClicked", "use tabs instead of spaces")).toBe(true);
+
+		const result = await pending;
+		expect(result.approved).toBe(false);
+		expect(result.reason).toContain("did NOT run");
+		expect(result.reason).toContain("use tabs instead of spaces");
+
+		const rows = messages();
+		expect(rows[rows.length - 1]).toMatchObject({ type: "say", say: "user_feedback", text: "use tabs instead of spaces" });
+		expect(turnState()?.phase).toBe("streaming");
+	});
+
+	it("leaves the approval open when the reply is a typed message", async () => {
+		const { coordinator, turnState } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+		const askTs = coordinator.pendingAskTs();
+
+		expect(coordinator.resolvePending("messageResponse", "wait, what does this touch?")).toBe(false);
+		expect(coordinator.hasPending()).toBe(true);
+		expect(turnState()).toMatchObject({ phase: "awaiting_approval", anchorTs: askTs });
+
+		// The prompt is still answerable afterwards.
+		coordinator.resolvePending("yesButtonClicked");
+		await expect(pending).resolves.toEqual({ approved: true });
+	});
+
+	it("reports nothing pending when there is no ask in flight", () => {
+		const { coordinator } = setup();
+
+		expect(coordinator.resolvePending("yesButtonClicked")).toBe(false);
+	});
+});
+
+describe("AskCoordinator.askQuestion", () => {
+	it("asks as a followup row and resolves with the typed answer", async () => {
+		const { coordinator, messages, turnState } = setup();
+
+		const answer = coordinator.askQuestion("Which target?", ["Termux", "SSH"]);
+		await Promise.resolve();
+
+		const row = messages()[0];
+		expect(row?.ask).toBe("followup");
+		expect(JSON.parse(row?.text ?? "{}")).toEqual({ question: "Which target?", options: ["Termux", "SSH"] });
+		expect(turnState()).toMatchObject({ phase: "awaiting_followup", anchorTs: row?.ts });
+
+		expect(coordinator.resolvePending("messageResponse", "Termux")).toBe(true);
+		await expect(answer).resolves.toBe("Termux");
+	});
+});
+
+describe("AskCoordinator.cancelPending", () => {
+	it("settles a blocked approval so the agent loop cannot hang after a cancel", async () => {
+		const { coordinator } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+
+		coordinator.cancelPending("The task was cancelled before this request was answered.");
+
+		const result = await pending;
+		expect(result.approved).toBe(false);
+		expect(result.reason).toContain("cancelled");
+		expect(coordinator.hasPending()).toBe(false);
+	});
+
+	it("rejects a pending question", async () => {
+		const { coordinator } = setup();
+
+		const answer = coordinator.askQuestion("Which target?");
+		await Promise.resolve();
+
+		coordinator.cancelPending("The task was cleared before this request was answered.");
+
+		await expect(answer).rejects.toThrow("cleared");
+	});
+
+	it("is a no-op with nothing pending", () => {
+		const { coordinator } = setup();
+
+		expect(() => coordinator.cancelPending("nothing outstanding")).not.toThrow();
+		expect(coordinator.hasPending()).toBe(false);
+	});
+});
+
+describe("AskCoordinator message ids", () => {
+	it("assigns strictly increasing ts even within the same millisecond", async () => {
+		const { coordinator, messages } = setup();
+
+		const first = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+		coordinator.resolvePending("noButtonClicked");
+		await first;
+
+		const second = coordinator.requestToolApproval(approvalRequest({ toolCallId: "call-2" }));
+		await Promise.resolve();
+
+		const timestamps = messages().map((message) => message.ts);
+		expect(new Set(timestamps).size).toBe(timestamps.length);
+		expect(timestamps.every((ts, index) => index === 0 || ts > (timestamps[index - 1] as number))).toBe(true);
+
+		coordinator.resolvePending("yesButtonClicked");
+		await second;
+	});
+});
+
+describe("approvals through TaskService", () => {
+	class FakeAgent implements AgentClient {
+		sent: Array<[string, string]> = [];
+		aborted: string[] = [];
+		async startTask(): Promise<string> {
+			return "sess-1";
+		}
+		async sendInput(sessionId: string, text: string): Promise<void> {
+			this.sent.push([sessionId, text]);
+		}
+		async abortTask(sessionId: string): Promise<void> {
+			this.aborted.push(sessionId);
+		}
+		async stopTask(): Promise<void> {}
+		subscribe(): () => void {
+			return () => {};
+		}
+	}
+
+	function rpcSetup() {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} });
+		const agent = new FakeAgent();
+		bridge.attachAgent(agent);
+		const call = (method: string, message: unknown = {}, requestId = `r-${method}`) =>
+			router.handle({
+				type: "grpc_request",
+				grpc_request: { service: "TaskService", method, message, request_id: requestId, is_streaming: false },
+			});
+		return { frames, bridge, agent, call };
+	}
+
+	it("settles the pending approval from askResponse instead of sending it as input", async () => {
+		const { bridge, agent, call } = rpcSetup();
+		await call("newTask", { text: "do a thing" });
+
+		const pending = bridge.interactions.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+
+		await call("askResponse", { responseType: "yesButtonClicked" });
+
+		await expect(pending).resolves.toEqual({ approved: true });
+		// The approval decision went to the SDK callback, not into the transcript as a prompt.
+		expect(agent.sent).toEqual([]);
+	});
+
+	it("routes a typed message to the agent while the approval stays open", async () => {
+		const { bridge, agent, call } = rpcSetup();
+		await call("newTask", { text: "do a thing" });
+
+		const pending = bridge.interactions.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+
+		await call("askResponse", { responseType: "messageResponse", text: "hold on" });
+
+		expect(agent.sent).toEqual([["sess-1", "hold on"]]);
+		expect(bridge.interactions.hasPending()).toBe(true);
+
+		bridge.interactions.resolvePending("noButtonClicked");
+		await expect(pending).resolves.toMatchObject({ approved: false });
+	});
+
+	it("releases a blocked approval when the task is cancelled", async () => {
+		const { bridge, agent, call } = rpcSetup();
+		await call("newTask", { text: "do a thing" });
+
+		const pending = bridge.interactions.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+
+		await call("cancelTask");
+
+		await expect(pending).resolves.toMatchObject({ approved: false });
+		expect(agent.aborted).toEqual(["sess-1"]);
+	});
+});

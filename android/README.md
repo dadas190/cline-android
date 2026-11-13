@@ -131,17 +131,54 @@ Verified against the source, both of which would have failed at wiring time:
   The JSDoc example on `ClineCore.send` shows `(sessionId, { type: "user_message", text })` —
   that example is stale; the type is the source of truth.
 
+Because the port in `cline-core-adapter.ts` is structural, drift like this stays invisible until
+someone wires the real SDK. `bun run check:sdk-conformance` closes that gap: it typechecks
+`ClineCore` against `ClineCoreLike` and hard-fails (with exact remediation) when the SDK isn't
+installed and built, so the check can't quietly rot. Pass `--allow-skip` for an advisory run.
+
+## Approval prompts
+
+`AskCoordinator` (`src/agent/approvals.ts`) turns SDK capability callbacks into webview rows.
+Hand its bound methods to `ClineCore`:
+
+```ts
+const core = new ClineCore({
+  clientName: "cline-android",
+  capabilities: {
+    requestToolApproval: host.bridge.interactions.requestToolApproval,
+    askQuestion: (question, options) => host.bridge.interactions.askQuestion(question, options),
+  },
+});
+```
+
+The rules that make this render and not hang:
+
+- `requestToolApproval` **blocks the agent loop until it resolves**, so every exit settles it —
+  including `cancelTask`/`clearTask`, which call `cancelPending` (an unanswered prompt would
+  otherwise block forever on a row the user can no longer see).
+- The ask row and its `awaiting_approval` phase publish in **one** snapshot: the webview replaces
+  state wholesale, so an intermediate snapshot anchored to a row it doesn't have yet would render
+  buttons against nothing.
+- The resolver is installed **before** the row is emitted, because `store.patch` notifies
+  synchronously and a reply arriving mid-post must not be dropped.
+- A typed reply (`messageResponse`) is *not* an approval decision — the prompt stays open and the
+  text routes to the agent as a follow-up. Questions are the opposite: whatever the user types is
+  the answer.
+- Denials return a reason stating the call "did NOT run", because feedback alone reads like
+  iteration on a change that was already applied.
+
 ## Status
 
 - **Done:** execution abstraction, Termux backend (stat/read/write/search/exec), payload
   chunking, frame protocol, ToolExecutors adapter, webview RPC router, boot-path RPC
   services (state snapshot stream + UI event streams), task lifecycle over the `AgentClient`
-  port, the `ClineCore` adapter and transcript mapping, the `createAndroidHost` composition
-  root, and the executable fake-target test suite.
-- **Next:** add `@cline/core` to this package (`bun run build:sdk` first) and construct it in
-  the app; tool-block rendering in the transcript; approval prompts as `ask` rows with
-  `awaiting_approval` anchoring; MCP host integration; then the Kotlin shell with Javet +
-  the broadcast receiver.
+  port, the `ClineCore` adapter and transcript mapping, approval/question prompts with
+  `awaiting_approval` anchoring, the `createAndroidHost` composition root, the SDK conformance
+  gate, and the executable fake-target test suite.
+- **Next:** add `@cline/core` to this package (`bun run build:sdk`, then
+  `bun run check:sdk-conformance`) and construct it in the app; tool-block rendering in the
+  transcript; streaming partial messages instead of the parked stream; MCP host integration;
+  then the Kotlin shell with Javet + the broadcast receiver.
 
 ## Constraints worth knowing
 

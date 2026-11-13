@@ -41,11 +41,24 @@ export class TurnTracker {
 	}
 
 	setPhase(phase: TurnPhase, anchorTs?: number): TurnState {
-		this.seq += 1;
-		this.phase = phase;
-		const turnState: TurnState = anchorTs === undefined ? { phase, seq: this.seq } : { phase, anchorTs, seq: this.seq };
+		const turnState = this.plan(phase, anchorTs);
 		this.store.patch({ turnState });
 		return turnState;
+	}
+
+	/**
+	 * Advance the phase and return the `TurnState` to publish WITHOUT patching.
+	 *
+	 * Callers that must land a message and its phase in one snapshot use this: the webview
+	 * replaces state wholesale, so an intermediate snapshot whose `anchorTs` points at a row
+	 * that is not there yet would render approval buttons against a missing message. The
+	 * returned value must be patched by the caller immediately — planning twice without
+	 * publishing would leave `seq` ahead of the store.
+	 */
+	plan(phase: TurnPhase, anchorTs?: number): TurnState {
+		this.seq += 1;
+		this.phase = phase;
+		return anchorTs === undefined ? { phase, seq: this.seq } : { phase, anchorTs, seq: this.seq };
 	}
 
 	/** A task started or resumed: show Thinking + Cancel. */
