@@ -1,0 +1,490 @@
+/**
+ * Termux execution backend — the primary Android target.
+ *
+ * Everything here is built on one primitive: the `com.termux.RUN_COMMAND`
+ * broadcast, which runs a single command inside Termux and returns stdout /
+ * stderr / exit code through a broadcast result. Nothing of ours is installed in
+ * Termux, so file reads, writes and searches are composed from POSIX shell plus
+ * GNU coreutils that ship with Termux by default.
+ *
+ * Three constraints shape this file:
+ *  1. One-shot: no session survives a call, so cwd and env are passed every time.
+ *  2. Binder-sized results: stdout is capped (`capabilities.maxOutputBytes`), so
+ *     reads page and outputs truncate rather than fail.
+ *  3. `MAX_ARG_STRLEN`: the script we send is one argv string to `bash -c`, which
+ *     Linux caps at 128 KiB, so writes are chunked well below that.
+ */
+
+import { randomBytes } from "node:crypto";
+import type { ShellChannel } from "./channel";
+import {
+	chunkCount,
+	decodeBase64,
+	encodeBase64,
+	rawChunkSize,
+	toBytes,
+	truncateToBudget,
+} from "./payload";
+import {
+	frameBodyBegin,
+	frameError,
+	frameEmit,
+	isInsidePath,
+	normalizeTargetPath,
+	parseFrame,
+	type ParsedFrame,
+	shq,
+	withTimeout,
+} from "./shell";
+import {
+	DEFAULT_EXEC_TIMEOUT_MS,
+	DEFAULT_FILE_READ_MAX_BYTES,
+	DEFAULT_SEARCH_MAX_MATCHES,
+	ExecutionTargetError,
+	type DirectoryEntry,
+	type ExecRequest,
+	type ExecResult,
+	type ExecutionBackend,
+	type ExecutionTargetCapabilities,
+	type ExecutionTargetProfile,
+	type FileStat,
+	type ReadTextOptions,
+	type ReadTextResult,
+	type SearchOptions,
+} from "./types";
+
+/** Bytes sniffed for NULs when deciding whether a file is binary. */
+const BINARY_SNIFF_BYTES = 8192;
+
+export interface TermuxBackendOptions {
+	profile: ExecutionTargetProfile;
+	channel: ShellChannel;
+	maxOutputBytes?: number;
+	maxInputBytes?: number;
+	defaultTimeoutMs?: number;
+	/** Skip the workspace confinement check (used by the target-picker "test" action). */
+	enforceWorkspace?: boolean;
+}
+
+export class TermuxRunCommandBackend implements ExecutionBackend {
+	readonly profile: ExecutionTargetProfile;
+	readonly capabilities: ExecutionTargetCapabilities;
+
+	private readonly channel: ShellChannel;
+	private readonly defaultTimeoutMs: number;
+	private readonly enforceWorkspace: boolean;
+	private rgAvailable?: boolean;
+	private disposed = false;
+
+	constructor(options: TermuxBackendOptions) {
+		this.profile = options.profile;
+		this.channel = options.channel;
+		const maxOutputBytes = options.maxOutputBytes ?? 96 * 1024;
+		const maxInputBytes = options.maxInputBytes ?? 96 * 1024;
+		this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+		this.enforceWorkspace = options.enforceWorkspace ?? true;
+		this.capabilities = {
+			kind: options.profile.kind,
+			// RUN_COMMAND returns one result at the end of execution.
+			streaming: false,
+			persistentSession: false,
+			backgroundCommands: false,
+			maxOutputBytes,
+			maxInputBytes,
+			coreutils: true,
+		};
+	}
+
+	async exec(request: ExecRequest): Promise<ExecResult> {
+		const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
+		const startedAt = Date.now();
+		const response = await this.channel.run({
+			command: withTimeout(request.command, timeoutMs, this.capabilities.coreutils),
+			...(request.cwd ? { cwd: request.cwd } : {}),
+			...(request.env ? { env: request.env } : {}),
+			timeoutMs,
+		});
+		if (response.unavailable) {
+			throw new ExecutionTargetError(
+				"channel_unavailable",
+				response.stderr.trim() ||
+					"Termux refused the command. Is Termux installed, and did you allow this app in its prompt?",
+				this.profile.id,
+			);
+		}
+		// No clipping here: callers budget their own payloads (a read frame reserves
+		// room for its header), and cutting everything at one size hid real truncation.
+		return {
+			stdout: response.stdout,
+			stderr: response.stderr,
+			exitCode: response.exitCode,
+			truncated: Boolean(response.truncated),
+			durationMs: Date.now() - startedAt,
+		};
+	}
+
+	async stat(path: string): Promise<FileStat> {
+		const target = this.assertPath(path);
+		const script = [
+			`p=${shq(target)}`,
+			`if [ ! -e "$p" ] && [ ! -L "$p" ]; then ${frameEmit(["exists=0"])}; exit 0; fi`,
+			`d=0; if [ -d "$p" ]; then d=1; fi`,
+			`s=$(wc -c < "$p" 2>/dev/null | tr -d '[:space:]')`,
+			`m=$(stat -c %Y "$p" 2>/dev/null | tr -d '[:space:]')`,
+			frameEmit(["exists=1", "d=$d", "s=$s", "m=$m"]),
+		].join("\n");
+		const frame = await this.runFrame(script);
+		if (frame.kind === "error") {
+			throw new ExecutionTargetError("failed", `Unable to stat ${target}`, this.profile.id);
+		}
+		const fields = toRecord(frame.fields);
+		if (fields.exists !== "1") {
+			return { path: target, exists: false, isDirectory: false };
+		}
+		const size = parseNumber(fields.s);
+		const mtime = parseNumber(fields.m);
+		return {
+			path: target,
+			exists: true,
+			isDirectory: fields.d === "1",
+			...(size !== undefined ? { sizeBytes: size } : {}),
+			...(mtime !== undefined ? { modifiedAtMs: mtime * 1000 } : {}),
+		};
+	}
+
+	async listDirectory(path: string): Promise<DirectoryEntry[]> {
+		const target = this.assertPath(path);
+		const script = [
+			`p=${shq(target)}`,
+			`if [ ! -d "$p" ]; then ${frameError("not_a_directory")}; exit 0; fi`,
+			frameEmit(["ok=1"]),
+			frameBodyBegin(),
+			// GNU find -printf keeps names with spaces intact; type 'd' marks directories.
+			`find "$p" -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\n' 2>/dev/null | sort`,
+		].join("\n");
+		const frame = await this.runFrame(script);
+		if (frame.kind === "error") {
+			throw new ExecutionTargetError("not_a_file", `${target} is not a directory`, this.profile.id);
+		}
+		const body = (frame.body ?? "").replace(/\n$/, "");
+		if (!body) {
+			return [];
+		}
+		return body.split("\n").flatMap((line) => {
+			const [type, size, ...nameParts] = line.split("\t");
+			const name = nameParts.join("\t");
+			if (!name) {
+				return [];
+			}
+			const parsedSize = parseNumber(size ?? "");
+			return [
+				{
+					name,
+					isDirectory: type === "d",
+					...(parsedSize !== undefined ? { sizeBytes: parsedSize } : {}),
+				} satisfies DirectoryEntry,
+			];
+		});
+	}
+
+	async readText(path: string, options: ReadTextOptions = {}): Promise<ReadTextResult> {
+		const target = this.assertPath(path);
+		const maxBytes = options.maxBytes ?? DEFAULT_FILE_READ_MAX_BYTES;
+		const startLine = Math.max(1, options.startLine ?? 1);
+		// When no end line is given the shell's own line count bounds the range,
+		// so we never need a second round trip to learn how long the file is.
+		const endExpr = options.endLine !== undefined ? String(Math.max(startLine, options.endLine)) : '"$t"';
+		const budget = this.capabilities.maxOutputBytes;
+		const script = [
+			`p=${shq(target)}`,
+			`if [ ! -e "$p" ]; then ${frameError("not_found")}; exit 0; fi`,
+			`if [ -d "$p" ]; then ${frameError("is_directory")}; exit 0; fi`,
+			`s=$(wc -c < "$p" | tr -d '[:space:]')`,
+			`if [ "$s" -gt ${maxBytes} ]; then ${frameError("too_large")}; exit 0; fi`,
+			`t=$(wc -l < "$p" | tr -d '[:space:]')`,
+			// `wc -l` counts newlines, so a final line without one is invisible to it.
+			// Command substitution strips trailing newlines, making this the portable test.
+			`lastchar=$(tail -c 1 "$p")`,
+			`if [ -n "$lastchar" ]; then t=$((t + 1)); fi`,
+			`h=$(head -c ${BINARY_SNIFF_BYTES} "$p" | wc -c | tr -d '[:space:]')`,
+			`c=$(head -c ${BINARY_SNIFF_BYTES} "$p" | tr -d '\\000' | wc -c | tr -d '[:space:]')`,
+			`b=0; if [ "$c" != "$h" ]; then b=1; fi`,
+			frameEmit(["size=$s", "total=$t", "binary=$b"]),
+			`if [ "$b" = "1" ]; then exit 0; fi`,
+			frameBodyBegin(),
+			`sed -n "${startLine},${endExpr}p" "$p" | head -c ${budget + 1}`,
+		].join("\n");
+
+		const frame = await this.runFrame(script);
+		if (frame.kind === "error") {
+			throw errorFromCode(frame.fields[0] ?? "failed", target, this.profile.id);
+		}
+		const fields = toRecord(frame.fields);
+		const sizeBytes = parseNumber(fields.size) ?? 0;
+		const totalLines = parseNumber(fields.total) ?? 0;
+		const binary = fields.binary === "1";
+		if (binary) {
+			return { content: "", totalLines, sizeBytes, binary: true, truncated: false };
+		}
+		const rawBody = frame.body ?? "";
+		// The script asks for one byte more than the budget, so reaching the cap is a
+		// definitive "there is more content" signal instead of a guess.
+		const truncated = toBytes(rawBody).byteLength > budget;
+		const body = truncated ? truncateToBudget(rawBody, budget).text : rawBody;
+		return {
+			content: body.replace(/\n$/, ""),
+			totalLines,
+			sizeBytes,
+			binary: false,
+			truncated,
+		};
+	}
+
+	async readBytes(path: string, maxBytes = DEFAULT_FILE_READ_MAX_BYTES): Promise<Uint8Array> {
+		const target = this.assertPath(path);
+		const info = await this.stat(target);
+		if (!info.exists) {
+			throw new ExecutionTargetError("not_found", `No such file: ${target}`, this.profile.id);
+		}
+		if (info.isDirectory) {
+			throw new ExecutionTargetError("is_directory", `Is a directory: ${target}`, this.profile.id);
+		}
+		const size = Math.min(info.sizeBytes ?? maxBytes, maxBytes);
+		const chunk = rawChunkSize(this.capabilities.maxOutputBytes);
+		if (size <= chunk) {
+			const script = [
+				`p=${shq(target)}`,
+				`base64 "$p" 2>/dev/null | tr -d '\\n'`,
+			].join("\n");
+			const result = await this.exec({ command: script, timeoutMs: this.defaultTimeoutMs });
+			if (result.exitCode !== 0) {
+				throw new ExecutionTargetError("failed", `Failed to read ${target}: ${result.stderr}`, this.profile.id);
+			}
+			return decodeBase64(result.stdout).subarray(0, size);
+		}
+		// Large files are paged: each call returns one base64 slice of the file.
+		const pieces: Uint8Array[] = [];
+		let collected = 0;
+		const chunks = chunkCount(size, chunk);
+		for (let index = 0; index < chunks && collected < size; index += 1) {
+			const script = [
+				`p=${shq(target)}`,
+				// `dd` seeks without transferring the skipped prefix, so paging stays cheap.
+				`dd if="$p" bs=${chunk} skip=${index} count=1 2>/dev/null | base64 | tr -d '\\n'`,
+			].join("\n");
+			const result = await this.exec({ command: script, timeoutMs: this.defaultTimeoutMs });
+			if (result.exitCode !== 0) {
+				throw new ExecutionTargetError("failed", `Failed to read ${target}: ${result.stderr}`, this.profile.id);
+			}
+			const piece = decodeBase64(result.stdout);
+			if (piece.byteLength === 0) {
+				break;
+			}
+			pieces.push(piece);
+			collected += piece.byteLength;
+		}
+		return concatBytes(pieces, Math.min(collected, size));
+	}
+
+	async writeBytes(path: string, data: Uint8Array | string): Promise<{ bytesWritten: number }> {
+		const target = this.assertPath(path);
+		const bytes = toBytes(data);
+		const dir = parentDir(target);
+		const transferId = randomBytes(6).toString("hex");
+		const b64Path = `${dir}/.cline-write-${transferId}.b64`;
+		const tmpPath = `${dir}/.cline-write-${transferId}`;
+		// The whole script is one argv string to `bash -c`, and Linux caps a single
+		// argv entry at 128 KiB (MAX_ARG_STRLEN). Base64 adds a third, so raw chunks
+		// stay comfortably below that after quoting and the command wrapper.
+		const chunkRaw = Math.min(rawChunkSize(this.capabilities.maxInputBytes, 4096), 72 * 1024);
+		const chunks = Math.max(1, Math.ceil(bytes.byteLength / chunkRaw));
+
+		for (let index = 0; index < chunks; index += 1) {
+			const slice = bytes.subarray(index * chunkRaw, Math.min(bytes.byteLength, (index + 1) * chunkRaw));
+			const redirect = index === 0 ? ">" : ">>";
+			const prefix =
+				index === 0 ? [`mkdir -p ${shq(dir)} || { ${frameError("permission_denied")}; exit 0; fi }`] : [];
+			const script = [
+				...prefix,
+				// Base64's alphabet contains no quote characters, so this is safe verbatim.
+				`printf %s '${encodeBase64(slice)}' ${redirect} ${shq(b64Path)}`,
+			].join("\n");
+			const result = await this.exec({ command: script, timeoutMs: this.defaultTimeoutMs });
+			if (result.exitCode !== 0) {
+				await this.cleanup(b64Path, tmpPath);
+				throw new ExecutionTargetError(
+					"failed",
+					`Failed to write ${target}: ${result.stderr || `exit ${result.exitCode}`}`,
+					this.profile.id,
+				);
+			}
+		}
+
+		// Decode then rename: a partially written file never appears at the target path.
+		const finalize = [
+			`base64 -d ${shq(b64Path)} > ${shq(tmpPath)} || { ${frameError("failed")}; exit 0; }`,
+			`rm -f ${shq(b64Path)}`,
+			`mv -f ${shq(tmpPath)} ${shq(target)}`,
+			// Read the size back from the target so the caller can trust the write.
+			`w=$(wc -c < ${shq(target)} 2>/dev/null | tr -d '[:space:]')`,
+			frameEmit(["written=$w"]),
+		].join("\n");
+		const finalResult = await this.exec({ command: finalize, timeoutMs: this.defaultTimeoutMs });
+		if (finalResult.exitCode !== 0) {
+			await this.cleanup(b64Path, tmpPath);
+			throw new ExecutionTargetError("failed", `Failed to write ${target}: ${finalResult.stderr}`, this.profile.id);
+		}
+		const frame = parseFrame(finalResult.stdout);
+		const written = frame?.kind === "meta" ? parseNumber(toRecord(frame.fields).written) : undefined;
+		if (written !== undefined && written !== bytes.byteLength) {
+			throw new ExecutionTargetError(
+				"failed",
+				`Write verification failed for ${target}: expected ${bytes.byteLength} bytes, target reports ${written}`,
+				this.profile.id,
+			);
+		}
+		return { bytesWritten: written ?? bytes.byteLength };
+	}
+
+	async search(query: string, cwd: string, options: SearchOptions = {}): Promise<string> {
+		const root = this.assertPath(cwd);
+		const maxMatches = Math.max(1, options.maxMatches ?? DEFAULT_SEARCH_MAX_MATCHES);
+		const budget = this.capabilities.maxOutputBytes;
+		const useRg = await this.hasRipgrep();
+		const searcher = useRg
+			? `rg --no-heading --line-number --color never --binary-files=without-match --max-count ${maxMatches} --regexp ${shq(query)} . 2>/dev/null`
+			: `grep -rIn --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=build --exclude-dir=dist -e ${shq(query)} . 2>/dev/null`;
+		const script = [
+			`cd ${shq(root)} || { ${frameError("not_found")}; exit 0; }`,
+			frameEmit(["ok=1"]),
+			frameBodyBegin(),
+			`${searcher} | head -n ${maxMatches}`,
+		].join("\n");
+		const frame = await this.runFrame(script, options.timeoutMs);
+		if (frame.kind === "error") {
+			throw new ExecutionTargetError("not_found", `Cannot search ${root}: no such directory`, this.profile.id);
+		}
+		const body = truncateToBudget((frame.body ?? "").replace(/\n$/, ""), budget);
+		return body.text;
+	}
+
+	async dispose(): Promise<void> {
+		if (this.disposed) {
+			return;
+		}
+		this.disposed = true;
+		await this.channel.dispose?.();
+	}
+
+
+
+
+	private assertPath(path: string): string {
+		if (this.disposed) {
+			throw new ExecutionTargetError("channel_unavailable", "Execution backend is disposed", this.profile.id);
+		}
+		const normalized = normalizeTargetPath(path);
+		if (this.enforceWorkspace && !isInsidePath(this.profile.workspaceRoot, normalized)) {
+			throw new ExecutionTargetError(
+				"outside_workspace",
+				`${normalized} is outside the workspace root ${this.profile.workspaceRoot}`,
+				this.profile.id,
+			);
+		}
+		return normalized;
+	}
+
+	private async runFrame(script: string, timeoutMs?: number): Promise<ParsedFrame> {
+		const result = await this.exec({ command: script, timeoutMs: timeoutMs ?? this.defaultTimeoutMs });
+		const frame = parseFrame(result.stdout);
+		if (!frame) {
+			throw new ExecutionTargetError(
+				"failed",
+				`Unexpected response from ${this.profile.name}: ${(result.stderr || result.stdout).slice(0, 200)}`,
+				this.profile.id,
+			);
+		}
+		return frame;
+	}
+
+	/** Probed once per backend: `rg` is much better at search but not always installed. */
+	private async hasRipgrep(): Promise<boolean> {
+		if (this.rgAvailable === undefined) {
+			const result = await this.exec({
+				command: "command -v rg >/dev/null 2>&1 && echo yes || echo no",
+				timeoutMs: 10_000,
+			});
+			this.rgAvailable = result.stdout.trim() === "yes";
+		}
+		return this.rgAvailable;
+	}
+
+	private async cleanup(...paths: string[]): Promise<void> {
+		try {
+			await this.exec({ command: `rm -f ${paths.map(shq).join(" ")}`, timeoutMs: 10_000 });
+		} catch {
+			// Best effort: a leaked temp file is preferable to masking the real error.
+		}
+	}
+}
+
+/** Turn `["a=1","b=2"]` into `{ a: "1", b: "2" }`, ignoring bare markers. */
+function toRecord(fields: readonly string[]): Record<string, string> {
+	const record: Record<string, string> = {};
+	for (const field of fields) {
+		const separator = field.indexOf("=");
+		if (separator > 0) {
+			record[field.slice(0, separator)] = field.slice(separator + 1);
+		}
+	}
+	return record;
+}
+
+function parseNumber(value: string | undefined): number | undefined {
+	if (value === undefined || value === "") {
+		return undefined;
+	}
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function errorFromCode(
+	code: string,
+	path: string,
+	targetId: string,
+): ExecutionTargetError {
+	switch (code) {
+		case "not_found":
+			return new ExecutionTargetError("not_found", `No such file: ${path}`, targetId);
+		case "is_directory":
+			return new ExecutionTargetError("is_directory", `Is a directory: ${path}`, targetId);
+		case "too_large":
+			return new ExecutionTargetError("too_large", `File is larger than the read limit: ${path}`, targetId);
+		default:
+			return new ExecutionTargetError("failed", `Failed to read ${path} (${code})`, targetId);
+	}
+}
+
+function concatBytes(pieces: readonly Uint8Array[], total: number): Uint8Array {
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const piece of pieces) {
+		const remaining = total - offset;
+		if (remaining <= 0) {
+			break;
+		}
+		out.set(piece.subarray(0, remaining), offset);
+		offset += Math.min(piece.byteLength, remaining);
+	}
+	return out;
+}
+
+/** POSIX dirname without pulling platform-specific path semantics onto Windows. */
+function parentDir(path: string): string {
+	const trimmed = path.replace(/\/+$/, "");
+	const index = trimmed.lastIndexOf("/");
+	if (index <= 0) {
+		return "/";
+	}
+	return trimmed.slice(0, index);
+}

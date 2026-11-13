@@ -1,0 +1,17 @@
+{
+	"name": "@cline/android-host",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Cline agent host for the Android app: runs in the Javet Node runtime, drives ClineCore locally, and executes tools on a remote target (Termux, Termux proot distro, or SSH).",
+	"type": "module",
+	"main": "./dist/cline-host.cjs",
+	"scripts": {
+		"test": "bun test test",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"build": "bun esbuild.mjs"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.2",
+		"typescript": "^5.9.3"
+	}
+}
