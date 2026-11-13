@@ -1,0 +1,199 @@
+/**
+ * Adapter from an `ExecutionBackend` to the SDK's `ToolExecutors` shape.
+ *
+ * This is the seam that lets ClineCore run its agent loop on the phone while
+ * every world-touching tool call lands on Termux / a proot distro / an SSH host.
+ * The executor signatures below mirror
+ * `sdk/packages/core/src/extensions/tools/types.ts` structurally so this package
+ * stays dependency-free; `src/agent/cline-core-adapter.ts` is the only file that
+ * imports the SDK directly, and TypeScript checks compatibility there at bundle
+ * time.
+ */
+
+import { shqAll } from "./shell";
+import { ExecutionTargetError, type ExecutionBackend } from "./types";
+
+/** Mirrors `ReadFileRequest`. */
+export interface ReadFileRequest {
+	path: string;
+	start_line?: number | null;
+	end_line?: number | null;
+}
+
+/** Mirrors the SDK's string file-read result. */
+export type FileReadResultContent = string;
+
+/** Mirrors `StructuredCommandInput`: run an executable without shell parsing. */
+export interface StructuredCommandInput {
+	command: string;
+	args?: string[] | null;
+}
+
+/** Mirrors `EditFileInput`. */
+export interface EditFileInput {
+	path: string;
+	old_text?: string | null;
+	new_text: string;
+	insert_line?: number | null;
+}
+
+/** The subset of `AgentToolContext` these executors use. */
+export interface ToolExecutorContext {
+	cwd?: string;
+	[key: string]: unknown;
+}
+
+/** Mirrors the `ToolExecutors` keys this host implements. */
+export interface RemoteToolExecutors {
+	readFile: (request: ReadFileRequest, context: ToolExecutorContext) => Promise<FileReadResultContent>;
+	search: (query: string, cwd: string, context: ToolExecutorContext) => Promise<string>;
+	bash: (
+		command: string | StructuredCommandInput,
+		cwd: string,
+		context: ToolExecutorContext,
+	) => Promise<string>;
+	editor: (input: EditFileInput, cwd: string, context: ToolExecutorContext) => Promise<string>;
+}
+
+const BINARY_NOTE = "[binary file: this tool reads text only; inspect it with a shell command]";
+
+function toOptionalLine(value: number | null | undefined): number | undefined {
+	if (value === null || value === undefined) {
+		return undefined;
+	}
+	const parsed = Math.trunc(value);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/** Turn a target error into model-readable text instead of a stack trace. */
+function describeError(error: unknown, path: string): string {
+	if (error instanceof ExecutionTargetError) {
+		switch (error.code) {
+			case "not_found":
+				return `File not found: ${path}`;
+			case "is_directory":
+				return `That path is a directory, not a file: ${path}`;
+			case "too_large":
+				return `File is too large to read in one call: ${path}. Use a line range.`;
+			case "outside_workspace":
+				return `Refusing to touch ${path}: it is outside the selected workspace root.`;
+			case "channel_unavailable":
+				return `Execution target unavailable: ${error.message}`;
+			default:
+				return error.message;
+		}
+	}
+	return error instanceof Error ? error.message : String(error);
+}
+
+export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteToolExecutors {
+	return {
+		async readFile(request) {
+			const startLine = toOptionalLine(request.start_line);
+			const endLine = toOptionalLine(request.end_line);
+			try {
+				const result = await backend.readText(request.path, {
+					...(startLine !== undefined ? { startLine } : {}),
+					...(endLine !== undefined ? { endLine } : {}),
+				});
+				if (result.binary) {
+					return `${BINARY_NOTE} (${result.sizeBytes} bytes)`;
+				}
+				if (result.truncated) {
+					const nextStart = (startLine ?? 1) + result.content.split("\n").length;
+					return `${result.content}\n\n[output truncated at the transport limit; continue with start_line=${nextStart} of ${result.totalLines} total lines]`;
+				}
+				return result.content;
+			} catch (error) {
+				return describeError(error, request.path);
+			}
+		},
+
+		async search(query, cwd) {
+			const resolvedCwd = cwd || backend.profile.workspaceRoot;
+			try {
+				const matches = await backend.search(query, resolvedCwd);
+				return matches.trim() ? matches : `No matches found for "${query}" in ${resolvedCwd}.`;
+			} catch (error) {
+				return describeError(error, resolvedCwd);
+			}
+		},
+
+		async bash(command, cwd) {
+			// Structured input bypasses the shell, so quote each argv element here.
+			const line =
+				typeof command === "string"
+					? command
+					: shqAll([command.command, ...(command.args ?? [])]);
+			try {
+				const result = await backend.exec({
+					command: line,
+					...(cwd ? { cwd } : {}),
+				});
+				const parts: string[] = [];
+				if (result.stdout) {
+					parts.push(result.stdout.replace(/\n$/, ""));
+				}
+				if (result.stderr) {
+					parts.push(`stderr:\n${result.stderr.replace(/\n$/, "")}`);
+				}
+				if (result.truncated) {
+					parts.push("[output truncated at the transport limit]");
+				}
+				if (result.exitCode !== 0) {
+					parts.push(`(command exited with code ${result.exitCode})`);
+				}
+				return parts.join("\n") || "(no output)";
+			} catch (error) {
+				return describeError(error, cwd || backend.profile.workspaceRoot);
+			}
+		},
+
+		async editor(input) {
+			const target = input.path;
+			const oldText = input.old_text ?? undefined;
+			const insertLine = toOptionalLine(input.insert_line);
+			try {
+				if (oldText !== undefined) {
+					const text = new TextDecoder().decode(await backend.readBytes(target));
+					const first = text.indexOf(oldText);
+					if (first === -1) {
+						return `Failed to edit ${target}: old_text was not found. Read the file and copy the exact surrounding text.`;
+					}
+					if (text.indexOf(oldText, first + 1) !== -1) {
+						return `Failed to edit ${target}: old_text matches more than once. Include more surrounding context so it is unique.`;
+					}
+					const updated = `${text.slice(0, first)}${input.new_text}${text.slice(first + oldText.length)}`;
+					await backend.writeBytes(target, new TextEncoder().encode(updated));
+					return `Edited ${target}`;
+				}
+
+				if (insertLine !== undefined) {
+					const existing = await backend.stat(target);
+					if (!existing.exists) {
+						return `Failed to insert into ${target}: file does not exist. Omit insert_line to create it.`;
+					}
+					const text = new TextDecoder().decode(await backend.readBytes(target));
+					const endsWithNewline = text.endsWith("\n");
+					const lines = endsWithNewline ? text.slice(0, -1).split("\n") : text.split("\n");
+					const at = Math.min(Math.max(insertLine - 1, 0), lines.length);
+					const inserted = [...lines.slice(0, at), ...input.new_text.split("\n"), ...lines.slice(at)];
+					await backend.writeBytes(
+						target,
+						new TextEncoder().encode(inserted.join("\n") + (endsWithNewline ? "\n" : "")),
+					);
+					return `Inserted ${input.new_text.split("\n").length} line(s) into ${target} at line ${insertLine}`;
+				}
+
+				const existing = await backend.stat(target);
+				if (existing.exists) {
+					return `Refusing to overwrite ${target}: it already exists. Provide old_text to replace part of it, or insert_line to insert.`;
+				}
+				await backend.writeBytes(target, new TextEncoder().encode(input.new_text));
+				return `Created ${target}`;
+			} catch (error) {
+				return describeError(error, target);
+			}
+		},
+	};
+}
