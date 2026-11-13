@@ -1,0 +1,16 @@
+/**
+ * Android execution host for Cline.
+ *
+ * Stage 1 surface: the execution abstraction (backends, payload framing, shell
+ * helpers), the ToolExecutors adapter that ClineCore calls, and the webview RPC
+ * bridge. Nothing here imports the SDK; see src/agent/ for that boundary.
+ */
+
+export * from "./protocol";
+export * from "./exec/types";
+export * from "./exec/shell";
+export * from "./exec/payload";
+export * from "./exec/channel";
+export * from "./exec/termux";
+export * from "./exec/tool-executors";
+export * from "./rpc/router";

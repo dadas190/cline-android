@@ -1,0 +1,138 @@
+/**
+ * Tests for the webview RPC router, checked against what
+ * `webview-ui/src/services/grpc-client-base.ts` actually expects.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { RpcRouter } from "../src/rpc/router";
+import type { HostInbound, HostOutbound } from "../src/protocol";
+
+function collect() {
+	const frames: HostOutbound[] = [];
+	const router = new RpcRouter((frame) => frames.push(frame));
+	return { frames, router };
+}
+
+function request(isStreaming = false, method = "doThing"): HostInbound {
+	return {
+		type: "grpc_request",
+		grpc_request: {
+			service: "TestService",
+			method,
+			message: { value: 1 },
+			request_id: "req-1",
+			is_streaming: isStreaming,
+		},
+	};
+}
+
+describe("RpcRouter unary", () => {
+	test("answers a unary call with one message frame", async () => {
+		const { frames, router } = collect();
+		router.registerUnary("TestService", "doThing", (message) => ({ echo: message.value + 1 }));
+
+		await router.handle(request());
+
+		expect(frames).toHaveLength(1);
+		expect(frames[0]?.grpc_response).toEqual({ request_id: "req-1", message: { echo: 2 } });
+	});
+
+	test("reports an unknown method as an error that closes the listener", async () => {
+		const { frames, router } = collect();
+
+		await router.handle(request());
+
+		expect(frames[0]?.grpc_response.error).toContain("No handler for TestService/doThing");
+		expect(frames[0]?.grpc_response.is_streaming).toBe(false);
+	});
+
+	test("converts a thrown error into an error frame", async () => {
+		const { frames, router } = collect();
+		router.registerUnary("TestService", "doThing", () => {
+			throw new Error("target exploded");
+		});
+
+		await router.handle(request());
+
+		expect(frames[0]?.grpc_response.error).toBe("target exploded");
+	});
+});
+
+describe("RpcRouter streams", () => {
+	test("delivers each payload immediately and closes with the flag off", async () => {
+		const { frames, router } = collect();
+		let release: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		router.registerStream("TestService", "subscribe", async (_message, emit) => {
+			emit({ n: 1 });
+			emit({ n: 2 });
+			await gate;
+		});
+
+		const pending = router.handle(request(true, "subscribe"));
+		await Promise.resolve();
+
+		// Live delivery: both payloads reached the webview before the handler finished.
+		expect(frames.map((frame) => frame.grpc_response.message)).toEqual([{ n: 1 }, { n: 2 }]);
+		expect(frames.every((frame) => frame.grpc_response.is_streaming === true)).toBe(true);
+
+		release?.();
+		await pending;
+
+		const close = frames.at(-1)?.grpc_response;
+		expect(close?.is_streaming).toBe(false);
+		expect(close?.message).toEqual({});
+		expect(close?.error).toBeUndefined();
+	});
+
+	test("stops emitting once the webview cancels", async () => {
+		const { frames, router } = collect();
+		let release: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		router.registerStream("TestService", "subscribe", async (_message, emit, context) => {
+			emit({ n: 1 });
+			await gate;
+			if (!context.signal.aborted) {
+				emit({ n: 2 });
+			}
+		});
+
+		const pending = router.handle(request(true, "subscribe"));
+		await Promise.resolve();
+		await router.handle({ type: "grpc_request_cancel", grpc_request_cancel: { request_id: "req-1" } });
+		release?.();
+		await pending;
+
+		// No close frame either: the client already detached its listener.
+		expect(frames.map((frame) => frame.grpc_response.message)).toEqual([{ n: 1 }]);
+	});
+
+	test("reports a stream failure as an error frame that detaches the listener", async () => {
+		const { frames, router } = collect();
+		router.registerStream("TestService", "subscribe", (_message, emit) => {
+			emit({ n: 1 });
+			throw new Error("stream broke");
+		});
+
+		await router.handle(request(true, "subscribe"));
+
+		expect(frames.at(-1)?.grpc_response.error).toBe("stream broke");
+		expect(frames.at(-1)?.grpc_response.is_streaming).toBe(false);
+	});
+
+	test("ignores cancellation for an unknown request id", async () => {
+		const { router, frames } = collect();
+		let threw = false;
+		try {
+			await router.handle({ type: "grpc_request_cancel", grpc_request_cancel: { request_id: "nope" } });
+		} catch {
+			threw = true;
+		}
+		expect(threw).toBe(false);
+		expect(frames).toHaveLength(0);
+	});
+});
