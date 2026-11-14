@@ -1,0 +1,14 @@
+# bun (android/host)
+node_modules/
+dist/
+
+# gradle / android
+.gradle/
+build/
+local.properties
+.kotlin/
+
+# Staged build artifacts copied in by the gradle Sync tasks (see app/build.gradle.kts). They are
+# outputs, never inputs — committing them guarantees a stale bundle ships.
+app/src/main/assets/host/cline-host.cjs
+app/src/main/assets/webview/

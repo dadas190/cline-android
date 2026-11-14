@@ -22,10 +22,23 @@ src/
   exec/payload.ts         base64 chunking + UTF-8-safe budget truncation
   exec/termux.ts          ExecutionBackend for a Termux channel (read/write/search/stat)
   exec/tool-executors.ts  ExecutionBackend -> SDK ToolExecutors (readFile/search/bash/editor)
+  agent/                  ClineCore port, transcript projection, approvals, streaming rows
+  javet-entry.ts          startHost(): the string-only surface Kotlin calls into
   index.ts                public surface
 test/
   support/minishell.ts    POSIX-shell interpreter over an in-memory filesystem
   support/harness.ts      backend + fake wiring used by the tests
+esbuild.mjs               bundles javet-entry.ts -> dist/cline-host.cjs (CJS, node20 target)
+
+app/                      the Android APK shell (Kotlin; not yet compiled in CI — see below)
+  src/main/kotlin/ai/cline/host/
+    MainActivity.kt         WebView + document-start shim + frame delivery
+    ClineHostEngine.kt      owns the Javet runtime on one thread; stages the bundle
+    ClineNativeBridge.kt    the four JS-visible callbacks (strings only)
+    TermuxRunCommandClient.kt  RUN_COMMAND service call, watchdog, result correlation
+    TermuxResultReceiver.kt    receives the PendingIntent reply
+  src/main/assets/host/boot.js  evaluated inside Javet: wires ClineNative to startHost()
+build-assets.sh           builds host bundle + standalone webview with bun, for the APK
 ```
 
 ## Why a shell interpreter in the tests
@@ -83,6 +96,19 @@ on drvfs (`FileNotFound`, and it leaves `node_modules/@cline` empty), which woul
 `bun install` for the whole package. The gate symlinks `node_modules/@cline/core` itself and prints
 the manual `ln -s` / `mklink` command if creating one is not permitted.
 
+### Building the APK
+
+Both artifacts the APK carries are built with bun, then staged by gradle:
+
+```bash
+cd android
+./build-assets.sh            # host bundle + PLATFORM=standalone webview
+./gradlew :app:assembleDebug # requires an Android SDK (not present in this dev env)
+```
+
+`app/build.gradle.kts` fails the build if either input is missing, and `Sync`s them into
+`assets/` — the staged copies are gitignored so a stale bundle cannot be committed.
+
 ## Boot-path RPC services
 
 `registerBootServices(router, seed)` installs what the reused webview needs to paint a
@@ -112,6 +138,25 @@ first screen:
 
 Auto-approval defaults here are stricter than the VS Code host: reads are allowed, edits
 and command execution require the user to opt in.
+
+## Javet entry point (`startHost`)
+
+`src/javet-entry.ts` is the only module Kotlin evaluates. It composes the transport over a
+`NativeBridge`, builds a `TermuxRunCommandBackend` from the injected shell, attaches the SDK agent
+when a core factory is supplied, and returns `{ receive, agentAttached, dispose }`. Everything at
+that boundary is a string or a plain object — Javet marshals those cheaply, while class instances and
+promises across the V8 &lt;-&gt; JVM edge are a source of subtle breakage.
+
+`esbuild.mjs` bundles it to `dist/cline-host.cjs`: CommonJS (what Javet's Node runtime loads most
+reliably on Android), `target: node20`, and the SDK packages marked external because their local
+storage backend needs a native SQLite build for Android — so the app injects `newCore` instead of the
+bundle importing it. esbuild itself is not a dependency of this package; the script reuses the copy in
+`apps/vscode` so the Android host cannot drift onto a different bundler than the extension it mirrors.
+
+The artifact is verified outside the test suite: requiring `dist/cline-host.cjs` in plain Node,
+calling `startHost` with a fake bridge and driving a real `StateService/getLatestState` frame through
+it must return the seeded snapshot. That catches bundling regressions (format, externals, top-level
+side effects) that typechecking cannot see.
 
 ## Host entry point
 
@@ -220,18 +265,68 @@ on, which is a normal outcome rather than an error.
 Host subscribers receive mapped events only. Forwarding raw envelopes was the original code (behind
 a cast that hid it), and every host-side `switch` would have missed them silently.
 
+## The Kotlin app shell (`app/`)
+
+Three rules keep the V8 &lt;-&gt; JVM boundary from becoming the bug tracker:
+
+1. **One thread owns the runtime.** A Javet `V8Runtime` may only be entered from the thread that
+   created it, so `ClineHostEngine` creates a single `HandlerThread("cline-host")` and posts
+   everything to it: bootstrap, frames in, command results in. Frames leaving for the WebView are
+   posted back to the main thread, because `evaluateJavascript` is a UI-thread call.
+2. **Only strings cross.** Kotlin exposes four callbacks (`postToWebView`, `log`, `beginCommand`,
+   `onStarted`) bound with `IJavetDirectCallable`, and JS calls them with JSON text. Nothing returns a
+   Java object, and Java never creates the promise the agent awaits: `boot.js` owns that promise and
+   Kotlin settles it through `__clineSettleCommand(id, resultJson, errorMessage)`. That removes every
+   question about Javet value lifetimes on this path.
+3. **Frame order survives a cold page.** Outbound frames produced while the WebView is still loading
+   are queued and flushed on `onPageFinished`. Dropping them loses the first state snapshot and shows
+   a blank chat next to a perfectly healthy host.
+
+The webview is served through `WebViewAssetLoader` at `https://cline.local/assets/webview/index.html`,
+never `file://`: the build is ES modules with absolute `/assets/…` URLs, which a `file://` origin will
+not import. The bridge goes in via `addDocumentStartJavaScript` because `platform.config.ts` reads
+`window.standalonePostMessage` once at module scope — injecting it later means postMessage silently
+goes nowhere. That is also why the APK must carry a **`PLATFORM=standalone`** webview build
+(`build-assets.sh` sets it); a `vscode`-platform build looks for `acquireVsCodeApi()` instead.
+
+The Termux facts below were read out of Termux's own sources rather than recalled, because each one is
+a silent-failure candidate:
+
+| Fact | Where it comes from |
+| --- | --- |
+| `com.termux.RUN_COMMAND` starts a *service* (`com.termux.app.RunCommandService`) | `RunCommandService.java` |
+| The command must be an executable **path**, so scripts go in as `bash -lc '<script>'` | `EXTRA_COMMAND_PATH` validation there |
+| Extras are `…RUN_COMMAND_ARGUMENTS` / `_WORKDIR` / `_PENDING_INTENT`; there is no env extra, so exports are prefixed into the script | `TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE` |
+| The result arrives as Bundle `"result"` with `stdout`, `stderr`, `exitCode`, `errCode`, `errmsg` | `ResultSender.sendCommandResultDataWithPendingIntent` |
+| Termux clips stdout/stderr to a Binder budget and reports pre-clip lengths — that is where the host's `truncated` flag comes from | `RESULT_*_ORIGINAL_LENGTH` keys |
+| `com.termux.permission.RUN_COMMAND` is `dangerous`, so it needs a runtime request (plus Termux's own per-app approval) | Termux `AndroidManifest.xml` |
+
+A started command cannot be cancelled, so a watchdog (request timeout + 15 s slack) settles anything
+Termux never answers. Without it, a killed task would leave the agent awaiting forever.
+
+**What is not verified:** nothing under `app/` has been compiled — this dev environment has no Android
+SDK or Gradle, and Javet's API names came from the published `javet-node-android:4.1.1` sources jar
+rather than a build. The first device pass must confirm the gradle scaffolding,
+`V8Host.getNodeInstance().createV8Runtime()` on arm64, `require()` of the staged bundle, and that the
+bound callbacks really appear as `globalThis.ClineNative`.
+
 ## Status
 
 - **Done:** execution abstraction, Termux backend (stat/read/write/search/exec), payload
   chunking, frame protocol, ToolExecutors adapter, webview RPC router, boot-path RPC
   services (state snapshot stream + UI event streams), task lifecycle over the `AgentClient`
   port, the `ClineCore` adapter and transcript mapping including tool/command/error rows,
-  SDK envelope normalization, approval/question prompts with `awaiting_approval` anchoring, the
-  `createAndroidHost` composition root, and the executable fake-target test suite. The conformance
-  gate has run green against a built `@cline/core`, so the port matches the real SDK today rather
-  than in principle.
-- **Next:** stream partial messages instead of the parked stream; MCP host integration; then the
-  Kotlin shell with Javet + the broadcast receiver.
+  SDK envelope normalization, approval/question prompts with `awaiting_approval` anchoring, streamed
+  partial text/reasoning rows that survive a transcript refresh, the composition layer that builds
+  real `ClineCore` options with Android-safe tool policies, the `createAndroidHost` root, the
+  `startHost` Javet surface, the esbuild bundle (checked by requiring it in Node and driving an RPC
+  frame through it), and the executable fake-target test suite (153 tests). The conformance gate runs
+  green against a built `@cline/core`, so the port matches the real SDK today rather than in principle.
+- **Next:** compile and run `app/` on a device — that is the first thing here not yet proven by a
+  compiler; then supply `newCore` with an Android build of `@cline/core` (its local backend needs a
+  SQLite native module for the Javet runtime), provider credentials plus a settings surface, and MCP
+  host integration. Until `newCore` lands the UI, approvals and tool plumbing run end to end and task
+  RPCs answer "no agent client attached".
 
 ## Constraints worth knowing
 
