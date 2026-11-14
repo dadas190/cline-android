@@ -26,7 +26,30 @@ export interface AgentEndedEvent {
 	payload: { sessionId: string; reason: string; ts: number };
 }
 
-export type AgentEvent = AgentChunkEvent | AgentStatusEvent | AgentEndedEvent;
+/**
+ * A streaming text/reasoning delta, normalized out of the SDK's `agent_event` envelope.
+ *
+ * The SDK fires `content_start` for **every** delta (not once per block) and includes
+ * `accumulated` for local sessions; hub-hosted sessions send only the delta, so both fields are
+ * carried and the projector decides which to trust.
+ */
+export interface AgentStreamDeltaEvent {
+	type: "stream_delta";
+	payload: { sessionId: string; kind: "text" | "reasoning"; chunk?: string; accumulated?: string; ts: number };
+}
+
+/** The model closed that content block (`content_end`); the transcript row supersedes the partial. */
+export interface AgentStreamEndEvent {
+	type: "stream_end";
+	payload: { sessionId: string; kind: "text" | "reasoning"; text?: string; ts: number };
+}
+
+export type AgentEvent =
+	| AgentChunkEvent
+	| AgentStatusEvent
+	| AgentEndedEvent
+	| AgentStreamDeltaEvent
+	| AgentStreamEndEvent;
 
 export interface StartTaskInput {
 	text: string;

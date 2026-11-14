@@ -24,5 +24,8 @@ export * from "./agent/turn-tracker";
 export * from "./agent/display-mapping";
 export * from "./agent/tool-row";
 export * from "./agent/approvals";
+export * from "./agent/partial-stream";
 export * from "./agent/cline-core-adapter";
+export * from "./agent/core-factory";
 export * from "./host";
+export * from "./javet-entry";

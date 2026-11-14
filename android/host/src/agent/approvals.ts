@@ -79,8 +79,19 @@ function denialReason(toolName: string | undefined, feedback: string | undefined
 export class AskCoordinator {
 	private pending: Pending | undefined;
 	private lastTs = 0;
+	/**
+	 * Rows this host appended that a transcript refresh must not drop. The agent's transcript is the
+	 * webview's message list, and refreshing it replaces the array wholesale — which would erase a
+	 * pending approval prompt out from under the user, or an answer they just typed.
+	 */
+	private readonly rows: HostClineMessage[] = [];
 
 	constructor(private readonly deps: AskCoordinatorDeps) {}
+
+	/** Rows the host owns; the adapter appends these after the projected transcript. */
+	hostRows(): readonly HostClineMessage[] {
+		return this.rows;
+	}
 
 	/** Bound so it can be handed straight to `ClineCore` as the `requestToolApproval` capability. */
 	readonly requestToolApproval = (request: HostToolApprovalRequest): Promise<HostToolApprovalResult> => {
@@ -150,7 +161,17 @@ export class AskCoordinator {
 		// button to wait for. Only tool approvals stay open on a typed message.
 		if (pending.kind === "question") {
 			this.pending = undefined;
-			pending.resolve(text ?? "");
+			const answer = text ?? "";
+			// The answer never becomes a transcript row of its own — it reaches the model as a tool
+			// result — so the ask row is retagged into the user's reply and stays visible.
+			this.replaceRow(pending.messageTs, {
+				ts: pending.messageTs,
+				type: "say",
+				say: "user_feedback",
+				text: answer,
+				partial: false,
+			});
+			pending.resolve(answer);
 			this.deps.tracker.turnStarted();
 			this.deps.log?.("answered pending question");
 			return true;
@@ -167,6 +188,9 @@ export class AskCoordinator {
 		this.pending = undefined;
 
 		const approved = responseType === "yesButtonClicked";
+		// The ask row has done its job: an approved call gets a transcript row of its own, and a
+		// rejection is carried by the feedback row below plus whatever the model says next.
+		this.dropRow(pending.messageTs);
 		if (!approved && text?.trim()) {
 			this.append({ ts: this.nextTs(), type: "say", say: "user_feedback", text, partial: false });
 		}
@@ -195,14 +219,48 @@ export class AskCoordinator {
 		this.deps.log?.(`cancelled pending ${pending.kind}`);
 	}
 
+	/** Drop host-owned rows too; a new task must not inherit the last one's prompts and answers. */
+	clearRows(): void {
+		this.rows.length = 0;
+	}
+
+	private messages(): HostClineMessage[] {
+		return this.deps.store.get().clineMessages as HostClineMessage[];
+	}
+
+	private patchMessages(messages: readonly HostClineMessage[]): void {
+		this.deps.store.patch({ clineMessages: [...messages] });
+	}
+
+	/** A row the host owns and a transcript refresh must keep (feedback, an answered question). */
 	private append(message: HostClineMessage): void {
-		this.deps.store.patch({ clineMessages: [...this.deps.store.get().clineMessages, message] });
+		this.rows.push(message);
+		this.patchMessages([...this.messages(), message]);
+	}
+
+	private replaceRow(ts: number, replacement: HostClineMessage): void {
+		const at = this.rows.findIndex((row) => row.ts === ts);
+		if (at >= 0) {
+			this.rows[at] = replacement;
+		} else {
+			this.rows.push(replacement);
+		}
+		this.patchMessages(this.messages().map((row) => (row.ts === ts ? replacement : row)));
+	}
+
+	private dropRow(ts: number): void {
+		const at = this.rows.findIndex((row) => row.ts === ts);
+		if (at >= 0) {
+			this.rows.splice(at, 1);
+		}
+		this.patchMessages(this.messages().filter((row) => row.ts !== ts));
 	}
 
 	/** Publish the ask row together with its phase as a single webview snapshot. */
 	private publish(message: HostClineMessage, phase: "awaiting_approval" | "awaiting_followup"): void {
 		const turnState = this.deps.tracker.plan(phase, message.ts);
-		this.deps.store.patch({ clineMessages: [...this.deps.store.get().clineMessages, message], turnState });
+		this.rows.push(message);
+		this.deps.store.patch({ clineMessages: [...this.messages(), message], turnState });
 	}
 
 	/** Unique and strictly increasing: the webview merges rows by `ts` identity. */

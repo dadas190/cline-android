@@ -299,3 +299,60 @@ describe("approvals through TaskService", () => {
 		expect(agent.aborted).toEqual(["sess-1"]);
 	});
 });
+
+describe("host-owned rows", () => {
+	it("exposes a pending approval so a transcript refresh cannot erase it", async () => {
+		const { coordinator } = setup();
+		const settled = coordinator.requestToolApproval(approvalRequest());
+
+		expect(coordinator.hostRows()).toHaveLength(1);
+		expect(coordinator.hostRows()[0]).toMatchObject({ type: "ask", ask: "tool" });
+
+		coordinator.resolvePending("yesButtonClicked");
+		await expect(settled).resolves.toEqual({ approved: true });
+		// Approved: the transcript's own tool row supersedes the prompt.
+		expect(coordinator.hostRows()).toHaveLength(0);
+	});
+
+	it("keeps rejection feedback as a host row, since the transcript never carries it", async () => {
+		const { coordinator } = setup();
+		const settled = coordinator.requestToolApproval(approvalRequest());
+		coordinator.resolvePending("noButtonClicked", "use tabs instead");
+		await settled;
+
+		expect(coordinator.hostRows()).toHaveLength(1);
+		expect(coordinator.hostRows()[0]).toMatchObject({ type: "say", say: "user_feedback", text: "use tabs instead" });
+	});
+
+	it("turns an answered question into a visible reply row", async () => {
+		const { coordinator, messages } = setup();
+		const answered = coordinator.askQuestion("Which target?", ["termux", "ssh"]);
+		const askTs = coordinator.hostRows()[0]?.ts;
+
+		coordinator.resolvePending("messageResponse", "termux");
+		await expect(answered).resolves.toBe("termux");
+
+		expect(coordinator.hostRows()).toHaveLength(1);
+		expect(coordinator.hostRows()[0]).toMatchObject({ ts: askTs, type: "say", say: "user_feedback", text: "termux" });
+		// The row the webview is looking at changed in place rather than gaining a duplicate.
+		expect(messages().filter((row) => row.ts === askTs)).toHaveLength(1);
+		expect(messages().at(-1)).toMatchObject({ say: "user_feedback", text: "termux" });
+	});
+
+	it("leaves a cancelled prompt on screen without buttons to press", async () => {
+		const { coordinator, tracker, turnState } = setup();
+		const settled = coordinator.requestToolApproval(approvalRequest());
+		const askTs = coordinator.hostRows()[0]?.ts;
+		expect(turnState()?.anchorTs).toBe(askTs);
+
+		// What `cancelTask` does: settle the prompt, then move the phase off its anchor.
+		coordinator.cancelPending("task cleared");
+		tracker.turnAborted();
+		await expect(settled).resolves.toMatchObject({ approved: false });
+
+		// The row stays (the user should still see what was asked) and nothing anchors to it, so
+		// the footer renders no Approve/Reject buttons.
+		expect(coordinator.hostRows()).toHaveLength(1);
+		expect(turnState()?.anchorTs).toBeUndefined();
+	});
+});

@@ -37,10 +37,16 @@ export interface EditFileInput {
 	insert_line?: number | null;
 }
 
-/** The subset of `AgentToolContext` these executors use. */
+/**
+ * The subset of `AgentToolContext` these executors use.
+ *
+ * No index signature on purpose: executor parameters are checked contravariantly, so the SDK's
+ * `AgentToolContext` must be assignable to this type — and an interface is never assignable to a
+ * type with a string index signature. Adding `[key: string]: unknown` here therefore breaks every
+ * executor at the SDK boundary (`check:sdk-conformance` reports it on `readFile`).
+ */
 export interface ToolExecutorContext {
 	cwd?: string;
-	[key: string]: unknown;
 }
 
 /** Mirrors the `ToolExecutors` keys this host implements. */

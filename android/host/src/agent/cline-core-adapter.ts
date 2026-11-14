@@ -16,7 +16,8 @@
  */
 
 import type { HostStateStore } from "../rpc/host-state";
-import { projectDisplayMessages, type DisplayMessageLike } from "./display-mapping";
+import { projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
+import { PartialStream } from "./partial-stream";
 import type { TurnPhase, TurnTracker } from "./turn-tracker";
 import type { AgentClient, AgentEvent, StartTaskInput } from "./agent-client";
 import { asRecord } from "./tool-row";
@@ -77,6 +78,14 @@ export interface ClineCoreAgentOptions {
 	 * vocabulary is known. Defaults to `completed`.
 	 */
 	classifyEnd?: (reason: string) => TurnPhase;
+	/**
+	 * Rows the host appended itself — a pending approval prompt, an answered question, rejection
+	 * feedback. A transcript refresh replaces `clineMessages` wholesale, so without this the row a
+	 * user is being asked to act on would disappear mid-prompt.
+	 */
+	interactions?: { hostRows(): readonly HostClineMessage[] };
+	/** Coalescing window for streaming snapshots; tests shrink or widen it. */
+	streamCoalesceMs?: number;
 }
 
 export interface ClineCoreAgent extends AgentClient {
@@ -88,8 +97,8 @@ export interface ClineCoreAgent extends AgentClient {
 
 /**
  * Translate an SDK envelope into host vocabulary, or `undefined` for variants the host has
- * nothing to act on (`agent_event`, `hook`, `session_snapshot`, `pending_prompts`,
- * `pending_prompt_submitted`, `team_progress`).
+ * nothing to act on (`hook`, `session_snapshot`, `pending_prompts`, `pending_prompt_submitted`,
+ * `team_progress`) and for the non-streaming inner events of `agent_event`.
  *
  * Returning `undefined` is not an error: those still mean "re-read the transcript". Forwarding
  * them untouched instead would hand raw envelopes to host subscribers, whose switches would miss
@@ -124,9 +133,63 @@ export function toHostEvent(envelope: CoreSessionEventLike | undefined): AgentEv
 				return undefined;
 			}
 			return { type: "ended", payload: { sessionId, reason: payload.reason, ts } };
+		case "agent_event": {
+			// The inner `event` is an `@cline/shared` AgentEvent. Only streaming text/reasoning
+			// content becomes host vocabulary; the rest (`done`, `usage`, tool content, notices)
+			// still means "re-read the transcript".
+			const inner = asRecord(payload.event);
+			if (!inner) {
+				return undefined;
+			}
+			const kind = inner.contentType === "text" ? "text" : inner.contentType === "reasoning" ? "reasoning" : undefined;
+			if (!kind) {
+				return undefined;
+			}
+			if (inner.type === "content_start") {
+				const source = kind === "text" ? inner.text : inner.reasoning;
+				const chunk = typeof source === "string" ? source : undefined;
+				const accumulated = typeof inner.accumulated === "string" ? inner.accumulated : undefined;
+				if (chunk === undefined && accumulated === undefined) {
+					return undefined;
+				}
+				return {
+					type: "stream_delta",
+					payload: {
+						sessionId,
+						kind,
+						...(chunk !== undefined ? { chunk } : {}),
+						...(accumulated !== undefined ? { accumulated } : {}),
+						ts,
+					},
+				};
+			}
+			if (inner.type === "content_end") {
+				const source = kind === "text" ? inner.text : inner.reasoning;
+				return {
+					type: "stream_end",
+					payload: { sessionId, kind, ...(typeof source === "string" ? { text: source } : {}), ts },
+				};
+			}
+			return undefined;
+		}
 		default:
 			return undefined;
 	}
+}
+
+/** Two rows hold the same paragraph when one text is a prefix of the other. */
+function isSameParagraph(a: string | undefined, b: string | undefined): boolean {
+	if (!a || !b) {
+		return false;
+	}
+	return a === b || a.startsWith(b) || b.startsWith(a);
+}
+
+/** The fresher of the two: keep the projected row's identity, take the longer text. */
+function longerRow(projected: HostClineMessage, streaming: HostClineMessage): HostClineMessage {
+	const projectedText = projected.text ?? "";
+	const streamingText = streaming.text ?? "";
+	return { ...projected, text: streamingText.length >= projectedText.length ? streamingText : projectedText, partial: true };
 }
 
 export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreAgent {
@@ -140,6 +203,46 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	let refreshQueued = false;
 	let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 	let reportedToolResults = 0;
+	let lastPartialTs = 0;
+	/** The last projected transcript; streaming patches reuse it instead of reading the SDK. */
+	let lastProjected: HostClineMessage[] = [];
+
+	/** Unique and strictly increasing — the webview identifies rows by `ts`. */
+	const nextTs = (): number => {
+		const existing = store.get().clineMessages as Array<{ ts?: unknown }>;
+		const tailTs = existing.length > 0 ? Number(existing[existing.length - 1]?.ts ?? 0) : 0;
+		lastPartialTs = Math.max(Date.now(), tailTs + 1, lastPartialTs + 1);
+		return lastPartialTs;
+	};
+
+	const partial = new PartialStream({
+		nextTs,
+		onUpdate: () => store.patch({ clineMessages: composeMessages(lastProjected) }),
+		...(options.streamCoalesceMs !== undefined ? { coalesceMs: options.streamCoalesceMs } : {}),
+	});
+
+	/**
+	 * What the webview sees: transcript rows, then whatever is still streaming, then host rows.
+	 *
+	 * A partial text row and a projected text row are the same paragraph at different ages — display
+	 * messages can already carry it while deltas are still arriving. The longer one wins, so the
+	 * paragraph never shows up twice and never shortens mid-stream. Host rows (a pending approval, an
+	 * answered question) go last: nothing else can be appended while one is outstanding, because the
+	 * agent loop is blocked waiting for the answer.
+	 */
+	const composeMessages = (projected: readonly HostClineMessage[]): HostClineMessage[] => {
+		const out: HostClineMessage[] = [...projected];
+		for (const row of partial.current()) {
+			const tail = out[out.length - 1];
+			if (tail && tail.type === "say" && tail.say === row.say && isSameParagraph(tail.text, row.text)) {
+				out[out.length - 1] = longerRow(tail, row);
+				continue;
+			}
+			out.push(row);
+		}
+		const hostRows = options.interactions?.hostRows() ?? [];
+		return hostRows.length > 0 ? [...out, ...hostRows] : out;
+	};
 
 	const doRefresh = async (): Promise<void> => {
 		if (!sessionId) {
@@ -148,7 +251,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		const display = await core.readDisplayMessages(sessionId);
 		const projected = projectDisplayMessages(display, { baseTs: Date.now(), epoch: 1, startSeq: seq });
 		seq = projected.nextSeq;
-		store.patch({ clineMessages: projected.messages });
+		lastProjected = projected.messages;
+		store.patch({ clineMessages: composeMessages(projected.messages) });
 		if (projected.unrenderedToolResults > reportedToolResults) {
 			reportedToolResults = projected.unrenderedToolResults;
 			// Intentional, but it should not be mysterious: a turn of reads and edits shows the
@@ -181,13 +285,22 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	const handleEvent = (event: AgentEvent): void => {
 		switch (event.type) {
 			case "ended":
+				// The transcript is authoritative once the turn closes; drop the live rows so the
+				// final snapshot cannot carry a half-finished paragraph alongside the real one.
+				partial.reset();
 				tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? "completed");
 				void doRefresh();
 				return;
+			case "stream_delta":
+				partial.delta(event.payload.kind, event.payload.chunk, event.payload.accumulated);
+				return;
+			case "stream_end":
+				partial.end(event.payload.kind, event.payload.text);
+				scheduleRefresh();
+				return;
 			case "chunk":
 			default:
-				// Text arrives in the transcript rather than as per-token events, so anything
-				// structural triggers a (coalesced) re-read.
+				// Anything structural triggers a (coalesced) re-read of the transcript.
 				scheduleRefresh();
 		}
 	};
@@ -212,6 +325,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			});
 			sessionId = started.sessionId;
 			unsubscribe ??= core.subscribe(handleEnvelope);
+			partial.reset();
 			await doRefresh();
 			return started.sessionId;
 		},
@@ -237,6 +351,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			unsubscribe?.();
 			unsubscribe = null;
 			sessionId = null;
+			partial.reset();
 		},
 
 		/** Host subscribers get host vocabulary, never raw SDK envelopes. */

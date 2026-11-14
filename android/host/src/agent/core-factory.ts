@@ -1,0 +1,208 @@
+/**
+ * Composition helpers that turn a booted host bridge into a live SDK-backed agent.
+ *
+ * Why this is its own module: `cline-core-adapter.ts` deliberately knows nothing about how
+ * `ClineCore` is constructed, and the Kotlin/Javet layer must not hand-assemble those options —
+ * two mistakes are silent and severe:
+ *
+ * - Omitting `capabilities.requestToolApproval` means the SDK runs every tool with nobody gating
+ *   it, or blocks forever waiting for a handler that never answers.
+ * - `ToolPolicy.autoApprove` defaults to **true** in `@cline/shared`, so an unset `toolPolicies`
+ *   lets the model edit files and run shell commands on a phone with no prompt at all.
+ *
+ * Nothing here imports `@cline/core`: `createAndroidAgent` receives the constructor as a value, so
+ * this package still builds and tests where the SDK is not built. Assignability to the real
+ * `ClineCoreOptions` is proven by `core-factory-conformance.ts`, which
+ * `scripts/check-sdk-conformance.ts` typechecks against the built SDK.
+ */
+
+import type { RemoteToolExecutors } from "../exec/tool-executors";
+import type { AgentClient, AgentEvent } from "./agent-client";
+import type { AskCoordinator, HostToolApprovalRequest, HostToolApprovalResult } from "./approvals";
+import { createClineCoreAgent, type ClineCoreLike } from "./cline-core-adapter";
+import type { HostStateStore } from "../rpc/host-state";
+import type { TurnTracker } from "./turn-tracker";
+
+/** A normalized host event (`task_aborted`, `turn_complete`, ...), never a raw SDK envelope. */
+export type HostEventListener = (event: AgentEvent) => void;
+
+/** Structural mirror of `ToolPolicy` from `@cline/shared`. */
+export interface HostToolPolicy {
+	enabled?: boolean;
+	autoApprove?: boolean;
+}
+
+/**
+ * Tools that only read and may run without a prompt. Everything else — `editor`, `apply_patch`,
+ * `run_commands`, MCP tools, browser — is confirmed on device, which is stricter than the desktop
+ * defaults because a phone shows no diff preview before a call runs.
+ */
+export const AUTO_APPROVED_TOOLS: readonly string[] = ["read_files", "search_codebase", "fetch_web_content"];
+
+/**
+ * Android tool policies. The wildcard comes first on purpose: `autoApprove` defaults to true in the
+ * SDK, so an allowlist alone would silently auto-approve any tool added later. `"*"` is the same
+ * wildcard the SDK's own callers use (see `sdk/packages/core/src/cloud/controller.ts`).
+ */
+export function buildAndroidToolPolicies(): Record<string, HostToolPolicy> {
+	const policies: Record<string, HostToolPolicy> = { "*": { autoApprove: false } };
+	for (const tool of AUTO_APPROVED_TOOLS) {
+		policies[tool] = { enabled: true, autoApprove: true };
+	}
+	return policies;
+}
+
+/** Structural mirror of `BasicLogger` from `@cline/shared`. */
+export interface CoreLogger {
+	debug(message: string): void;
+	log(message: string): void;
+	error?(message: string): void;
+}
+
+/** Forward one core log line to the host (Logcat through Javet's captured `console`). */
+export type CoreLogSink = (message: string) => void;
+
+/** Structural mirror of the `ClineCoreOptions.capabilities` slice this host sets. */
+export interface CoreCapabilities {
+	toolExecutors: RemoteToolExecutors & {
+		askQuestion: (question: string, options?: string[]) => Promise<string>;
+	};
+	requestToolApproval(request: HostToolApprovalRequest): Promise<HostToolApprovalResult>;
+}
+
+/** Structural mirror of the `ClineCoreOptions` slice this host sets. */
+export interface CoreCreateOptions {
+	clientName: string;
+	/**
+	 * Always `"local"`: the phone has no websocket hub, and `"auto"` would waste startup probing
+	 * for one. Local mode runs the agent loop in-process with local SQLite/file storage, which is
+	 * what Javet gives us.
+	 */
+	backendMode: "local";
+	logger?: CoreLogger;
+	toolPolicies: Record<string, HostToolPolicy>;
+	capabilities: CoreCapabilities;
+}
+
+function toCoreLogger(sink?: CoreLogSink): CoreLogger | undefined {
+	if (!sink) {
+		return undefined;
+	}
+	return {
+		debug: (message) => sink(`[debug] ${message}`),
+		log: (message) => sink(message),
+		error: (message) => sink(`[error] ${message}`),
+	};
+}
+
+/** The create-options object `ClineCore.create` receives on Android. Pure; unit-tested. */
+export function buildCoreCreateOptions(deps: {
+	executors: RemoteToolExecutors;
+	interactions: Pick<AskCoordinator, "requestToolApproval" | "askQuestion">;
+	clientName?: string;
+	log?: CoreLogSink;
+	/** Extra policies merged over `buildAndroidToolPolicies()`, e.g. a per-workspace override. */
+	toolPolicies?: Record<string, HostToolPolicy>;
+}): CoreCreateOptions {
+	const logger = toCoreLogger(deps.log);
+	return {
+		clientName: deps.clientName ?? "cline-android",
+		backendMode: "local",
+		...(logger ? { logger } : {}),
+		toolPolicies: { ...buildAndroidToolPolicies(), ...(deps.toolPolicies ?? {}) },
+		capabilities: {
+			// The SDK's `ask_question` tool is an executor, not a capability: it is the only place
+			// the model can prompt the user, so it must reach the same footer the approvals use.
+			toolExecutors: { ...deps.executors, askQuestion: deps.interactions.askQuestion },
+			requestToolApproval: deps.interactions.requestToolApproval,
+		},
+	};
+}
+
+export interface AndroidAgentDeps {
+	/**
+	 * `ClineCore.create` from `@cline/core`, passed in rather than imported so this module stays
+	 * loadable without the SDK: the Javet entry point does
+	 * `(await import("@cline/core")).ClineCore.create.bind(ClineCore)`.
+	 */
+	newCore: (options: CoreCreateOptions) => Promise<ClineCoreLike>;
+	/** The booted bridge; its `store`/`tracker` are shared with the RPC layer and the approvals. */
+	bridge: {
+		store: HostStateStore;
+		tracker: TurnTracker;
+		interactions: AskCoordinator;
+		attachAgent(agent: AgentClient | null): void;
+	};
+	executors: RemoteToolExecutors;
+	clientName?: string;
+	log?: CoreLogSink;
+	toolPolicies?: Record<string, HostToolPolicy>;
+	/** Per-turn `start()` config (provider id, model id, workspace root). */
+	buildConfig?: (userMessage?: string) => Record<string, unknown>;
+}
+
+export interface AndroidAgent {
+	agent: AgentClient;
+	core: ClineCoreLike;
+	/** Normalized host events, in addition to whatever the bridge already projects into state. */
+	subscribe(listener: HostEventListener): () => void;
+	dispose(): Promise<void>;
+}
+
+/**
+ * Provider / model / workspace selection lives in host settings, which the Android app does not
+ * have yet. An empty config means "start with whatever the core already has configured".
+ */
+const defaultBuildConfig = (): Record<string, unknown> => ({});
+
+/**
+ * Build the SDK core and attach it to the bridge so task RPCs stop answering "no agent client
+ * attached".
+ *
+ * Approvals must be wired before the first message: `AskCoordinator` lives on the bridge so the
+ * webview's `askResponse` can settle it, and that same instance is handed to the SDK here.
+ */
+export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<AndroidAgent> {
+	const options = buildCoreCreateOptions({
+		executors: deps.executors,
+		interactions: deps.bridge.interactions,
+		...(deps.clientName !== undefined ? { clientName: deps.clientName } : {}),
+		...(deps.log ? { log: deps.log } : {}),
+		...(deps.toolPolicies ? { toolPolicies: deps.toolPolicies } : {}),
+	});
+
+	const core = await deps.newCore(options);
+	const listeners = new Set<HostEventListener>();
+	const agent = createClineCoreAgent({
+		core,
+		store: deps.bridge.store,
+		tracker: deps.bridge.tracker,
+		buildConfig: deps.buildConfig ?? defaultBuildConfig,
+		// A transcript refresh replaces the message list, so the adapter needs to know which rows
+		// the host appended (a pending approval, an answered question) and must keep.
+		interactions: deps.bridge.interactions,
+		...(deps.log ? { logger: { warn: (message: string) => deps.log?.(message) } } : {}),
+	});
+
+	const unsubscribeCore = agent.subscribe((event: AgentEvent) => {
+		for (const listener of [...listeners]) {
+			listener(event);
+		}
+	});
+
+	deps.bridge.attachAgent(agent);
+
+	return {
+		agent,
+		core,
+		subscribe: (listener) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		dispose: async () => {
+			unsubscribeCore();
+			deps.bridge.attachAgent(null);
+			await agent.dispose?.();
+		},
+	};
+}

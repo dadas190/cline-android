@@ -7,7 +7,7 @@ import {
 	type CoreSessionEventLike,
 } from "../src/agent/cline-core-adapter";
 import type { AgentEvent } from "../src/agent/agent-client";
-import type { DisplayMessageLike } from "../src/agent/display-mapping";
+import type { DisplayMessageLike, HostClineMessage } from "../src/agent/display-mapping";
 import { HostStateStore } from "../src/rpc/host-state";
 import { TurnTracker } from "../src/agent/turn-tracker";
 
@@ -248,5 +248,132 @@ describe("toHostEvent", () => {
 		const mapped = toHostEvent({ type: "ended", payload: { sessionId: "s", reason: "completed" } });
 		const ts = mapped && mapped.type === "ended" ? typeof mapped.payload.ts : "none";
 		expect(ts).toBe("number");
+	});
+
+	it("normalizes streaming content_start into a host delta", () => {
+		expect(
+			toHostEvent({
+				type: "agent_event",
+				payload: { sessionId: "s", event: { type: "content_start", contentType: "text", text: "Hel", accumulated: "Hello" }, ts: 1 },
+			}),
+		).toEqual({ type: "stream_delta", payload: { sessionId: "s", kind: "text", chunk: "Hel", accumulated: "Hello", ts: 1 } });
+
+		expect(
+			toHostEvent({
+				type: "agent_event",
+				payload: { sessionId: "s", event: { type: "content_start", contentType: "reasoning", reasoning: "hmm" } },
+			}),
+		).toMatchObject({ type: "stream_delta", payload: { kind: "reasoning", chunk: "hmm" } });
+
+		expect(
+			toHostEvent({ type: "agent_event", payload: { sessionId: "s", event: { type: "content_end", contentType: "text", text: "done" } } }),
+		).toMatchObject({ type: "stream_end", payload: { kind: "text", text: "done" } });
+	});
+
+	it("leaves non-streaming agent events to the transcript refresh", () => {
+		for (const event of [
+			{ type: "content_start", contentType: "tool", toolName: "editor" },
+			{ type: "done", reason: "completed", text: "", iterations: 1 },
+			{ type: "usage", inputTokens: 1, outputTokens: 2, totalInputTokens: 1, totalOutputTokens: 2 },
+			{ type: "content_start" },
+		]) {
+			expect(toHostEvent({ type: "agent_event", payload: { sessionId: "s", event } })).toBeUndefined();
+		}
+	});
+});
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const entry = (role: string, content: unknown): DisplayMessageLike => ({ message: { role, content } });
+
+function streamSetup(options: { transcript?: DisplayMessageLike[]; hostRows?: HostClineMessage[] } = {}) {
+	const core = new FakeCore();
+	if (options.transcript) {
+		core.transcript = options.transcript;
+	}
+	const store = new HostStateStore({ platform: "android" });
+	const tracker = new TurnTracker(store);
+	const agent = createClineCoreAgent({
+		core,
+		store,
+		tracker,
+		buildConfig: () => ({}),
+		streamCoalesceMs: 0,
+		interactions: { hostRows: () => options.hostRows ?? [] },
+	});
+	return { core, store, tracker, agent };
+}
+
+const contentStart = (event: Record<string, unknown>): CoreSessionEventLike => ({
+	type: "agent_event",
+	payload: { sessionId: "sess-1", event },
+});
+
+describe("streaming partial messages", () => {
+	it("grows one text row as deltas arrive", async () => {
+		const { core, store, agent } = streamSetup();
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "He" }));
+		await tick();
+		let rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.at(-1)).toMatchObject({ say: "text", text: "He", partial: true });
+		const rowTs = rows.at(-1)?.ts;
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "llo" }));
+		await tick();
+		rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.at(-1)).toMatchObject({ ts: rowTs, text: "Hello", partial: true });
+	});
+
+	it("keeps reasoning in its own live row", async () => {
+		const { core, agent, store } = streamSetup();
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "reasoning", reasoning: "thinking" }));
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "answer" }));
+		await tick();
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.slice(-2).map((row) => [row.say, row.text])).toEqual([
+			["reasoning", "thinking"],
+			["text", "answer"],
+		]);
+	});
+
+	it("never shows the same paragraph twice while the transcript catches up", async () => {
+		const { core, agent, store } = streamSetup({
+			transcript: [entry("user", "go"), entry("assistant", "Hello world")],
+		});
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "Hello" }));
+		await tick();
+
+		const rows = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "text");
+		expect(rows).toHaveLength(1);
+		// The projected row is longer, so it wins; the partial flag keeps the caret visible.
+		expect(rows[0]).toMatchObject({ text: "Hello world", partial: true });
+	});
+
+	it("drops the live row when the block closes and lets the transcript take over", async () => {
+		const { core, agent, store } = streamSetup();
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "half a paragraph" }));
+		await tick();
+		core.emit(contentStart({ type: "content_end", contentType: "text", text: "half a paragraph" }));
+		await agent.flush();
+
+		const rows = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "text");
+		expect(rows).toHaveLength(0);
+	});
+
+	it("keeps host-owned rows through a refresh", async () => {
+		const askRow: HostClineMessage = { ts: 999_999, type: "ask", ask: "tool", text: "{\"tool\":\"editor\"}", partial: false };
+		const { agent, store } = streamSetup({ hostRows: [askRow] });
+		await agent.startTask({ text: "go" });
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.at(-1)).toMatchObject({ ts: 999_999, ask: "tool" });
 	});
 });

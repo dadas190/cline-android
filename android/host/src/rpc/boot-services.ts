@@ -70,9 +70,9 @@ export function registerBootServices(
 		interactions,
 	});
 
-	// Message streaming belongs to the SDK turn-state adapter; until it lands the webview
-	// simply receives no partial messages.
-	parkStream(router, "UiService", "subscribeToPartialMessage", logger, "no turn-state adapter yet");
+	// Streaming text/reasoning rides on state snapshots (`PartialStream` patches `clineMessages`),
+	// so the separate partial-message channel the desktop host uses stays unused here.
+	parkStream(router, "UiService", "subscribeToPartialMessage", logger, "streaming is delivered through state snapshots");
 	// No MCP servers are managed by the host yet.
 	parkStream(router, "McpService", "subscribeToMcpServers", logger, "no MCP host integration yet");
 

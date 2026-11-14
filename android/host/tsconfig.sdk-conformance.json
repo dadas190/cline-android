@@ -6,7 +6,9 @@
 		"src/agent/display-mapping.ts",
 		"src/agent/tool-row.ts",
 		"src/agent/cline-core-adapter.ts",
-		"src/agent/cline-core-conformance.ts"
+		"src/agent/cline-core-conformance.ts",
+		"src/agent/core-factory.ts",
+		"src/agent/core-factory-conformance.ts"
 	],
 	"exclude": ["dist", "node_modules"]
 }

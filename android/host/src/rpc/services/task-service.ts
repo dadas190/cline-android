@@ -80,6 +80,7 @@ export class TaskService {
 		}
 		this.sessionId = null;
 		this.deps.store.patch({ clineMessages: [], queuedPrompts: [] });
+		this.deps.interactions?.clearRows();
 		this.deps.tracker.idle();
 		return {};
 	}
