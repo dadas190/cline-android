@@ -9,19 +9,20 @@ plugins {
  * The two artifacts the APK carries are built by bun above, not by gradle:
  *
  * - `../host/dist/cline-host.cjs`  — `bun esbuild.mjs` in android/host
- * - `../../apps/vscode/webview-ui/build` — the reused webview, built with `--platform standalone`
+ * - `../apps/vscode/webview-ui/build` — the reused webview, built with `PLATFORM=standalone`
  *
- * They are staged into assets rather than referenced in place so that a stale build is impossible:
- * `sync` deletes what disappeared, and `preBuild` depends on both. Run `android/build-assets.sh`
- * first (it builds both with bun); assembleDebug fails loudly if an input is missing instead of
- * shipping an empty shell.
+ * They are staged into `build/generated/assets`, an assets source root next to `src/main/assets`
+ * (which holds the committed `host/boot.js`). Staging must never target `src/main/assets`: `Sync`
+ * deletes anything in its destination that is not part of its input, and pointing it there erased
+ * boot.js while the bundle sat beside it.
  */
 val hostBundle = rootProject.file("host/dist/cline-host.cjs")
-val webviewBuild = rootProject.file("../../apps/vscode/webview-ui/build")
+val webviewBuild = rootProject.file("../apps/vscode/webview-ui/build")
+val generatedAssets = layout.buildDirectory.dir("generated/assets")
 
 val stageHostBundle by tasks.registering(Sync::class) {
 	from(hostBundle)
-	into(layout.projectDirectory.dir("src/main/assets/host"))
+	into(generatedAssets.map { it.dir("host") })
 	doFirst {
 		if (!hostBundle.isFile) {
 			throw GradleException(
@@ -33,8 +34,8 @@ val stageHostBundle by tasks.registering(Sync::class) {
 
 val stageWebview by tasks.registering(Sync::class) {
 	from(webviewBuild)
-	into(layout.projectDirectory.dir("src/main/assets/webview"))
 	include("**")
+	into(generatedAssets.map { it.dir("webview") })
 	doFirst {
 		if (!File(webviewBuild, "index.html").isFile) {
 			throw GradleException(
@@ -51,14 +52,28 @@ tasks.named("preBuild") {
 
 android {
 	namespace = "ai.cline.host"
-	compileSdk = 35
+	// 34, not 35: the SDK installed here ships platforms/android-34 and has no cmdline-tools to
+	// fetch another, so asking for 35 makes AGP fail before it compiles anything. Raise this once
+	// android-35 is actually installed.
+	compileSdk = 34
 
 	defaultConfig {
 		applicationId = "ai.cline.host"
 		minSdk = 26
-		targetSdk = 35
+		targetSdk = 34
 		versionCode = 1
 		versionName = "0.1.0"
+		// Javet only ships libjavet-node-android*.so for arm64-v8a and x86_64 (its armeabi-v7a/x86
+		// dirs are empty), and each copy is ~120 MB, so packaging any other ABI is pure weight.
+		// `-PclineAbi=x86_64` narrows it to one ABI; an emulator's /data often cannot hold two.
+		val abi = providers.gradleProperty("clineAbi").orNull
+		ndk {
+			if (abi != null) {
+				abiFilters += abi
+			} else {
+				abiFilters += listOf("arm64-v8a", "x86_64")
+			}
+		}
 	}
 
 	buildTypes {
@@ -80,21 +95,31 @@ android {
 		viewBinding = false
 	}
 
+	sourceSets {
+		getByName("main") {
+			// Where the bun-built bundle and webview are staged (see stageHostBundle / stageWebview).
+			// `src/main/assets` stays reserved for files that are committed, because a Sync task must
+			// never have committed sources inside its destination.
+			assets.srcDir(generatedAssets)
+		}
+	}
+
 	packaging {
 		jniLibs {
-			// Javet ships libjavet_node*.so; loading it from the APK without extraction keeps the
-			// install small, and 16 KB page sizes (Android 15+) require uncompressed libs.
+			// Javet's single ~120 MB libjavet-node-android.v.<ver>.so stays compressed in the APK and
+			// is loaded from it; Android 15+ 16 KB page sizes require uncompressed libs, so legacy
+			// (deflated, extract-on-install) packaging must stay off.
 			useLegacyPackaging = false
-			excludes += setOf("**/lib/arm64-v8a/libjavet_v8*.so")
 		}
 	}
 }
 
 dependencies {
 	// The Node-enabled Javet runtime. `javet-node-android` is the artifact that actually embeds
-	// Node (plain `javet-android` is V8 only and cannot run ClineCore); 4.1.1 is the newest upload
-	// of that artifact on Maven Central as of this writing.
-	implementation("com.caoccao.javet:javet-node-android:4.1.1")
+	// Node (plain `javet-android` is V8 only and cannot run ClineCore). 6.0.3 is the version whose
+	// AAR this project was compiled and run against; its classes.jar is what the callback/executor
+	// signatures in ClineHostEngine were checked against with javap.
+	implementation("com.caoccao.javet:javet-node-android:6.0.3")
 
 	implementation("androidx.core:core-ktx:1.13.1")
 	implementation("androidx.appcompat:appcompat:1.7.0")

@@ -1,9 +1,13 @@
 package ai.cline.host
 
-import android.annotation.JavascriptInterface
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
+import android.webkit.ConsoleMessage
+
+import android.webkit.WebChromeClient
+
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -13,6 +17,8 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.util.ArrayDeque
 import org.json.JSONObject
 
@@ -23,8 +29,8 @@ import org.json.JSONObject
  *
  *  - **The page must be served over https.** The webview build is ES modules with absolute
  *    `/assets/...` URLs; over `file://` the WebView refuses module imports on CORS grounds.
- *    `WebViewAssetLoader` maps `https://cline.local/assets/webview/…` onto APK assets, which also
- *    keeps the origin stable for injected scripts.
+ *    `WebViewAssetLoader` maps `https://appassets.androidplatform.net/assets/webview/…` onto APK
+ *    assets, which also keeps the origin stable for injected scripts.
  *  - **The document-start shim must exist before the bundle runs.** The webview reads
  *    `window.standalonePostMessage` once, at module scope (see
  *    `webview-ui/src/config/platform.config.ts`), so injecting it later means postMessage silently
@@ -34,14 +40,20 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
 	companion object {
 		private const val TAG = "ClineMainActivity"
-		private const val HOST_ORIGIN = "https://cline.local"
+		/**
+		 * The origin `WebViewAssetLoader` serves from. It is not arbitrary: the loader only intercepts
+		 * requests for its own configured host (the default, `appassets.androidplatform.net`), so a
+		 * made-up host such as `cline.local` falls through to the network stack and dies with
+		 * ERR_NAME_NOT_RESOLVED — which is exactly how this was first discovered on an emulator.
+		 */
+		private const val HOST_ORIGIN = "https://appassets.androidplatform.net"
 		private const val ENTRY_URL = "$HOST_ORIGIN/assets/webview/index.html"
 		private const val RUN_COMMAND_REQUEST = 4711
 
 		/**
-		 * Runs before the webview's own scripts. `ClineAndroid` is a script-handler object: unlike a
-		 * plain `addJavascriptInterface` target it exposes exactly one method and cannot be walked
-		 * reflectively from page JS.
+		 * Runs before the webview's own scripts. `ClineAndroid` is installed by [installBridge] — a
+		 * script handler exposing exactly one method on WebViews that support it, and the reflective
+		 * interface only on pre-Chrome-93 fallbacks.
 		 */
 		private const val DOCUMENT_START_SCRIPT = """
 			(() => {
@@ -90,7 +102,26 @@ class MainActivity : AppCompatActivity() {
 			cacheMode = WebSettings.LOAD_DEFAULT
 		}
 
-		view.addJavascriptInterface(ClineBridgeInterface(), "ClineAndroid")
+		installBridge(view)
+
+		view.webChromeClient = object : WebChromeClient() {
+			/**
+			 * Page console output into logcat. Without this a page that fails to render is silent: the
+			 * first blank-screen run gave nothing but a white WebView, and the actual JS error was only
+			 * recoverable from here.
+			 */
+			override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+				val text = "${message.message()} (${message.sourceId()}:${message.lineNumber()})"
+				when (message.messageLevel()) {
+					ConsoleMessage.MessageLevel.ERROR -> Log.e("ClineWeb", text)
+					ConsoleMessage.MessageLevel.WARNING -> Log.w("ClineWeb", text)
+					// The reused webview logs every postMessage at info; keep that off the default
+					// logcat filter.
+					else -> Log.d("ClineWeb", text)
+				}
+				return true
+			}
+		}
 
 		view.webViewClient = object : WebViewClientCompat() {
 			override fun shouldInterceptRequest(
@@ -105,7 +136,7 @@ class MainActivity : AppCompatActivity() {
 		}
 
 		// Declared before loadUrl so the shim is in place for the first script the page runs.
-		androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+		WebViewCompat.addDocumentStartJavaScript(
 			view,
 			DOCUMENT_START_SCRIPT,
 			setOf(HOST_ORIGIN),
@@ -118,6 +149,12 @@ class MainActivity : AppCompatActivity() {
 		host.start(seedJson(), targetJson()) { json -> deliverFrame(json) }
 
 		view.loadUrl(ENTRY_URL)
+		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+			// chrome://inspect over `adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>`.
+			WebView.setWebContentsDebuggingEnabled(true)
+		}
+		maybeRunDebugEval(view)
+		maybeRunHostProbe()
 	}
 
 	/** `HostStateSeed` in android/host: what the reused webview paints its first screen from. */
@@ -146,8 +183,10 @@ class MainActivity : AppCompatActivity() {
 	private fun deliverFrame(json: String) {
 		if (!pageReady) {
 			earlyFrames.add(json)
+			Log.d(TAG, "frame queued (${json.length} chars), page not ready")
 			return
 		}
+		Log.d(TAG, "frame -> webview (${json.length} chars): ${json.take(120)}")
 		webView?.evaluateJavascript("window.__clineDeliverFrame(${JSONObject.quote(json)});", null)
 	}
 
@@ -187,6 +226,52 @@ class MainActivity : AppCompatActivity() {
 		}
 	}
 
+	/**
+	 * Debug-only probe: `am start -n ai.cline.host/.MainActivity --es cline_eval '<js>'` evaluates the
+	 * script in the page a few seconds after launch and logs the JSON result. It exists because a
+	 * WebView that renders the wrong thing is otherwise silent, and reading the DOM is the only way to
+	 * tell "React never mounted" from "it mounted and painted white". Gated on FLAG_DEBUGGABLE so a
+	 * release build cannot be scripted this way.
+	 */
+	private fun maybeRunDebugEval(view: WebView) {
+		val requested = intent?.getStringExtra("cline_probe") ?: return
+		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {
+			Log.w(TAG, "cline_probe ignored: not a debuggable build")
+			return;
+		}
+		// Named probes because `adb shell am start --es ...` re-parses its arguments through the
+		// device shell, which mangles any script with parentheses in it. Anything else is passed
+		// through as raw JS for callers that build the Intent themselves.
+		val script = when (requested) {
+			"dom" ->
+				"JSON.stringify({title: document.title, rootChildren: document.getElementById('root') ? document.getElementById('root').childElementCount : -1, " +
+					"bodyClass: document.body.className, bg: getComputedStyle(document.body).backgroundColor, " +
+					"htmlLen: document.documentElement.innerHTML.length, snippet: document.body.innerHTML.slice(0, 400)})"
+			// Is the injected bridge actually visible to the page? A WebMessageListener object appears
+			// as a function-valued property; if this says undefined the listener never installed.
+			"bridge" ->
+				"JSON.stringify({clineAndroid: typeof window.ClineAndroid, post: typeof (window.ClineAndroid && window.ClineAndroid.postMessage), " +
+					"standalone: typeof window.standalonePostMessage, shim: typeof window.__clineShimInstalled, deliver: typeof window.__clineDeliverFrame})"
+			else -> requested
+		}
+		android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+			view.evaluateJavascript(script) { result -> Log.i("ClineDebug", result ?: "null") }
+		}, 4000)
+	}
+
+	/** Debug-only: run a named probe inside the Javet host runtime (see [ClineHostEngine.debugProbe]). */
+	private fun maybeRunHostProbe() {
+		val probe = intent?.getStringExtra("cline_host_probe") ?: return
+		Log.i(TAG, "host probe requested: $probe")
+		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {
+			Log.w(TAG, "cline_host_probe ignored: not a debuggable build")
+			return;
+		}
+		android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+			engine?.debugProbe(probe)
+		}, 4000)
+	}
+
 	override fun onDestroy() {
 		engine?.dispose()
 		engine = null
@@ -197,9 +282,30 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * The page-facing half of the bridge. One method, string in, nothing returned: everything the
-	 * webview sends is a serialized `grpc_request` frame and everything it needs back arrives as a
-	 * `__clineDeliverFrame` call.
+	 * Expose `window.ClineAndroid.postMessage(json)` to the page.
+	 *
+	 * Prefer the script-handler API: it exposes exactly that one method and refuses messages from
+	 * origins outside [HOST_ORIGIN]. `addJavascriptInterface` reflects every public method of the
+	 * target into the page, which is an attack surface any time a remote page can load in the frame,
+	 * so it stays only as the fallback for WebView builds older than Chrome 93 (our own page comes
+	 * from APK assets on a fixed https origin, so the fallback is contained but not free).
+	 */
+	private fun installBridge(view: WebView) {
+		if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+			WebViewCompat.addWebMessageListener(view, "ClineAndroid", setOf(HOST_ORIGIN)) { _, message, _, _, _ ->
+				val data = message.data ?: return@addWebMessageListener
+				engine?.receive(data)
+			}
+			return
+		}
+		Log.w(TAG, "WebView has no WEB_MESSAGE_LISTENER; falling back to addJavascriptInterface")
+		view.addJavascriptInterface(ClineBridgeInterface(), "ClineAndroid")
+	}
+
+	/**
+	 * The page-facing half of the bridge for WebViews without `WEB_MESSAGE_LISTENER`. One method,
+	 * string in, nothing returned: everything the webview sends is a serialized `grpc_request` frame
+	 * and everything it needs back arrives as a `__clineDeliverFrame` call.
 	 */
 	private inner class ClineBridgeInterface {
 		@JavascriptInterface

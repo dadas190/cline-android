@@ -58,6 +58,39 @@ describe("RpcRouter unary", () => {
 	});
 });
 
+describe("fully-qualified service names", () => {
+	// The generated webview client sends `package.Service` (`cline.StateService`) because every proto
+	// in `proto/` declares `package cline;`, while registrations are bare. The router normalizes so one
+	// registration answers both — this only surfaced on a device, where every page request failed.
+	const qualified = (service: string, method: string, streaming: boolean): HostInbound => ({
+		type: "grpc_request",
+		grpc_request: { service, method, message: {}, request_id: "req-q", is_streaming: streaming },
+	});
+
+	test("a unary call addressed as cline.X hits the bare registration", async () => {
+		const { frames, router } = collect();
+		router.registerUnary("StateService", "getLatestState", () => ({ stateJson: "{}" }));
+
+		await router.handle(qualified("cline.StateService", "getLatestState", false));
+
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+		expect(frames[0]?.grpc_response.message).toEqual({ stateJson: "{}" });
+	});
+
+	test("a stream addressed as cline.X hits the bare registration", async () => {
+		const { frames, router } = collect();
+		router.registerStream("StateService", "subscribeToState", (_message, emit) => {
+			emit({ stateJson: "{}" });
+		});
+
+		await router.handle(qualified("cline.StateService", "subscribeToState", true));
+
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+		expect(frames[0]?.grpc_response.message).toEqual({ stateJson: "{}" });
+	});
+});
+
+
 describe("RpcRouter streams", () => {
 	test("delivers each payload immediately and closes with the flag off", async () => {
 		const { frames, router } = collect();

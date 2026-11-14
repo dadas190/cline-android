@@ -75,6 +75,32 @@ export function registerBootServices(
 	parkStream(router, "UiService", "subscribeToPartialMessage", logger, "streaming is delivered through state snapshots");
 	// No MCP servers are managed by the host yet.
 	parkStream(router, "McpService", "subscribeToMcpServers", logger, "no MCP host integration yet");
+	// No Cline account sign-in on Android: parking keeps the webview's signed-out defaults instead of
+	// handing it an error frame that its auth context logs as a failed subscription.
+	parkStream(router, "AccountService", "subscribeToAuthStatusUpdate", logger, "no account integration on Android yet");
+
+	// The desktop model catalog refreshers fetch over the network. Empty answers are what the pickers
+	// expect for "nothing extra to add" (`OpenRouterCompatibleModelInfo` / `ProviderModelsResponse` /
+	// `ClineRecommendedModelsResponse`), so they fall back to their built-in lists instead of erroring
+	// every time settings or the model picker opens. `ok: false` on resolveProviderModels is the honest
+	// signal that no catalog was resolved, rather than a silently empty one.
+	for (const method of [
+		"refreshOpenRouterModelsRpc",
+		"refreshVercelAiGatewayModelsRpc",
+		"refreshClineRecommendedModelsRpc",
+	]) {
+		logger.warn(`[host-bridge] ModelsService/${method} answers empty: no model fetch on Android yet`);
+		router.registerUnary("ModelsService", method, () => ({ models: {} }));
+	}
+	logger.warn("[host-bridge] ModelsService/resolveProviderModels answers not-ok: no provider catalog on Android yet");
+	router.registerUnary("ModelsService", "resolveProviderModels", (message: { providerId?: string }) => ({
+		providerId: message?.providerId ?? "",
+		ok: false,
+		models: {},
+	}));
+
+	// Onboarding analytics has nowhere to go; accepting the call keeps the welcome flow from erroring.
+	router.registerUnary("StateService", "captureOnboardingProgress", () => ({}));
 
 	return {
 		store,

@@ -30,9 +30,30 @@
 	}
 
 	let entry = null;
+	let disposed = false;
 	let commandSeq = 0;
 	/** id -> resolve/reject of the promise the agent is awaiting. */
 	const pendingCommands = new Map();
+
+	/**
+	 * Frames the WebView sent before `startHost()` resolved. The page posts its boot RPCs
+	 * (subscribeToState, initializeWebview, …) as soon as it loads, which always beats an async start;
+	 * dropping them leaves the UI blank next to a healthy host, so they are buffered and replayed in
+	 * arrival order once the entry point exists. The cap only guards against a start that never
+	 * settles — past it, the oldest frames are the least likely to still be useful.
+	 */
+	const earlyFrames = [];
+	const MAX_EARLY_FRAMES = 256;
+
+	function replayEarlyFrames() {
+		const current = entry;
+		if (!current) {
+			return;
+		}
+		while (earlyFrames.length > 0) {
+			current.receive(earlyFrames.shift());
+		}
+	}
 
 	function runCommand(request) {
 		return new Promise(function (resolve, reject) {
@@ -97,6 +118,7 @@
 					function (started) {
 						entry = started;
 						native.onStarted(JSON.stringify({ ok: true, agentAttached: started.agentAttached() }));
+						replayEarlyFrames();
 						return true;
 					},
 					function (error) {
@@ -106,14 +128,32 @@
 								error: String(error && error.message ? error.message : error),
 							}),
 						);
+						// Nothing can answer these now; say so once instead of on every frame.
+						if (earlyFrames.length > 0) {
+							native.log("warn", "[boot] dropped " + earlyFrames.length + " buffered frames: host failed to start");
+							earlyFrames.length = 0;
+						}
 						return false;
 					},
 				);
 		},
 
+		/** What Kotlin needs to know about the boot state when something looks stuck. */
+		state: function () {
+			return { started: !!entry, disposed: disposed, bufferedFrames: earlyFrames.length };
+		},
+
 		receive: function (json) {
 			if (!entry) {
-				native.log("warn", "[boot] frame dropped: host has not started");
+				if (disposed) {
+					native.log("warn", "[boot] frame dropped: host has been disposed");
+					return;
+				}
+				if (earlyFrames.length >= MAX_EARLY_FRAMES) {
+					native.log("warn", "[boot] frame buffer full; dropping the oldest frame");
+					earlyFrames.shift();
+				}
+				earlyFrames.push(json);
 				return;
 			}
 			entry.receive(json);
@@ -122,6 +162,8 @@
 		dispose: function () {
 			const current = entry;
 			entry = null;
+			disposed = true;
+			earlyFrames.length = 0;
 			pendingCommands.clear();
 			return current ? current.dispose() : undefined;
 		},

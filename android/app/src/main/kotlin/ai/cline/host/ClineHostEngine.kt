@@ -120,6 +120,7 @@ class ClineHostEngine(private val context: Context) {
 
 	/** Deliver one serialized frame from the WebView (`window.standalonePostMessage`). */
 	fun receive(json: String) {
+		Log.d(TAG, "frame <- webview (${json.length} chars): ${json.take(120)}")
 		hostHandler.post {
 			val current = runtime
 			if (current == null) {
@@ -148,6 +149,55 @@ class ClineHostEngine(private val context: Context) {
 				)
 			} catch (evaluationError: Exception) {
 				Log.e(TAG, "failed to settle command $id", evaluationError)
+			}
+		}
+	}
+
+	/**
+	 * Debug-only: poke the host runtime and log what comes back. `state` reports whether `startHost()`
+	 * ever settled (if it did not, every WebView frame is still sitting in boot.js's buffer, which is
+	 * exactly the blank-screen symptom); `microtask` checks that promise continuations run at all —
+	 * Javet only drains them if the runtime is being pumped, and a Node runtime that never drains them
+	 * looks alive while nothing async ever completes.
+	 */
+	fun debugProbe(name: String) {
+		Log.i(TAG, "host probe '$name' queued to the host thread")
+		hostHandler.post {
+			Log.i(TAG, "host probe '$name' running on the host thread")
+			val current = runtime ?: return@post
+			try {
+				when (name) {
+					"host" -> {
+						val state = current.getExecutor("JSON.stringify(globalThis.__clineHost.state())").executeString()
+						Log.i(TAG, "probe state -> $state")
+						current.getExecutor(
+							"globalThis.__clineMicrotask = 'pending'; Promise.resolve().then(function () { globalThis.__clineMicrotask = 'ran'; });",
+						).executeVoid()
+						hostHandler.postDelayed({
+							val still = runtime ?: return@postDelayed
+							val outcome = still.getExecutor("String(globalThis.__clineMicrotask)").executeString()
+							Log.i(TAG, "probe microtask -> $outcome")
+						}, 1000)
+					}
+					// Isolate libuv from microtasks: schedule a timer, drain microtasks right away so the
+					// promise side is provably not the blocker, then read the flag back a second later.
+					"timers" -> {
+						current.getExecutor(
+							"globalThis.__clineTimer = 'pending'; setTimeout(function () { globalThis.__clineTimer = 'ran'; }, 50);",
+						).executeVoid()
+						current.performMicrotaskCheckpoint()
+						hostHandler.postDelayed({
+							val still = runtime ?: return@postDelayed
+							still.getExecutor("void 0").executeVoid()
+							still.performMicrotaskCheckpoint()
+							val outcome = still.getExecutor("String(globalThis.__clineTimer)").executeString()
+							Log.i(TAG, "probe timers -> $outcome")
+						}, 1000)
+					}
+					else -> Log.i(TAG, "probe $name -> ${current.getExecutor(name).executeString()}")
+				}
+			} catch (error: Exception) {
+				Log.e(TAG, "host probe '$name' failed", error)
 			}
 		}
 	}
@@ -184,6 +234,12 @@ class ClineHostEngine(private val context: Context) {
 
 	private fun evaluate(v8Runtime: V8Runtime, code: String) {
 		v8Runtime.getExecutor(code).executeVoid()
+		// Drain the microtask queue ourselves. Javet's Node runtime refuses `setMicrotasksPolicy`
+		// ("Setting the microtasks policy in the Node.js mode is not supported"), so anything the script
+		// above queued — promise continuations, async function resumptions — only runs when a checkpoint
+		// is requested. Without it `startHost()` never settles, boot.js keeps buffering every WebView
+		// frame, and the UI stays blank next to a runtime that looks perfectly healthy in logcat.
+		v8Runtime.performMicrotaskCheckpoint()
 	}
 
 	/** Node's `require()` needs a real path, so the bundle is copied out of assets on first use. */

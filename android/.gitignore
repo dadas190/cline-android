@@ -8,7 +8,6 @@ build/
 local.properties
 .kotlin/
 
-# Staged build artifacts copied in by the gradle Sync tasks (see app/build.gradle.kts). They are
-# outputs, never inputs — committing them guarantees a stale bundle ships.
-app/src/main/assets/host/cline-host.cjs
-app/src/main/assets/webview/
+# Staged build artifacts live under app/build/generated/assets (see the Sync tasks in
+# app/build.gradle.kts), which `build/` already ignores. Nothing generated may sit inside
+# src/main/assets — a committed file there can be deleted by a Sync task.

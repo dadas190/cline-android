@@ -102,12 +102,27 @@ Both artifacts the APK carries are built with bun, then staged by gradle:
 
 ```bash
 cd android
-./build-assets.sh            # host bundle + PLATFORM=standalone webview
-./gradlew :app:assembleDebug # requires an Android SDK (not present in this dev env)
+./build-assets.sh                       # host bundle + PLATFORM=standalone webview
+./gradlew :app:assembleDebug            # or -PclineAbi=x86_64 for an emulator-sized APK
 ```
 
-`app/build.gradle.kts` fails the build if either input is missing, and `Sync`s them into
-`assets/` — the staged copies are gitignored so a stale bundle cannot be committed.
+Verified on Windows with the Android SDK at `~/AppData/Local/Android/Sdk` (platform `android-34`,
+build-tools 34/35, Gradle 8.9): `./gradlew :app:assembleDebug -PclineAbi=x86_64` produces a ~129 MB
+debug APK that boots on an API 35 x86_64 emulator.
+
+- **JDK:** Gradle 8.9 does not run on JDK 26 (the machine's default here). Point `JAVA_HOME` at a
+  JDK 17–21; Android Studio's bundled JBR works:
+  `JAVA_HOME="C:/Program Files/Android/Android Studio/jbr" ./gradlew :app:assembleDebug`.
+- **compileSdk is 34** because that is the platform installed here and there are no `cmdline-tools` to
+  fetch another. Raise it together with an installed `android-35`.
+- `-PclineAbi=x86_64` packages one ABI. Javet's `.so` is ~120 MB per ABI and an emulator's `/data`
+  (~800 MB free after a few installs) will not hold two; the same APK size also makes streamed
+  reinstalls fail with `INSTALL_FAILED_INSUFFICIENT_STORAGE` — uninstall before reinstalling when the
+  full two-ABI build is in play.
+- Staging writes into `app/build/generated/assets`, which is registered as an assets source root. It
+  must never target `src/main/assets`: `Sync` deletes whatever in its destination is not part of its
+  input, and pointing it there erased the committed `host/boot.js` (the app then died with
+  `FileNotFoundException: host/boot.js`).
 
 ## Boot-path RPC services
 
@@ -267,7 +282,7 @@ a cast that hid it), and every host-side `switch` would have missed them silentl
 
 ## The Kotlin app shell (`app/`)
 
-Three rules keep the V8 &lt;-&gt; JVM boundary from becoming the bug tracker:
+Four rules keep the V8 &lt;-&gt; JVM boundary from becoming the bug tracker:
 
 1. **One thread owns the runtime.** A Javet `V8Runtime` may only be entered from the thread that
    created it, so `ClineHostEngine` creates a single `HandlerThread("cline-host")` and posts
@@ -280,14 +295,25 @@ Three rules keep the V8 &lt;-&gt; JVM boundary from becoming the bug tracker:
    question about Javet value lifetimes on this path.
 3. **Frame order survives a cold page.** Outbound frames produced while the WebView is still loading
    are queued and flushed on `onPageFinished`. Dropping them loses the first state snapshot and shows
-   a blank chat next to a perfectly healthy host.
+   a blank chat next to a perfectly healthy host. The same applies inbound: the page posts its boot RPCs
+   as soon as it loads, which always beats an async `startHost()`, so `boot.js` buffers frames until the
+   entry point exists and replays them in arrival order (`__clineHost.state()` reports how many are held).
+4. **Nothing async happens unless Kotlin drains microtasks.** Javet's Node runtime rejects
+   `setMicrotasksPolicy` ("Setting the microtasks policy in the Node.js mode is not supported"), so a
+   continuation queued by an `evaluate` never runs until `performMicrotaskCheckpoint()` is called. Every
+   entry point goes through `ClineHostEngine.evaluate`, which does exactly that — without it `startHost()`
+   never settles, its `.then` never fires, and the app sits at a blank screen with a runtime that looks
+   fine in logcat. Note this drains *microtasks* only; see Constraints for the `setTimeout` consequence.
 
-The webview is served through `WebViewAssetLoader` at `https://cline.local/assets/webview/index.html`,
-never `file://`: the build is ES modules with absolute `/assets/…` URLs, which a `file://` origin will
-not import. The bridge goes in via `addDocumentStartJavaScript` because `platform.config.ts` reads
-`window.standalonePostMessage` once at module scope — injecting it later means postMessage silently
-goes nowhere. That is also why the APK must carry a **`PLATFORM=standalone`** webview build
-(`build-assets.sh` sets it); a `vscode`-platform build looks for `acquireVsCodeApi()` instead.
+The webview is served through `WebViewAssetLoader` at
+`https://appassets.androidplatform.net/assets/webview/index.html`, never `file://`: the build is ES
+modules with absolute `/assets/…` URLs, which a `file://` origin will not import. The host must be the
+loader's **own** configured domain — `WebViewAssetLoader` only intercepts requests for it, so a made-up
+host like `https://cline.local` falls through to DNS and dies with `ERR_NAME_NOT_RESOLVED`. The bridge
+goes in via `addDocumentStartJavaScript` because `platform.config.ts` reads `window.standalonePostMessage`
+once at module scope — injecting it later means postMessage silently goes nowhere. That is also why the
+APK must carry a **`PLATFORM=standalone`** webview build (`build-assets.sh` sets it); a `vscode`-platform
+build looks for `acquireVsCodeApi()` instead.
 
 The Termux facts below were read out of Termux's own sources rather than recalled, because each one is
 a silent-failure candidate:
@@ -304,11 +330,34 @@ a silent-failure candidate:
 A started command cannot be cancelled, so a watchdog (request timeout + 15 s slack) settles anything
 Termux never answers. Without it, a killed task would leave the agent awaiting forever.
 
-**What is not verified:** nothing under `app/` has been compiled — this dev environment has no Android
-SDK or Gradle, and Javet's API names came from the published `javet-node-android:4.1.1` sources jar
-rather than a build. The first device pass must confirm the gradle scaffolding,
-`V8Host.getNodeInstance().createV8Runtime()` on arm64, `require()` of the staged bundle, and that the
-bound callbacks really appear as `globalThis.ClineNative`.
+**Verified on device (API 35 x86_64 emulator, Termux v0.118.3 installed):** Kotlin compiles and links
+against `javet-node-android:6.0.3`; `libjavet-node-android.v.6.0.3.so` loads straight out of the APK;
+`require()` of the staged bundle works; the bound callbacks really appear as `globalThis.ClineNative`;
+the page boots, its RPCs reach the router and the reused webview paints its welcome screen with zero
+handler errors. Termux's contract was confirmed against the installed package too —
+`dumpsys package com.termux` shows `com.termux/.app.RunCommandService` behind
+`com.termux.permission.RUN_COMMAND`, and the runtime permission prompt appears as expected.
+
+Still unproven on hardware: arm64 (only x86_64 was run), and a command actually round-tripping through
+Termux from an agent turn — that needs `newCore`, since nothing calls the tool executors without an
+agent. The Termux plumbing itself is exercised by the fake-shell-target test suite.
+
+### Debugging a device run
+
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n ai.cline.host/.MainActivity --es cline_probe dom   # or: bridge
+adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe host
+adb logcat | grep -E 'ClineHost|ClineWeb|ClineDebug'
+```
+
+`cline_probe` evaluates a script in the page (`dom` dumps `#root`, `bridge` checks that
+`window.ClineAndroid` / `standalonePostMessage` installed); `cline_host_probe host` reports
+`{started, bufferedFrames}` plus whether a promise and a `setTimeout` callback ran. Both are gated on
+`FLAG_DEBUGGABLE`. `WebChromeClient` forwards page console output (info at `D`, so the webview's chatty
+postMessage logging stays out of the default filter), and debuggable builds enable
+`setWebContentsDebuggingEnabled` for chrome://inspect over
+`adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>`.
 
 ## Status
 
@@ -320,13 +369,16 @@ bound callbacks really appear as `globalThis.ClineNative`.
   partial text/reasoning rows that survive a transcript refresh, the composition layer that builds
   real `ClineCore` options with Android-safe tool policies, the `createAndroidHost` root, the
   `startHost` Javet surface, the esbuild bundle (checked by requiring it in Node and driving an RPC
-  frame through it), and the executable fake-target test suite (153 tests). The conformance gate runs
+  frame through it), and the executable fake-target test suite (155 tests). The conformance gate runs
   green against a built `@cline/core`, so the port matches the real SDK today rather than in principle.
-- **Next:** compile and run `app/` on a device — that is the first thing here not yet proven by a
-  compiler; then supply `newCore` with an Android build of `@cline/core` (its local backend needs a
-  SQLite native module for the Javet runtime), provider credentials plus a settings surface, and MCP
-  host integration. Until `newCore` lands the UI, approvals and tool plumbing run end to end and task
-  RPCs answer "no agent client attached".
+  The Kotlin shell now compiles, installs and runs on an emulator, and the reused webview renders and
+  talks to the host over the bridge end to end.
+- **Next:** make timers work (see Constraints) — `partial-stream.ts` and the `cline-core-adapter` refresh
+  coalescing both sit on `setTimeout`, which never fires here; then supply `newCore` with an Android
+  build of `@cline/core` (its local backend needs a SQLite native module for the Javet runtime),
+  provider credentials plus a settings surface, and MCP host integration. Until `newCore` lands the UI,
+  approvals and tool plumbing run end to end and task RPCs answer "no agent client attached". Also
+  re-run on arm64 hardware, which no build here can execute.
 
 ## Constraints worth knowing
 
@@ -336,3 +388,16 @@ bound callbacks really appear as `globalThis.ClineNative`.
   for its header and clipping at one global size makes truncation undetectable.
 - Javet's Node runtime is the only credible way to run the SDK on-device; V8 alone cannot
   provide the Node built-ins ClineCore expects.
+- **Timers do not fire.** `setTimeout`/`setInterval` callbacks never run: draining microtasks
+  (`performMicrotaskCheckpoint`) is exposed, but nothing in `javet-node-android:6.0.3` runs libuv's event
+  loop. Measured with `cline_host_probe timers`: schedule a 50 ms timer, drain microtasks immediately,
+  wait a second, drain again — the flag is still `pending`. Promise continuations do complete once a
+  checkpoint happens (`cline_host_probe host` reports `started: true`, and `startHost()` settles), so the
+  runtime is fine for request-driven work and wrong for anything that waits on a clock — notably
+  `PartialStream`'s flush timer and the adapter's refresh coalescing. The fix is a JS-side scheduler
+  installed by `boot.js` (queue callbacks, drain them from a Kotlin tick posted on the host thread)
+  rather than waiting on the runtime; until then, keep new host code event-driven.
+- **Service names arrive fully qualified.** The generated webview client sends `cline.StateService`
+  because every proto declares `package cline;`, while handlers register as `StateService`. `RpcRouter.key`
+  strips the package so both spellings match; without it, *every* request from a real page failed with
+  "No streaming handler for …", which the unit tests missed because they used bare names.

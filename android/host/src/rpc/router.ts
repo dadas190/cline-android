@@ -30,8 +30,15 @@ export type StreamHandler = (
 	context: HandlerContext,
 ) => Promise<void> | void;
 
+/**
+ * Handlers register under the bare service name (`StateService`); the generated webview client sends
+ * the fully-qualified proto name (`cline.StateService`, from `package cline;` in `proto/`). Normalizing
+ * both sides to the bare name is what makes one registration answer both spellings — without it every
+ * real request from the page failed with "No streaming handler for cline.StateService/…".
+ */
 function key(service: string, method: string): string {
-	return `${service}/${method}`;
+	const bare = service.slice(service.lastIndexOf(".") + 1);
+	return `${bare || service}/${method}`;
 }
 
 export class RpcRouter {
