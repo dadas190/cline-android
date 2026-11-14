@@ -3,8 +3,10 @@
  *
  * Output is CommonJS because that is what Javet's `nodeAPI` loads most reliably on Android (an ESM
  * entry would need a file URL and a full event loop bootstrap per engine). The SDK packages stay
- * external: they are injected by the app (`startHost({ newCore })`) because their local storage
- * backend needs a native SQLite build compiled for Android, which this bundle must not assume.
+ * external: this package installs none of the SDK's dependency tree, so it builds and tests standalone,
+ * and the app injects `newCore` when a core bundle is available. Nothing here needs a native SQLite
+ * build — the SDK's local backend falls back to file-backed session storage when `node:sqlite` is absent,
+ * which is Javet's case.
  *
  *   bun esbuild.mjs                 -> dist/cline-host.cjs
  *   bun esbuild.mjs --production    -> minified, no source map

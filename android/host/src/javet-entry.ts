@@ -11,9 +11,11 @@
  *   already-parsed object;
  * - tool execution is injected as a `TermuxRunCommandBridge` implemented in Kotlin over the
  *   `com.termux.RUN_COMMAND` intent, so no shell code lives in JS;
- * - the SDK core is injected as a factory rather than imported, because its local backend needs a
- *   native SQLite build for the Javet Node runtime — until that exists the app runs with UI and
- *   tools wired but no agent, and task RPCs answer with a clear "no agent client attached".
+ * - the SDK core is injected as a factory rather than imported, so this package builds and tests without
+ *   the SDK's dependency tree. Until a core bundle is staged on the device the app runs with UI and tools
+ *   wired but no agent, and task RPCs answer with a clear "no agent client attached". This is not blocked on
+ *   native SQLite: the SDK's local backend falls back to file-backed session storage when `node:sqlite` is
+ *   missing, which is Javet's case.
  */
 
 import { createAndroidHost, type AndroidHost, type HostTransport } from "./host";

@@ -110,6 +110,12 @@ Verified on Windows with the Android SDK at `~/AppData/Local/Android/Sdk` (platf
 build-tools 34/35, Gradle 8.9): `./gradlew :app:assembleDebug -PclineAbi=x86_64` produces a ~129 MB
 debug APK that boots on an API 35 x86_64 emulator.
 
+- **A JS toolchain is required for the staged artifacts.** `build-assets.sh` needs bun (with the workspace
+  installed) to produce `host/cline-host.cjs` and the standalone webview. This Windows machine currently has
+  neither bun nor node on PATH and no esbuild binary anywhere in the repo, so gradle only stages whatever
+  bundle already sits in `android/host/dist`: Kotlin and asset changes (`boot.js`) take effect on reinstall,
+  but a change under `android/host/src` does not reach a device until the bundle is rebuilt where a toolchain
+  exists. Check with `bun --version` before trusting that a host-side fix is running.
 - **JDK:** Gradle 8.9 does not run on JDK 26 (the machine's default here). Point `JAVA_HOME` at a
   JDK 17–21; Android Studio's bundled JBR works:
   `JAVA_HOME="C:/Program Files/Android/Android Studio/jbr" ./gradlew :app:assembleDebug`.
@@ -163,10 +169,12 @@ that boundary is a string or a plain object — Javet marshals those cheaply, wh
 promises across the V8 &lt;-&gt; JVM edge are a source of subtle breakage.
 
 `esbuild.mjs` bundles it to `dist/cline-host.cjs`: CommonJS (what Javet's Node runtime loads most
-reliably on Android), `target: node20`, and the SDK packages marked external because their local
-storage backend needs a native SQLite build for Android — so the app injects `newCore` instead of the
-bundle importing it. esbuild itself is not a dependency of this package; the script reuses the copy in
-`apps/vscode` so the Android host cannot drift onto a different bundler than the extension it mirrors.
+reliably on Android), `target: node20`, and the SDK packages marked external so this package never has to
+install the SDK's dependency tree to build or test — the app injects `newCore` when a core bundle exists.
+That is a packaging decision, not a platform limitation: the SDK needs no native SQLite build, because its
+local backend falls back to file-backed session storage when `node:sqlite` is missing (Javet's case).
+esbuild itself is not a dependency of this package; the script reuses the copy in `apps/vscode` so the host
+cannot drift onto a different bundler than the extension it mirrors.
 
 The artifact is verified outside the test suite: requiring `dist/cline-host.cjs` in plain Node,
 calling `startHost` with a fake bridge and driving a real `StateService/getLatestState` frame through
@@ -373,12 +381,16 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   green against a built `@cline/core`, so the port matches the real SDK today rather than in principle.
   The Kotlin shell now compiles, installs and runs on an emulator, and the reused webview renders and
   talks to the host over the bridge end to end.
-- **Next:** make timers work (see Constraints) — `partial-stream.ts` and the `cline-core-adapter` refresh
-  coalescing both sit on `setTimeout`, which never fires here; then supply `newCore` with an Android
-  build of `@cline/core` (its local backend needs a SQLite native module for the Javet runtime),
-  provider credentials plus a settings surface, and MCP host integration. Until `newCore` lands the UI,
-  approvals and tool plumbing run end to end and task RPCs answer "no agent client attached". Also
-  re-run on arm64 hardware, which no build here can execute.
+- **Next:** supply `newCore` with a bundled `@cline/core`. The "Android SQLite native module" that earlier
+  notes listed as the prerequisite is **not** one: `loadSqliteDb`
+  (`sdk/packages/shared/src/db/sqlite-db.ts`) requires `node:sqlite`, and `resolveSessionBackend` already
+  falls back to `FileSessionService` when that module is absent — which is exactly Javet's case. What *is*
+  missing here is a JS toolchain (see "Building the APK"): with no bun or node on PATH, no esbuild binary in
+  the repo and only `typescript` + `bun-types` under `android/host/node_modules`, the SDK's dependency tree
+  cannot be bundled into a `cline-core.cjs` on this machine. After that: provider credentials plus the
+  settings RPC surface the reused webview expects, then MCP host integration. Until `newCore` lands the UI,
+  approvals and tool plumbing run end to end and task RPCs answer "no agent client attached". Also re-run on
+  arm64 hardware, which no build here can execute.
 
 ## Constraints worth knowing
 
@@ -388,15 +400,19 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   for its header and clipping at one global size makes truncation undetectable.
 - Javet's Node runtime is the only credible way to run the SDK on-device; V8 alone cannot
   provide the Node built-ins ClineCore expects.
-- **Timers do not fire.** `setTimeout`/`setInterval` callbacks never run: draining microtasks
-  (`performMicrotaskCheckpoint`) is exposed, but nothing in `javet-node-android:6.0.3` runs libuv's event
-  loop. Measured with `cline_host_probe timers`: schedule a 50 ms timer, drain microtasks immediately,
-  wait a second, drain again — the flag is still `pending`. Promise continuations do complete once a
-  checkpoint happens (`cline_host_probe host` reports `started: true`, and `startHost()` settles), so the
-  runtime is fine for request-driven work and wrong for anything that waits on a clock — notably
-  `PartialStream`'s flush timer and the adapter's refresh coalescing. The fix is a JS-side scheduler
-  installed by `boot.js` (queue callbacks, drain them from a Kotlin tick posted on the host thread)
-  rather than waiting on the runtime; until then, keep new host code event-driven.
+- **libuv never runs, so timers are ours.** Nothing in `javet-node-android:6.0.3` pumps the event loop: a
+  bare `setTimeout(fn, 50)` was still unfired a second later even with `performMicrotaskCheckpoint()`
+  called in between, and `process.nextTick`/`setImmediate` (also loop phases) never fired either. So
+  `boot.js` replaces `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` with a JS queue plus
+  `__clineTick()`, and `ClineHostEngine.timerTick` evaluates that on the host thread — cadence comes from
+  the queue itself (`"<pending>,<msToNextDue>"`): ~1 tick per ms-to-due while something is waiting
+  (clamped 1–250 ms), 400 ms when idle. `process.nextTick`/`setImmediate` are routed to microtasks instead,
+  which keeps them ahead of any timer the way Node orders them and drains them at the checkpoint Kotlin
+  already performs after every evaluation. Measured on device with `cline_host_probe timers`:
+  `{timeout: "ran", interval: 4, sleep: "ran", nextTick: "ran", immediate: "ran"}` — including
+  `await new Promise(r => setTimeout(r, 80))`, the shape everything downstream waits on. Two consequences:
+  timer precision is only as good as the tick, and a slow callback delays inbound WebView frames because
+  they share the thread (hence the 64-callback cap per tick).
 - **Service names arrive fully qualified.** The generated webview client sends `cline.StateService`
   because every proto declares `package cline;`, while handlers register as `StateService`. `RpcRouter.key`
   strips the package so both spellings match; without it, *every* request from a real page failed with

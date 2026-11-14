@@ -29,6 +29,192 @@
 		throw new Error("boot.js: " + paths.bundle + " does not export startHost(); rebuild android/host");
 	}
 
+	/* -------------------------------------------------------------------- timers
+
+	 * libuv never runs inside Javet's Node runtime on Android, so the built-in setTimeout/setInterval
+	 * accept a callback that is never invoked: a 50 ms timer was still unfired a full second later with
+	 * microtasks drained in between (android/README.md, "Timers do not fire"). Everything that waits on
+	 * a clock therefore stalls forever — `PartialStream`'s flush timer, the adapter's refresh
+	 * coalescing, retry backoff, and every `await sleep()`.
+	 *
+	 * Timers become a plain JS queue drained by Kotlin: ClineHostEngine evaluates `__clineTick()` on
+	 * this same thread at a cadence derived from what is queued (quick while something is due, slow when
+	 * empty). Consequences worth knowing:
+	 *   - callbacks run only during a tick, so nothing may rely on sub-tick timer precision;
+	 *   - a throwing callback must not stop the others (Node reports and continues);
+	 *   - ids are objects whose `valueOf()` is numeric, so `timer.unref?.()` keeps working while
+	 *     clearTimeout/clearInterval still accept either the object or a bare number.
+	 */
+	const MAX_TIMEOUT_MS = 2147483647;
+	/** Bound the work per tick so a storm of 0 ms timers cannot starve inbound frames. */
+	const MAX_CALLBACKS_PER_TICK = 64;
+
+	const timers = new Map();
+	let timerSeq = 0;
+	let timerErrors = 0;
+
+	function reportCallbackError(context, error) {
+		timerErrors += 1;
+		if (timerErrors <= 3) {
+			native.log("error", "[timers] " + context + ": " + (error && error.stack ? error.stack : String(error)));
+		}
+	}
+
+	function toDelayMs(delay) {
+		const ms = Number(delay);
+		if (!isFinite(ms) || ms < 0) {
+			return 0;
+		}
+		// Node resets values above the 32-bit range to 1.
+		return ms > MAX_TIMEOUT_MS ? 1 : ms;
+	}
+
+	/** The handle Node hands back, minus the parts that need a real event loop. */
+	function timerHandle(id) {
+		const handle = {
+			valueOf: function () {
+				return id;
+			},
+			toJSON: function () {
+				return id;
+			},
+			hasRef: function () {
+				return true;
+			},
+			ref: function () {
+				return handle;
+			},
+			unref: function () {
+				return handle;
+			},
+			refresh: function () {
+				const entry = timers.get(id);
+				if (entry) {
+					entry.due = Date.now() + entry.intervalMs;
+				}
+				return handle;
+			},
+		};
+		return handle;
+	}
+
+	function schedule(fn, delay, args, intervalMs) {
+		if (typeof fn !== "function") {
+			// Node evals a string callback; nothing in this stack does, and eval would be worse.
+			throw new TypeError("timer callback must be a function");
+		}
+		timerSeq += 1;
+		const id = timerSeq;
+		timers.set(id, {
+			id: id,
+			due: Date.now() + toDelayMs(delay),
+			fn: fn,
+			args: args,
+			intervalMs: intervalMs,
+		});
+		return timerHandle(id);
+	}
+
+	globalThis.setTimeout = function (fn, delay) {
+		return schedule(fn, delay, Array.prototype.slice.call(arguments, 2), null);
+	};
+	globalThis.setInterval = function (fn, delay) {
+		return schedule(fn, delay, Array.prototype.slice.call(arguments, 2), toDelayMs(delay));
+	};
+
+	function cancel(id) {
+		const numeric = Number(id);
+		if (!timers.delete(numeric)) {
+			// `clearTimeout(setTimeout(...))` across a tick, or an id from the dead native timer.
+			return false;
+		}
+		return true;
+	}
+	globalThis.clearTimeout = cancel;
+	globalThis.clearInterval = cancel;
+
+	/**
+	 * Run everything that is due. Returns `"<pending>,<msUntilNextDue>"` so the Kotlin tick loop can pick
+	 * its own cadence without a second round trip.
+	 */
+	globalThis.__clineTick = function () {
+		let ran = 0;
+		while (timers.size > 0 && ran < MAX_CALLBACKS_PER_TICK) {
+			const now = Date.now();
+			let due = null;
+			for (const entry of timers.values()) {
+				if (entry.due <= now && (due === null || entry.due < due.due)) {
+					due = entry;
+				}
+			}
+			if (due === null) {
+				break;
+			}
+			if (due.intervalMs === null) {
+				timers.delete(due.id);
+			}
+			ran += 1;
+			try {
+				due.fn.apply(undefined, due.args);
+			} catch (error) {
+				reportCallbackError("timer callback", error);
+			}
+			// Re-arm only if the callback did not cancel itself.
+			if (due.intervalMs !== null && timers.has(due.id)) {
+				due.due = Date.now() + due.intervalMs;
+			}
+		}
+
+		let nextDue = Infinity;
+		for (const entry of timers.values()) {
+			if (entry.due < nextDue) {
+				nextDue = entry.due;
+			}
+		}
+		const wait = nextDue === Infinity ? -1 : Math.max(0, nextDue - Date.now());
+		return String(timers.size) + "," + String(wait);
+	};
+
+	globalThis.__clineTimerCount = function () {
+		return timers.size;
+	};
+
+	/* -------------------------------------------------- process.nextTick / setImmediate
+
+	 * These are libuv phase callbacks too, and neither fires: `process.nextTick` was still `pending` a
+	 * second after being scheduled while the JS timer queue above ran fine. They become microtasks, which
+	 * keeps them earlier than any timer (Node's ordering is nextTick → promises → timers) and gets them
+	 * drained by the checkpoint Kotlin performs after every evaluation and every tick — far sooner than
+	 * waiting for the next timer tick would.
+	 */
+	function deferNow(context, fn, args) {
+		if (typeof fn !== "function") {
+			throw new TypeError(context + " callback must be a function");
+		}
+		queueMicrotask(function () {
+			try {
+				fn.apply(undefined, args);
+			} catch (error) {
+				reportCallbackError(context, error);
+			}
+		});
+	}
+
+	globalThis.setImmediate = function (fn) {
+		deferNow("setImmediate", fn, Array.prototype.slice.call(arguments, 1));
+		return 0;
+	};
+	globalThis.clearImmediate = function () {
+		// A microtask cannot be cancelled once queued; callers that care hold their own flag.
+	};
+
+	if (typeof process === "object" && process !== null) {
+		process.nextTick = function (fn) {
+			deferNow("process.nextTick", fn, Array.prototype.slice.call(arguments, 1));
+			return process;
+		};
+	}
+
 	let entry = null;
 	let disposed = false;
 	let commandSeq = 0;
@@ -109,9 +295,9 @@
 					seed: JSON.parse(seedJson),
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
-					// No Android build of @cline/core yet: its local backend needs a native SQLite
-					// binary for the Javet Node runtime. Task RPCs answer "no agent client
-					// attached" until this becomes a factory — nothing else changes when it lands.
+					// No @cline/core bundle staged on the device yet (android/README.md, "Status"): task RPCs
+					// answer "no agent client attached" until this becomes a factory loaded from a second
+					// bundle. Timers no longer hold it back — boot.js above provides them.
 					newCore: undefined,
 				})
 				.then(
@@ -165,6 +351,9 @@
 			disposed = true;
 			earlyFrames.length = 0;
 			pendingCommands.clear();
+			// A coalescing interval owned by the agent must outlive it, or it keeps firing into a host
+			// that can no longer answer and nobody clears the queue again.
+			timers.clear();
 			return current ? current.dispose() : undefined;
 		},
 	};

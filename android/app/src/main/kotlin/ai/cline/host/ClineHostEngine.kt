@@ -39,6 +39,14 @@ class ClineHostEngine(private val context: Context) {
 		@Volatile
 		internal var active: ClineHostEngine? = null
 
+		/**
+		 * Cadence of the timer drain (see [timerTick]). libuv never runs in this runtime, so the JS timer
+		 * queue in boot.js is the only thing that makes `setTimeout` fire, and this loop is its clock.
+		 */
+		private const val TICK_IDLE_MS = 400L
+		private const val TICK_ACTIVE_MIN_MS = 1L
+		private const val TICK_ACTIVE_MAX_MS = 250L
+
 		/** Entry point for [TermuxResultReceiver], which runs on the main thread. */
 		fun routeTermuxResult(requestId: String, bundle: Bundle?) {
 			active?.routeResult(requestId, bundle)
@@ -52,6 +60,8 @@ class ClineHostEngine(private val context: Context) {
 	private var runtime: V8Runtime? = null
 	private var termux: TermuxRunCommandClient? = null
 	private var frameSink: ((String) -> Unit)? = null
+	/** Timer ticks fail together (runtime closing, a throwing callback); log the first few only. */
+	private var tickFailures = 0
 
 	val hasRuntime: Boolean
 		get() = runtime != null
@@ -115,6 +125,50 @@ class ClineHostEngine(private val context: Context) {
 		} catch (error: Exception) {
 			Log.e(TAG, "host bootstrap failed", error)
 			closeRuntime()
+			return
+		}
+		hostHandler.postDelayed(timerTick, TICK_IDLE_MS)
+	}
+
+	/** How long to wait before the next drain, from boot.js's `"<pending>,<msToNextDue>"` report. */
+	private fun tickDelayMs(queued: String?): Long {
+		val parts = queued?.split(',') ?: return TICK_IDLE_MS
+		val pending = parts.getOrNull(0)?.toLongOrNull() ?: return TICK_IDLE_MS
+		if (pending <= 0) {
+			return TICK_IDLE_MS
+		}
+		return (parts.getOrNull(1)?.toLongOrNull() ?: TICK_ACTIVE_MAX_MS)
+			.coerceIn(TICK_ACTIVE_MIN_MS, TICK_ACTIVE_MAX_MS)
+	}
+
+	/**
+	 * The host's clock. Javet's Node runtime on Android never runs libuv — a 50 ms `setTimeout` was still
+	 * unfired a second later — so boot.js replaces the timer globals with a JS queue and this runnable is
+	 * what empties it. Without it nothing that waits on a clock ever resumes: `PartialStream`'s flush
+	 * timer, the adapter's refresh coalescing, retry backoff, every `await sleep()`.
+	 *
+	 * It shares the host thread with frame delivery, so a slow timer callback delays inbound frames; the
+	 * queue caps how many callbacks run per tick for that reason. The checkpoint afterwards is not
+	 * optional either — a callback that resolves a promise leaves continuations queued until drained.
+	 */
+	private val timerTick = object : Runnable {
+		override fun run() {
+			val current = runtime ?: return
+			val queued = try {
+				current.getExecutor("globalThis.__clineTick ? globalThis.__clineTick() : '0,-1'").executeString()
+			} catch (error: Exception) {
+				tickFailures += 1
+				if (tickFailures <= 3) {
+					Log.w(TAG, "timer tick failed", error)
+				}
+				null
+			}
+			try {
+				current.performMicrotaskCheckpoint()
+			} catch (error: Exception) {
+				tickFailures += 1
+			}
+			hostHandler.postDelayed(this, tickDelayMs(queued))
 		}
 	}
 
@@ -179,18 +233,24 @@ class ClineHostEngine(private val context: Context) {
 							Log.i(TAG, "probe microtask -> $outcome")
 						}, 1000)
 					}
-					// Isolate libuv from microtasks: schedule a timer, drain microtasks right away so the
-					// promise side is provably not the blocker, then read the flag back a second later.
+					// Exercise the JS timer queue that stands in for libuv: a one-shot, an interval that
+					// cancels itself, a promise resolved from a timer (the `await sleep()` shape), and
+					// process.nextTick, which is loop-driven too and so needs the same treatment.
 					"timers" -> {
 						current.getExecutor(
-							"globalThis.__clineTimer = 'pending'; setTimeout(function () { globalThis.__clineTimer = 'ran'; }, 50);",
+							"""
+							globalThis.__clineProbe = { timeout: 'pending', interval: 0, sleep: 'pending', nextTick: 'pending', immediate: 'pending' };
+							setTimeout(function () { globalThis.__clineProbe.timeout = 'ran'; }, 50);
+							var handle = setInterval(function () { globalThis.__clineProbe.interval += 1; }, 60);
+							setTimeout(function () { clearInterval(handle); }, 400);
+							(async function () { await new Promise(function (r) { setTimeout(r, 80); }); globalThis.__clineProbe.sleep = 'ran'; })();
+							process.nextTick(function () { globalThis.__clineProbe.nextTick = 'ran'; });
+							setImmediate(function () { globalThis.__clineProbe.immediate = 'ran'; });
+							""".trimIndent(),
 						).executeVoid()
-						current.performMicrotaskCheckpoint()
 						hostHandler.postDelayed({
 							val still = runtime ?: return@postDelayed
-							still.getExecutor("void 0").executeVoid()
-							still.performMicrotaskCheckpoint()
-							val outcome = still.getExecutor("String(globalThis.__clineTimer)").executeString()
+							val outcome = still.getExecutor("JSON.stringify(globalThis.__clineProbe)").executeString()
 							Log.i(TAG, "probe timers -> $outcome")
 						}, 1000)
 					}
@@ -209,6 +269,7 @@ class ClineHostEngine(private val context: Context) {
 	/** Stop the host and release the runtime. Safe to call more than once. */
 	fun dispose() {
 		hostHandler.post {
+			hostHandler.removeCallbacks(timerTick)
 			try {
 				runtime?.let { evaluate(it, "globalThis.__clineHost.dispose();") }
 			} catch (error: Exception) {
