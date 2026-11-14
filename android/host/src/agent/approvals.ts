@@ -21,6 +21,7 @@
 import type { HostStateStore } from "../rpc/host-state";
 import type { TurnTracker } from "./turn-tracker";
 import type { HostClineMessage } from "./display-mapping";
+import { buildToolRow } from "./tool-row";
 
 /** Structural subset of `ToolApprovalRequest` from `@cline/shared`. */
 export interface HostToolApprovalRequest {
@@ -33,29 +34,6 @@ export interface HostToolApprovalRequest {
 export interface HostToolApprovalResult {
 	approved: boolean;
 	reason?: string;
-}
-
-/** `ClineSayTool` from the extension's shared types (no generic variant exists). */
-interface ClineSayToolPayload {
-	tool:
-		| "editedExistingFile"
-		| "newFileCreated"
-		| "fileDeleted"
-		| "readFile"
-		| "listFilesTopLevel"
-		| "listFilesRecursive"
-		| "listCodeDefinitionNames"
-		| "searchFiles"
-		| "webFetch"
-		| "webSearch"
-		| "summarizeTask"
-		| "useSkill";
-	path?: string;
-	content?: string;
-	regex?: string;
-	filePattern?: string;
-	readLineStart?: number;
-	readLineEnd?: number;
 }
 
 export interface AskCoordinatorDeps {
@@ -79,138 +57,12 @@ type Pending =
 			reject: (error: Error) => void;
 	  };
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	if (typeof value === "string") {
-		try {
-			const parsed: unknown = JSON.parse(value);
-			return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
-		} catch {
-			return undefined;
-		}
-	}
-	return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
-}
-
-function stringField(input: unknown, key: string): string | undefined {
-	const value = asRecord(input)?.[key];
-	return typeof value === "string" ? value : undefined;
-}
-
-function numberField(input: unknown, key: string): number | undefined {
-	const value = asRecord(input)?.[key];
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-/** Mirrors `parseMcpToolName`: `<server>__<tool>`, split on the first separator. */
-export function parseMcpToolName(toolName: string): { serverName: string; toolName: string } | undefined {
-	const separatorIndex = toolName.indexOf("__");
-	if (separatorIndex <= 0) {
-		return undefined;
-	}
-	const serverName = toolName.substring(0, separatorIndex);
-	const mcpToolName = toolName.substring(separatorIndex + 2);
-	return mcpToolName ? { serverName, toolName: mcpToolName } : undefined;
-}
-
-/** Shell tools whose approval row must render as a command, not a generic tool. */
-const COMMAND_TOOLS = new Set(["run_commands", "execute_command"]);
-
-function commandText(input: unknown): string {
-	if (typeof input === "string") {
-		return input;
-	}
-	const record = asRecord(input);
-	const commands = record?.["commands"];
-	if (Array.isArray(commands)) {
-		return commands.filter((entry): entry is string => typeof entry === "string").join(" && ");
-	}
-	if (commands && typeof commands === "object") {
-		return Object.values(commands as Record<string, unknown>)
-			.filter((entry): entry is string => typeof entry === "string")
-			.join(" && ");
-	}
-	return stringField(input, "command") ?? "";
-}
-
-/**
- * Map an SDK tool name onto the `ClineSayTool` payload the row renderer expects.
- *
- * Unmapped names fall back to `editedExistingFile`, deliberately erring toward the *more*
- * alarming label: mislabeling a read as a change only over-prompts, while mislabeling a
- * change as a read could get it approved without the user realizing what they accepted.
- */
-export function toolAskPayload(toolName: string, input: unknown): ClineSayToolPayload {
-	const path = stringField(input, "path") ?? stringField(input, "file_path");
-	const startLine = numberField(input, "start_line");
-	const endLine = numberField(input, "end_line");
-
-	switch (toolName) {
-		case "read_files":
-		case "read_file":
-			return {
-				tool: "readFile",
-				path: path ?? "",
-				...(startLine !== undefined ? { readLineStart: startLine } : {}),
-				...(endLine !== undefined ? { readLineEnd: endLine } : {}),
-			};
-		case "list_files":
-			return {
-				tool: asRecord(input)?.["recursive"] === true ? "listFilesRecursive" : "listFilesTopLevel",
-				path: path ?? "",
-			};
-		case "list_code_definition_names":
-			return { tool: "listCodeDefinitionNames", path: path ?? "" };
-		case "search_files":
-			return {
-				tool: "searchFiles",
-				path: path ?? "",
-				regex: stringField(input, "regex") ?? "",
-				filePattern: stringField(input, "file_pattern"),
-			};
-		case "write_file":
-		case "create_file":
-			return { tool: "newFileCreated", path: path ?? "", content: stringField(input, "content") };
-		case "delete_file":
-			return { tool: "fileDeleted", path: path ?? "" };
-		case "editor":
-		case "replace_in_file":
-			return {
-				tool: "editedExistingFile",
-				path: path ?? "",
-				content: stringField(input, "content") ?? stringField(input, "new_text"),
-			};
-		case "web_fetch":
-			return { tool: "webFetch", path: stringField(input, "url") };
-		case "web_search":
-			return { tool: "webSearch", regex: stringField(input, "query") };
-		default:
-			return { tool: "editedExistingFile", ...(path ? { path } : {}) };
-	}
-}
+/** Row shapes live in `tool-row.ts` so approval rows and transcript rows cannot drift. */
+export { parseMcpToolName } from "./tool-row";
 
 /** The ask row for a pending tool approval, shaped the way the webview renders it. */
 export function buildToolApprovalAskMessage(toolName: string, input: unknown, ts: number): HostClineMessage {
-	const mcpInfo = parseMcpToolName(toolName);
-	if (mcpInfo) {
-		return {
-			ts,
-			type: "ask",
-			ask: "use_mcp_server",
-			text: JSON.stringify({
-				type: "use_mcp_tool",
-				serverName: mcpInfo.serverName,
-				toolName: mcpInfo.toolName,
-				arguments: typeof input === "string" ? input : JSON.stringify(input ?? {}),
-			}),
-			partial: false,
-		};
-	}
-
-	if (COMMAND_TOOLS.has(toolName)) {
-		return { ts, type: "ask", ask: "command", text: commandText(input), partial: false };
-	}
-
-	return { ts, type: "ask", ask: "tool", text: JSON.stringify(toolAskPayload(toolName, input)), partial: false };
+	return buildToolRow(toolName, input, ts, "ask");
 }
 
 /**

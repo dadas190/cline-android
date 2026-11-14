@@ -11,10 +11,13 @@
  * package does not depend on yet. Keeping the mapping free of the SDK means it is typechecked
  * and unit tested today, and `cline-core-adapter.ts` only has to pass values through.
  *
- * Tool blocks are not rendered yet (see android/README.md). They are counted rather than
- * dropped silently, so a transcript that looks empty because it is all tool calls is visible
- * in logs instead of mysterious.
+ * This projection is the only consumer of `readDisplayMessages()` in the repo (core's own tests
+ * aside), so the row choices below are deliberate rather than copied: text/reasoning/tool rows,
+ * command output rows, and error rows for failed calls. Successful results for non-command tools
+ * render nothing — see `unrenderedToolResults`.
  */
+
+import { buildToolRow, isCommandTool } from "./tool-row";
 
 export interface HostClineMessage {
 	ts: number;
@@ -48,14 +51,26 @@ export interface ProjectOptions {
 
 export interface ProjectedTranscript {
 	messages: HostClineMessage[];
-	/** Tool blocks seen but not rendered yet, so callers can log the gap. */
-	skippedToolBlocks: number;
+	/**
+	 * Successful results for non-command tools produce no row: the tool row already says what
+	 * happened, and pasting whole files into chat would bloat every snapshot. Counted rather
+	 * than silent so a transcript of mostly reads is visible in logs.
+	 */
+	unrenderedToolResults: number;
 	nextSeq: number;
 }
 
 interface ContentBlock {
 	type: string;
 	text?: string;
+	/** `tool_use` */
+	id?: string;
+	name?: string;
+	input?: unknown;
+	/** `tool_result` */
+	tool_use_id?: string;
+	is_error?: boolean;
+	content?: unknown;
 }
 
 /** Normalizes `content` (a plain string or an array of blocks) into typed blocks. */
@@ -76,9 +91,58 @@ function readBlocks(content: unknown): ContentBlock[] {
 		if (!type) {
 			continue;
 		}
-		blocks.push({ type, ...(typeof record.text === "string" ? { text: record.text } : {}) });
+		blocks.push({
+			type,
+			...(typeof record.text === "string" ? { text: record.text } : {}),
+			...(typeof record.id === "string" ? { id: record.id } : {}),
+			...(typeof record.name === "string" ? { name: record.name } : {}),
+			...("input" in record ? { input: record.input } : {}),
+			...(typeof record.tool_use_id === "string" ? { tool_use_id: record.tool_use_id } : {}),
+			...(record.is_error === true ? { is_error: true } : {}),
+			...("content" in record ? { content: record.content } : {}),
+		});
 	}
 	return blocks;
+}
+
+/** Tool output can be a string or text/image/file blocks; rows only carry text. */
+function resultToText(content: unknown): string {
+	if (typeof content === "string") {
+		return truncateResult(content);
+	}
+	if (!Array.isArray(content)) {
+		return content === undefined ? "" : truncateResult(JSON.stringify(content));
+	}
+	const parts: string[] = [];
+	let media = 0;
+	for (const raw of content) {
+		if (typeof raw === "string") {
+			parts.push(raw);
+			continue;
+		}
+		if (!raw || typeof raw !== "object") {
+			continue;
+		}
+		const record = raw as Record<string, unknown>;
+		if (typeof record.text === "string") {
+			parts.push(record.text);
+		} else if (record.type === "image" || record.type === "file") {
+			media += 1;
+		}
+	}
+	if (media > 0) {
+		parts.push(`[${media} non-text output block(s)]`);
+	}
+	return truncateResult(parts.join("\n"));
+}
+
+/**
+ * Snapshots are serialized to the webview in full, so one verbose `find` should not dominate
+ * every subsequent patch. The suffix keeps the truncation visible instead of looking complete.
+ */
+function truncateResult(text: string): string {
+	const max = 4000;
+	return text.length <= max ? text : `${text.slice(0, max)}\n… [truncated ${text.length - max} chars]`;
 }
 
 function readTimestamp(metadata: Record<string, unknown> | undefined): number | undefined {
@@ -86,73 +150,122 @@ function readTimestamp(metadata: Record<string, unknown> | undefined): number | 
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-/** Consecutive text blocks join into one row; reasoning stays separate (the UI folds it). */
-function joinText(blocks: readonly ContentBlock[]): string | undefined {
-	const text = blocks
-		.filter((block) => block.text !== undefined && block.text.length > 0)
-		.map((block) => block.text as string)
-		.join("\n");
-	return text.length > 0 ? text : undefined;
-}
-
+/**
+ * Project a session display transcript into webview rows.
+ *
+ * Blocks are walked in document order — a turn interleaves narration, reasoning, tool calls and
+ * results, and grouping by kind would scramble that. Consecutive text blocks join into one row.
+ */
 export function projectDisplayMessages(
 	display: readonly DisplayMessageLike[],
 	options: ProjectOptions,
 ): ProjectedTranscript {
 	const messages: HostClineMessage[] = [];
-	let skippedToolBlocks = 0;
+	let unrenderedToolResults = 0;
 	let seq = options.startSeq;
 	/** Guarantees uniqueness even when real timestamps collide or are absent. */
 	let lastTs = options.baseTs - 1;
 	const seenIds = new Set<string>();
+	/** `tool_use` id -> tool name, so a later `tool_result` knows what it belongs to. */
+	const toolNames = new Map<string, string>();
+	let taskRowEmitted = false;
 
-	display.forEach((entry, index) => {
+	/** Stamps identity (`ts`) plus freshness (`seq`, `epoch`) the webview merges on. */
+	const emit = (make: (ts: number) => HostClineMessage): void => {
+		lastTs += 1;
+		seq += 1;
+		messages.push({ ...make(lastTs), seq, epoch: options.epoch });
+	};
+
+	for (const entry of display) {
 		const source = entry?.message;
 		const role = source?.role;
 		if (role !== "user" && role !== "assistant") {
-			return;
+			continue;
 		}
 
 		// The same message can arrive twice across snapshots; ids keep identity stable.
 		const id = typeof source.id === "string" ? source.id : undefined;
 		if (id) {
 			if (seenIds.has(id)) {
-				return;
+				continue;
 			}
 			seenIds.add(id);
 		}
 
-		const blocks = readBlocks(source.content);
-		const toolBlocks = blocks.filter((block) => block.type === "tool_use" || block.type === "tool_result");
-		skippedToolBlocks += toolBlocks.length;
-
-		const rows: Array<{ say: string; text: string }> = [];
-		const firstText = joinText(blocks.filter((block) => block.type === "text"));
-		const reasoning = joinText(blocks.filter((block) => block.type === "reasoning" || block.type === "thinking"));
-
-		if (firstText !== undefined) {
-			// The opening user message is the task; later ones are feedback mid-conversation.
-			rows.push({ say: role === "user" ? (index === 0 ? "task" : "user_feedback") : "text", text: firstText });
-		}
-		if (reasoning !== undefined) {
-			rows.push({ say: "reasoning", text: reasoning });
-		}
-
+		// Stay near the source timestamp while guaranteeing strict ordering.
 		const metadataTs = readTimestamp(source.metadata);
-		rows.forEach((row, rowIndex) => {
-			const candidate = metadataTs === undefined ? options.baseTs + index : metadataTs + rowIndex;
-			lastTs = Math.max(candidate, lastTs + 1);
-			seq += 1;
-			messages.push({
-				ts: lastTs,
-				type: "say",
-				say: row.say,
-				text: row.text,
-				seq,
-				epoch: options.epoch,
-			});
-		});
-	});
+		if (metadataTs !== undefined && metadataTs > lastTs) {
+			lastTs = metadataTs;
+		}
 
-	return { messages, skippedToolBlocks, nextSeq: seq };
+		let textRun: string[] = [];
+		const flushText = (): void => {
+			const text = textRun.join("\n");
+			textRun = [];
+			if (text.length === 0) {
+				return;
+			}
+			if (role !== "user") {
+				emit((ts) => ({ ts, type: "say", say: "text", text }));
+				return;
+			}
+			// The opening user message is the task; later ones are feedback mid-conversation.
+			const say = taskRowEmitted ? "user_feedback" : "task";
+			taskRowEmitted = true;
+			emit((ts) => ({ ts, type: "say", say, text }));
+		};
+
+		for (const block of readBlocks(source.content)) {
+			switch (block.type) {
+				case "text":
+					if (block.text) {
+						textRun.push(block.text);
+					}
+					break;
+
+				case "reasoning":
+				case "thinking":
+					flushText();
+					if (block.text) {
+						emit((ts) => ({ ts, type: "say", say: "reasoning", text: block.text }));
+					}
+					break;
+
+				case "tool_use": {
+					flushText();
+					const toolName = block.name ?? "";
+					if (block.id && toolName) {
+						toolNames.set(block.id, toolName);
+					}
+					emit((ts) => buildToolRow(toolName, block.input, ts, "say"));
+					break;
+				}
+
+				case "tool_result": {
+					flushText();
+					const toolName = block.name ?? (block.tool_use_id ? toolNames.get(block.tool_use_id) : undefined);
+					const output = resultToText(block.content);
+					if (block.is_error === true) {
+						emit((ts) => ({ ts, type: "say", say: "error", text: `${toolName ?? "Tool"} failed:\n${output}` }));
+						break;
+					}
+					if (isCommandTool(toolName)) {
+						emit((ts) => ({ ts, type: "say", say: "command_output", text: output }));
+						break;
+					}
+					unrenderedToolResults += 1;
+					break;
+				}
+
+				default:
+					// Image/file and future block types have no row shape here yet.
+					break;
+			}
+		}
+
+		flushText();
+	}
+
+	return { messages, unrenderedToolResults, nextSeq: seq };
 }

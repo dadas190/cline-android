@@ -66,6 +66,23 @@ bun test            # 90 tests, no device or emulator needed
 Under WSL the `.bin` shims are Windows executables, so run the compiler through bun
 directly: `bun ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit`.
 
+The conformance gate needs a built `@cline/core`, and building it needs a modern Node as the
+*runtime*: this WSL defaults to Node 12, which cannot even parse TypeScript 5.9. Prepend nvm's
+version, and put bun on `PATH` because nested npm scripts invoke `bun` by name:
+
+```bash
+export PATH="$HOME/.nvm/versions/node/v26.7.0/bin:$HOME/.bun/bin:$PATH"
+cd ../.. && bun install --ignore-scripts && bun run build:sdk
+```
+
+`--ignore-scripts` skips `grpc-tools`, whose install script fails under this WSL; the gate only
+needs types, not native modules.
+
+`@cline/core` is deliberately **not** a dependency in `package.json`: bun's `link:` protocol fails
+on drvfs (`FileNotFound`, and it leaves `node_modules/@cline` empty), which would break
+`bun install` for the whole package. The gate symlinks `node_modules/@cline/core` itself and prints
+the manual `ln -s` / `mklink` command if creating one is not permitted.
+
 ## Boot-path RPC services
 
 `registerBootServices(router, seed)` installs what the reused webview needs to paint a
@@ -116,20 +133,26 @@ host.bridge.attachAgent(
 );
 ```
 
-The agent transcript comes from `core.readDisplayMessages()`, which returns the SDK's own
-display projection; `src/agent/display-mapping.ts` turns that into `clineMessages` with the
-unique-`ts` / monotonic-`seq` / `epoch` stamps the webview merges on. **Tool blocks are not
-rendered yet** — they are counted and logged once rather than dropped silently, so a chat
-that looks empty because the turn was all tool calls is visible in logs instead of mysterious.
+The agent transcript comes from `core.readDisplayMessages()`, which returns the SDK's own display
+projection; `src/agent/display-mapping.ts` turns that into `clineMessages` with the unique-`ts` /
+monotonic-`seq` / `epoch` stamps the webview merges on, including tool, command and error rows
+(see **Transcript rows**).
 
-### Two `@cline/core` signature traps
+### Four `@cline/core` shape traps
 
-Verified against the source, both of which would have failed at wiring time:
+All four were found by `bun run check:sdk-conformance`, which typechecks the real class against
+the structural port:
 
 - `ClineCore` exposes **`stop(sessionId)`**; `stopSession` is the `RuntimeHost` method it wraps.
 - `send` takes a **single** `SendSessionInput` (`{ sessionId, prompt, userImages?, delivery? }`).
   The JSDoc example on `ClineCore.send` shows `(sessionId, { type: "user_message", text })` —
   that example is stale; the type is the source of truth.
+- The port's `start` parameter cannot be `Record<string, unknown>`. Interfaces get no implicit
+  index signature, so the real `StartSessionInput` is not assignable to it and `ClineCore` fails
+  to satisfy the port. Name the fields (`ClineCoreStartInputLike`).
+- Events are **envelopes**: `{ type, payload }` with eight variants, not a flat host union. A port
+  declaring only the three variants the host cares about is not assignable *from* the wider real
+  union — see `toHostEvent()`.
 
 Because the port in `cline-core-adapter.ts` is structural, drift like this stays invisible until
 someone wires the real SDK. `bun run check:sdk-conformance` closes that gap: it typechecks
@@ -167,18 +190,48 @@ The rules that make this render and not hang:
 - Denials return a reason stating the call "did NOT run", because feedback alone reads like
   iteration on a change that was already applied.
 
+## Transcript rows
+
+`projectDisplayMessages()` turns `ClineCore.readDisplayMessages()` into `ClineMessage` rows. This
+projection is the only consumer of that API in the repo, so the choices below are deliberate:
+
+- **Document order is preserved.** A turn interleaves narration, reasoning, tool calls and
+  results; grouping by block kind would show every tool call after the prose that explained it.
+  Consecutive text blocks join into one row.
+- **Tool rows come from `tool-row.ts`**, shared with approval prompts so the pending prompt and
+  the transcript entry for the same call cannot drift apart. MCP tools render as
+  `use_mcp_server`, shell tools as `command`, the rest as a JSON `ClineSayTool`.
+- **Successful non-command results render nothing.** The tool row already names the action, and
+  pasting file contents into chat would bloat every snapshot (state is replaced wholesale). They
+  are counted in `unrenderedToolResults` and logged once rather than vanishing silently. Command
+  output does render, truncated at 4 KB with a visible `[truncated N chars]` suffix.
+- **Failed results become `error` rows** carrying the tool name and output, because "it failed"
+  without the reason is unactionable on a phone where you cannot easily open a log.
+
+## SDK event envelopes
+
+`ClineCore.subscribe()` emits `{ type, payload }` envelopes with eight variants
+(`sdk/packages/core/src/types/events.ts`). `toHostEvent()` maps the three the host acts on
+(`chunk`, `status`, `ended`) into host vocabulary and returns `undefined` for the rest
+(`agent_event`, `hook`, `session_snapshot`, `pending_prompts`, `pending_prompt_submitted`,
+`team_progress`). Unmapped envelopes still refresh the transcript — they carry nothing to switch
+on, which is a normal outcome rather than an error.
+
+Host subscribers receive mapped events only. Forwarding raw envelopes was the original code (behind
+a cast that hid it), and every host-side `switch` would have missed them silently.
+
 ## Status
 
 - **Done:** execution abstraction, Termux backend (stat/read/write/search/exec), payload
   chunking, frame protocol, ToolExecutors adapter, webview RPC router, boot-path RPC
   services (state snapshot stream + UI event streams), task lifecycle over the `AgentClient`
-  port, the `ClineCore` adapter and transcript mapping, approval/question prompts with
-  `awaiting_approval` anchoring, the `createAndroidHost` composition root, the SDK conformance
-  gate, and the executable fake-target test suite.
-- **Next:** add `@cline/core` to this package (`bun run build:sdk`, then
-  `bun run check:sdk-conformance`) and construct it in the app; tool-block rendering in the
-  transcript; streaming partial messages instead of the parked stream; MCP host integration;
-  then the Kotlin shell with Javet + the broadcast receiver.
+  port, the `ClineCore` adapter and transcript mapping including tool/command/error rows,
+  SDK envelope normalization, approval/question prompts with `awaiting_approval` anchoring, the
+  `createAndroidHost` composition root, and the executable fake-target test suite. The conformance
+  gate has run green against a built `@cline/core`, so the port matches the real SDK today rather
+  than in principle.
+- **Next:** stream partial messages instead of the parked stream; MCP host integration; then the
+  Kotlin shell with Javet + the broadcast receiver.
 
 ## Constraints worth knowing
 

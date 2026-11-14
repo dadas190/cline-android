@@ -19,9 +19,38 @@ import type { HostStateStore } from "../rpc/host-state";
 import { projectDisplayMessages, type DisplayMessageLike } from "./display-mapping";
 import type { TurnPhase, TurnTracker } from "./turn-tracker";
 import type { AgentClient, AgentEvent, StartTaskInput } from "./agent-client";
+import { asRecord } from "./tool-row";
+
+/**
+ * What the adapter passes to `ClineCore.start`, as a structural mirror of `StartSessionInput`.
+ *
+ * Deliberately not `Record<string, unknown>`: interfaces get no implicit index signature, so the
+ * real `StartSessionInput` is not assignable to it and `ClineCore` fails to satisfy the port —
+ * which is precisely what `check:sdk-conformance` reported. Naming the fields keeps the port
+ * satisfiable and documents exactly what this adapter sends.
+ */
+export interface ClineCoreStartInputLike {
+	config: unknown;
+	prompt?: string;
+	userImages?: string[];
+	userFiles?: string[];
+}
+
+/**
+ * Structural mirror of the SDK's `CoreSessionEvent` (`sdk/packages/core/src/types/events.ts`).
+ *
+ * Everything the SDK emits is an envelope: `{ type, payload }`, with eight variants. Three map
+ * onto host vocabulary; the rest only mean "the transcript may have changed". Keeping the port
+ * this loose is what lets `ClineCore` satisfy it — a narrower union here is not assignable from
+ * the wider real one, which is exactly the drift the conformance gate reports.
+ */
+export interface CoreSessionEventLike {
+	type: string;
+	payload?: unknown;
+}
 
 export interface ClineCoreLike {
-	start(input: Record<string, unknown>): Promise<{ sessionId: string }>;
+	start(input: ClineCoreStartInputLike): Promise<{ sessionId: string }>;
 	/**
 	 * `RuntimeHost.runTurn` takes one `SendSessionInput` (`{ sessionId, prompt, ... }`).
 	 * The JSDoc example on `ClineCore.send` shows `(sessionId, {...})` and is stale; the
@@ -31,7 +60,7 @@ export interface ClineCoreLike {
 	abort(sessionId: string, reason?: unknown): unknown;
 	/** `ClineCore` exposes this as `stop`; the underlying RuntimeHost calls it `stopSession`. */
 	stop(sessionId: string): unknown;
-	subscribe(listener: (event: AgentEvent) => void): () => void;
+	subscribe(listener: (event: CoreSessionEventLike) => void): () => void;
 	readDisplayMessages(sessionId: string): Promise<readonly DisplayMessageLike[]>;
 }
 
@@ -57,6 +86,49 @@ export interface ClineCoreAgent extends AgentClient {
 	flush(): Promise<void>;
 }
 
+/**
+ * Translate an SDK envelope into host vocabulary, or `undefined` for variants the host has
+ * nothing to act on (`agent_event`, `hook`, `session_snapshot`, `pending_prompts`,
+ * `pending_prompt_submitted`, `team_progress`).
+ *
+ * Returning `undefined` is not an error: those still mean "re-read the transcript". Forwarding
+ * them untouched instead would hand raw envelopes to host subscribers, whose switches would miss
+ * silently — the mismatch this normalization exists to prevent.
+ */
+export function toHostEvent(envelope: CoreSessionEventLike | undefined): AgentEvent | undefined {
+	const payload = asRecord(envelope?.payload);
+	if (!payload) {
+		return undefined;
+	}
+	const sessionId = typeof payload.sessionId === "string" ? payload.sessionId : "";
+	if (sessionId.length === 0) {
+		return undefined;
+	}
+	const ts = typeof payload.ts === "number" ? payload.ts : Date.now();
+
+	switch (envelope?.type) {
+		case "chunk": {
+			const { stream, chunk } = payload;
+			if ((stream !== "stdout" && stream !== "stderr" && stream !== "agent") || typeof chunk !== "string") {
+				return undefined;
+			}
+			return { type: "chunk", payload: { sessionId, stream, chunk, ts } };
+		}
+		case "status":
+			if (typeof payload.status !== "string") {
+				return undefined;
+			}
+			return { type: "status", payload: { sessionId, status: payload.status } };
+		case "ended":
+			if (typeof payload.reason !== "string") {
+				return undefined;
+			}
+			return { type: "ended", payload: { sessionId, reason: payload.reason, ts } };
+		default:
+			return undefined;
+	}
+}
+
 export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreAgent {
 	const { core, store, tracker } = options;
 	const warn = options.logger?.warn ?? ((message: string) => console.warn(message));
@@ -67,7 +139,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	let refreshInFlight: Promise<void> | null = null;
 	let refreshQueued = false;
 	let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-	let reportedToolBlocks = 0;
+	let reportedToolResults = 0;
 
 	const doRefresh = async (): Promise<void> => {
 		if (!sessionId) {
@@ -77,11 +149,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		const projected = projectDisplayMessages(display, { baseTs: Date.now(), epoch: 1, startSeq: seq });
 		seq = projected.nextSeq;
 		store.patch({ clineMessages: projected.messages });
-		if (projected.skippedToolBlocks > reportedToolBlocks) {
-			reportedToolBlocks = projected.skippedToolBlocks;
+		if (projected.unrenderedToolResults > reportedToolResults) {
+			reportedToolResults = projected.unrenderedToolResults;
+			// Intentional, but it should not be mysterious: a turn of reads and edits shows the
+			// tool rows only, since pasting file contents into chat would bloat every snapshot.
 			warn(
-				`[host-bridge] ${projected.skippedToolBlocks} tool block(s) in the transcript are not rendered yet; ` +
-					`the chat shows text only.`,
+				`[host-bridge] ${projected.unrenderedToolResults} successful tool result(s) are intentionally ` +
+					`not rendered (the tool row already names the action).`,
 			);
 		}
 	};
@@ -118,6 +192,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		}
 	};
 
+	/** SDK envelopes in, host behavior out; unmapped variants still refresh the transcript. */
+	const handleEnvelope = (envelope: CoreSessionEventLike): void => {
+		const mapped = toHostEvent(envelope);
+		if (mapped) {
+			handleEvent(mapped);
+			return;
+		}
+		scheduleRefresh();
+	};
+
 	return {
 		async startTask(input: StartTaskInput): Promise<string> {
 			const started = await core.start({
@@ -127,7 +211,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				...(input.files?.length ? { userFiles: input.files } : {}),
 			});
 			sessionId = started.sessionId;
-			unsubscribe ??= core.subscribe(handleEvent);
+			unsubscribe ??= core.subscribe(handleEnvelope);
 			await doRefresh();
 			return started.sessionId;
 		},
@@ -155,7 +239,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			sessionId = null;
 		},
 
-		subscribe: (listener) => core.subscribe(listener as (event: AgentEvent) => void),
+		/** Host subscribers get host vocabulary, never raw SDK envelopes. */
+		subscribe: (listener) =>
+			core.subscribe((envelope) => {
+				const mapped = toHostEvent(envelope);
+				if (mapped) {
+					listener(mapped);
+				}
+			}),
 
 		async dispose(): Promise<void> {
 			if (sessionId) {

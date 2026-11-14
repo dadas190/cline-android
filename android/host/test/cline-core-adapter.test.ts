@@ -1,21 +1,27 @@
 import { describe, expect, it } from "bun:test";
-import { createClineCoreAgent, type ClineCoreLike } from "../src/agent/cline-core-adapter";
+import {
+	createClineCoreAgent,
+	toHostEvent,
+	type ClineCoreLike,
+	type ClineCoreStartInputLike,
+	type CoreSessionEventLike,
+} from "../src/agent/cline-core-adapter";
 import type { AgentEvent } from "../src/agent/agent-client";
 import type { DisplayMessageLike } from "../src/agent/display-mapping";
 import { HostStateStore } from "../src/rpc/host-state";
 import { TurnTracker } from "../src/agent/turn-tracker";
 
 class FakeCore implements ClineCoreLike {
-	startInputs: Record<string, unknown>[] = [];
+	startInputs: ClineCoreStartInputLike[] = [];
 	sent: Array<{ sessionId: string; prompt: string }> = [];
 	aborted: string[] = [];
 	stopped: string[] = [];
 	displayReads = 0;
 	transcript: DisplayMessageLike[] = [{ message: { role: "user", content: "do the thing", id: "u1" } }];
-	private listener: ((event: AgentEvent) => void) | null = null;
+	private listener: ((event: CoreSessionEventLike) => void) | null = null;
 	unsubscribed = 0;
 
-	async start(input: Record<string, unknown>): Promise<{ sessionId: string }> {
+	async start(input: ClineCoreStartInputLike): Promise<{ sessionId: string }> {
 		this.startInputs.push(input);
 		return { sessionId: "sess-1" };
 	}
@@ -31,7 +37,7 @@ class FakeCore implements ClineCoreLike {
 		this.stopped.push(sessionId);
 		return undefined;
 	}
-	subscribe(listener: (event: AgentEvent) => void): () => void {
+	subscribe(listener: (event: CoreSessionEventLike) => void): () => void {
 		this.listener = listener;
 		return () => {
 			this.unsubscribed += 1;
@@ -43,7 +49,7 @@ class FakeCore implements ClineCoreLike {
 		return this.transcript;
 	}
 
-	emit(event: AgentEvent): void {
+	emit(event: CoreSessionEventLike): void {
 		this.listener?.(event);
 	}
 }
@@ -158,13 +164,89 @@ describe("createClineCoreAgent", () => {
 		expect(core.displayReads).toBe(readsAfterStart);
 	});
 
-	it("warns once that tool blocks are not rendered", async () => {
+	it("warns once about tool results it deliberately does not render", async () => {
 		const { core, agent, warnings } = setup();
-		core.transcript = [{ message: { role: "assistant", content: [{ type: "tool_use", name: "bash" }] } }];
+		core.transcript = [
+			{
+				message: {
+					role: "assistant",
+					content: [{ type: "tool_use", id: "c1", name: "read_file", input: { path: "/a.ts" } }],
+				},
+			},
+			{ message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "file body" }] } },
+		];
 
 		await agent.startTask({ text: "x" });
 		await agent.flush();
 
-		expect(warnings.filter((w) => w.includes("tool block"))).toHaveLength(1);
+		// The call itself renders; only the successful read output is omitted, and only logged once.
+		expect(warnings.filter((w) => w.includes("not rendered"))).toHaveLength(1);
+	});
+
+	it("still refreshes the transcript for unmapped SDK events", async () => {
+		const { core, agent } = setup();
+		await agent.startTask({ text: "x" });
+		const before = core.displayReads;
+
+		core.emit({ type: "agent_event", payload: { sessionId: "sess-1", event: { type: "tool_call" } } });
+		await agent.flush();
+
+		expect(core.displayReads).toBeGreaterThan(before);
+	});
+
+	it("hands host subscribers mapped events only, never raw envelopes", async () => {
+		const { core, agent } = setup();
+		await agent.startTask({ text: "x" });
+
+		const seen: AgentEvent[] = [];
+		agent.subscribe((event) => seen.push(event));
+		core.emit({ type: "hook", payload: { sessionId: "sess-1", hookEventName: "tool_call" } });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+
+		expect(seen.map((event) => event.type)).toEqual(["status"]);
+	});
+});
+
+describe("toHostEvent", () => {
+	it("maps the three envelope variants the host acts on", () => {
+		expect(toHostEvent({ type: "chunk", payload: { sessionId: "s", stream: "agent", chunk: "hi", ts: 5 } })).toEqual({
+			type: "chunk",
+			payload: { sessionId: "s", stream: "agent", chunk: "hi", ts: 5 },
+		});
+		expect(toHostEvent({ type: "status", payload: { sessionId: "s", status: "running" } })).toEqual({
+			type: "status",
+			payload: { sessionId: "s", status: "running" },
+		});
+		expect(toHostEvent({ type: "ended", payload: { sessionId: "s", reason: "aborted", ts: 7 } })).toEqual({
+			type: "ended",
+			payload: { sessionId: "s", reason: "aborted", ts: 7 },
+		});
+	});
+
+	it("drops the SDK variants the host has no behavior for", () => {
+		for (const type of [
+			"agent_event",
+			"hook",
+			"session_snapshot",
+			"pending_prompts",
+			"pending_prompt_submitted",
+			"team_progress",
+		]) {
+			expect(toHostEvent({ type, payload: { sessionId: "s" } })).toBeUndefined();
+		}
+	});
+
+	it("rejects payloads that do not carry what the host needs", () => {
+		expect(toHostEvent({ type: "ended", payload: { sessionId: "", reason: "done", ts: 1 } })).toBeUndefined();
+		expect(toHostEvent({ type: "ended", payload: { sessionId: "s" } })).toBeUndefined();
+		expect(toHostEvent({ type: "chunk", payload: { sessionId: "s", stream: "agent", chunk: 42, ts: 1 } })).toBeUndefined();
+		expect(toHostEvent({ type: "status", payload: { sessionId: "s", status: 7 } })).toBeUndefined();
+		expect(toHostEvent({ type: "status" })).toBeUndefined();
+	});
+
+	it("fills a timestamp when the SDK omits one", () => {
+		const mapped = toHostEvent({ type: "ended", payload: { sessionId: "s", reason: "completed" } });
+		const ts = mapped && mapped.type === "ended" ? typeof mapped.payload.ts : "none";
+		expect(ts).toBe("number");
 	});
 });
