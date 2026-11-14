@@ -18,6 +18,9 @@
 	"exclude": [
 		"dist",
 		"node_modules",
-		"src/agent/cline-core-conformance.ts"
+		// Both import `@cline/core`, which this package deliberately does not depend on; they are checked by
+		// `bun run check:sdk-conformance` (tsconfig.sdk-conformance.json), which links the built SDK first.
+		"src/agent/cline-core-conformance.ts",
+		"src/core-entry.ts"
 	]
 }

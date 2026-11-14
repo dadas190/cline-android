@@ -12,7 +12,10 @@
 		"build": "bun esbuild.mjs"
 	},
 	"devDependencies": {
+		"@babel/core": "^8.1.2",
+		"@babel/plugin-transform-unicode-regex": "^8.0.1",
 		"@types/bun": "^1.4.2",
+		"esbuild": "^0.28.2",
 		"typescript": "^5.9.3"
 	}
 }

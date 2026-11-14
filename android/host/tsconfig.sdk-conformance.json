@@ -8,7 +8,10 @@
 		"src/agent/cline-core-adapter.ts",
 		"src/agent/cline-core-conformance.ts",
 		"src/agent/core-factory.ts",
-		"src/agent/core-factory-conformance.ts"
+		"src/agent/core-factory-conformance.ts",
+		// The real `ClineCore.create` call site: checked here rather than in the default build so this
+		// package still compiles where the SDK is not built.
+		"src/core-entry.ts"
 	],
 	"exclude": ["dist", "node_modules"]
 }

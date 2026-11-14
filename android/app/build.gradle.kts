@@ -21,7 +21,12 @@ val webviewBuild = rootProject.file("../apps/vscode/webview-ui/build")
 val generatedAssets = layout.buildDirectory.dir("generated/assets")
 
 val stageHostBundle by tasks.registering(Sync::class) {
-	from(hostBundle)
+	// `cline-core.cjs` is optional: it exists only when @cline/core was linked and bundled
+	// (android/host/esbuild.mjs). Without it the app boots with no agent, so it must not be required here.
+	from(rootProject.file("host/dist")) {
+		include("cline-host.cjs")
+		include("cline-core.cjs")
+	}
 	into(generatedAssets.map { it.dir("host") })
 	doFirst {
 		if (!hostBundle.isFile) {

@@ -111,11 +111,23 @@ build-tools 34/35, Gradle 8.9): `./gradlew :app:assembleDebug -PclineAbi=x86_64`
 debug APK that boots on an API 35 x86_64 emulator.
 
 - **A JS toolchain is required for the staged artifacts.** `build-assets.sh` needs bun (with the workspace
-  installed) to produce `host/cline-host.cjs` and the standalone webview. This Windows machine currently has
-  neither bun nor node on PATH and no esbuild binary anywhere in the repo, so gradle only stages whatever
-  bundle already sits in `android/host/dist`: Kotlin and asset changes (`boot.js`) take effect on reinstall,
-  but a change under `android/host/src` does not reach a device until the bundle is rebuilt where a toolchain
-  exists. Check with `bun --version` before trusting that a host-side fix is running.
+  installed) to produce `host/cline-host.cjs`, `host/cline-core.cjs` and the standalone webview; gradle only
+  copies them and fails if the host bundle is missing. Kotlin and `boot.js` changes take effect on reinstall,
+  but a change under `android/host/src` does not reach a device until the bundle is rebuilt — check
+  `bun --version` before trusting that a host-side fix is running.
+- **The SDK bundle is optional, and linking it is a one-time setup.** `esbuild.mjs` builds
+  `dist/cline-core.cjs` only when `@cline/core` resolves from this package:
+
+  ```bash
+  cd android/host && bun install                       # esbuild + the Babel plugin below
+  mkdir -p node_modules/@cline
+  ln -s ../../../sdk/packages/core node_modules/@cline/core      # Windows: mklink /J ... sdk\packages\core
+  cd ../.. && bun run build:sdk                        # repo root, once
+  ```
+
+  On Windows the links bun leaves behind from a copied tree may be unreadable to native binaries
+  (`EACCES` / "cannot be accessed by the system"); replace them with junctions — `New-Item -ItemType Junction`
+  — rather than symlinks. Without the link everything still builds and runs; the app boots with no agent.
 - **JDK:** Gradle 8.9 does not run on JDK 26 (the machine's default here). Point `JAVA_HOME` at a
   JDK 17–21; Android Studio's bundled JBR works:
   `JAVA_HOME="C:/Program Files/Android/Android Studio/jbr" ./gradlew :app:assembleDebug`.
@@ -168,13 +180,12 @@ when a core factory is supplied, and returns `{ receive, agentAttached, dispose 
 that boundary is a string or a plain object — Javet marshals those cheaply, while class instances and
 promises across the V8 &lt;-&gt; JVM edge are a source of subtle breakage.
 
-`esbuild.mjs` bundles it to `dist/cline-host.cjs`: CommonJS (what Javet's Node runtime loads most
-reliably on Android), `target: node20`, and the SDK packages marked external so this package never has to
-install the SDK's dependency tree to build or test — the app injects `newCore` when a core bundle exists.
-That is a packaging decision, not a platform limitation: the SDK needs no native SQLite build, because its
-local backend falls back to file-backed session storage when `node:sqlite` is missing (Javet's case).
-esbuild itself is not a dependency of this package; the script reuses the copy in `apps/vscode` so the host
-cannot drift onto a different bundler than the extension it mirrors.
+`esbuild.mjs` bundles it to `dist/cline-host.cjs`: CommonJS (what Javet's Node runtime loads most reliably on
+Android), `target: node20`, and the SDK packages marked external so this package never has to install the
+SDK's dependency tree to build or test. The same script also produces the **optional** `dist/cline-core.cjs` —
+`src/core-entry.ts` bundled *with* `@cline/core` (see "Building the APK" for the one-time link) — which is what
+turns task RPCs from a clear error into real sessions; with no bundle in the APK, `boot.js` passes
+`newCore: undefined` and everything else behaves identically.
 
 The artifact is verified outside the test suite: requiring `dist/cline-host.cjs` in plain Node,
 calling `startHost` with a fake bridge and driving a real `StateService/getLatestState` frame through
@@ -356,13 +367,24 @@ agent. The Termux plumbing itself is exercised by the fake-shell-target test sui
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n ai.cline.host/.MainActivity --es cline_probe dom   # or: bridge
 adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe host
+adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe timers
+adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe runtime
 adb logcat | grep -E 'ClineHost|ClineWeb|ClineDebug'
 ```
 
 `cline_probe` evaluates a script in the page (`dom` dumps `#root`, `bridge` checks that
-`window.ClineAndroid` / `standalonePostMessage` installed); `cline_host_probe host` reports
-`{started, bufferedFrames}` plus whether a promise and a `setTimeout` callback ran. Both are gated on
-`FLAG_DEBUGGABLE`. `WebChromeClient` forwards page console output (info at `D`, so the webview's chatty
+`window.ClineAndroid` / `standalonePostMessage` installed). `cline_host_probe` takes a name — `host` reports
+`{started, bufferedFrames, agentAttached, coreBundle}`; `timers` schedules a timeout, an interval, an
+`await sleep()` and `process.nextTick`/`setImmediate` and reads them back (all five must report `ran`);
+`runtime` prints what the V8 build actually provides (`icu`, `Intl`, `fetch`, `node:sqlite`, …) — the single
+most useful line when the SDK bundle refuses to load. Anything else is evaluated as a JS expression, so a
+frame can be injected directly; through `adb shell` that needs nested quoting, e.g.
+
+```bash
+adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe 'globalThis.__clineHost.receive(JSON.stringify({type:\"grpc_request\",grpc_request:{service:\"cline.TaskService\",method:\"newTask\",message:{text:\"hi\"},request_id:\"p1\"}}))'"
+```
+
+Both probes are gated on `FLAG_DEBUGGABLE`. `WebChromeClient` forwards page console output (info at `D`, so the webview's chatty
 postMessage logging stays out of the default filter), and debuggable builds enable
 `setWebContentsDebuggingEnabled` for chrome://inspect over
 `adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>`.
@@ -379,18 +401,15 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   `startHost` Javet surface, the esbuild bundle (checked by requiring it in Node and driving an RPC
   frame through it), and the executable fake-target test suite (155 tests). The conformance gate runs
   green against a built `@cline/core`, so the port matches the real SDK today rather than in principle.
-  The Kotlin shell now compiles, installs and runs on an emulator, and the reused webview renders and
-  talks to the host over the bridge end to end.
-- **Next:** supply `newCore` with a bundled `@cline/core`. The "Android SQLite native module" that earlier
-  notes listed as the prerequisite is **not** one: `loadSqliteDb`
-  (`sdk/packages/shared/src/db/sqlite-db.ts`) requires `node:sqlite`, and `resolveSessionBackend` already
-  falls back to `FileSessionService` when that module is absent — which is exactly Javet's case. What *is*
-  missing here is a JS toolchain (see "Building the APK"): with no bun or node on PATH, no esbuild binary in
-  the repo and only `typescript` + `bun-types` under `android/host/node_modules`, the SDK's dependency tree
-  cannot be bundled into a `cline-core.cjs` on this machine. After that: provider credentials plus the
-  settings RPC surface the reused webview expects, then MCP host integration. Until `newCore` lands the UI,
-  approvals and tool plumbing run end to end and task RPCs answer "no agent client attached". Also re-run on
-  arm64 hardware, which no build here can execute.
+  The Kotlin shell now compiles, installs and runs on an emulator, the reused webview renders and talks to
+  the host over the bridge end to end, and **the SDK core loads and attaches on device**: with
+  `cline-core.cjs` bundled from `@cline/core`, a cold start reports `{ok: true, agentAttached: true}` on an
+  API 35 x86_64 emulator while the webview paints the real onboarding screen.
+- **Next:** provider credentials and the settings RPC surface behind them — the reused webview's onboarding
+  posts `StateService`/`ModelsService` methods that are still stubs, so there is no way yet to put an API key
+  on the device or pick a model, which is what a real turn needs (`ClineCore.start` takes provider config per
+  turn). Then the model catalog (currently answering empty), MCP host integration, and an arm64 run, which no
+  build here can execute.
 
 ## Constraints worth knowing
 
@@ -400,6 +419,33 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   for its header and clipping at one global size makes truncation undetectable.
 - Javet's Node runtime is the only credible way to run the SDK on-device; V8 alone cannot
   provide the Node built-ins ClineCore expects.
+- **The runtime has no ICU, and that is a parse-time problem.** `cline_host_probe runtime` reports
+  `node: 26.13.0`, `icu: "none"`, `Intl is not defined`, while `fetch`, `WebSocket`, `crypto.randomUUID`,
+  `structuredClone`, `node:fs`, `node:child_process` and — contrary to an earlier note in this file —
+  **`node:sqlite`** are all present, so the SDK's SQLite session backend works and no native port was needed.
+  Without ICU a Unicode property escape is not merely unsupported, it fails to *parse*: `/[\p{L}\p{N}]/gu`
+  throws while compiling whatever file contains it, which took down `require()` of the whole core bundle. Three
+  mitigations, each covering what the others cannot:
+  - **Regex literals** — `esbuild.mjs` runs Babel's `@babel/plugin-transform-unicode-regex` over dependency
+    files that contain one (18 in today's bundle). esbuild never rewrites regular expressions, so this has to
+    be a plugin; and it must not be gated on `node_modules`, because the workspace links resolve to realpaths
+    under `sdk/packages/*/dist`.
+  - **Regexes built from strings** — `boot.js` wraps the global `RegExp`: the native constructor is tried
+    first, and only an "Invalid property name" failure expands the escapes into explicit ranges. @cline/core
+    composes its "did the user mean *continue*?" matcher this way during module init, so without this the SDK
+    cannot be required at all. It refuses rather than guesses — unknown properties, astral properties in a
+    non-`u` pattern, and a complement inside a character class all rethrow the original error.
+  - **`Intl`** — still absent; anything formatting through it fails at call time. Nothing on the boot path or
+    the task path does today.
+- **No dynamic code generation.** `new Function(...)` and `eval` throw `EvalError: Code generation from
+  strings disallowed for this context`. Lazily built functions are fine; a module that calls one at top level
+  is not, which is why `node-machine-id` — whose UMD prelude runs `Function("return this")()` — is aliased to
+  `src/shims/node-machine-id.ts`. Throwing there is correct rather than a compromise: the SDK's telemetry
+  already falls back to a generated id persisted under the data dir when probing fails.
+- **Optional peers must stay out of the bundle.** `ai-sdk-provider-claude-code` (and through it
+  `@anthropic-ai/claude-agent-sdk`) are marked external: the SDK loads them inside a try/catch, esbuild hoists
+  any bundled dynamic import into the output file, and that provider spawns a `claude` executable with ~250 MB
+  platform binaries — there is no version of this that belongs on a phone.
 - **libuv never runs, so timers are ours.** Nothing in `javet-node-android:6.0.3` pumps the event loop: a
   bare `setTimeout(fn, 50)` was still unfired a second later even with `performMicrotaskCheckpoint()`
   called in between, and `process.nextTick`/`setImmediate` (also loop phases) never fired either. So

@@ -175,9 +175,149 @@
 		return String(timers.size) + "," + String(wait);
 	};
 
+	/* ------------------------------------------- Unicode property regex fallback
+
+	 * Javet's Android Node build ships without ICU: `cline_host_probe runtime` reports `icu: "none"` and no
+	 * `Intl`. That is not a formatting gap — `/[\p{L}\p{N}]/u` fails to *parse*, and `new RegExp("\\p{L}", "u")`
+	 * throws when constructed. Regex literals are handled at build time (android/host/esbuild.mjs rewrites them
+	 * with Babel), but nothing a bundler can reach is built from strings, and @cline/core composes exactly one
+	 * during module initialisation: its "did the user mean *continue*?" matcher. Without this patch the SDK
+	 * cannot be required at all.
+	 *
+	 * The wrapper calls the native constructor first and only expands on failure, so wherever V8 does support a
+	 * property it stays authoritative. Expansion covers the categories Cline actually uses and rethrows for
+	 * anything else — quietly guessing at `\p{Cf}` (invisible characters) would weaken the sanitizers that rely
+	 * on it more than failing loudly does. The ranges are an approximation of Latin, Greek, Cyrillic, Hebrew,
+	 * Arabic, Indic, Kana, Hangul and CJK letters rather than every code point Unicode assigns to them.
+	 */
+	const UNICODE_PROPERTY_RANGES = {
+		L: "\\u0041-\\u005A\\u0061-\\u007A\\u00AA\\u00B5\\u00C0-\\u024F\\u02B0-\\u02FF\\u0370-\\u03FF" +
+			"\\u0400-\\u052F\\u0531-\\u058F\\u05D0-\\u05EA\\u0620-\\u064A\\u0671-\\u06D3\\u0900-\\u097F" +
+			"\\u0980-\\u0DFF\\u1000-\\u109F\\u1E00-\\u1EFF\\u2C00-\\u2C5F\\u3040-\\u30FF\\u3130-\\u318F" +
+			"\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFE70-\\uFE74",
+		N: "0-9\\u0660-\\u0669\\u06F0-\\u06F9\\u0966-\\u096F\\u09E6-\\u09EF\\u0A66-\\u0A6F\\u0AE6-\\u0AEF" +
+			"\\u0B66-\\u0B6F\\u0C66-\\u0C6F\\u0D66-\\u0D6F\\u0E50-\\u0E59\\u0ED0-\\u0ED9\\u0F20-\\u0F29" +
+			"\\u1040-\\u1049\\uFF10-\\uFF19",
+		Cf: "\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u08E2\\u180E\\u200B-\\u200F\\u202A-\\u202E" +
+			"\\u2060-\\u2064\\u2066-\\u206F\\uFEFF\\uFFF9-\\uFFFB",
+		Co: "\\uE000-\\uF8FF",
+		// Emoji properties need astral ranges, which only the `u`/`v` flags can express; see expandProperty.
+		Extended_Pictographic: "astral:\\u{1F000}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\u{2B00}-\\u{2BFF}\\u{FE0F}",
+		Emoji_Component: "astral:\\u{1F1E6}-\\u{1F1FF}\\u{1F3FB}-\\u{1F3FF}\\u{200D}\\u{20E3}\\u{FE0F}",
+		Regional_Indicator: "astral:\\u{1F1E6}-\\u{1F1FF}",
+	};
+
+	/** `\p{L}` and `\p{General_Category=L}` are the same request spelled two ways. */
+	function propertyRange(token, unicodeAware) {
+		const name = token.indexOf("=") >= 0 ? token.slice(token.indexOf("=") + 1) : token;
+		const entry = UNICODE_PROPERTY_RANGES[name];
+		if (!entry) {
+			return null;
+		}
+		if (entry.indexOf("astral:") === 0) {
+			// `\u{...}` is only a code point escape with `u`/`v`; without them the pattern would mean
+			// something different, which is worse than refusing to expand it.
+			return unicodeAware ? entry.slice("astral:".length) : null;
+		}
+		return entry;
+	}
+
+	/** Is offset inside a `[...]` class? Needed because a class body and a group take different text. */
+	function insideCharacterClass(pattern, offset) {
+		let inClass = false;
+		for (let i = 0; i < offset; i++) {
+			const ch = pattern.charAt(i);
+			if (ch === "\\") {
+				i++;
+			} else if (ch === "[") {
+				inClass = true;
+			} else if (ch === "]") {
+				inClass = false;
+			}
+		}
+		return inClass;
+	}
+
+	function expandUnicodeProperties(pattern, flags) {
+		const unicodeAware = String(flags || "").indexOf("u") >= 0 || String(flags || "").indexOf("v") >= 0;
+		let out = "";
+		let i = 0;
+		while (i < pattern.length) {
+			const ch = pattern.charAt(i);
+			if (ch === "\\" && (pattern.charAt(i + 1) === "p" || pattern.charAt(i + 1) === "P")) {
+				const close = pattern.indexOf("}", i);
+				if (close > i) {
+					// i is the backslash, i+1 is p/P, i+2 is the opening brace.
+					const token = pattern.slice(i + 3, close);
+					const range = propertyRange(token, unicodeAware);
+					if (range === null) {
+						// Unknown property: hand the original error back rather than guess at its meaning.
+						return null;
+					}
+					const negated = pattern.charAt(i + 1) === "P";
+					if (insideCharacterClass(pattern, i)) {
+						// A complement cannot be expressed inside another class without the full assigned-code-point
+						// tables, and dropping the negation would silently widen what matches. Refuse instead.
+						if (negated) {
+							return null;
+						}
+						out += range;
+					} else {
+						// Ranges are only ranges inside brackets: `(?:\u0041-\u005A)` is the literal text "A-Z".
+						out += negated ? "[^" + range + "]" : "(?:[" + range + "])";
+					}
+					i = close + 1;
+					continue;
+				}
+			}
+			out += ch;
+			i++;
+		}
+		return out;
+	}
+
+	const NativeRegExp = globalThis.RegExp;
+	let expandedPatterns = 0;
+
+	function patchedRegExp(pattern, flags) {
+		try {
+			return new NativeRegExp(pattern, flags);
+		} catch (error) {
+			const message = String(error && error.message ? error.message : error);
+			if (message.indexOf("Invalid property name") < 0 || typeof pattern !== "string") {
+				throw error;
+			}
+			const expanded = expandUnicodeProperties(pattern, flags);
+			if (expanded === null) {
+				throw error;
+			}
+			if (expandedPatterns < 5) {
+				expandedPatterns += 1;
+				native.log("warn", "[icu] expanded a Unicode property regex: " + pattern.slice(0, 120));
+			}
+			return new NativeRegExp(expanded, flags);
+		}
+	}
+
+	patchedRegExp.prototype = NativeRegExp.prototype;
+	for (const staticName of ["lastMatch", "input", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"]) {
+		try {
+			Object.defineProperty(patchedRegExp, staticName, {
+				get: function () {
+					return NativeRegExp[staticName];
+				},
+				configurable: true,
+			});
+		} catch (error) {
+			// Static properties vary by runtime; the getters above are a convenience, not correctness.
+		}
+	}
+	globalThis.RegExp = patchedRegExp;
+
 	globalThis.__clineTimerCount = function () {
 		return timers.size;
 	};
+
 
 	/* -------------------------------------------------- process.nextTick / setImmediate
 
@@ -280,6 +420,30 @@
 		}
 	};
 
+	/**
+	 * The optional SDK bundle. Not having one is a supported state — the host boots and task RPCs answer
+	 * "no agent client attached" — but a *failed* load must not look like that, so its real error goes to
+	 * Logcat: the usual causes (a bundle built for another runtime, a missing native module, an unsupported
+	 * syntax feature) are otherwise indistinguishable from "not bundled".
+	 */
+	function resolveNewCore() {
+		if (!paths.coreBundle) {
+			return undefined;
+		}
+		try {
+			const core = require(paths.coreBundle);
+			if (typeof core.newCore !== "function") {
+				native.log("warn", "[boot] " + paths.coreBundle + " exports no newCore(); running without an agent");
+				return undefined;
+			}
+			native.log("info", "[boot] loaded core bundle " + paths.coreBundle);
+			return core.newCore;
+		} catch (error) {
+			native.log("error", "[boot] core bundle failed to load: " + (error && error.stack ? error.stack : String(error)));
+			return undefined;
+		}
+	}
+
 	globalThis.__clineHost = {
 		start: function (seedJson) {
 			return hostModule
@@ -295,10 +459,9 @@
 					seed: JSON.parse(seedJson),
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
-					// No @cline/core bundle staged on the device yet (android/README.md, "Status"): task RPCs
-					// answer "no agent client attached" until this becomes a factory loaded from a second
-					// bundle. Timers no longer hold it back — boot.js above provides them.
-					newCore: undefined,
+					// Supplied when the APK carries cline-core.cjs (see resolveNewCore above); with none,
+					// task RPCs answer "no agent client attached" and nothing else changes.
+					newCore: resolveNewCore(),
 				})
 				.then(
 					function (started) {
@@ -326,7 +489,13 @@
 
 		/** What Kotlin needs to know about the boot state when something looks stuck. */
 		state: function () {
-			return { started: !!entry, disposed: disposed, bufferedFrames: earlyFrames.length };
+			return {
+				started: !!entry,
+				disposed: disposed,
+				bufferedFrames: earlyFrames.length,
+				agentAttached: entry ? entry.agentAttached() : false,
+				coreBundle: !!paths.coreBundle,
+			};
 		},
 
 		receive: function (json) {

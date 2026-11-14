@@ -35,6 +35,10 @@ class ClineHostEngine(private val context: Context) {
 		 */
 		const val DEFAULT_WORKSPACE_ROOT = "/data/data/com.termux/files/home/cline-workspace"
 
+		/** The bun-built host bundle, and the optional SDK core bundle (android/host/esbuild.mjs). */
+		private const val HOST_ASSET = "host/cline-host.cjs"
+		private const val CORE_ASSET = "host/cline-core.cjs"
+
 		/** Only one host runtime per process; Termux results arrive with no engine reference. */
 		@Volatile
 		internal var active: ClineHostEngine? = null
@@ -91,7 +95,11 @@ class ClineHostEngine(private val context: Context) {
 			return
 		}
 		try {
-			val bundlePath = stageBundle()
+			val bundlePath = stageAsset(HOST_ASSET)
+			if (bundlePath == null) {
+				Log.e(TAG, "$HOST_ASSET is not in assets; build it with android/host/esbuild.mjs")
+				return
+			}
 			val newRuntime: V8Runtime = V8Host.getNodeInstance().createV8Runtime()
 			runtime = newRuntime
 
@@ -116,8 +124,14 @@ class ClineHostEngine(private val context: Context) {
 			newRuntime.globalObject.set("ClineNative", nativeObject)
 			nativeObject.close()
 
+			val coreBundlePath = stageAsset(CORE_ASSET)
+			if (coreBundlePath == null) {
+				Log.i(TAG, "no $CORE_ASSET in assets: tasks will answer 'no agent client attached'")
+			}
+
 			val paths = JSONObject()
 				.put("bundle", bundlePath)
+				.put("coreBundle", coreBundlePath ?: JSONObject.NULL)
 				.put("targetJson", targetJson ?: JSONObject.NULL)
 			evaluate(newRuntime, "globalThis.__clinePaths = $paths;")
 			evaluate(newRuntime, readAsset("host/boot.js"))
@@ -254,6 +268,36 @@ class ClineHostEngine(private val context: Context) {
 							Log.i(TAG, "probe timers -> $outcome")
 						}, 1000)
 					}
+					// What the runtime can and cannot parse/execute. Javet's Node build may ship without full
+					// ICU, which does not merely degrade formatting — it makes `/[\p{L}\p{N}]/gu` a *parse*
+					// error, so any module containing one (the `ai` package does) cannot be required at all.
+					// This reports the whole picture in one line instead of one crash per rebuild.
+					"runtime" -> {
+						val report = current.getExecutor(
+							"""
+							(function () {
+								var check = function (fn) { try { return String(fn()); } catch (e) { return "ERR: " + e.message; } };
+								return JSON.stringify({
+									node: process.versions.node,
+									v8: process.versions.v8,
+									icu: process.versions.icu || "none",
+									unicodePropertyRegex: check(function () { return new RegExp("\\p{L}", "u").test("a"); }),
+									greekBlock: check(function () { return new RegExp("\\p{Script=Greek}", "u").test(String.fromCharCode(945)); }),
+									intlNumberFormat: check(function () { return new Intl.NumberFormat("de-DE").format(1.5); }),
+									normalize: check(function () { return String.fromCharCode(233).normalize("NFC").length; }),
+									fetch: check(function () { return typeof fetch; }),
+									websocket: check(function () { return typeof WebSocket; }),
+									cryptoRandomUUID: check(function () { return typeof crypto.randomUUID; }),
+									structuredClone: check(function () { return typeof structuredClone; }),
+									sqliteBuiltin: check(function () { require("node:sqlite"); return "present"; }),
+									fs: check(function () { return typeof require("node:fs").readFileSync; }),
+									childProcess: check(function () { return typeof require("node:child_process").spawn; })
+								});
+							})();
+							""".trimIndent(),
+						).executeString()
+						Log.i(TAG, "probe runtime -> $report")
+					}
 					else -> Log.i(TAG, "probe $name -> ${current.getExecutor(name).executeString()}")
 				}
 			} catch (error: Exception) {
@@ -303,11 +347,25 @@ class ClineHostEngine(private val context: Context) {
 		v8Runtime.performMicrotaskCheckpoint()
 	}
 
-	/** Node's `require()` needs a real path, so the bundle is copied out of assets on first use. */
-	private fun stageBundle(): String {
-		val target = File(context.filesDir, "host/cline-host.cjs")
+	/**
+	 * Copy a bun-built bundle out of assets into `filesDir` — Node's `require()` needs a real path and
+	 * assets have none — and return it, or null when the APK does not carry it. Re-staged whenever the size
+	 * differs, so a rebuilt bundle cannot silently keep running from a stale copy.
+	 */
+	private fun stageAsset(assetPath: String): String? {
+		val name = assetPath.substringAfterLast('/')
+		val present = try {
+			context.assets.list("host")?.contains(name) == true
+		} catch (error: Exception) {
+			Log.w(TAG, "could not list the host assets directory", error)
+			false
+		}
+		if (!present) {
+			return null
+		}
+		val target = File(context.filesDir, "host/$name")
 		target.parentFile?.mkdirs()
-		context.assets.open("host/cline-host.cjs").use { input ->
+		context.assets.open(assetPath).use { input ->
 			val assetLength = input.available().toLong()
 			if (!target.isFile || target.length() != assetLength) {
 				target.outputStream().use { output -> input.copyTo(output) }

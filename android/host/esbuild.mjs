@@ -20,8 +20,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const production = process.argv.includes("--production");
 
 /**
- * esbuild is deliberately not a dependency of this package: reusing the workspace copy in
- * apps/vscode keeps the Android host on the same bundler as the extension whose behavior it mirrors.
+ * esbuild is a devDependency of this package now (it was previously borrowed from `apps/vscode`): the ICU
+ * workaround below needs an `onLoad` plugin, and a build that silently depends on another package's install
+ * cannot be reproduced.
  */
 async function loadEsbuild() {
 	try {
@@ -60,7 +61,115 @@ const result = await esbuild.build({
 	},
 });
 
+/**
+ * Javet's Android Node build ships **without ICU** (`icu: "none"`, `Intl is not defined` — see
+ * `cline_host_probe runtime`). That is not a formatting degradation: `/[\p{L}\p{N}]+/gu` fails to *parse*,
+ * so any module containing one cannot be required at all, and Vercel's AI SDK (`ai`, which every provider
+ * here goes through) contains several. esbuild does not rewrite regular expressions — that is documented and
+ * deliberate — so this plugin runs Babel's unicode-regex transform (regexpu tables) on the few dependency
+ * files that use them, turning each escape into explicit character ranges.
+ *
+ * What it cannot reach: regexes assembled from strings at runtime (`new RegExp("\\p{Extended_Pictographic}")`,
+ * zod's emoji validation). Those stay as they are and throw only if that code path runs — a parse-time crash
+ * for the whole bundle is not the price of one rarely used validator.
+ */
+const rewrittenForIcu = [];
+
+const unicodePropertyRegex = {
+	name: "unicode-property-regex",
+	setup(build) {
+		build.onLoad({ filter: /\.(js|mjs|cjs)$/ }, async (args) => {
+			// Not gated on `node_modules`: esbuild reports the *realpath*, and the workspace links for
+			// `@cline/core`, `@cline/shared` and `@cline/llms` resolve to `sdk/packages/*/dist`, where the
+			// same regexes live.
+			const source = fs.readFileSync(args.path, "utf8");
+			if (!source.includes("\\p{") && !source.includes("\\P{")) {
+				return null;
+			}
+			const babel = await import("@babel/core");
+			const transformUnicodeRegex = (await import("@babel/plugin-transform-unicode-regex")).default;
+			const result = await babel.transformAsync(source, {
+				filename: args.path,
+				sourceType: "unambiguous",
+				configFile: false,
+				babelrc: false,
+				compact: true,
+				comments: false,
+				plugins: [transformUnicodeRegex],
+			});
+			if (!result?.code) {
+				return null;
+			}
+			rewrittenForIcu.push(path.basename(args.path));
+			return { loader: "js", contents: result.code, resolveDir: path.dirname(args.path) };
+		});
+	},
+};
+
+/**
+ * The optional core bundle. Built only when `@cline/core` is resolvable from this package — it is not a
+ * declared dependency (this package must keep building and testing without the SDK), so the link is set up
+ * once, by hand:
+ *
+ *   mklink /J android\host\node_modules\@cline\core sdk\packages\core      (Windows)
+ *   ln -s ../../../sdk/packages/core android/host/node_modules/@cline/core (elsewhere)
+ *
+ * Without it the host still builds; the app simply boots with no agent.
+ */
+const coreEntry = path.resolve(__dirname, "src/core-entry.ts");
+const coreLink = path.resolve(__dirname, "node_modules/@cline/core");
+let coreSummary = "skipped (no @cline/core link in android/host/node_modules)";
+
+if (fs.existsSync(coreEntry) && fs.existsSync(coreLink)) {
+	const core = await esbuild.build({
+		entryPoints: [coreEntry],
+		outfile: path.resolve(__dirname, "dist/cline-core.cjs"),
+		bundle: true,
+		platform: "node",
+		format: "cjs",
+		target: "node20",
+		plugins: [unicodePropertyRegex],
+		// No source map: it would be several times the bundle, and device debugging of SDK internals is
+		// done against the SDK's own dist, not a bundled copy of it.
+		sourcemap: false,
+		minify: production,
+		logLevel: "warning",
+		metafile: true,
+		// Empty on purpose. esbuild otherwise picks up the tsconfig nearest each imported file, and the SDK
+		// packages' own configs resolve `@cline/*` to TypeScript sources — which drags `src/` into a bundle
+		// meant to be built from `dist/`, and fails on dependencies that only their dev install provides.
+		tsconfigRaw: {},
+		// Optional peers the SDK deliberately loads inside a try/catch, and which must not be bundled here.
+		// `ai-sdk-provider-claude-code` pulls in `@anthropic-ai/claude-agent-sdk`, whose source uses Unicode
+		// property escapes (`[\p{Cf}\p{Co}\p{Cn}]`) that Javet's ICU-light V8 refuses to *parse* — and because
+		// esbuild hoists a bundled dynamic import into the output file, including it fails `require()` of the
+		// entire bundle even though no Claude Code turn was ever requested. Left external, the SDK treats it
+		// as "peer not installed", which is the honest state on a phone: that provider spawns a `claude`
+		// executable, and its platform binaries are ~250 MB each.
+		external: ["ai-sdk-provider-claude-code", "@anthropic-ai/claude-agent-sdk"],
+		alias: {
+			// `node-machine-id`'s UMD prelude runs `Function("return this")()` at module scope, which this
+			// runtime refuses; see src/shims/node-machine-id.ts for why throwing is the right stand-in.
+			"node-machine-id": path.resolve(__dirname, "src/shims/node-machine-id.ts"),
+		},
+		define: {
+			// esbuild empties `import.meta` in CJS output, and the SDK resolves paths through
+			// `createRequire(import.meta.url)`. Pointing it at the staged file keeps those requires relative
+			// to something real on device.
+			"import.meta.url": JSON.stringify("file:///data/data/ai.cline.host/files/host/cline-core.cjs"),
+			"process.env.CLINE_HOST_BUNDLE": JSON.stringify("javet"),
+		},
+	});
+	const coreBytes = fs.statSync(path.resolve(__dirname, "dist/cline-core.cjs")).size;
+	coreSummary =
+		`dist/cline-core.cjs (${(coreBytes / 1024 / 1024).toFixed(1)} MiB, ` +
+		`${Object.keys(core.metafile?.inputs ?? {}).length} modules, ` +
+		`${rewrittenForIcu.length} file(s) rewritten for the ICU-less runtime` +
+		`${rewrittenForIcu.length > 0 ? ": " + [...new Set(rewrittenForIcu)].join(", ") : ""})`;
+}
+
 const outfile = path.resolve(__dirname, "dist/cline-host.cjs");
 const bytes = fs.statSync(outfile).size;
 const inputs = Object.keys(result.metafile?.inputs ?? {}).length;
 console.log(`cline-host: ${inputs} modules -> dist/cline-host.cjs (${(bytes / 1024).toFixed(1)} KiB${production ? ", production" : ""})`);
+console.log(`cline-core: ${coreSummary}`);
