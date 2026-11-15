@@ -47,6 +47,13 @@ jobs:
               working-directory: android/host
               run: bun run typecheck
 
+            # `app/src/main/assets/host/boot.js` is committed, hand-written JS with no build step: esbuild never parses it and
+            # the app only finds out at boot, inside Javet, where a SyntaxError looks like "host failed to start". Parsing it in
+            # CI costs a second and turns that into a line number.
+            - name: Parse boot.js
+              working-directory: android
+              run: ./host/node_modules/.bin/esbuild app/src/main/assets/host/boot.js --outfile=/dev/null
+
             # The unit suite is the fast signal: shim contracts, generated shell, RPC services, executor behaviour. It needs
             # nothing but this package's own dev dependencies.
             - name: Run tests
@@ -85,6 +92,16 @@ jobs:
               working-directory: android/host
               run: bun run check:sdk-conformance
 
+            # With the SDK built, `esbuild.mjs` also produces `dist/cline-core.cjs` from `src/core-entry.ts` — the one source
+            # file the package typecheck deliberately excludes, because it imports `@cline/core`. Bundling it here proves those
+            # imports resolve and the ICU-less rewrite pass still applies; otherwise a bad import in that file only surfaces as a
+            # device that boots with no agent attached.
+            - name: Bundle the core entry against the SDK
+              working-directory: android/host
+              run: |
+                  bun esbuild.mjs
+                  test -s dist/cline-core.cjs
+
     app:
         runs-on: ubuntu-latest
         timeout-minutes: 30
@@ -105,16 +122,20 @@ jobs:
                   distribution: temurin
                   java-version: "17"
 
+            # v4, not v3: 3.x installs the `tools` cmdline-tools package by default, and Google stopped serving it — the action
+            # then dies with "Failed to find package 'tools'" before any compile happens. v4 dropped it from the defaults.
             - name: Setup Android SDK
-              uses: android-actions/setup-android@v3
+              uses: android-actions/setup-android@v4
 
             # compileSdk is pinned to 34 (see app/build.gradle.kts); install exactly that so AGP does not depend on
             # whichever platforms the runner image happens to ship this month.
             - name: Install the pinned platform
               run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
+            # v6 is the current major (v4 predates the caching-provider rework). No inputs: it caches Gradle and the wrapper
+            # distribution keyed on the wrapper files, which is the slow part of a cold app job.
             - name: Cache Gradle
-              uses: gradle/actions/setup-gradle@v4
+              uses: gradle/actions/setup-gradle@v6
 
             # The APK carries two bun-built artifacts that Gradle only copies (and demands present): the host bundle and a
             # `PLATFORM=standalone` webview build. Building them here rather than stubbing them means CI compiles against

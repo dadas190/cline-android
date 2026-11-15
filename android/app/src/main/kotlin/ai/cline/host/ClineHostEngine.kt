@@ -75,6 +75,8 @@ class ClineHostEngine(private val context: Context) {
 		 * server.
 		 */
 		private val PROBE_NET_DUMPS_MS = longArrayOf(1_000, 5_000, 20_000, 60_000)
+		/** A large write is a round trip per chunk plus a read back, so its report lands later than a network probe's. */
+		private val PROBE_WRITE_DUMPS_MS = longArrayOf(2_000, 5_000, 10_000, 30_000)
 
 		/**
 		 * Ceiling on a synchronous command (`ClineNative.runCommandSync`). Deliberately far below the async watchdog:
@@ -553,6 +555,30 @@ class ClineHostEngine(private val context: Context) {
 						responseType,
 						if (name.startsWith("reply:")) name.removePrefix("reply:") else "",
 					)
+					return@post
+				}
+				// Does a large file survive the chunked write path that `editor` uses? The chunking, the dash parsing and the
+				// kernel's argv ceiling all live on the Termux side, so no unit test can prove this works — only a device can.
+				// `writebig` writes 256 KiB; `writebig:<kb>` picks another size. The report says how many bytes came back and
+				// where the first mismatch was; the file is removed either way, so a passing probe leaves nothing behind.
+				if (name == "writebig" || name.startsWith("writebig:")) {
+					val kilobytes = name.substringAfter(":", "").toIntOrNull() ?: 256
+					current.getExecutor(
+						"""
+						globalThis.__clineWriteBig = 'pending';
+						if (!globalThis.__clineWriteCheck) { globalThis.__clineWriteBig = 'no write check (host not started)'; }
+						else { globalThis.__clineWriteCheck(${kilobytes} * 1024).then(
+							function (result) { globalThis.__clineWriteBig = JSON.stringify(result); },
+							function (error) { globalThis.__clineWriteBig = 'failed: ' + String(error && error.message ? error.message : error); }
+						); }
+						""".trimIndent(),
+					).executeVoid()
+					for (delayMs in PROBE_WRITE_DUMPS_MS) {
+						hostHandler.postDelayed({
+							val still = runtime ?: return@postDelayed
+							Log.i(TAG, "probe writebig at +${delayMs}ms -> ${still.getExecutor("String(globalThis.__clineWriteBig)").executeString()}")
+						}, delayMs)
+					}
 					return@post
 				}
 				when (name) {

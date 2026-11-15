@@ -924,6 +924,20 @@
 		return entries;
 	}
 
+	/**
+	 * The file as base64, one line. `base64` wraps at 76 columns everywhere it exists, and `tr -d` flattens that; the exit
+	 * status is the existence check, so a missing or unreadable path answers "nothing" rather than an empty string that would
+	 * pass for a zero-byte file. Text reads use `cat`; this exists because bytes cannot survive a channel that decodes UTF-8.
+	 */
+	function base64Script(path) {
+		var q = shq(path);
+		return (
+			"p=" + q + "; " +
+			'if [ ! -f "$p" ] || [ ! -r "$p" ]; then exit 1; fi; ' +
+			"base64 \"$p\" 2>/dev/null | tr -d '\\n\\r'"
+		);
+	}
+
 	function installWorkspaceFsReader(core) {
 		if (!core || typeof core.installWorkspaceFs !== "function") {
 			native.log("warn", "[fs] core bundle exports no installWorkspaceFs; workspace rules and skills stay invisible");
@@ -955,6 +969,26 @@
 						},
 						function (error) {
 							reportFsFailure("readFile", path, error && error.message ? error.message : error);
+							return null;
+						},
+					);
+				},
+				/** Byte-exact contents for a caller that asked for bytes rather than text (see `base64Script`). */
+				readFileBase64: function (path) {
+					return fsCommand(base64Script(path)).then(
+						function (result) {
+							if (!result || result.exitCode !== 0) {
+								return null;
+							}
+							if (result.truncated) {
+								// Half a file is worse than none: it decodes, and nothing downstream can tell it was cut.
+								reportFsFailure("readFileBase64(truncated)", path, "output capped by the shell channel");
+								return null;
+							}
+							return String(result.stdout || "").replace(/\s+/g, "");
+						},
+						function (error) {
+							reportFsFailure("readFileBase64", path, error && error.message ? error.message : error);
 							return null;
 						},
 					);
@@ -995,6 +1029,18 @@
 							reportFsFailure("readFileSync(truncated)", path, "output capped by the shell channel");
 						}
 						return String(result.stdout || "");
+					},
+					/** The sync byte-exact read; same ceiling and same refusal to hand back a partial file. */
+					readFileSyncBase64: function (path) {
+						var result = runCommandSync(base64Script(path));
+						if (!result || result.exitCode !== 0) {
+							return null;
+						}
+						if (result.truncated) {
+							reportFsFailure("readFileSyncBase64(truncated)", path, "output capped by the shell channel");
+							return null;
+						}
+						return String(result.stdout || "").replace(/\s+/g, "");
 					},
 					readdirSync: function (directory) {
 						var result = runCommandSync(listScript(directory));
@@ -1037,6 +1083,20 @@
 			} catch (error) {
 				return JSON.stringify({ ok: false, error: String((error && error.message) || error) });
 			}
+		};
+
+		// Does a big file survive a write into the workspace? This runs the same executor path `editor` uses — chunked
+		// base64, then decode and rename — which is the part only Termux can answer: no unit test enforces the argv ceiling or
+		// parses dash. The payload carries NULs and high bits, so a transfer that mangles bytes shows up as a mismatch.
+		globalThis.__clineWriteCheck = function (sizeBytes) {
+			if (!entry || typeof entry.writeCheck !== "function") {
+				return Promise.resolve({ ok: false, error: "host not started, or booted without an execution target" });
+			}
+			// The second half of the answer comes from the core bundle, because that is where the fs shim lives: writing the
+			// file proves Termux took the bytes, reading it back through `readFileSync` proves a turn would get them unchanged.
+			return entry.writeCheck(sizeBytes, function (path) {
+				return typeof core.probeWorkspaceFileBytes === "function" ? core.probeWorkspaceFileBytes(path) : null;
+			});
 		};
 	}
 

@@ -100,6 +100,13 @@ export interface RemoteKind {
 export interface RemoteFsReader {
 	/** UTF-8 contents of a file, or null when it is not a readable file in the target. */
 	readFile(path: string): Promise<string | null>;
+	/**
+	 * File contents as base64, or null when the target has no such file or could not deliver all of it. Optional, and
+	 * preferred whenever the caller wants bytes rather than text: `readFile` carries bytes through a channel that decodes
+	 * UTF-8, so a PNG arriving that way is already mangled before this process sees it. Base64 keeps the round trip
+	 * byte-exact; decoding happens here, where `Buffer` is guaranteed.
+	 */
+	readFileBase64?(path: string): Promise<string | null>;
 	/** Direct children of a directory, or null when it is not a directory in the target. */
 	readdir(path: string): Promise<Array<{ name: string; isDirectory: boolean }> | null>;
 	/** What kind of thing a path is (and its size/mtime if known), or null when the target has no such path. */
@@ -119,6 +126,8 @@ export interface RemoteFsReader {
 export interface RemoteFsReaderSync {
 	/** UTF-8 contents, or null when the target cannot read it as a file. */
 	readFileSync(path: string): string | null;
+	/** Base64 contents, byte-exact, or null when the target has no such file or had to truncate. See `readFileBase64`. */
+	readFileSyncBase64?(path: string): string | null;
 	/** Direct children, or null when the target has no such directory. */
 	readdirSync(path: string): Array<{ name: string; isDirectory: boolean }> | null;
 	/** What kind of thing a path is, or null when the target has no such path. Must be able to tell "missing" from "here". */
@@ -171,16 +180,56 @@ function isFallbackError(error: unknown): boolean {
 	return typeof code === "string" && FALLBACK_CODES.has(code);
 }
 
-/** `readFile(path, "utf8")` and `readFile(path, { encoding: "utf8" })` want text; no option wants a Buffer. */
-function wantsText(options: unknown): boolean {
-	if (typeof options === "string") {
-		return options !== "buffer";
+/**
+ * The encoding a caller asked for, or null when it wants raw bytes: `readFileSync(p)`, `{ encoding: "buffer" }` and
+ * `encoding: false` all mean bytes. `"utf-8"` is folded onto `"utf8"`; anything else is passed through to `Buffer.toString`.
+ */
+function requestedEncoding(options: unknown): string | null {
+	const raw =
+		typeof options === "string"
+			? options
+			: options && typeof options === "object"
+				? (options as { encoding?: unknown }).encoding
+				: undefined;
+	if (typeof raw !== "string" || raw === "buffer" || raw === "false") {
+		return null;
 	}
-	if (options && typeof options === "object") {
-		const encoding = (options as { encoding?: unknown }).encoding;
-		return typeof encoding === "string" && encoding !== "false" && encoding !== "buffer";
+	const normalized = raw.toLowerCase();
+	return normalized === "utf-8" ? "utf8" : normalized;
+}
+
+/** `Buffer.toString` for a caller-supplied encoding, falling back to UTF-8 when the name is not one Node knows. */
+function decodeAsText(bytes: Buffer, encoding: string): string {
+	try {
+		return bytes.toString(encoding as BufferEncoding);
+	} catch {
+		return bytes.toString("utf8");
 	}
-	return false;
+}
+
+/**
+ * The bytes of a workspace file. Prefers the reader's base64 channel; without one, text is re-encoded from UTF-8, which is
+ * exact for text files and lossy for anything else — that loss then belongs to the reader's transport, not to this shim.
+ */
+async function remoteReadBytes(binding: RemoteFsBinding, path: string): Promise<Buffer | null> {
+	if (binding.reader.readFileBase64) {
+		// Null means "no such file, or not all of it". Half a file would be worse than none — a truncated image still
+		// decodes, and nothing downstream could tell — so the caller rethrows its own local error instead.
+		const encoded = await binding.reader.readFileBase64(path);
+		return encoded === null ? null : Buffer.from(encoded, "base64");
+	}
+	const text = await binding.reader.readFile(path);
+	return text === null ? null : Buffer.from(text, "utf8");
+}
+
+/** The synchronous twin of `remoteReadBytes`. */
+function remoteReadBytesSync(sync: RemoteFsReaderSync, path: string): Buffer | null {
+	if (sync.readFileSyncBase64) {
+		const encoded = sync.readFileSyncBase64(path);
+		return encoded === null ? null : Buffer.from(encoded, "base64");
+	}
+	const text = sync.readFileSync(path);
+	return text === null ? null : Buffer.from(text, "utf8");
 }
 
 /**
@@ -399,12 +448,21 @@ function buildPromises(): FsModule {
 				if (!binding || !isFallbackError(error)) {
 					throw error;
 				}
-				const text = await binding.reader.readFile(String(path));
-				if (text === null) {
+				const encoding = requestedEncoding(options);
+				if (encoding === "utf8") {
+					const text = await binding.reader.readFile(String(path));
+					if (text === null) {
+						throw error;
+					}
+					noteOnce(binding, String(path), "readFile");
+					return text;
+				}
+				const bytes = await remoteReadBytes(binding, String(path));
+				if (bytes === null) {
 					throw error;
 				}
 				noteOnce(binding, String(path), "readFile");
-				return wantsText(options) ? text : Buffer.from(text, "utf8");
+				return encoding === null ? bytes : decodeAsText(bytes, encoding);
 			}
 		});
 
@@ -567,13 +625,23 @@ export function readFileSync(path: unknown, options?: unknown): unknown {
 		if (!isFallbackError(error)) {
 			throw error;
 		}
-		const text = sync.readFileSync(String(path));
-		if (text === null) {
+		const encoding = requestedEncoding(options);
+		if (encoding === "utf8") {
+			const text = sync.readFileSync(String(path));
+			if (text === null) {
+				throw error;
+			}
+			countSyncCall(binding);
+			noteOnce(binding, String(path), "readFileSync");
+			return text;
+		}
+		const bytes = remoteReadBytesSync(sync, String(path));
+		if (bytes === null) {
 			throw error;
 		}
 		countSyncCall(binding);
 		noteOnce(binding, String(path), "readFileSync");
-		return wantsText(options) ? text : Buffer.from(text, "utf8");
+		return encoding === null ? bytes : decodeAsText(bytes, encoding);
 	}
 }
 

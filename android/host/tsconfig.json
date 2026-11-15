@@ -18,9 +18,12 @@
 	"exclude": [
 		"dist",
 		"node_modules",
-		// Both import `@cline/core`, which this package deliberately does not depend on; they are checked by
-		// `bun run check:sdk-conformance` (tsconfig.sdk-conformance.json), which links the built SDK first.
+		// All three import `@cline/core`, which this package deliberately does not depend on; they are checked by
+		// `bun run check:sdk-conformance` (tsconfig.sdk-conformance.json), which links the built SDK first. Excluding only two
+		// of them once made `bun run typecheck` fail on any machine where the SDK was not linked into `node_modules` — the
+		// conformance files are the ones that know they need it, and this list must agree with them.
 		"src/agent/cline-core-conformance.ts",
+		"src/agent/core-factory-conformance.ts",
 		"src/core-entry.ts"
 	]
 }

@@ -35,6 +35,7 @@ import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
 import { TermuxRunCommandBackend } from "./exec/termux";
+import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import type { ExecutionTargetKind, ExecutionTargetProfile } from "./exec/types";
 
 // boot.js validates and reports the provider file through these, so the parsing rules stay in one
@@ -111,6 +112,12 @@ export interface HostEntryPoint {
 	agentAttached(): boolean;
 	/** The provider the next turn will use, redacted — safe to show in a diagnostics surface. */
 	providerStatus(): ReturnType<typeof providerStatus>;
+	/**
+	 * Debug probe (`probe=writebig`): write a large file into the workspace through the same path `editor` uses, read it back
+	 * byte for byte, and remove it. Resolves with a report rather than rejecting — see `exec/write-check.ts` for why only a
+	 * device can answer it.
+	 */
+	writeCheck(sizeBytes?: number, verifyViaShim?: WriteCheckOptions["verifyViaShim"]): Promise<WriteCheckReport>;
 	dispose(): Promise<void>;
 }
 
@@ -184,8 +191,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	});
 
 	let backend: TermuxRunCommandBackend | null = null;
+	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
+	let workspaceRoot: string | null = null;
 	if (options.shell && options.target) {
 		const profile = defaultProfile(options.target);
+		workspaceRoot = profile.workspaceRoot;
 		backend = new TermuxRunCommandBackend({
 			profile,
 			channel: createTermuxChannel(options.shell),
@@ -260,6 +270,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		},
 		agentAttached: () => host.bridge.currentAgent() !== null,
 		providerStatus: () => providerStatus(options.provider?.selection()),
+		/**
+		 * Debug probe: write a large file into the workspace through the same path `editor` uses, then read it back byte for
+		 * byte. Asked for from logcat as `probe=writebig` (see `ClineHostEngine`); see `exec/write-check.ts` for why only a
+		 * device can answer it — the chunking, dash parsing and argv ceiling that could break it are all Termux-side.
+		 */
+		writeCheck: (sizeBytes?: number, verifyViaShim?: WriteCheckOptions["verifyViaShim"]) =>
+			runWriteCheck(backend, workspaceRoot, { sizeBytes, ...(verifyViaShim ? { verifyViaShim } : {}) }),
 		dispose: async () => {
 			await host.dispose();
 			try {

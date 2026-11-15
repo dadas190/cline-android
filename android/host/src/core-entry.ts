@@ -172,3 +172,32 @@ export function probeWorkspaceFsSync(path: string): Record<string, unknown> {
 	return report;
 }
 
+/**
+ * What the shim hands back for `readFileSync(path)` when the caller asked for bytes, not text.
+ *
+ * The write check asks for this from the other bundle: it puts a file with NULs into Termux through the executor, and only a
+ * read that goes the way a turn reads answers whether the fallback channel carried them. A channel that decodes UTF-8 keeps
+ * the length of an ASCII payload plausible while quietly losing bytes, so `nulCount` is what makes this a real check.
+ */
+export function probeWorkspaceFileBytes(path: string): Record<string, unknown> {
+	try {
+		const read = timed(() => readFileSync(path) as Uint8Array);
+		let nulCount = 0;
+		for (let index = 0; index < read.value.byteLength; index += 1) {
+			if (read.value[index] === 0) {
+				nulCount += 1;
+			}
+		}
+		return {
+			path,
+			byteLength: read.value.byteLength,
+			nulCount,
+			firstByte: read.value.byteLength > 0 ? read.value[0] : null,
+			lastByte: read.value.byteLength > 0 ? read.value[read.value.byteLength - 1] : null,
+			ms: read.ms,
+		};
+	} catch (error) {
+		return { path, byteLength: 0, nulCount: 0, error: reasonOf(error) };
+	}
+}
+

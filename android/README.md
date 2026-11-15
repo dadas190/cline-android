@@ -142,6 +142,12 @@ debug APK that boots on an API 35 x86_64 emulator.
   (~800 MB free after a few installs) will not hold two; the same APK size also makes streamed
   reinstalls fail with `INSTALL_FAILED_INSUFFICIENT_STORAGE` — uninstall before reinstalling when the
   full two-ABI build is in play.
+- **An uninstall costs two things that are invisible afterwards.** `com.termux.permission.RUN_COMMAND`
+  is a runtime grant, so it is gone with the app: without it every workspace read answers ENOENT and
+  the only clue is `Termux RUN_COMMAND permission has not been granted` in Logcat. Re-grant headlessly
+  with `adb shell pm grant ai.cline.host com.termux.permission.RUN_COMMAND`. The provider config lives
+  in the app's own `files/host/provider.json`, so copy it out first (`adb exec-out run-as ai.cline.host
+  cat files/host/provider.json`) and push it back after installing, or the next turn starts unconfigured.
 - Staging writes into `app/build/generated/assets`, which is registered as an assets source root. It
   must never target `src/main/assets`: `Sync` deletes whatever in its destination is not part of its
   input, and pointing it there erased the committed `host/boot.js` (the app then died with
@@ -391,6 +397,7 @@ turn is verified against). `cline_host_probe` takes a name:
 | `models` | replays the two RPCs the settings panel issues on open — `readProviderConfig` (base URL, key **length**, selected model) and `refreshOpenAiModels` (the real listing from `<baseUrl>/models` over the bridged fetch). Answers "the model dropdown is empty" without a finger on the screen |
 | `rules` | what a turn would find in the workspace, read through the SDK's own fs shim: `{workspace:{entries…}, rulesDir:{entries, ruleBytes}}`. A passing probe means discovery works, not that a second read path works |
 | `syncfs` | the same question for `node:fs`'s **synchronous** API — `existsSync`, `readdirSync`, `readFileSync` — answered in one line with a round-trip time per answer, because those calls park the host thread and cannot come back "pending" |
+| `writebig`, `writebig:<kb>` | does a large file survive the chunked write path `editor` uses? Writes `<kb>` KiB (default 256) through `writeBytes` — base64 chunks under the kernel's argv limit, then decode and rename — reads it back and compares every byte, then writes a second 8 KiB file with NULs in it and reads *that* through `node:fs`, so one report answers both "did Termux store it" and "could a turn read it unchanged". Cleans both up; `{ok:true,…,shim:{ok:true,summary:{byteLength:8192,nulCount:32}}}` is the pass. The chunking, dash parsing and argv ceiling are all device-side, which is why no unit test stands in for this |
 | `frames` | the last frames leaving for the page as digests (kind, transcript row count, tail of the last row) — a 4 KB Logcat entry cannot hold one state snapshot, so these are summarised in JS |
 | `task`, `task:<text>` | injects a `TaskService.newTask` frame exactly as the webview sends one and dumps frames back at +3/10/25/60/120 s. One command drives a whole turn with no keyboard and no settings screen |
 | `approve`, `reject` | answers whatever the session is asking right now (`TaskService.askResponse` with `yesButtonClicked` / `noButtonClicked`). Every tool asks, so without these a headless turn stops at its first tool call and the interesting part — does the executor reach Termux — never happens |
@@ -569,11 +576,12 @@ builtin. What that buys, and what it costs:
   cache reads, and both used to be hardcoded `0`, which read every workspace file as empty and never expired anything. Where
   the target cannot measure (no `wc`/`stat`, or a directory), the field stays `0` meaning *unknown*, and `atime` / `ctime` /
   `birthtime` stay zero rather than being copied from mtime — a guess presented as a measurement is worse than an admitted gap.
-- The fallback answers **text**. A file arrives as command output decoded as UTF-8, so `readFileSync(path)` on a workspace
-  path returns the bytes of that decoding: exact for text, wrong for anything binary (the loss happens in the shell channel,
-  before this code sees it). Nothing in the SDK needs a binary workspace read through `node:fs` — images and other attachments
-  go through the `read_files` executor, which base64s the file inside Termux — so this stays a documented boundary rather than
-  another transport.
+- Byte reads are byte-exact. `readFileSync(path)` with no encoding asks the target for base64 (`base64 "$p" | tr -d '\n'`) and
+  decodes it here, so NULs and high-bit bytes survive; `{ encoding: "base64" | "hex" | "latin1" }` re-encode from those bytes
+  rather than from a UTF-8 guess. Text reads keep using `cat`, which is cheaper and what rules and settings need. When the
+  channel has to cap the output, the read **fails** instead of returning half a file: a truncated image still decodes, and
+  nothing downstream could tell it was short. A reader that implements only the text method still gets the old UTF-8 behaviour
+  — exact for text, lossy for the rest — which is why the interface documents both halves.
 
 Verified on device with `cline_host_probe rules`, which reads through the same shim a turn uses: before, it reported
 `{rulesDir:{ok:false,error:"ENOENT … scandir"}}`; after creating `.clinerules/style.md` in the workspace it reports
@@ -594,6 +602,13 @@ outside an installed root pass straight through, so `CLINE_DIR` and `/tmp` keep 
 `refused by the shim` (correct), `syscall only: EACCES` (the guard stopped firing) or `ALLOWED` (this process wrote into the
 workspace). A turn is unaffected: an `editor` create on a workspace path still lands in Termux — `guard-check.txt` appeared in
 the listing while `writeAttempt` stayed `refused by the shim`.
+
+`cline_host_probe writebig` closes the two claims that only a device can make. On the emulator it returned
+`{ok:true, sizeBytes:262144, writtenBytes:262144, readBackBytes:262144, statSizeBytes:262144, mismatchAt:-1, ms:668,`
+`shim:{ok:true, summary:{byteLength:8192, nulCount:32, firstByte:7, lastByte:247}}}` — 256 KiB through four base64 chunks and
+an atomic rename, byte-identical on the way back, plus an 8 KiB file with NULs read through `readFileSync` in 24 ms. Before the
+byte channel existed that second half could not be asked: the same read returned 8 192 bytes of UTF-8 replacement characters
+and a length that no longer matched.
 
 Two traps here, both paid for on device:
 
