@@ -569,6 +569,11 @@ builtin. What that buys, and what it costs:
   cache reads, and both used to be hardcoded `0`, which read every workspace file as empty and never expired anything. Where
   the target cannot measure (no `wc`/`stat`, or a directory), the field stays `0` meaning *unknown*, and `atime` / `ctime` /
   `birthtime` stay zero rather than being copied from mtime — a guess presented as a measurement is worse than an admitted gap.
+- The fallback answers **text**. A file arrives as command output decoded as UTF-8, so `readFileSync(path)` on a workspace
+  path returns the bytes of that decoding: exact for text, wrong for anything binary (the loss happens in the shell channel,
+  before this code sees it). Nothing in the SDK needs a binary workspace read through `node:fs` — images and other attachments
+  go through the `read_files` executor, which base64s the file inside Termux — so this stays a documented boundary rather than
+  another transport.
 
 Verified on device with `cline_host_probe rules`, which reads through the same shim a turn uses: before, it reported
 `{rulesDir:{ok:false,error:"ENOENT … scandir"}}`; after creating `.clinerules/style.md` in the workspace it reports

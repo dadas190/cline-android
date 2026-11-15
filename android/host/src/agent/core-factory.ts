@@ -49,6 +49,14 @@ export const AUTO_APPROVED_TOOLS: readonly string[] = ["read_files", "search_cod
  * Termux's private home (`/data/data/com.termux/files/home`) — so a patch would land somewhere the user cannot
  * see and their shell cannot reach, behind an approval that promised a real edit. `editor`, which does go
  * through Termux, covers the same need; `apply_patch` stays off until it has a Termux-backed implementation.
+ *
+ * Decision, after device verification: it stays off for good rather than awaiting a port. `editor` handles the cases a
+ * patch would have — an edit to an existing file, several files in one turn, a new nested directory, a multi-hundred-line
+ * body — all confirmed landing in Termux. A policy of `enabled: false` is not merely a refusal at call time: the SDK filters
+ * disabled tools out of the list handed to the model (`filterToolsByPolicies` in
+ * `sdk/packages/core/src/runtime/orchestration/runtime-builder.ts`), so the model is never told the tool exists and cannot
+ * reach for it. And should some path reach it anyway, `shims/fs.ts` now refuses workspace writes outright, so the failure is
+ * loud instead of an edit nobody can see.
  */
 export const UNSUPPORTED_TOOLS: readonly string[] = ["apply_patch"];
 
