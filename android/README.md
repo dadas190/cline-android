@@ -166,9 +166,9 @@ first screen:
 - `UiService.initializeWebview`, `scrollToSettings`, `onDidShowAnnouncement`, and the
   navigation event streams (`subscribeToHistoryButtonClicked`, …) fed by `UiEventBus`, so
   the Kotlin layer can post navigation events without touching protos.
-- Parked streams: `subscribeToPartialMessage` and `subscribeToMcpServers` stay open and
-  emit nothing (the webview keeps its defaults instead of getting an error frame), and log
-  once at registration so the gap stays visible until the turn-state and MCP adapters land.
+- Parked streams: `subscribeToPartialMessage` stays open and emits nothing (the webview keeps its defaults instead of
+  getting an error frame), and logs once at registration so the gap stays visible until the turn-state adapter lands.
+  `subscribeToMcpServers` is live — see **MCP on a phone** below.
 - `TaskService.newTask` / `cancelTask` / `clearTask` / `askResponse` drive an `AgentClient`
   port (`src/agent/agent-client.ts`). The only implementation that imports `@cline/core`
   will be `cline-core-adapter.ts`, so everything else — RPC services included — runs and is
@@ -182,6 +182,51 @@ first screen:
 
 Auto-approval defaults here are stricter than the VS Code host: reads are allowed, edits
 and command execution require the user to opt in.
+
+## MCP on a phone
+
+The webview's MCP panel works, over two halves that meet at a plain-object port:
+
+- `src/mcp/` (host bundle, no SDK): `types.ts` is the port (`McpPort`), `payload.ts` builds the `McpServers` message the
+  page decodes and validates what it sends back, `service.ts` registers every RPC in `proto/cline/mcp.proto`. This half is
+  unit-tested with a fake port — no network, no SDK, no device.
+- `src/mcp/core-runtime.ts` (core bundle, imports `@cline/core`): an `InMemoryMcpManager` whose client factory is handed the
+  app's bridged `fetch`, plus the SDK's locked read-modify-write over the settings file. It is excluded from the package
+  typecheck like `core-entry.ts` and covered by `check:sdk-conformance`.
+
+**Config lives in the file every Cline client reads**: `<CLINE_DIR>/data/settings/cline_mcp_settings.json`, i.e.
+`/data/data/ai.cline.host/files/.cline/data/settings/cline_mcp_settings.json` (`CLINE_MCP_SETTINGS_PATH` overrides). A
+server added on a desktop therefore appears on the phone after the next `probe=mcp`, and one added on the phone
+(`AddRemoteServerForm` → `addRemoteMcpServer`) is written in the same shape. Read it with
+`adb shell run-as ai.cline.host cat files/.cline/data/settings/cline_mcp_settings.json`.
+
+**Only remote transports connect.** An entry with `command` (stdio) is listed, never connected, and its row says why: a
+stdio server is a child process whose stdin/stdout this runtime can neither create nor pump — the app cannot spawn into
+Termux's UID (a different user, no shared fd), and libuv never runs to move bytes even if it could. `sse` and
+`streamableHttp` both go through the same HTTP bridge as provider traffic, which needed one addition for them: a response
+the caller accepts as `text/event-stream` is marked `"stream": true`, and Kotlin then reads with **no** read timeout — an
+idle SSE channel between server-initiated messages is normal, and the 180 s default was killing it. Those streams are
+capped at 4 concurrent (`HTTP_MAX_STREAMS`) because each parks a thread forever; over the limit fails with a message the
+panel shows instead of accumulating readers silently.
+
+**Tools reach the model through the per-turn config**, not create options: `createMcpTools` output is cached by the runtime
+and appended as `config.extraTools` at turn start, because `buildConfig()` runs synchronously inside `startTask` and cannot
+wait on a `tools/list` round trip mid-message. A server that connects after boot therefore contributes to the next message
+without a restart. Names come out namespaced (`<server>__<tool>`), which is why `normalizeServerName` rejects a name
+containing `__`.
+
+Three things this does not do yet, each stated where the user would otherwise guess:
+
+- **stdio servers** — see above; they show as disconnected with the reason.
+- **OAuth sign-in** (`authenticateMcpServer`) throws a sentence instead of failing silently: the redirect needs a local
+  listener to receive the code, and this runtime cannot serve a socket. Put an access token in the server's `headers` and it
+  works today.
+- **Per-tool auto-approve** persists to the settings file (so VS Code and the CLI honour it), but on Android every MCP tool
+  call still asks: policies are set when the core is created, not per turn, and MCP tools appear after that point.
+
+`openMcpSettings` has no editor to open on a phone, so it answers with the file path and the `adb run-as` command rather
+than doing nothing. `cline_host_probe mcp` logs what the panel would show — transport, state and tool count per server,
+never a header value.
 
 ## Javet entry point (`startHost`)
 
@@ -705,10 +750,17 @@ that from adb needs the approval probes in the table earlier, since every tool a
   fallback. The reason it used to loop was not the filesystem bridge but a typo in the write script's `mkdir` guard
   (`… || { …; exit 0; fi }`), which dash — the backend runs scripts through `sh -c`, not bash — refused to parse, so
   *every* write failed and the model fell back to `printf`; see **two filesystems** for why no test caught it.
-- **Next:** MCP host integration, which will hit the same wall as provider HTTP — its SSE/WebSocket transports also
-  depend on sockets that never complete here (the stdio transport needs a process this app cannot spawn as Termux).
-  Then an arm64 run, which no build here can execute; and a real provider catalog for the pickers that ask
-  `resolveProviderModels` / `listProviders`, which still answer "nothing resolved" rather than pretending. Worth doing
+- **MCP host integration landed for remote servers** (see **MCP on a phone**): `McpService` is live over an
+  `InMemoryMcpManager` whose transport is the bridged `fetch`, the server list is the same `cline_mcp_settings.json` every
+  Cline client reads, and long-lived event streams now survive the HTTP bridge instead of timing out when a server goes
+  quiet. What has *not* been proven is a handshake against a real server on a device — the suites cover the file shape, the
+  `McpServers` payload and every RPC; the connect itself needs network from an emulator or phone. stdio servers stay
+  listed-but-refused (no process to spawn), OAuth sign-in refuses with a reason (no local listener for the redirect), and
+  per-tool auto-approve persists without changing Android's ask-every-time behaviour.
+- **Next:** point a phone at one real `streamableHttp` server and one `sse` server — `cline_host_probe mcp` reports what each
+  reached and how many tools it contributed — then an arm64 run, which no build here can execute; and a real provider
+  catalog for the pickers that ask `resolveProviderModels` / `listProviders`, which still answer "nothing resolved" rather
+  than pretending. Worth doing
   alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes
   are now proven on device, the rest of that surface is not.
 

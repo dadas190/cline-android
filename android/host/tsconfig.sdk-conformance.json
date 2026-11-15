@@ -11,7 +11,9 @@
 		"src/agent/core-factory-conformance.ts",
 		// The real `ClineCore.create` call site: checked here rather than in the default build so this
 		// package still compiles where the SDK is not built.
-		"src/core-entry.ts"
+		"src/core-entry.ts",
+		// The MCP runtime's SDK half, reachable only through core-entry (see tsconfig.json exclude).
+		"src/mcp/core-runtime.ts"
 	],
 	"exclude": ["dist", "node_modules"]
 }

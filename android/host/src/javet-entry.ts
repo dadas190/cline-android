@@ -36,6 +36,8 @@ import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
 import { TermuxRunCommandBackend } from "./exec/termux";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
+import { registerMcpService } from "./mcp/service";
+import type { McpPort } from "./mcp/types";
 import type { ExecutionTargetKind, ExecutionTargetProfile } from "./exec/types";
 
 // boot.js validates and reports the provider file through these, so the parsing rules stay in one
@@ -103,6 +105,14 @@ export interface HostStartOptions {
 		/** Git shadow-repo checkpoints; see `TurnConfigDeps`. */
 		enableCheckpoints?: boolean;
 	};
+	/**
+	 * The MCP runtime, built by boot.js from the core bundle (`createMcpRuntime`) with the same bridged fetch the provider
+	 * calls use. Omit it and the MCP panel still answers — an empty list for reads, and a sentence explaining the missing
+	 * bundle for edits — because "No handler for McpService/…" reads as a broken app rather than a limitation.
+	 */
+	mcp?: McpPort;
+	/** Where the MCP settings file lives; shown by the RPC that stands in for "open the settings file". */
+	mcpSettingsPath?: string;
 }
 
 export interface HostEntryPoint {
@@ -112,6 +122,22 @@ export interface HostEntryPoint {
 	agentAttached(): boolean;
 	/** The provider the next turn will use, redacted — safe to show in a diagnostics surface. */
 	providerStatus(): ReturnType<typeof providerStatus>;
+	/**
+	 * Debug probe (`probe=mcp`): what the MCP panel would show right now — each configured server, its transport, whether it
+	 * connected, and how many tools it contributed. Header values are left out, so this is safe for Logcat.
+	 */
+	mcpStatus(): {
+		attached: boolean;
+		settingsPath?: string;
+		servers: Array<{
+			name: string;
+			transport: string;
+			state: string;
+			disabled: boolean;
+			toolCount: number;
+			error?: string;
+		}>;
+	};
 	/**
 	 * Debug probe (`probe=writebig`): write a large file into the workspace through the same path `editor` uses, read it back
 	 * byte for byte, and remove it. Resolves with a report rather than rejecting — see `exec/write-check.ts` for why only a
@@ -190,6 +216,15 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			: {}),
 	});
 
+	// The MCP panel is registered whether or not a runtime came with this build: reads answer an empty list, and edits
+	// explain what is missing. Leaving the service unregistered would make every request from that screen read as
+	// "No handler for McpService/…", which looks like a broken app rather than an unsupported feature.
+	registerMcpService(host.router, {
+		...(options.mcp ? { port: options.mcp } : {}),
+		log: (message) => log("info", message),
+		...(options.mcpSettingsPath ? { settingsPath: () => options.mcpSettingsPath as string } : {}),
+	});
+
 	let backend: TermuxRunCommandBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
@@ -231,6 +266,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 							...(options.provider.enableCheckpoints === undefined
 								? {}
 								: { enableCheckpoints: options.provider.enableCheckpoints }),
+							// MCP tools, read from the runtime's cache at turn time — a server that connected after boot
+							// therefore contributes to the next message instead of needing a restart.
+							...(options.mcp ? { extraTools: () => (options.mcp as McpPort).extraTools() } : {}),
 						})
 					: undefined);
 			if (options.provider) {
@@ -270,6 +308,18 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		},
 		agentAttached: () => host.bridge.currentAgent() !== null,
 		providerStatus: () => providerStatus(options.provider?.selection()),
+		mcpStatus: () => ({
+			attached: options.mcp !== undefined,
+			...(options.mcpSettingsPath ? { settingsPath: options.mcpSettingsPath } : {}),
+			servers: (options.mcp?.servers() ?? []).map((server) => ({
+				name: server.name,
+				transport: server.transport,
+				state: server.state,
+				disabled: server.disabled,
+				toolCount: server.tools.length,
+				...(server.error ? { error: server.error } : {}),
+			})),
+		}),
 		/**
 		 * Debug probe: write a large file into the workspace through the same path `editor` uses, then read it back byte for
 		 * byte. Asked for from logcat as `probe=writebig` (see `ClineHostEngine`); see `exec/write-check.ts` for why only a
@@ -278,6 +328,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		writeCheck: (sizeBytes?: number, verifyViaShim?: WriteCheckOptions["verifyViaShim"]) =>
 			runWriteCheck(backend, workspaceRoot, { sizeBytes, ...(verifyViaShim ? { verifyViaShim } : {}) }),
 		dispose: async () => {
+			// MCP first: closing a connection can report a state change, and it is better delivered to a router that still
+			// exists than dropped on the way out. The runtime clears its own listeners before disconnecting.
+			try {
+				await options.mcp?.dispose();
+			} catch (error) {
+				log("warn", `[mcp] dispose failed: ${String(error)}`);
+			}
 			await host.dispose();
 			try {
 				await backend?.dispose();

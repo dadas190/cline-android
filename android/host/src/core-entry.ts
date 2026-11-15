@@ -29,6 +29,16 @@ export async function newCore(options: CoreCreateOptions): Promise<ClineCoreLike
 }
 
 /**
+ * The MCP runtime, handed to `startHost({ mcp })` by boot.js.
+ *
+ * It lives here rather than in the host bundle for the same reason `newCore` does: an MCP client needs
+ * `@modelcontextprotocol/sdk`, which this package deliberately does not install. Everything the phone needs from it —
+ * server list, connect/restart, tool cache — crosses back as the plain `McpPort` interface, so the RPC layer stays
+ * testable without the SDK.
+ */
+export { createMcpRuntime, type McpRuntime, type McpRuntimeOptions } from "./mcp/core-runtime";
+
+/**
  * Cline's own system prompt for a turn, so the model gets the real tool-use contract instead of
  * nothing. `ide` is how the prompt describes the environment: on Android every file and shell
  * operation crosses the app bridge into Termux.

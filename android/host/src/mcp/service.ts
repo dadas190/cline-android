@@ -1,0 +1,157 @@
+/**
+ * `McpService` handlers: the MCP settings screen, over a port that may or may not be there.
+ *
+ * Every RPC in `proto/cline/mcp.proto` is registered, including the two this host cannot honour. That is deliberate: an
+ * unregistered method answers "No handler for McpService/…", which in the page reads as a broken app, while a thrown
+ * sentence reads as a limitation with a reason. Reads always answer — an empty server list renders the panel normally and
+ * lets a device with no core bundle still show that nothing is configured.
+ *
+ * Nothing here talks to a server. It validates what the page sent, hands it to `port`, and re-emits the resulting state,
+ * because each mutating RPC in the proto returns the whole `McpServers` list rather than an ack.
+ */
+
+import {
+	mcpServersPayload,
+	normalizeRemoteUrl,
+	normalizeServerName,
+	normalizeTimeoutSeconds,
+	normalizeTransportType,
+} from "./payload";
+import { type RpcRouter, untilAborted } from "../rpc/router";
+import type { McpPort } from "./types";
+
+export interface McpServiceDeps {
+	/** The MCP implementation; absent when the app carries no core bundle, or MCP is switched off. */
+	port?: McpPort;
+	log(message: string): void;
+	/** Where the server list lives, for the message that stands in for "open the settings file". */
+	settingsPath?(): string;
+}
+
+const NO_PORT =
+	"MCP needs the SDK core bundle (cline-core.cjs), which this app build does not carry. Everything else on the phone works without it.";
+
+export function registerMcpService(router: RpcRouter, deps: McpServiceDeps): void {
+	const { port } = deps;
+	if (!port) {
+		deps.log("[mcp] no MCP runtime attached: the panel lists nothing and every edit explains why");
+	} else {
+		deps.log(`[mcp] runtime attached with ${port.servers().length} configured server(s)`);
+	}
+
+	const requirePort = (): McpPort => {
+		if (!port) {
+			throw new Error(NO_PORT);
+		}
+		return port;
+	};
+	const currentPayload = () => mcpServersPayload(port?.servers() ?? []);
+	const knownName = (raw: string | undefined): string => {
+		// Requiring the runtime first matters for the message: with no bundle attached, "no server named X" would send the
+		// user looking for a typo when the actual answer is that this build has no MCP at all.
+		const active = requirePort();
+		const name = normalizeServerName(raw);
+		if (!active.servers().some((server) => server.name === name)) {
+			throw new Error(`No MCP server named "${name}" is configured.`);
+		}
+		return name;
+	};
+
+	router.registerUnary("McpService", "getLatestMcpServers", () => currentPayload());
+
+	router.registerStream("McpService", "subscribeToMcpServers", async (_message, emit, context) => {
+		// The page seeds its `mcpServers` state from the first frame, so a subscriber must be told the current list at once —
+		// otherwise the panel opens empty and stays that way until something changes.
+		emit(currentPayload());
+		if (!port) {
+			await untilAborted(context.signal);
+			return;
+		}
+		const unsubscribe = port.onChanged(() => emit(currentPayload()));
+		try {
+			await untilAborted(context.signal);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	router.registerUnary(
+		"McpService",
+		"addRemoteMcpServer",
+		async (message: { serverName?: string; serverUrl?: string; transportType?: string }) => {
+			const name = normalizeServerName(message?.serverName);
+			const url = normalizeRemoteUrl(message?.serverUrl);
+			const transport = normalizeTransportType(message?.transportType);
+			if ((port?.servers() ?? []).some((server) => server.name === name)) {
+				throw new Error(`An MCP server named "${name}" already exists. Pick another name or delete that one first.`);
+			}
+			await requirePort().addServer({ name, url, transport });
+			deps.log(`[mcp] added ${name} (${transport}) ${url}`);
+			return currentPayload();
+		},
+	);
+
+	router.registerUnary("McpService", "toggleMcpServer", async (message: { serverName?: string; disabled?: boolean }) => {
+		const name = knownName(message?.serverName);
+		const disabled = message?.disabled === true;
+		await requirePort().setDisabled(name, disabled);
+		deps.log(`[mcp] ${disabled ? "disabled" : "enabled"} ${name}`);
+		return currentPayload();
+	});
+
+	router.registerUnary("McpService", "updateMcpTimeout", async (message: { serverName?: string; timeout?: number }) => {
+		const name = knownName(message?.serverName);
+		const seconds = normalizeTimeoutSeconds(message?.timeout);
+		await requirePort().setTimeoutSeconds(name, seconds);
+		deps.log(`[mcp] ${name} timeout ${seconds}s`);
+		return currentPayload();
+	});
+
+	router.registerUnary("McpService", "restartMcpServer", async (message: { value?: string }) => {
+		const name = knownName(message?.value);
+		await requirePort().restartServer(name);
+		deps.log(`[mcp] restarted ${name}`);
+		return currentPayload();
+	});
+
+	router.registerUnary("McpService", "deleteMcpServer", async (message: { value?: string }) => {
+		const name = knownName(message?.value);
+		await requirePort().deleteServer(name);
+		deps.log(`[mcp] deleted ${name}`);
+		return currentPayload();
+	});
+
+	router.registerUnary(
+		"McpService",
+		"toggleToolAutoApprove",
+		async (message: { serverName?: string; toolNames?: string[]; autoApprove?: boolean }) => {
+			const name = knownName(message?.serverName);
+			const toolNames = (message?.toolNames ?? []).filter((tool) => typeof tool === "string" && tool.length > 0);
+			if (toolNames.length === 0) {
+				throw new Error("No tool was named: pick at least one tool to change.");
+			}
+			await requirePort().setToolAutoApprove(name, toolNames, message?.autoApprove === true);
+			deps.log(`[mcp] ${name}: ${toolNames.length} tool(s) auto-approve=${message?.autoApprove === true}`);
+			return currentPayload();
+		},
+	);
+
+	// Desktop opens the settings file in an editor. There is no editor to open on Android, and a silently-succeeding button
+	// would look like a broken app — so this says where the file is and how to reach it instead.
+	router.registerUnary("McpService", "openMcpSettings", () => {
+		const path = deps.settingsPath?.() ?? "<CLINE_DIR>/data/settings/cline_mcp_settings.json";
+		throw new Error(
+			`There is no file editor on Android to open. The server list lives at ${path} — add servers with the form here, ` +
+				`or read the file with: adb shell run-as ai.cline.host cat ${path}`,
+		);
+	});
+
+	// OAuth needs a browser round trip and a local listener for the redirect, and that listener is a socket this runtime
+	// cannot serve. Header-token servers work today, so name the workaround rather than failing silently.
+	router.registerUnary("McpService", "authenticateMcpServer", (message: { value?: string }) => {
+		throw new Error(
+			`Signing in to "${message?.value ?? "that server"}" is not supported on Android yet: the OAuth redirect needs a ` +
+				`local listener this runtime cannot serve. Put an access token in that server's headers instead.`,
+		);
+	});
+}

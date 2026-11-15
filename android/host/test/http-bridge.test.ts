@@ -210,3 +210,31 @@ describe("http bridge", () => {
 	});
 });
 
+describe("stream mode for long-lived responses", () => {
+	// MCP's SSE transport, and a streamable-HTTP session that keeps its GET open, both sit idle between messages. Kotlin's
+	// default read timeout would drop them mid-session; the bridge therefore flags the request so the app can disable it.
+	it("marks a request that accepts an event stream", async () => {
+		const native = fakeNative();
+
+		void native.bridge.fetch("https://mcp.test/sse", { headers: { Accept: "text/event-stream" } });
+
+		expect(sent(native).json.stream).toBe(true);
+	});
+
+	it("marks the mixed accept a streamable-HTTP session sends", async () => {
+		const native = fakeNative();
+
+		void native.bridge.fetch("https://mcp.test/mcp", { headers: { accept: "application/json, text/event-stream" } });
+
+		expect(sent(native).json.stream).toBe(true);
+	});
+
+	it("leaves an ordinary JSON call unmarked, so it keeps its timeout", async () => {
+		const native = fakeNative();
+
+		void native.bridge.fetch("https://api.test/v1/chat/completions", { headers: { Accept: "application/json" } });
+
+		expect(sent(native).json.stream).toBeUndefined();
+	});
+});
+

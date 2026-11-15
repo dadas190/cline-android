@@ -148,6 +148,22 @@ function headerRecord(headers: unknown): Record<string, string> {
 }
 
 /**
+ * Does this request expect a response that stays open?
+ *
+ * `text/event-stream` is the only transport here with an idle period: a provider's streamed completion keeps bytes coming,
+ * while an MCP SSE channel can go quiet for minutes between server-initiated messages. Matching on the header rather than
+ * the URL means a server at any host gets stream handling, and a normal JSON call to that same host does not.
+ */
+function acceptsEventStream(headers: Record<string, string>): boolean {
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === "accept" && /text\/event-stream/i.test(value)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
  * The request body, in whichever of the two transports fits.
  *
  * `undefined` means "unsupported", and the caller turns that into a rejection: sending `String(body)` for a
@@ -366,13 +382,19 @@ export function createHttpBridge(native: HttpBridgeNative, options: HttpBridgeOp
 				return response;
 			}
 
+			const headers = headerRecord(settings.headers);
 			requests.set(id, request);
 			native.requestHttp(
 				id,
 				JSON.stringify({
 					method: settings.method || "GET",
 					url,
-					headers: headerRecord(settings.headers),
+					headers,
+					// A caller that accepts `text/event-stream` expects the response to stay open — MCP's SSE transport, and a
+					// streamable-HTTP session listening for server-initiated messages. Kotlin's default read timeout would drop
+					// it the moment the server goes quiet, which looks like a flaky server rather than a short timer. Keyed off
+					// what the request asks for, not off a URL or a provider name.
+					...(acceptsEventStream(headers) ? { stream: true } : {}),
 					...payload,
 				}),
 			);

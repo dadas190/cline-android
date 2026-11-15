@@ -98,6 +98,13 @@ class ClineHostEngine(private val context: Context) {
 		private const val HTTP_CHUNK_BYTES = 16 * 1024
 		/** How often a paused read loop re-checks its flags — resume latency only, never load. */
 		private const val HTTP_PAUSE_POLL_MS = 25L
+		/**
+		 * How many long-lived responses (`"stream": true`, i.e. an MCP SSE session) may be open at once. Each one holds a
+		 * thread that is parked in `read()` with no timeout, so an unbounded count is a slow thread leak — and a phone
+		 * talking to more than four MCP servers at once is not the case we are optimizing for. Over the limit fails fast
+		 * with a message JS can show, rather than queueing a request nobody can cancel.
+		 */
+		private const val HTTP_MAX_STREAMS = 4
 
 		/** Entry point for [TermuxResultReceiver], which runs on the main thread. */
 		fun routeTermuxResult(requestId: String, bundle: Bundle?) {
@@ -125,6 +132,11 @@ class ClineHostEngine(private val context: Context) {
 	 * single-threaded host queue that also carries webview frames.
 	 */
 	private val pausedHttp = ConcurrentHashMap.newKeySet<String>()
+	/**
+	 * Requests JS asked to keep open — an MCP SSE channel or a streamable-HTTP session that waits for server-initiated
+	 * messages. They read with no timeout, so this is what [HTTP_MAX_STREAMS] counts.
+	 */
+	private val streamingHttp = ConcurrentHashMap.newKeySet<String>()
 	private var frameSink: ((String) -> Unit)? = null
 	/** Timer ticks fail together (runtime closing, a throwing callback); log the first few only. */
 	private var tickFailures = 0
@@ -289,8 +301,11 @@ class ClineHostEngine(private val context: Context) {
 	 * `__clineHttp*` callbacks, exactly like Termux command results — JS owns the promise, Kotlin settles it
 	 * by correlation id.
 	 *
-	 * [requestJson] is `{ method, url, headers: {..}, body?: string }`. Headers are never logged: they carry
-	 * the provider credential.
+	 * [requestJson] is `{ method, url, headers: {..}, body?: string, stream?: boolean }`. With `stream` set the read timeout
+	 * is disabled — that request expects an idle period (an MCP SSE channel), so waiting on bytes would end a healthy
+	 * session. Nothing then bounds how long a silent server can hold that thread except JS: the MCP client's own per-request
+	 * timeout aborts, which arrives here as [cancelHttpRequest] and disconnects the socket. Headers are never logged: they
+	 * carry the provider credential.
 	 */
 	fun beginHttpRequest(id: String, requestJson: String) {
 		httpExecutor.execute {
@@ -307,11 +322,30 @@ class ClineHostEngine(private val context: Context) {
 				} else {
 					null
 				}
+				// A response JS intends to hold open (MCP's SSE channel; a streamable-HTTP session waiting on server-initiated
+				// messages) is idle by design, so the ordinary read timeout would end it between messages. Each one parks a
+				// thread in `read()` forever, hence the cap — refuse loudly instead of quietly accumulating readers.
+				val longLived = request.optBoolean("stream", false)
+				if (longLived && streamingHttp.size >= HTTP_MAX_STREAMS) {
+					Log.w(TAG, "http $id refused: ${streamingHttp.size} streams already open (max $HTTP_MAX_STREAMS)")
+					postScript(
+						"globalThis.__clineHttpFail(${JSONObject.quote(id)}, " +
+							JSONObject.quote(
+								"Too many streaming responses are open (limit $HTTP_MAX_STREAMS). Disconnect an MCP server and retry.",
+							) +
+							");",
+					)
+					return@execute
+				}
 				val opened = url.openConnection() as HttpURLConnection
 				connection = opened
 				opened.requestMethod = method
 				opened.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-				opened.readTimeout = HTTP_READ_TIMEOUT_MS
+				opened.readTimeout = if (longLived) 0 else HTTP_READ_TIMEOUT_MS
+				if (longLived) {
+					streamingHttp.add(id)
+					Log.i(TAG, "http $id is a long-lived stream (${streamingHttp.size} open)")
+				}
 				opened.instanceFollowRedirects = true
 				opened.doInput = true
 				request.optJSONObject("headers")?.let { headers ->
@@ -397,6 +431,7 @@ class ClineHostEngine(private val context: Context) {
 				httpConnections.remove(id)
 				cancelledHttp.remove(id)
 				pausedHttp.remove(id)
+				streamingHttp.remove(id)
 				runCatching { connection?.disconnect() }
 			}
 		}
@@ -593,6 +628,13 @@ class ClineHostEngine(private val context: Context) {
 							val outcome = still.getExecutor("String(globalThis.__clineMicrotask)").executeString()
 							Log.i(TAG, "probe microtask -> $outcome")
 						}, 1000)
+					}
+					// Which MCP servers did the phone reach, and how many tools did each contribute? This is what the MCP panel
+					// would show: transport, state and counts per server — never a header value, so it is safe for Logcat. A
+					// stdio entry appears with the reason it cannot connect rather than as a mysterious failure.
+					"mcp" -> {
+						val status = current.getExecutor("String(globalThis.__clineMcpStatus())").executeString()
+						Log.i(TAG, "probe mcp -> $status")
 					}
 					// Exercise the JS timer queue that stands in for libuv: a one-shot, an interval that
 					// cancels itself, a promise resolved from a timer (the `await sleep()` shape), and

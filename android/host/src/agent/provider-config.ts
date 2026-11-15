@@ -335,6 +335,12 @@ export interface TurnConfigDeps {
 	 * execution target, and a missing one would fail the turn for a feature the UI cannot restore.
 	 */
 	enableCheckpoints?: boolean;
+	/**
+	 * Tools contributed per turn beyond the built-ins — in practice MCP tools, read from a cache because `start()` calls
+	 * this synchronously and a `tools/list` round trip cannot happen mid-message. A thunk rather than an array so a server
+	 * connected after boot still contributes to the next message.
+	 */
+	extraTools?(): readonly unknown[];
 }
 
 /**
@@ -401,6 +407,12 @@ export function buildTurnConfig(deps: TurnConfigDeps): () => Record<string, unkn
 			workspaceRoot,
 			...(prompt ? { systemPrompt: prompt } : {}),
 			enableTools: true,
+			// MCP tools ride the same per-turn config as everything else. Empty is omitted rather than sent as `[]`:
+			// an explicit empty list tells the runtime "no contributed tools", which is not the same as no opinion.
+			...(() => {
+				const extraTools = deps.extraTools?.() ?? [];
+				return extraTools.length > 0 ? { extraTools } : {};
+			})(),
 			checkpoint: { enabled: deps.enableCheckpoints ?? false },
 			// Sub-agents and agent teams need a hub the phone does not run.
 			enableSpawnAgent: false,

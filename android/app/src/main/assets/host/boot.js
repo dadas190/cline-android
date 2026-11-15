@@ -662,6 +662,37 @@
 		return httpBridge.fetch(input, init);
 	};
 
+	/* ---------------------------------------------------------------- mcp runtime
+	 *
+	 * MCP lives in the core bundle: an MCP client needs `@modelcontextprotocol/sdk`, which `android/host` deliberately does
+	 * not install. So boot.js asks that bundle to build the runtime (`createMcpRuntime`) and hands it to the host as a plain
+	 * object — server list, connect/restart, cached tools — over which the host serves the webview's MCP panel.
+	 *
+	 * It gets `clineFetch`, not the runtime's own: an MCP server is reached over HTTP, and only the app can open a socket.
+	 * The servers themselves come from `<CLINE_DIR>/data/settings/cline_mcp_settings.json` — the same file VS Code and the
+	 * CLI read — and only the remote ones (`sse`, `streamableHttp`) are ever connected; see `android/README.md` for why a
+	 * stdio server cannot run here.
+	 */
+	let mcpRuntime = null;
+	function createMcpRuntime(core) {
+		if (mcpRuntime !== null || !core || typeof core.createMcpRuntime !== "function") {
+			return mcpRuntime;
+		}
+		try {
+			mcpRuntime = core.createMcpRuntime({
+				fetch: clineFetch,
+				log: function (message) {
+					native.log("info", message);
+				},
+			});
+			native.log("info", "[mcp] runtime created; servers come from " + mcpRuntime.settingsPath);
+			return mcpRuntime;
+		} catch (error) {
+			native.log("warn", "[mcp] runtime failed to start: " + String((error && error.message) || error));
+			return null;
+		}
+	}
+
 	/* ---------------------------------------------------------------- frame tee (debug)
 
 	 * Whether a turn produced anything is only visible in the frames leaving for the page, and Kotlin logs
@@ -1100,11 +1131,25 @@
 		};
 	}
 
+	// What the MCP panel would show right now, as JSON — asked for from logcat as `probe=mcp` (see `ClineHostEngine`).
+	// Redacted by construction: transport, state and tool count per server, never a header value.
+	globalThis.__clineMcpStatus = function () {
+		if (!entry) {
+			return JSON.stringify({ attached: false, servers: [], error: "host not started" });
+		}
+		try {
+			return JSON.stringify(entry.mcpStatus());
+		} catch (error) {
+			return JSON.stringify({ attached: false, servers: [], error: String((error && error.message) || error) });
+		}
+	};
+
 	globalThis.__clineHost = {
 		start: function (seedJson) {
 			const core = loadCoreBundle();
 			// Rules, skills and workflows live where this process cannot read; give the SDK a reader that can.
 			installWorkspaceFsReader(core);
+			const mcp = createMcpRuntime(core);
 			return hostModule
 				.startHost({
 					bridge: {
@@ -1145,6 +1190,10 @@
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,
 					// task RPCs answer "no agent client attached" and nothing else changes.
 					newCore: core ? core.newCore : undefined,
+					// The MCP runtime only exists when the core bundle does, since that is where its client lives. Without it
+					// the host still serves the MCP panel — an empty list, and a sentence for each edit.
+					...(mcp ? { mcp: mcp } : {}),
+					...(mcp && mcp.settingsPath ? { mcpSettingsPath: mcp.settingsPath } : {}),
 					provider: {
 						selection: readProviderSelection,
 						saveSelection: saveProviderPatch,
@@ -1194,6 +1243,8 @@
 				bufferedFrames: earlyFrames.length,
 				agentAttached: entry ? entry.agentAttached() : false,
 				coreBundle: !!paths.coreBundle,
+				// MCP needs that bundle for its client, so these two travel together; `probe=mcp` has the server detail.
+				mcpAttached: !!mcpRuntime,
 				providerFile: providerPath,
 				clineDir: typeof process !== "undefined" && process.env ? process.env.CLINE_DIR : undefined,
 				// Redacted on purpose: this reaches Logcat, so only the shape of the credential appears.

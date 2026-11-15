@@ -102,6 +102,13 @@ jobs:
                   bun esbuild.mjs
                   test -s dist/cline-core.cjs
 
+            # `src/mcp/core-runtime.ts` and its test are in the same boat as `core-entry.ts`: compiled nowhere else, and skipped
+            # by the host-test job because that one has no SDK. Here the dependency is built, so the suite that checks what the
+            # MCP runtime writes into `cline_mcp_settings.json` (the file VS Code and the CLI also read) actually runs.
+            - name: Run the MCP runtime tests against the built SDK
+              working-directory: android/host
+              run: bun test test/mcp-core-runtime.test.ts
+
     app:
         runs-on: ubuntu-latest
         timeout-minutes: 30
