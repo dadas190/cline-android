@@ -20,6 +20,7 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - When creating PRs, contributors should not create changelog-entry files. Maintainers handle release versioning and changelog curation during the release process.
 - When adding new feature flags, see this PR as a reference https://github.com/cline/cline/pull/7566
 - Additional instructions about making requests: @.clinerules/network.md
+- Android MCP scope is **http(s) servers only** (SSE / streamable HTTP over the app's bridged fetch). stdio servers are listed but refused, and OAuth sign-in refuses — both by decision, not oversight. Do not re-propose file-redirection workarounds or an SSH execution target (`RemoteEnvironmentService` + `backendMode: "remote"`, which uploads a helper binary to the target — declined: no installing binaries on the user's machine); the worked-through reasons are in `android/README.md` under "MCP on a phone".
 
 ## Searching the Codebase — Avoiding Build Output
 

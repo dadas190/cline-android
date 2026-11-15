@@ -209,6 +209,29 @@ idle SSE channel between server-initiated messages is normal, and the 180 s defa
 capped at 4 concurrent (`HTTP_MAX_STREAMS`) because each parks a thread forever; over the limit fails with a message the
 panel shows instead of accumulating readers silently.
 
+**Why stdio stays a limitation, deliberately.** Two workarounds were worked through and neither holds:
+
+- *Redirecting the server's stdin/stdout into files.* `RUN_COMMAND` returns output only when the command exits, inside a
+  Binder bundle capped at 96 KiB (`TERMUX_MAX_OUTPUT_BYTES`) — there is nothing to pump mid-session, and no fd on our side of
+  the intent to redirect. Even inside Termux, `server < in.jsonl` dies immediately: stdin is a regular file, Node sees EOF,
+  the MCP stdio transport closes, and appending later does not revive an ended stream. A named FIFO would fix the EOF
+  semantics but cannot be shared — Termux's `$HOME`/`$TMPDIR` belong to another UID under 0700, and sdcardfs/FUSE has no FIFO
+  support at all.
+- *An SSH execution target.* This is the shape that genuinely works, and it is already modelled here:
+  `RemoteEnvironmentService` (`sdk/packages/core/src/remote`) plus `ClineCore.create({ backendMode: "remote" })`, proven by
+  `apps/examples/desktop-app/scripts/verify-ssh-poc.ts`. A real Linux box spawns stdio servers natively, and the phone's
+  spawn/UID/libuv constraints stop applying to tools, terminals and files too. **Declined for now**: connecting uploads a
+  helper binary into `~/.cline/remote` on the target, and installing binaries on someone else's machine is not this app's
+  call. It would also need a Kotlin SSH transport (there is no `ssh` to exec here — `RemoteEnvironmentDependencies` is
+  injectable for exactly that) and a `globalThis.WebSocket` shim backed by OkHttp, without which `hub/client/index.ts`
+  throws "Global WebSocket is not available in this runtime".
+
+So the supported surface is **http(s) MCP servers only**, and `STDIO_UNSUPPORTED` says exactly that. Someone who needs a
+stdio server today can wrap it on a machine that has node — `npx -y supergateway --stdio "npx -y <server>" --outputTransport
+streamableHttp --port 9321` — and reach it as `http://10.0.2.2:9321/mcp` from an emulator, or over USB with
+`adb reverse tcp:9321 tcp:9321` then `http://127.0.0.1:9321/mcp`. Cleartext to `localhost`, `127.0.0.1` and `10.0.2.2` is
+already permitted (`res/xml/network_security_config.xml`); a LAN address is refused by that policy on purpose.
+
 **Tools reach the model through the per-turn config**, not create options: `createMcpTools` output is cached by the runtime
 and appended as `config.extraTools` at turn start, because `buildConfig()` runs synchronously inside `startTask` and cannot
 wait on a `tools/list` round trip mid-message. A server that connects after boot therefore contributes to the next message
