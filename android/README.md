@@ -255,16 +255,18 @@ Two things that sentence hides, both found by running it on a device rather than
 read this same file — so defaulting to streamable HTTP here would show one transport in the panel while connecting with another.
 `transportOf` follows the SDK's rule, and a test pins it.
 
-### Verified against a real server, on a device
+### Verified against a real server, on a device: streamable HTTP
 
 `scripts/mcp-loopback-server.ts` is a dependency-free MCP fixture that speaks JSON-RPC by hand — deliberately not the SDK, so a
 bug in it cannot hide behind a matching bug in our client. Every request prints (credentials masked), which is how you see that
-traffic came from the phone:
+traffic came from the phone. It serves both remote transports at once, and has its own test suite
+(`test/mcp-loopback-server.test.ts`) — a fixture that lies wastes an emulator session:
 
 ```bash
-cd android/host && CLINE_LOOPBACK_MARKER=EMBER-7391 bun scripts/mcp-loopback-server.ts --port 9321
-adb reverse tcp:9321 tcp:9321                      # emulator alone can use http://10.0.2.2:9321/mcp instead
-# add to the settings file: {"mcpServers":{"loopback":{"type":"streamableHttp","url":"http://127.0.0.1:9321/mcp"}}}
+cd android/host && CLINE_LOOPBACK_MARKER=EMBER-7391 bun scripts/mcp-loopback-server.ts --port 9321 --keepalive-ms 5000
+adb reverse tcp:9321 tcp:9321                      # emulator alone can use http://10.0.2.2:9321 instead
+# streamable HTTP: {"mcpServers":{"loopback":{"type":"streamableHttp","url":"http://127.0.0.1:9321/mcp"}}}
+# legacy SSE:      {"mcpServers":{"loopback":{"type":"sse","url":"http://127.0.0.1:9321/sse"}}} — see the next section
 adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe mcp"
 adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe 'task:Call loopback__loopback_marker once and reply with its text'"
 adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe approve
@@ -279,6 +281,36 @@ It also caught the bug that section above would otherwise conceal: the HTTP brid
 SDK passes a **`URL` instance**, which carries `href`. Every remote connect therefore failed as
 `MalformedURLException: no protocol:` — an empty URL with nothing pointing back at the cause. Provider traffic had always passed
 a string, which is why no amount of provider testing surfaced it.
+
+### Legacy SSE on the same device
+
+SSE inverts the shape of the connection — the GET *is* the channel, it stays open for the whole session, and POSTs carry no reply
+body — so it puts a different demand on the bridge than a request that answers and closes. Nothing in the app changed for it:
+`Accept: text/event-stream` already selects long-lived mode (no read timeout, one parked thread per session, cap of four). Which is
+precisely why it was worth running rather than assuming. Point the same fixture at `{"type":"sse","url":"http://127.0.0.1:9321/sse"}`:
+
+- **Handshake.** `GET /sse` logged by the app as a long-lived stream → 200 → `event: endpoint`; then `initialize`,
+  `notifications/initialized` and `tools/list` as POSTs, each answered `202` with an empty body and its reply arriving on the stream.
+- **Headers** reach both the stream request and every POST (`x-cline-probe=ember-8102` on all of them), over `Dalvik/2.1.0`.
+- **An idle channel survives.** 32 keep-alive comment frames across ~90 s with no close, and a tool call afterwards still returned
+  its marker. The `--keepalive-ms` flag exists for exactly this question; the transport itself goes quiet by design.
+- **An untyped entry means SSE** — `{"url":"…/sse"}` with no `type` reported `transport:"sse"` and connected, which is the
+  cross-client rule above confirmed against a live server rather than a unit test.
+- **Death and recovery.** Kill the server: the client retries every few seconds, each attempt failing `IOException: unexpected end
+  of stream`. Restart it: it reconnects on its own and the next call returned the *new* marker (`EMBER-9007`) with no app restart.
+
+Two details there matter to anyone writing another SSE server for this client:
+
+- **A reconnect does not re-run `initialize`.** The transport replays only the endpoint handshake, so the JSON-RPC session
+  continues across the new HTTP stream. A server that insists on a fresh `initialize` per connection will look broken from here.
+- **`state:"connected"` means "the last connect succeeded", not "the channel is live."** With the fixture dead the panel still read
+  connected and listed both tools, because `McpManager.connectState` sets status around `client.connect()` and nothing in the core
+  observes a transport closing — `manager.ts` has no close handler, and it early-returns when status already reads `connected`, so an
+  explicit reconnect is a no-op. That is core behaviour shared with VS Code and the CLI, not something Android adds, and the failure
+  itself lands honestly: a call on a dead channel errors immediately instead of hanging, and the model says so — *"The tool returned
+  no marker text — it failed with `IOException…` (want me to retry it?)"*. Making the panel live would mean hooking
+  `client.setOnClose` in the core and deciding what to display during the few seconds eventsource spends retrying a server that is
+  about to come back; that is an SDK decision, not a patch to slip in here.
 
 Three things this does not do yet, each stated where the user would otherwise guess:
 
@@ -825,8 +857,9 @@ that from adb needs the approval probes in the table earlier, since every tool a
   client stalling every turn for 30 s; both are fixed here. stdio servers stay listed-but-refused (no process to spawn), OAuth
   sign-in refuses with a reason (no local listener for the redirect), and per-tool auto-approve persists without changing
   Android's ask-every-time behaviour.
-- **Next:** point a phone at one real `sse` server — streamable HTTP is proven, and SSE shares the bridge but not the framing
-  path — then an arm64 run, which no build here can execute; and a real provider
+- **Both remote transports are proven on a device**: streamable HTTP and legacy SSE, each through a full model turn, plus an idle
+  SSE channel surviving ~90 s and a server dying and coming back underneath a live session (see *Legacy SSE on the same device*).
+- **Next:** an arm64 run, which no build here can execute; and a real provider
   catalog for the pickers that ask `resolveProviderModels` / `listProviders`, which still answer "nothing resolved" rather
   than pretending. Worth doing
   alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes
