@@ -873,19 +873,42 @@
 		return "find " + shq(directory) + " -maxdepth 1 -mindepth 1 -printf '%y\\t%f\\n'";
 	}
 
-	/** `-L` before `-e`: a dangling symlink exists as a link but has no target to read. One command answers dir/file/missing. */
+	/**
+	 * One round trip answers kind, size and mtime for a path.
+	 *
+	 * `-L` before `-e`: a dangling symlink exists as a link but has no target to read. Size comes from `wc -c <"$p"` rather
+	 * than `wc -c "$p"`, which would print the file name along with it; mtime from GNU `stat -c %Y`, falling back to the BSD
+	 * `-f %m` spelling. `tr -cd 0-9` keeps only digits, because some `wc` builds pad with spaces. A field that could not be
+	 * measured stays empty and parses as "unknown" downstream — better than guessing zero bytes or epoch for a real file.
+	 */
 	function kindScript(path) {
+		var q = shq(path);
 		return (
-			"if [ -d " + shq(path) + " ]; then echo d; elif [ -e " + shq(path) + " ] || [ -L " + shq(path) + " ]; then echo f; else exit 1; fi"
+			"p=" + q + "; " +
+			'if [ -d "$p" ]; then k=d; elif [ -e "$p" ] || [ -L "$p" ]; then k=f; else exit 1; fi; ' +
+			's=$(wc -c <"$p" 2>/dev/null | tr -cd 0-9); ' +
+			'm=$((stat -c %Y "$p" 2>/dev/null || stat -f %m "$p" 2>/dev/null) | tr -cd 0-9); ' +
+			'echo "$k|$s|$m"'
 		);
 	}
 
 	function parseKind(stdout) {
-		var kind = String(stdout || "").trim();
-		if (kind === "d") {
-			return { isDirectory: true, isFile: false };
+		var fields = String(stdout || "").trim().split("|");
+		var kind = fields[0];
+		if (kind !== "d" && kind !== "f") {
+			return null;
 		}
-		return kind === "f" ? { isDirectory: false, isFile: true } : null;
+		var answer = { isDirectory: kind === "d", isFile: kind === "f" };
+		var size = parseInt(fields[1], 10);
+		var mtime = parseInt(fields[2], 10);
+		if (size > 0) {
+			answer.size = size;
+		}
+		// The target reports seconds; `Stats.mtimeMs` is milliseconds, and a seconds value there looks like 1970.
+		if (mtime > 0) {
+			answer.mtimeMs = mtime * 1000;
+		}
+		return answer;
 	}
 
 	function parseEntries(stdout) {

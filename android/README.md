@@ -73,8 +73,13 @@ This package is standalone (not yet in the root workspace), with its own lockfil
 cd android/host
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 233 tests, no device or emulator needed
+bun test            # 313 tests, no device or emulator needed
 ```
+
+`.github/workflows/android-host-test.yml` runs this package's typecheck and tests, the SDK conformance gate (against a built
+`@cline/core`), and `:app:assembleDebug` for the Kotlin app on any change under `android/` — the app is compiled against real
+staged assets (`./build-assets.sh`), not stubs, so a missing bundle or a webview that fails to build shows up there rather than
+on a phone.
 
 Under WSL the `.bin` shims are Windows executables, so run the compiler through bun
 directly: `bun ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit`.
@@ -542,10 +547,13 @@ timeout is recoverable.
 **Workspace reads that fail here go and ask Termux.** `src/shims/fs-promises-impl.ts` accepts an optional reader
 (`setRemoteFsReader`, installed from `core-entry.ts` at boot) and consults it when a read of a path under the workspace
 root fails with `EACCES` / `EPERM` / `ENOENT` / `ENOTDIR`. boot.js implements that reader over `runCommand` — `cat` for
-a file, `find -maxdepth 1 -printf '%y\t%f\n'` for a directory, a `[ -d ] / [ -e ]` test for `stat` — plus a `sync` half
-over `runCommandSync`, so `readFile`, `readdir`, `stat`, `access` and `realpath` answer for the workspace, and `shims/fs.ts`
-shadows the seven synchronous names (`existsSync`, `readFileSync`, `readdirSync`, `statSync`, `lstatSync`, `accessSync`,
-`realpathSync`) that a caller importing `node:fs` directly would otherwise take from the builtin. What that buys, and what it costs:
+a file, `find -maxdepth 1 -printf '%y\t%f\n'` for a directory, and a `[ -d ] / [ -e ]` test with `wc -c` plus `stat -c %Y`
+for `stat`, so kind, size and mtime arrive in one round trip — plus a `sync` half over `runCommandSync`, so `readFile`,
+`readdir`, `stat`, `access` and `realpath` answer for the workspace. `shims/fs.ts` shadows the seven synchronous read names
+(`existsSync`, `readFileSync`, `readdirSync`, `statSync`, `lstatSync`, `accessSync`, `realpathSync`) and eleven write names
+(`writeFileSync`, `appendFileSync`, `copyFileSync`, `mkdirSync`, `mkdtempSync`, `renameSync`, `rmSync`, `rmdirSync`,
+`unlinkSync`, `truncateSync`, `symlinkSync`) that a caller importing `node:fs` directly would otherwise take from the
+builtin. What that buys, and what it costs:
 
 
 - **Project rules, workflows and skills are found.** The user-instruction loader imports `node:fs/promises` at module
@@ -556,12 +564,31 @@ shadows the seven synchronous names (`existsSync`, `readFileSync`, `readdirSync`
 - Only paths under the declared root are ever routed out, so a mistyped `CLINE_DIR` cannot turn into shell chatter, and
   a read that works locally never pays a round trip. Each remote one costs a Termux command (~0.5 s), which is why this
   serves discovery at session start rather than bulk file reads — those still belong to the executors.
-- A remote `stat` reports kind truthfully but zero for size and mtime. Anything that needs real metadata must use an
-  executor, and the fallback says so in its type rather than inventing numbers.
+- A remote `stat` reports kind, size and mtime — one round trip: `wc -c <"$p"` for bytes, `stat -c %Y` (BSD `-f %m` as the
+  fallback) for the timestamp. Kind is what callers branch on; size and mtime are what a token estimate or an mtime-keyed
+  cache reads, and both used to be hardcoded `0`, which read every workspace file as empty and never expired anything. Where
+  the target cannot measure (no `wc`/`stat`, or a directory), the field stays `0` meaning *unknown*, and `atime` / `ctime` /
+  `birthtime` stay zero rather than being copied from mtime — a guess presented as a measurement is worse than an admitted gap.
 
 Verified on device with `cline_host_probe rules`, which reads through the same shim a turn uses: before, it reported
 `{rulesDir:{ok:false,error:"ENOENT … scandir"}}`; after creating `.clinerules/style.md` in the workspace it reports
-`{rulesDir:{ok:true,entries:[{name:"style.md",bytes:36}]}}`.
+`{rulesDir:{ok:true,entries:[{name:"style.md",bytes:36}]}}`, and `cline_host_probe syncfs` shows the same file's stat as
+`{size:36,mtimeMs:…}` where it used to be `{size:0,mtimeMs:0}`.
+
+**Workspace writes are refused, not attempted.** The root that makes reads fall back makes writes a policy question: this
+process has no route into another UID's home, and letting the builtin discover that on its own yields a half-true result
+rather than an error. `rmSync(path, { recursive: true, force: true })` swallows ENOENT, so it answers *success* while every
+file stays in Termux; `mkdirSync(root, { recursive: true })` really does create the directory **here**, in the app's private
+mount, at a path that also names a Termux one — after which local reads succeed and answer "empty", shadowing the fallback for
+the life of the process. So `refuseWorkspaceWrite` in `fs-promises-impl.ts` throws before the syscall, naming the way out
+(edits belong to the tool executors, which run inside the target where a timeout is recoverable), on both the sync API and its
+promise twins. The refusal does not depend on the sync transport existing — policy, not a missing capability — and paths
+outside an installed root pass straight through, so `CLINE_DIR` and `/tmp` keep behaving like Node's.
+
+`cline_host_probe syncfs` reports `writeAttempt`, because three answers are possible and only one is right:
+`refused by the shim` (correct), `syscall only: EACCES` (the guard stopped firing) or `ALLOWED` (this process wrote into the
+workspace). A turn is unaffected: an `editor` create on a workspace path still lands in Termux — `guard-check.txt` appeared in
+the listing while `writeAttempt` stayed `refused by the shim`.
 
 Two traps here, both paid for on device:
 

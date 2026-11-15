@@ -13,7 +13,16 @@
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { setRemoteFsReader, type RemoteFsReaderSync } from "../src/shims/fs-promises-impl";
-import fsDefault, { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "../src/shims/fs";
+import fsDefault, {
+	existsSync,
+	mkdirSync,
+	promises,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from "../src/shims/fs";
 
 const ROOT = "/data/data/com.termux/files/home/cline-workspace";
 const RULES = `${ROOT}/.clinerules`;
@@ -245,10 +254,93 @@ describe("the fs module the SDK receives", () => {
 		expect(fs.readdirSync).toBe(readdirSync);
 		expect(fs.statSync).toBe(statSync);
 		expect(fs.realpathSync).toBe(realpathSync);
-		// Untouched neighbours must still be there: writes, mkdir and the rest of the real API.
-		expect(typeof fs.writeFileSync).toBe("function");
-		expect(typeof fs.mkdirSync).toBe("function");
+		// Neighbours must still be present. Writes are shadowed too — they refuse workspace paths, which is what
+		// `fs-workspace-writes.test.ts` covers — but they stay callable for everything else, so the API's shape is unchanged.
+		expect(fs.writeFileSync).toBe(writeFileSync);
+		expect(fs.mkdirSync).toBe(mkdirSync);
 		expect(typeof (fs.promises as Record<string, unknown>).readFile).toBe("function");
+	});
+});
+
+describe("remote stats carry size and mtime", () => {
+	/** The shape `Stats` callers actually read: kind predicates, `size`, and an mtime in both forms. */
+	interface StatsShaped {
+		isFile(): boolean;
+		isDirectory(): boolean;
+		size: number;
+		mtimeMs: number;
+		mtime: Date;
+		atimeMs: number;
+	}
+
+	function withSizedTarget(size: number, mtimeMs: number): void {
+		setRemoteFsReader(
+			{
+				readFile: async () => null,
+				readdir: async () => null,
+				sync: {
+					readFileSync: () => null,
+					readdirSync: () => null,
+					statSync: (path) =>
+						path.endsWith(".md") ? { isDirectory: false, isFile: true, size, mtimeMs } : null,
+				},
+			},
+			[ROOT],
+		);
+	}
+
+	it("reports the file's real size instead of zero", () => {
+		withSizedTarget(4213, 1_731_600_000_000);
+
+		const info = statSync(`${ROOT}/style.md`) as StatsShaped;
+		expect(info.isFile()).toBe(true);
+		expect(info.size).toBe(4213);
+	});
+
+	it("reports mtime in both forms, so either one is usable", () => {
+		withSizedTarget(7, 1_731_600_000_000);
+
+		const info = statSync(`${ROOT}/style.md`) as StatsShaped;
+		expect(info.mtimeMs).toBe(1_731_600_000_000);
+		expect(info.mtime.getTime()).toBe(1_731_600_000_000);
+	});
+
+	it("leaves unmeasured fields at zero rather than inventing them", () => {
+		// A target without `wc`/`stat` answers kind only. Copying mtime into atime would present a guess as a measurement.
+		setRemoteFsReader(
+			{
+				readFile: async () => null,
+				readdir: async () => null,
+				sync: {
+					readFileSync: () => null,
+					readdirSync: () => null,
+					statSync: () => ({ isDirectory: false, isFile: true }),
+				},
+			},
+			[ROOT],
+		);
+
+		const info = statSync(`${ROOT}/style.md`) as StatsShaped;
+		expect(info.isFile()).toBe(true);
+		expect(info.size).toBe(0);
+		expect(info.mtimeMs).toBe(0);
+		expect(info.atimeMs).toBe(0);
+	});
+
+	it("carries the same numbers through the promise API", async () => {
+		setRemoteFsReader(
+			{
+				readFile: async () => null,
+				readdir: async () => null,
+				stat: async () => ({ isDirectory: false, isFile: true, size: 99, mtimeMs: 1_700_000_000_000 }),
+			},
+			[ROOT],
+		);
+
+		const stat = promises.stat as (path: string) => Promise<StatsShaped>;
+		const info = await stat(`${ROOT}/style.md`);
+		expect(info.size).toBe(99);
+		expect(info.mtimeMs).toBe(1_700_000_000_000);
 	});
 });
 

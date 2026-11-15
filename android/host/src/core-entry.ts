@@ -21,7 +21,7 @@ import type { CoreCreateOptions } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
 import type { HostSystemPromptContext } from "./agent/provider-config";
 import { promises as shimmedFs, remoteSyncCallCount, setRemoteFsReader, type RemoteFsReader } from "./shims/fs-promises-impl";
-import { existsSync, readdirSync, readFileSync } from "./shims/fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "./shims/fs";
 
 /** `ClineCore.create`, shaped for `startHost({ newCore })`. */
 export async function newCore(options: CoreCreateOptions): Promise<ClineCoreLike> {
@@ -147,6 +147,25 @@ export function probeWorkspaceFsSync(path: string): Record<string, unknown> {
 		} catch (error) {
 			report.sample = { name: sample, error: reasonOf(error) };
 		}
+		// Metadata separately, because it is a different question: does a stat carry the file's real size and mtime, or the
+		// zeros this shim used to report for everything? A caller sizing a file cannot tell those apart from the truth.
+		try {
+			const stats = timed(() => statSync(`${path}/${sample}`) as { size?: number; mtimeMs?: number });
+			report.sampleStat = { name: sample, size: stats.value.size ?? 0, mtimeMs: stats.value.mtimeMs ?? 0, ms: stats.ms };
+		} catch (error) {
+			report.sampleStat = { name: sample, error: reasonOf(error) };
+		}
+	}
+
+	// And what would happen if something wrote straight into the workspace instead of using a tool. Three answers are
+	// possible — refused by the shim, a raw syscall error, or success — and only the first is correct, so say which it was:
+	// `reasonOf` prefers the code, and the refusal carries EACCES too, which would otherwise hide the difference.
+	try {
+		writeFileSync(`${path}/.cline-write-probe`, "probe");
+		report.writeAttempt = "ALLOWED — this process wrote a workspace path, which it should not be able to do";
+	} catch (error) {
+		const message = String((error as Error)?.message ?? error);
+		report.writeAttempt = /execution target/.test(message) ? "refused by the shim" : `syscall only: ${reasonOf(error)}`;
 	}
 
 	report.syncCalls = remoteSyncCallCount();

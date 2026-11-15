@@ -82,14 +82,28 @@ function maybeCallback(args: unknown[], task: () => Promise<unknown>): unknown {
  * a shell round trip, and nothing outside the workspace changes behaviour.
  */
 
+/**
+ * What the target reports about a path: its kind, plus size and mtime when the target could supply them.
+ *
+ * `size` and `mtimeMs` are optional because they come from a best-effort shell probe (`wc -c`, `stat -c %Y`) rather than
+ * a syscall; a target without those tools leaves them out and the Stats-shaped result reports 0, meaning "unknown", which
+ * is what callers of a stat already have to tolerate. Kind is always known — it decides whether a path exists at all.
+ */
+export interface RemoteKind {
+	isDirectory: boolean;
+	isFile: boolean;
+	size?: number;
+	mtimeMs?: number;
+}
+
 /** Reads a path through the execution target. `null` means "not there", not "unreadable". */
 export interface RemoteFsReader {
 	/** UTF-8 contents of a file, or null when it is not a readable file in the target. */
 	readFile(path: string): Promise<string | null>;
 	/** Direct children of a directory, or null when it is not a directory in the target. */
 	readdir(path: string): Promise<Array<{ name: string; isDirectory: boolean }> | null>;
-	/** What kind of thing a path is, or null when the target has no such path. */
-	stat?(path: string): Promise<{ isDirectory: boolean; isFile: boolean } | null>;
+	/** What kind of thing a path is (and its size/mtime if known), or null when the target has no such path. */
+	stat?(path: string): Promise<RemoteKind | null>;
 	/**
 	 * The same three answers without a promise, for `node:fs`'s synchronous API (`existsSync`, `readFileSync`,
 	 * `readdirSync`), which the SDK also uses — see `shims/fs.ts`. Optional because it needs a different transport on
@@ -108,13 +122,19 @@ export interface RemoteFsReaderSync {
 	/** Direct children, or null when the target has no such directory. */
 	readdirSync(path: string): Array<{ name: string; isDirectory: boolean }> | null;
 	/** What kind of thing a path is, or null when the target has no such path. Must be able to tell "missing" from "here". */
-	statSync(path: string): { isDirectory: boolean; isFile: boolean } | null;
+	statSync(path: string): RemoteKind | null;
 }
 
 interface RemoteFsBinding {
 	reader: RemoteFsReader;
 	roots: string[];
 	log?: (message: string) => void;
+	/**
+	 * What this installation has already reported, so a rules directory read on every turn — or a model retrying a blocked
+	 * write five times — does not repeat itself in logcat. Per binding rather than module-global: installing a reader is a
+	 * fresh start (and the tests install one per case), so "logged once" means once per session, observably.
+	 */
+	noted: Set<string>;
 }
 
 let remote: RemoteFsBinding | null = null;
@@ -132,7 +152,9 @@ export function setRemoteFsReader(
 	roots: string[] = [],
 	log?: (message: string) => void,
 ): void {
-	remote = reader ? { reader, roots: roots.map(withoutTrailingSlash).filter((root) => root.length > 0), log } : null;
+	remote = reader
+		? { reader, roots: roots.map(withoutTrailingSlash).filter((root) => root.length > 0), log, noted: new Set<string>() }
+		: null;
 }
 
 /** The binding for `path`, or null when reads of it must not leave this process. */
@@ -161,8 +183,19 @@ function wantsText(options: unknown): boolean {
 	return false;
 }
 
-/** A `Stats`-shaped result. Only the kind checks are meaningful remotely; sizes stay zero by design. */
-function remoteStats(kind: { isDirectory: boolean; isFile: boolean }): Record<string, unknown> {
+/**
+ * A `Stats`-shaped result for a path answered by the target.
+ *
+ * Kind always comes back truthfully, because callers branch on it. `size` and `mtimeMs` carry whatever the target's probe
+ * measured — they used to be hardcoded 0, which silently misinformed anything that sizes a file (a token estimate reads a
+ * workspace file as empty; a cache keyed on mtime never invalidates). Where the probe could not measure, they stay 0 and
+ * mean "unknown". `atime`/`ctime`/`birthtime` are deliberately left at 0 rather than copied from mtime: inventing a third
+ * timestamp would be worse than admitting it was not measured.
+ */
+function remoteStats(kind: RemoteKind): Record<string, unknown> {
+	const size = typeof kind.size === "number" && kind.size > 0 ? Math.floor(kind.size) : 0;
+	const mtimeMs = typeof kind.mtimeMs === "number" && kind.mtimeMs > 0 ? Math.floor(kind.mtimeMs) : 0;
+	const mtime = mtimeMs > 0 ? new Date(mtimeMs) : new Date(0);
 	return {
 		isDirectory: () => kind.isDirectory,
 		isFile: () => kind.isFile,
@@ -171,12 +204,16 @@ function remoteStats(kind: { isDirectory: boolean; isFile: boolean }): Record<st
 		isFIFO: () => false,
 		isSocket: () => false,
 		isSymbolicLink: () => false,
-		size: 0,
+		size,
 		mode: kind.isDirectory ? 0o40755 : 0o100644,
-		mtimeMs: 0,
+		mtimeMs,
+		mtime,
 		atimeMs: 0,
+		atime: new Date(0),
 		ctimeMs: 0,
+		ctime: new Date(0),
 		birthtimeMs: 0,
+		birthtime: new Date(0),
 	};
 }
 
@@ -191,10 +228,7 @@ function remoteDirent(entry: { name: string; isDirectory: boolean }): Record<str
 }
 
 /** Ask the target what a path is, falling back to "lists like a directory, reads like a file". */
-async function kindOf(
-	binding: RemoteFsBinding,
-	path: string,
-): Promise<{ isDirectory: boolean; isFile: boolean } | null> {
+async function kindOf(binding: RemoteFsBinding, path: string): Promise<RemoteKind | null> {
 	if (binding.reader.stat) {
 		const stat = await binding.reader.stat(path);
 		if (stat) {
@@ -210,15 +244,14 @@ async function kindOf(
 	return null;
 }
 
+/** Report a remote read once per path per installation, so a rules directory read every turn does not repeat itself. */
 function noteOnce(binding: RemoteFsBinding, path: string, via: string): void {
-	if (!binding.log || !NOTED.add(`${via}:${path}`)) {
+	if (!binding.log || binding.noted.has(`read:${via}:${path}`)) {
 		return;
 	}
+	binding.noted.add(`read:${via}:${path}`);
 	binding.log(`[fs] ${via} ${path} through the execution target (this process cannot open workspace paths)`);
 }
-
-/** Paths already reported, so a rules directory read on every turn does not repeat itself in logcat. */
-const NOTED = new Set<string>();
 
 /** A `FileHandle`-shaped object over a synchronous fd — enough for `open()` then read/write/close. */
 function makeFileHandle(fd: number, target: unknown): Record<string, unknown> {
@@ -239,6 +272,82 @@ function makeFileHandle(fd: number, target: unknown): Record<string, unknown> {
 	};
 }
 
+/* ---------------------------------------------------------------- writes are not bridged
+ *
+ * Reads of a workspace path can be answered by the execution target, and that is what makes rules and skills visible.
+ * Writes cannot be: this process has no route into another UID's home, and the sync transport deliberately stays
+ * read-only (a blocked host thread is fine for a stat, not for a chunked upload). What happens if a caller tries anyway
+ * is the problem here — `writeFileSync` on a workspace path fails with EACCES/ENOENT *locally*, and depending on options
+ * it either reports a confusing syscall error or, worse, quietly succeeds against nothing:
+ *
+ * - `rmSync(path, { recursive: true, force: true })` swallows ENOENT. If the root is merely absent locally (always), the
+ *   call returns success while every file still sits in the target — a cleanup that did nothing and said it did.
+ * - `mkdirSync(root, { recursive: true })` would create a real directory here, in the app's private mount, at a path that
+ *   also names a Termux directory. From then on local reads succeed and answer "empty", shadowing the fallback forever.
+ *
+ * So writes under an installed root are refused up front, with the reason and the way out, rather than being allowed to
+ * produce a half-true result. Reads keep asking locally first (cheap, and correct when the path is genuinely local);
+ * writes have no such cheap-and-correct option, so they are blocked by policy: an installed root means "the target owns
+ * this tree". File edits go through the tool executors, which run inside the target where a timeout is recoverable.
+ */
+
+/** The content-changing sync functions, and which arguments name a path (`rename`/`copy`/`symlink` have two). */
+const BLOCKED_WRITE_FUNCTIONS: ReadonlyArray<{ syncName: string; pathArgs: number[] }> = [
+	{ syncName: "writeFileSync", pathArgs: [0] },
+	{ syncName: "appendFileSync", pathArgs: [0] },
+	{ syncName: "copyFileSync", pathArgs: [0, 1] },
+	{ syncName: "mkdirSync", pathArgs: [0] },
+	{ syncName: "mkdtempSync", pathArgs: [0] },
+	{ syncName: "renameSync", pathArgs: [0, 1] },
+	{ syncName: "rmSync", pathArgs: [0] },
+	{ syncName: "rmdirSync", pathArgs: [0] },
+	{ syncName: "unlinkSync", pathArgs: [0] },
+	{ syncName: "truncateSync", pathArgs: [0] },
+	{ syncName: "symlinkSync", pathArgs: [0, 1] },
+];
+
+function blockedWriteError(name: string, path: string): Error & { code: string; path: string } {
+	const error = new Error(
+		`${name} cannot write ${path}: that tree belongs to the execution target's filesystem (a different UID), and this process has no route to write there. Edits go through the tool executors — editor, run_commands — which run inside the target; reads of workspace paths work from here.`,
+	) as Error & { code: string; path: string };
+	error.code = "EACCES";
+	error.path = path;
+	return error;
+}
+
+/** Throw if any path argument of this call lands in a tree the target owns; otherwise return normally. */
+function refuseWorkspaceWrite(syncName: string, pathArgs: number[], args: unknown[]): void {
+	for (const index of pathArgs) {
+		const candidate = args[index];
+		const binding = remoteFor(candidate);
+		if (!binding) {
+			continue;
+		}
+		const path = String(candidate);
+		if (!binding.noted.has(`write:${syncName}`)) {
+			binding.noted.add(`write:${syncName}`);
+			binding.log?.(`[fs] ${syncName} refused for workspace path ${path}: writes belong to the execution target`);
+		}
+		throw blockedWriteError(syncName, path);
+	}
+}
+
+/**
+ * The builtin function behind `syncName`, with the workspace refusal installed in front of it.
+ *
+ * Typed loosely on purpose — `(...args: unknown[]) => unknown` rather than the internal `FsFunction`, whose parameters are
+ * `never` to make the auto-wrapping generic work. These are the names callers reach directly (`writeFileSync(path, data)`),
+ * so a signature nobody can call would be worse than an untyped one; the impl files cast at the boundary instead.
+ */
+function refusingSync(syncName: string): (...args: unknown[]) => unknown {
+	const entry = BLOCKED_WRITE_FUNCTIONS.find((candidate) => candidate.syncName === syncName);
+	const local = source[syncName] as FsFunction;
+	return (...args: unknown[]) => {
+		refuseWorkspaceWrite(syncName, entry?.pathArgs ?? [0], args);
+		return (local as (...a: unknown[]) => unknown)(...args);
+	};
+}
+
 /**
  * Every `*Sync` export becomes an awaited twin automatically (readFile, writeFile, mkdir, rm, mkdtemp, readdir,
  * stat, rename, …) so the shim tracks Node's surface instead of a hand-kept list. Overrides below cover where
@@ -252,6 +361,12 @@ function buildPromises(): FsModule {
 			continue;
 		}
 		promises[name.slice(0, -"Sync".length)] = asPromise(value as FsFunction);
+	}
+
+	// Same refusal on the promise side: the loop above just wrapped these from the builtin, which would attempt a write
+	// this process cannot honestly perform (and sometimes report success for one that did nothing).
+	for (const { syncName } of BLOCKED_WRITE_FUNCTIONS) {
+		promises[syncName.slice(0, -"Sync".length)] = asPromise(refusingSync(syncName));
 	}
 
 	promises.open = (...args: unknown[]) => {
@@ -412,7 +527,7 @@ function remoteSyncFor(path: unknown): RemoteFsBinding | null {
  * apart in a single command, so null means "the target has no such path"; it is deliberately not chased with extra
  * read/list attempts, which would triple the cost of every miss.
  */
-function kindOfSync(binding: RemoteFsBinding, path: string): { isDirectory: boolean; isFile: boolean } | null {
+function kindOfSync(binding: RemoteFsBinding, path: string): RemoteKind | null {
 	return binding.reader.sync?.statSync(path) ?? null;
 }
 
@@ -604,5 +719,24 @@ export function realpathSync(path: unknown, options?: unknown): unknown {
 		return wantsBuffer ? Buffer.from(String(path), "utf8") : String(path);
 	}
 }
+
+/* ---------------------------------------------------------------- synchronous writes, refused
+
+ * `shims/fs.ts` shadows these names so a caller importing `writeFileSync` from `node:fs` gets the refusal described under
+ * "writes are not bridged" instead of the builtin. Anything outside an installed root is passed straight through — this
+ * process's own filesystem (its private dir, `CLINE_DIR`, `/tmp`) keeps working exactly as Node's does.
+ */
+
+export const appendFileSync = refusingSync("appendFileSync");
+export const copyFileSync = refusingSync("copyFileSync");
+export const mkdirSync = refusingSync("mkdirSync");
+export const mkdtempSync = refusingSync("mkdtempSync");
+export const renameSync = refusingSync("renameSync");
+export const rmdirSync = refusingSync("rmdirSync");
+export const rmSync = refusingSync("rmSync");
+export const symlinkSync = refusingSync("symlinkSync");
+export const truncateSync = refusingSync("truncateSync");
+export const unlinkSync = refusingSync("unlinkSync");
+export const writeFileSync = refusingSync("writeFileSync");
 
 
