@@ -23,10 +23,34 @@ import type { HostStateSeed } from "./rpc/host-state";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
+import {
+	buildTurnConfig,
+	providerStatus,
+	type HostFetch,
+	type HostProviderSelection,
+	type HostProviderStatus,
+	type HostSystemPromptContext,
+} from "./agent/provider-config";
 import { createRemoteToolExecutors } from "./exec/tool-executors";
+import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
 import { TermuxRunCommandBackend } from "./exec/termux";
 import type { ExecutionTargetKind, ExecutionTargetProfile } from "./exec/types";
+
+// boot.js validates and reports the provider file through these, so the parsing rules stay in one
+// place (and under test) instead of being reimplemented in the asset script.
+export { parseProviderSelection, providerStatus } from "./agent/provider-config";
+export {
+	apiConfigurationForWebview,
+	mergeProviderSelection,
+	selectionFromApiConfigurationPatch,
+} from "./agent/provider-config";
+export type { HostProviderSelection, HostSystemPromptContext } from "./agent/provider-config";
+
+// boot.js wires the HTTP bridge onto `globalThis.__clineHttp*`; the implementation lives in
+// `src/net/http-bridge.ts` so its queueing, cancellation and body handling are testable.
+export { createHttpBridge } from "./net/http-bridge";
+export type { HttpBridge, HttpBridgeNative, HttpBridgeOptions } from "./net/http-bridge";
 
 /** What Kotlin provides: a way to reach the WebView and Logcat. */
 export interface NativeBridge {
@@ -43,7 +67,12 @@ export interface HostStartOptions {
 	/** Kotlin's Termux RUN_COMMAND bridge; omit for a host with no shell access. */
 	shell?: TermuxRunCommandBridge;
 	/** Where commands run. Only meaningful together with `shell`. */
-	target?: { id?: string; name?: string; kind?: ExecutionTargetKind; workspaceRoot: string };
+	target?: {
+		id?: string;
+		name?: string;
+		kind?: ExecutionTargetKind;
+		workspaceRoot: string;
+	};
 	/**
 	 * `ClineCore.create` from the SDK bundle Kotlin loads separately. Supplying it is what turns
 	 * task RPCs from a clear error into a real agent turn.
@@ -51,6 +80,28 @@ export interface HostStartOptions {
 	newCore?: (options: CoreCreateOptions) => Promise<ClineCoreLike>;
 	/** Provider / model selection for each turn, read from app settings. */
 	buildConfig?: (userMessage?: string) => Record<string, unknown>;
+	/**
+	 * Provider, model and credential to use per turn. Ignored when `buildConfig` is supplied.
+	 * `selection` is called for every turn, so changing provider or model needs no restart — that is
+	 * also what makes a settings screen possible without touching the runtime.
+	 */
+	provider?: {
+		/** Current selection, or undefined when nothing usable is configured. */
+		selection(): HostProviderSelection | undefined | null;
+		/**
+		 * Persist a patch from the webview's settings screen and report what is stored now (redacted), or undefined if
+		 * the result would be unusable. This is what makes the Save button real: without it the API settings RPCs
+		 * answer "no provider settings store" and the only way to configure a device is pushing a file over adb.
+		 */
+		saveSelection?(patch: Partial<HostProviderSelection>): HostProviderStatus | undefined;
+		/** Cline's system prompt builder, from the core bundle (`getClineDefaultSystemPrompt`). */
+		systemPrompt?(context: HostSystemPromptContext): string;
+		/** Provider transport. Required on Android, where the runtime cannot open its own sockets. */
+		fetch?: HostFetch;
+		mode?: "plan" | "act";
+		/** Git shadow-repo checkpoints; see `TurnConfigDeps`. */
+		enableCheckpoints?: boolean;
+	};
 }
 
 export interface HostEntryPoint {
@@ -58,6 +109,8 @@ export interface HostEntryPoint {
 	receive(raw: string | unknown): void;
 	/** True once an SDK-backed agent is attached, i.e. task RPCs will start real sessions. */
 	agentAttached(): boolean;
+	/** The provider the next turn will use, redacted — safe to show in a diagnostics surface. */
+	providerStatus(): ReturnType<typeof providerStatus>;
 	dispose(): Promise<void>;
 }
 
@@ -115,28 +168,86 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		transport,
 		seed: options.seed ?? {},
 		logger: { warn: (message) => log("warn", message) },
+		// Provider settings the webview can edit. `selection` is the same thunk the turn config reads, so what the
+		// panel shows and what the next turn uses cannot drift apart.
+		...(options.provider?.saveSelection
+			? {
+					providerSettings: {
+						save: (patch: Partial<HostProviderSelection>) => options.provider?.saveSelection?.(patch),
+						current: () => options.provider?.selection() ?? undefined,
+						// Listing models means calling the endpoint with its own credential, and only the
+						// app's bridge can open a socket here.
+						...(options.provider.fetch ? { fetch: options.provider.fetch } : {}),
+					},
+				}
+			: {}),
 	});
 
 	let backend: TermuxRunCommandBackend | null = null;
 	if (options.shell && options.target) {
 		const profile = defaultProfile(options.target);
-		backend = new TermuxRunCommandBackend({ profile, channel: createTermuxChannel(options.shell) });
-		const executors = createRemoteToolExecutors(backend);
+		backend = new TermuxRunCommandBackend({
+			profile,
+			channel: createTermuxChannel(options.shell),
+		});
+		const executors = createRemoteToolExecutors(backend, {
+			// `fetch_web_content` needs the app's HTTP bridge; without it the tool is disabled by policy
+			// rather than falling through to the SDK's built-in, whose global fetch never settles here.
+			...(options.provider?.fetch
+				? {
+						webFetch: createHostWebFetchExecutor({
+							fetch: options.provider.fetch,
+						}),
+					}
+				: {}),
+			// What the model was told when a tool did not work. These results are returned as text rather than thrown,
+			// so before this a turn could hit a failing tool, work around it, and leave no trace in Logcat — "why did
+			// `editor` fail on this workspace?" was only answerable by asking the model, which had already moved on.
+			log: (message) => log(message.includes(" failed:") ? "warn" : "info", `[tools] ${message}`),
+		});
 
 		if (options.newCore) {
+			// Provider config is resolved per turn, but log it now: an unconfigured device otherwise
+			// fails at the first message with an SDK error that says nothing about missing settings.
+			const turnConfig =
+				options.buildConfig ??
+				(options.provider
+					? buildTurnConfig({
+							selection: options.provider.selection,
+							workspaceRoot: profile.workspaceRoot,
+							...(options.provider.systemPrompt ? { systemPrompt: options.provider.systemPrompt } : {}),
+							...(options.provider.fetch ? { fetch: options.provider.fetch } : {}),
+							...(options.provider.mode ? { mode: options.provider.mode } : {}),
+							...(options.provider.enableCheckpoints === undefined
+								? {}
+								: { enableCheckpoints: options.provider.enableCheckpoints }),
+						})
+					: undefined);
+			if (options.provider) {
+				log("info", `[host] turns use provider ${JSON.stringify(providerStatus(options.provider.selection()))}`);
+			} else if (!turnConfig) {
+				log("warn", "[host] no provider configured and no buildConfig; the first task will report it");
+			}
+
 			await createAndroidAgent({
 				newCore: options.newCore,
 				bridge: host.bridge,
 				executors,
-				buildConfig: options.buildConfig ?? (() => ({})),
+				buildConfig: turnConfig ?? (() => ({})),
 				log: (message) => log("info", message),
 			});
 			log("info", "[host] SDK agent attached; task RPCs will start real sessions");
 		} else {
-			log("warn", "[host] execution target configured but no SDK core factory; tasks fail with 'no agent client attached'");
+			log(
+				"warn",
+				"[host] execution target configured but no SDK core factory; tasks fail with 'no agent client attached'",
+			);
 		}
 	} else if (options.newCore) {
-		log("warn", "[host] SDK core factory supplied without an execution target; ignoring it (tools would have nowhere to run)");
+		log(
+			"warn",
+			"[host] SDK core factory supplied without an execution target; ignoring it (tools would have nowhere to run)",
+		);
 	}
 
 	return {
@@ -148,6 +259,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			inbound(raw);
 		},
 		agentAttached: () => host.bridge.currentAgent() !== null,
+		providerStatus: () => providerStatus(options.provider?.selection()),
 		dispose: async () => {
 			await host.dispose();
 			try {
@@ -158,4 +270,3 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		},
 	};
 }
-

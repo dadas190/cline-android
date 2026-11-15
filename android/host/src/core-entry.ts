@@ -16,11 +16,140 @@
  * has been run), with the SDK aliased to that path so this package needs no dependency of its own.
  */
 
-import { ClineCore } from "@cline/core";
+import { ClineCore, getClineDefaultSystemPrompt } from "@cline/core";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
+import type { HostSystemPromptContext } from "./agent/provider-config";
+import { promises as shimmedFs, remoteSyncCallCount, setRemoteFsReader, type RemoteFsReader } from "./shims/fs-promises-impl";
+import { existsSync, readdirSync, readFileSync } from "./shims/fs";
 
 /** `ClineCore.create`, shaped for `startHost({ newCore })`. */
 export async function newCore(options: CoreCreateOptions): Promise<ClineCoreLike> {
 	return await ClineCore.create(options);
 }
+
+/**
+ * Cline's own system prompt for a turn, so the model gets the real tool-use contract instead of
+ * nothing. `ide` is how the prompt describes the environment: on Android every file and shell
+ * operation crosses the app bridge into Termux.
+ *
+ * Exported from this bundle rather than composed in boot.js because the prompt lives in
+ * `@cline/shared`, which the host package deliberately does not depend on.
+ */
+export function buildSystemPrompt(context: HostSystemPromptContext): string {
+	return getClineDefaultSystemPrompt({
+		ide: "Android app (Termux shell over a bridge)",
+		platform: "android",
+		mode: context.mode,
+		workspaceRoot: context.workspaceRoot,
+		...(context.providerId ? { providerId: context.providerId } : {}),
+		// No switch_to_act_mode tool is registered here, so plan mode must ask rather than call it.
+		planModeSwitchTool: false,
+	});
+}
+
+/**
+ * Route the SDK's reads of workspace paths through the execution target.
+ *
+ * `.clinerules`, skills, workflows and `AGENTS.md` all live in the workspace, which on Android is Termux's app-private
+ * home — a different UID, so this process cannot open any of it and every one of those features silently did nothing.
+ * The app can read them (it runs commands inside Termux), so boot.js installs a reader here at startup. Only paths
+ * under `workspaceRoot` are ever routed out; see `shims/fs-promises-impl.ts`.
+ */
+export function installWorkspaceFs(options: {
+	workspaceRoot: string;
+	reader: RemoteFsReader;
+	log?(message: string): void;
+}): void {
+	setRemoteFsReader(options.reader, [options.workspaceRoot], options.log);
+}
+
+/** Extensions the SDK's rules discovery accepts — keep in step with `MARKDOWN_EXTENSIONS` in `@cline/core`. */
+const MARKDOWN = /\.(md|markdown|txt)$/i;
+
+/**
+ * What the SDK would actually find at `path`, read through the same shim a turn uses.
+ *
+ * This exists for the app's `rules` probe: "did my `.clinerules` get picked up?" needs an answer that goes through the
+ * real code path — the shim, the fallback reader, the Termux round trip — rather than a separate reimplementation that
+ * could pass while the turn still sees nothing.
+ */
+export async function probeWorkspaceFs(path: string): Promise<Record<string, unknown>> {
+	// Typed locally: the shim module is a `Record<string, unknown>` on purpose (it mirrors whatever `node:fs` exports),
+	// so each entry point needs naming before it can be called.
+	const readdir = shimmedFs.readdir as (
+		path: string,
+		options?: unknown,
+	) => Promise<Array<{ name: string; isDirectory(): boolean }>>;
+	const readFile = shimmedFs.readFile as (path: string, encoding?: string) => Promise<string>;
+	try {
+		const entries = await readdir(path, { withFileTypes: true });
+		const listing: Array<Record<string, unknown>> = [];
+		let ruleBytes = 0;
+		for (const entry of entries.slice(0, 25)) {
+			const kind = entry.isDirectory() ? "dir" : "file";
+			let bytes: number | undefined;
+			if (kind === "file" && MARKDOWN.test(entry.name)) {
+				const text = await readFile(`${path}/${entry.name}`, "utf8");
+				bytes = text.length;
+				ruleBytes += bytes;
+			}
+			listing.push({ name: entry.name, kind, ...(bytes === undefined ? {} : { bytes }) });
+		}
+		return { ok: true, path, entries: listing, ruleBytes };
+	} catch (error) {
+		return { ok: false, path, error: String((error as Error)?.message ?? error) };
+	}
+}
+
+/** One sync answer plus how long it took — the cost matters because each round trip parks the host thread. */
+function timed<T>(task: () => T): { value: T; ms: number } {
+	const started = Date.now();
+	return { value: task(), ms: Date.now() - started };
+}
+
+/** What went wrong, in as few characters as will describe it: `ENOENT` rather than a whole sentence. */
+function reasonOf(error: unknown): string {
+	const code = (error as { code?: unknown })?.code;
+	return typeof code === "string" ? code : String((error as Error)?.message ?? error);
+}
+
+/**
+ * What the SDK's **synchronous** fs calls see at `path`, through the same shim a turn uses.
+ *
+ * The async probe above cannot answer this: `existsSync` and `readFileSync` have no promise to await, so they leave the
+ * shim by a different door (a blocking command round trip) and can be broken while the async half works fine — which is
+ * exactly how a new-file write ended up retrying in a loop. Timings come back with the answers because every one of them
+ * costs a Termux round trip with the host thread parked inside it.
+ */
+export function probeWorkspaceFsSync(path: string): Record<string, unknown> {
+	const report: Record<string, unknown> = { path };
+	const exists = timed(() => existsSync(path));
+	report.exists = exists.value;
+	report.existsMs = exists.ms;
+
+	let children: string[] = [];
+	try {
+		const listed = timed(() => readdirSync(path) as string[]);
+		children = listed.value.slice(0, 12);
+		report.entries = children;
+		report.listMs = listed.ms;
+	} catch (error) {
+		report.listError = reasonOf(error);
+	}
+
+	// Then read a rule file the way a turn does: by name, after the listing that named it.
+	const sample = children.find((name) => MARKDOWN.test(name));
+	if (sample !== undefined) {
+		try {
+			const read = timed(() => readFileSync(`${path}/${sample}`, "utf8") as string);
+			report.sample = { name: sample, bytes: read.value.length, ms: read.ms };
+		} catch (error) {
+			report.sample = { name: sample, error: reasonOf(error) };
+		}
+	}
+
+	report.syncCalls = remoteSyncCallCount();
+	return report;
+}
+

@@ -58,15 +58,31 @@ describe("buildAndroidToolPolicies", () => {
 		expect(buildAndroidToolPolicies()["*"]).toEqual({ autoApprove: false });
 	});
 
-	it("auto-approves only read-only tools", () => {
-		const policies = buildAndroidToolPolicies();
+	it("auto-approves read-only tools, web fetch included only when the host can perform it", () => {
+		const policies = buildAndroidToolPolicies({ webFetch: true });
 		expect(policies.read_files).toEqual({ enabled: true, autoApprove: true });
 		expect(policies.search_codebase?.autoApprove).toBe(true);
 		expect(policies.fetch_web_content?.autoApprove).toBe(true);
 		// Anything that can touch the workspace or run code gets no entry, so the wildcard asks.
-		for (const tool of ["editor", "apply_patch", "run_commands", "mcp__server__tool"]) {
+		for (const tool of ["editor", "run_commands", "mcp__server__tool"]) {
 			expect(policies[tool]).toBeUndefined();
 		}
+	});
+
+	it("disables fetch_web_content unless a bridged executor was supplied", () => {
+		// The alternative is the SDK's built-in, whose global fetch never settles here: every call would cost
+		// 30 seconds and then fail. An absent tool is better than a fake one.
+		expect(buildAndroidToolPolicies().fetch_web_content).toEqual({ enabled: false, autoApprove: false });
+		expect(buildAndroidToolPolicies({ webFetch: false }).fetch_web_content?.enabled).toBe(false);
+	});
+
+	it("keeps apply_patch off even with everything else enabled", () => {
+		// Its built-in writes through node:fs as the app's UID, not Termux's, so a patch would land outside
+		// the workspace the user can see. `editor` covers the same need over the execution target.
+		expect(buildAndroidToolPolicies({ webFetch: true }).apply_patch).toEqual({
+			enabled: false,
+			autoApprove: false,
+		});
 	});
 });
 
@@ -77,6 +93,19 @@ describe("buildCoreCreateOptions", () => {
 		expect(options.backendMode).toBe("local");
 		expect(options.clientName).toBe("cline-android");
 	});
+
+	it("derives the web-fetch policy from whether the executors can actually fetch", () => {
+		const { interactions, executors } = setup();
+		expect(
+			buildCoreCreateOptions({ executors, interactions }).toolPolicies.fetch_web_content?.enabled,
+		).toBe(false);
+
+		const bridged: RemoteToolExecutors = { ...executors, webFetch: async () => "fetched" };
+		expect(buildCoreCreateOptions({ executors: bridged, interactions }).toolPolicies.fetch_web_content).toEqual(
+			{ enabled: true, autoApprove: true },
+		);
+	});
+
 
 	it("hands the SDK the bridge's own approval handler, so replies settle the row", async () => {
 		const { store, interactions, executors } = setup();

@@ -11,6 +11,7 @@
  */
 
 import { shqAll } from "./shell";
+import type { HostWebFetchExecutor } from "./web-fetch";
 import { ExecutionTargetError, type ExecutionBackend } from "./types";
 
 /** Mirrors `ReadFileRequest`. */
@@ -59,6 +60,14 @@ export interface RemoteToolExecutors {
 		context: ToolExecutorContext,
 	) => Promise<string>;
 	editor: (input: EditFileInput, cwd: string, context: ToolExecutorContext) => Promise<string>;
+	/**
+	 * Optional because it needs the network bridge rather than the execution target — see
+	 * `src/exec/web-fetch.ts`. Omitting it does not remove the tool: the SDK spreads its own defaults over
+	 * host executors, and the default `fetch_web_content` uses a global fetch that never settles here. So a
+	 * host without a bridge must disable the tool by policy (`buildAndroidToolPolicies({ webFetch: false })`)
+	 * instead of leaving it to the built-in.
+	 */
+	webFetch?: HostWebFetchExecutor;
 }
 
 const BINARY_NOTE = "[binary file: this tool reads text only; inspect it with a shell command]";
@@ -92,8 +101,28 @@ function describeError(error: unknown, path: string): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteToolExecutors {
+export function createRemoteToolExecutors(
+	backend: ExecutionBackend,
+	options?: { webFetch?: HostWebFetchExecutor; log?: (message: string) => void },
+): RemoteToolExecutors {
+	const log = options?.log;
+
+	/**
+	 * Report an outcome the model will see, and return it unchanged.
+	 *
+	 * These executors answer failures with text instead of throwing — correct for a tool result, misleading in a log,
+	 * because a turn that hit one and worked around it left nothing behind: "why did `editor` fail on this workspace?"
+	 * was unanswerable from Logcat after the fact. So every model-visible failure is logged with the same words the
+	 * model got, and successful writes are logged too (they are the thing a later read is checked against).
+	 */
+	function failed(tool: string, detail: string): string {
+		log?.(`${tool} failed: ${detail.slice(0, 300)}`);
+		return detail;
+	}
+
 	return {
+		// Web content does not come from the execution target, so it is passed in rather than derived.
+		...(options?.webFetch ? { webFetch: options.webFetch } : {}),
 		async readFile(request) {
 			const startLine = toOptionalLine(request.start_line);
 			const endLine = toOptionalLine(request.end_line);
@@ -111,7 +140,7 @@ export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteTool
 				}
 				return result.content;
 			} catch (error) {
-				return describeError(error, request.path);
+				return failed("read_files", describeError(error, request.path));
 			}
 		},
 
@@ -121,7 +150,7 @@ export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteTool
 				const matches = await backend.search(query, resolvedCwd);
 				return matches.trim() ? matches : `No matches found for "${query}" in ${resolvedCwd}.`;
 			} catch (error) {
-				return describeError(error, resolvedCwd);
+				return failed("search_codebase", describeError(error, resolvedCwd));
 			}
 		},
 
@@ -151,7 +180,7 @@ export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteTool
 				}
 				return parts.join("\n") || "(no output)";
 			} catch (error) {
-				return describeError(error, cwd || backend.profile.workspaceRoot);
+				return failed("run_commands", describeError(error, cwd || backend.profile.workspaceRoot));
 			}
 		},
 
@@ -164,20 +193,21 @@ export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteTool
 					const text = new TextDecoder().decode(await backend.readBytes(target));
 					const first = text.indexOf(oldText);
 					if (first === -1) {
-						return `Failed to edit ${target}: old_text was not found. Read the file and copy the exact surrounding text.`;
+						return failed("editor", `Failed to edit ${target}: old_text was not found. Read the file and copy the exact surrounding text.`);
 					}
 					if (text.indexOf(oldText, first + 1) !== -1) {
-						return `Failed to edit ${target}: old_text matches more than once. Include more surrounding context so it is unique.`;
+						return failed("editor", `Failed to edit ${target}: old_text matches more than once. Include more surrounding context so it is unique.`);
 					}
 					const updated = `${text.slice(0, first)}${input.new_text}${text.slice(first + oldText.length)}`;
 					await backend.writeBytes(target, new TextEncoder().encode(updated));
+					log?.(`editor wrote ${target} (${updated.length} chars)`);
 					return `Edited ${target}`;
 				}
 
 				if (insertLine !== undefined) {
 					const existing = await backend.stat(target);
 					if (!existing.exists) {
-						return `Failed to insert into ${target}: file does not exist. Omit insert_line to create it.`;
+						return failed("editor", `Failed to insert into ${target}: file does not exist. Omit insert_line to create it.`);
 					}
 					const text = new TextDecoder().decode(await backend.readBytes(target));
 					const endsWithNewline = text.endsWith("\n");
@@ -188,17 +218,19 @@ export function createRemoteToolExecutors(backend: ExecutionBackend): RemoteTool
 						target,
 						new TextEncoder().encode(inserted.join("\n") + (endsWithNewline ? "\n" : "")),
 					);
+					log?.(`editor inserted into ${target} at line ${insertLine}`);
 					return `Inserted ${input.new_text.split("\n").length} line(s) into ${target} at line ${insertLine}`;
 				}
 
 				const existing = await backend.stat(target);
 				if (existing.exists) {
-					return `Refusing to overwrite ${target}: it already exists. Provide old_text to replace part of it, or insert_line to insert.`;
+					return failed("editor", `Refusing to overwrite ${target}: it already exists. Provide old_text to replace part of it, or insert_line to insert.`);
 				}
 				await backend.writeBytes(target, new TextEncoder().encode(input.new_text));
+				log?.(`editor created ${target} (${input.new_text.length} chars)`);
 				return `Created ${target}`;
 			} catch (error) {
-				return describeError(error, target);
+				return failed("editor", describeError(error, target));
 			}
 		},
 	};

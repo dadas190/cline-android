@@ -5,11 +5,19 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Base64
 import android.util.Log
 import com.caoccao.javet.exceptions.JavetException
 import com.caoccao.javet.interop.V8Host
 import com.caoccao.javet.interop.V8Runtime
 import java.io.File
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import org.json.JSONObject
 
 /**
@@ -51,6 +59,44 @@ class ClineHostEngine(private val context: Context) {
 		private const val TICK_ACTIVE_MIN_MS = 1L
 		private const val TICK_ACTIVE_MAX_MS = 250L
 
+		/** Prompt for the `task` probe: short, and answerable without editing anything. */
+		private const val DEFAULT_PROBE_TASK =
+			"List the files in the current directory, then say in one sentence what kind of workspace this is."
+
+		/**
+		 * When to dump frames after a probe-injected task. Spread wide because a local or remote model on a
+		 * phone can take well over a minute for a first turn, and the dump is the only readable evidence.
+		 */
+		private val PROBE_FRAME_DUMPS_MS = longArrayOf(3_000, 10_000, 25_000, 60_000, 120_000)
+
+		/**
+		 * When to report the network check. Wide apart because the interesting answer is "still pending after
+		 * a minute", which means the request needs an event loop this runtime does not pump rather than a slow
+		 * server.
+		 */
+		private val PROBE_NET_DUMPS_MS = longArrayOf(1_000, 5_000, 20_000, 60_000)
+
+		/**
+		 * Ceiling on a synchronous command (`ClineNative.runCommandSync`). Deliberately far below the async watchdog:
+		 * a caller that cannot await also cannot afford to have the host thread parked for 15+ seconds while Termux
+		 * is gone. `boot.js` treats the timeout as "not there" and lets the original fs error stand.
+		 */
+		private const val SYNC_COMMAND_WAIT_MS = 6_000L
+
+		/** Past this, a sync read gets a warning line: it held up the thread that carries every webview frame. */
+		private const val SYNC_COMMAND_SLOW_MS = 1_500L
+
+		/**
+		 * HTTP bridge limits. The read timeout is long because a streamed completion can sit silent between
+		 * chunks while the model thinks; the chunk size keeps each callback into JS small enough that the host
+		 * thread still drains frames and timers between them.
+		 */
+		private const val HTTP_CONNECT_TIMEOUT_MS = 30_000
+		private const val HTTP_READ_TIMEOUT_MS = 180_000
+		private const val HTTP_CHUNK_BYTES = 16 * 1024
+		/** How often a paused read loop re-checks its flags — resume latency only, never load. */
+		private const val HTTP_PAUSE_POLL_MS = 25L
+
 		/** Entry point for [TermuxResultReceiver], which runs on the main thread. */
 		fun routeTermuxResult(requestId: String, bundle: Bundle?) {
 			active?.routeResult(requestId, bundle)
@@ -63,6 +109,20 @@ class ClineHostEngine(private val context: Context) {
 
 	private var runtime: V8Runtime? = null
 	private var termux: TermuxRunCommandClient? = null
+	/** Provider HTTP runs here — see [beginHttpRequest]; the host thread must never block on a socket. */
+	private val httpExecutor = Executors.newCachedThreadPool { runnable ->
+		Thread(runnable, "cline-http").apply { isDaemon = true }
+	}
+
+	/** In-flight requests by correlation id, so [cancelHttpRequest] can pull the plug. */
+	private val httpConnections = ConcurrentHashMap<String, HttpURLConnection>()
+	private val cancelledHttp = ConcurrentHashMap.newKeySet<String>()
+	/**
+	 * Requests whose chunk delivery JS has paused (see `host/src/net/http-bridge.ts`). The read loop waits while
+	 * the id is in here, which is what keeps a big response from buffering entirely in the app and flooding the
+	 * single-threaded host queue that also carries webview frames.
+	 */
+	private val pausedHttp = ConcurrentHashMap.newKeySet<String>()
 	private var frameSink: ((String) -> Unit)? = null
 	/** Timer ticks fail together (runtime closing, a throwing callback); log the first few only. */
 	private var tickFailures = 0
@@ -115,6 +175,12 @@ class ClineHostEngine(private val context: Context) {
 					}
 				},
 				onStarted = { statusJson -> Log.i(TAG, "host reported start: $statusJson") },
+				onRequestHttp = { id, requestJson -> beginHttpRequest(id, requestJson) },
+				onCancelHttp = { id -> cancelHttpRequest(id) },
+				onPauseHttp = { id -> pauseHttpRequest(id) },
+				onResumeHttp = { id -> resumeHttpRequest(id) },
+				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
+				runtimeProvider = { runtime },
 			)
 
 			// bind() attaches the callbacks as properties of the object we hand to JS; closing our
@@ -133,6 +199,13 @@ class ClineHostEngine(private val context: Context) {
 				.put("bundle", bundlePath)
 				.put("coreBundle", coreBundlePath ?: JSONObject.NULL)
 				.put("targetJson", targetJson ?: JSONObject.NULL)
+				// Where the model selection lives (see boot.js, "provider config"). The file is optional and
+				// written at runtime — by `__clineSaveProvider` today, by a settings screen later — so it is
+				// only a path here, never read on the main thread and never copied out of assets.
+				.put("providerJson", File(context.filesDir, "host/provider.json").absolutePath)
+				// The runtime's home directory. Without `HOME` libuv reports `/data`, which the app cannot
+				// write, and every session write fails with EACCES (see boot.js, "data directory").
+				.put("homeDir", context.filesDir.absolutePath)
 			evaluate(newRuntime, "globalThis.__clinePaths = $paths;")
 			evaluate(newRuntime, readAsset("host/boot.js"))
 			evaluate(newRuntime, "globalThis.__clineHost.start(${JSONObject.quote(seedJson)});")
@@ -204,6 +277,169 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/** Answer a command promise. Exactly one of [resultJson] / [error] is meaningful. */
+	/**
+	 * Perform an HTTP request for JS and stream the response back to it.
+	 *
+	 * Javet's Node runtime exposes `fetch`, but nothing ever completes on it: the libuv event loop that drives
+	 * its sockets is not pumped here — the same reason `setTimeout` needed a JS queue driven by Kotlin (see
+	 * assets/host/boot.js). A provider request made in JS therefore hangs forever: no answer, no error, just
+	 * a turn that never ends. So the app does the I/O on its own threads and hands bytes back through the
+	 * `__clineHttp*` callbacks, exactly like Termux command results — JS owns the promise, Kotlin settles it
+	 * by correlation id.
+	 *
+	 * [requestJson] is `{ method, url, headers: {..}, body?: string }`. Headers are never logged: they carry
+	 * the provider credential.
+	 */
+	fun beginHttpRequest(id: String, requestJson: String) {
+		httpExecutor.execute {
+			var connection: HttpURLConnection? = null
+			var delivered = 0
+			try {
+				val request = JSONObject(requestJson)
+				val url = URL(request.getString("url"))
+				val method = request.optString("method", "POST")
+				val body = request.optString("body")
+				// Binary bodies (image attachments, embeddings) arrive base64'd; text bodies do not need it.
+				val bodyBytes = if (request.has("bodyBase64")) {
+					Base64.decode(request.getString("bodyBase64"), Base64.NO_WRAP)
+				} else {
+					null
+				}
+				val opened = url.openConnection() as HttpURLConnection
+				connection = opened
+				opened.requestMethod = method
+				opened.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
+				opened.readTimeout = HTTP_READ_TIMEOUT_MS
+				opened.instanceFollowRedirects = true
+				opened.doInput = true
+				request.optJSONObject("headers")?.let { headers ->
+					for (key in headers.keys()) {
+						// `Accept-Encoding` is dropped deliberately: HttpURLConnection inflates a response only when
+						// *it* added that header, so honouring the SDK's gzip request would hand compressed bytes to a
+						// JSON parser. Content encoding stays the app's decision.
+						if (!key.equals("accept-encoding", ignoreCase = true)) {
+							opened.setRequestProperty(key, headers.getString(key))
+						}
+					}
+				}
+				if (bodyBytes != null) {
+					opened.doOutput = true
+					opened.outputStream.use { stream -> stream.write(bodyBytes) }
+				} else if (body.isNotEmpty()) {
+					opened.doOutput = true
+					OutputStreamWriter(opened.outputStream, StandardCharsets.UTF_8).use { writer -> writer.write(body) }
+				}
+				httpConnections[id] = opened
+				if (cancelledHttp.contains(id)) {
+					return@execute
+				}
+
+				val status = opened.responseCode
+				Log.i(TAG, "http $id $method ${url.host} -> $status")
+				postScript(
+					"globalThis.__clineHttpHead(${JSONObject.quote(id)}, " +
+						JSONObject.quote(headJson(status, opened).toString()) +
+						");",
+				)
+
+				val stream = (if (status >= 400) opened.errorStream else opened.inputStream)
+				if (stream != null) {
+					try {
+						val buffer = ByteArray(HTTP_CHUNK_BYTES)
+						var done = false
+						while (!done) {
+							if (cancelledHttp.contains(id)) {
+								return@execute
+							}
+							// JS is behind on delivering bytes it already has; hold the socket rather than buffering
+							// the rest of the response in an app-side queue. This thread is dedicated to HTTP, so
+							// blocking here costs nothing the host thread needs.
+							while (pausedHttp.contains(id) && !cancelledHttp.contains(id)) {
+								Thread.sleep(HTTP_PAUSE_POLL_MS)
+							}
+							if (cancelledHttp.contains(id)) {
+								return@execute
+							}
+							val read = stream.read(buffer)
+							when {
+								read < 0 -> done = true
+								read > 0 -> {
+									delivered += read
+									postScript(
+										"globalThis.__clineHttpChunk(${JSONObject.quote(id)}, " +
+											JSONObject.quote(Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)) +
+											");",
+									)
+								}
+							}
+						}
+					} finally {
+						runCatching { stream.close() }
+					}
+				}
+				if (cancelledHttp.contains(id)) {
+					return@execute
+				}
+				Log.i(TAG, "http $id complete ($delivered bytes)")
+				postScript("globalThis.__clineHttpEnd(${JSONObject.quote(id)});")
+			} catch (error: Exception) {
+				if (!cancelledHttp.contains(id)) {
+					Log.w(TAG, "http $id failed after $delivered bytes: ${error.javaClass.simpleName}: ${error.message}")
+					postScript(
+						"globalThis.__clineHttpFail(${JSONObject.quote(id)}, " +
+							JSONObject.quote("${error.javaClass.simpleName}: ${error.message ?: "unknown"}") +
+							");",
+					)
+				}
+			} finally {
+				httpConnections.remove(id)
+				cancelledHttp.remove(id)
+				pausedHttp.remove(id)
+				runCatching { connection?.disconnect() }
+			}
+		}
+	}
+
+	/** Abandon an in-flight request: JS has stopped reading (abort, or a session that ended). */
+	fun cancelHttpRequest(id: String) {
+		cancelledHttp.add(id)
+		pausedHttp.remove(id)
+		val connection = httpConnections.remove(id) ?: return
+		httpExecutor.execute { runCatching { connection.disconnect() } }
+	}
+
+	/** Stop delivering chunks for [id]; the read loop parks until [resumeHttpRequest]. */
+	fun pauseHttpRequest(id: String) {
+		pausedHttp.add(id)
+	}
+
+	/** Resume a request paused by [pauseHttpRequest]. Wakes a parked reader within one poll interval. */
+	fun resumeHttpRequest(id: String) {
+		pausedHttp.remove(id)
+	}
+
+	/** Status plus headers in the shape boot.js turns back into a `Response`. */
+	private fun headJson(status: Int, connection: HttpURLConnection): JSONObject {
+		val headers = JSONObject()
+		for ((name, values) in connection.headerFields) {
+			if (name != null && values != null) {
+				headers.put(name, values.joinToString(", "))
+			}
+		}
+		return JSONObject()
+			.put("status", status)
+			.put("statusText", connection.responseMessage ?: "")
+			// The address the response actually came from — after redirects, `instanceFollowRedirects` hides that
+			// from JS, and a wrong `response.url` misleads both logs and anything that resolves links.
+			.put("url", connection.url.toString())
+			.put("headers", headers)
+	}
+
+	/** Run JS on the host thread, if the runtime is still alive. */
+	private fun postScript(script: String) {
+		hostHandler.post { runtime?.let { evaluate(it, script) } }
+	}
+
 	fun settleCommand(id: String, resultJson: String?, error: String?) {
 		hostHandler.post {
 			val current = runtime ?: return@post
@@ -222,6 +458,43 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/**
+	 * Run a Termux command and answer JS without releasing the host thread.
+	 *
+	 * This exists for one caller: `node:fs`'s **synchronous** API, which the SDK uses for workspace checks
+	 * (`existsSync`, `readFileSync`) that have no promise to await — see `host/src/shims/fs.ts` and
+	 * `installWorkspaceFsReader` in boot.js. Parking here is safe only because of this engine's threading: the result
+	 * comes back on the main thread (Termux's PendingIntent receiver) and the watchdog is posted to the main looper, so
+	 * both can run while the host thread waits; nothing else enters V8 concurrently, because every evaluation — frames
+	 * in, HTTP chunks, timer ticks — is itself posted to this thread.
+	 *
+	 * Reads only, and small ones: the wait is capped at [SYNC_COMMAND_WAIT_MS] precisely because a parked host thread
+	 * stalls the queue that carries the webview. Anything that writes belongs on the async command channel, where a
+	 * timeout is recoverable.
+	 *
+	 * @return `{ result: { stdout, stderr, exitCode, truncated? } }`, or `{ error: "…" }` — never an exception, so a
+	 * missing Termux degrades to "this path is not readable" rather than a JS throw inside a sync fs call.
+	 */
+	private fun runCommandSync(requestJson: String): String {
+		val client = termux ?: return JSONObject().put("error", "no execution target is configured").toString()
+		val startedAt = SystemClock.elapsedRealtime()
+		val (resultJson, error) = client.runSync(requestJson, SYNC_COMMAND_WAIT_MS)
+		val tookMs = SystemClock.elapsedRealtime() - startedAt
+		if (tookMs >= SYNC_COMMAND_SLOW_MS) {
+			Log.w(TAG, "synchronous Termux command took ${tookMs}ms with the host thread parked")
+		}
+		if (error != null) {
+			return JSONObject().put("error", error).toString()
+		}
+		return try {
+			JSONObject().put("result", JSONObject(resultJson ?: "{}")).toString()
+		} catch (parseError: Exception) {
+			JSONObject()
+				.put("error", "Termux returned something that was not a command result: ${parseError.message}")
+				.toString()
+		}
+	}
+
+	/**
 	 * Debug-only: poke the host runtime and log what comes back. `state` reports whether `startHost()`
 	 * ever settled (if it did not, every WebView frame is still sitting in boot.js's buffer, which is
 	 * exactly the blank-screen symptom); `microtask` checks that promise continuations run at all —
@@ -234,6 +507,54 @@ class ClineHostEngine(private val context: Context) {
 			Log.i(TAG, "host probe '$name' running on the host thread")
 			val current = runtime ?: return@post
 			try {
+				// `task` / `task:<text>` starts a real turn. It rides the same RPC envelope the webview
+				// sends, so one adb command exercises provider config -> ClineCore -> tool calls ->
+				// transcript with no keyboard and no settings screen. Handled ahead of the `when` because
+				// a prefix test is not a valid branch in a when-with-subject.
+				if (name == "task" || name.startsWith("task:")) {
+					injectProbeTask(
+						current,
+						if (name.startsWith("task:")) name.removePrefix("task:") else DEFAULT_PROBE_TASK,
+					)
+					return@post
+				}
+				// `saveprovider:<providerId>|<modelId>[|<baseUrl>]` drives the settings-save RPC end to end: real
+				// handler, real field mapping, real write to provider.json. Verifying that from the webview needs a
+				// keyboard and a settings screen; this is one adb command.
+				if (name.startsWith("saveprovider:")) {
+					val parts = name.removePrefix("saveprovider:").split("|")
+					val options = JSONObject()
+						.put("actModeApiProvider", parts.getOrElse(0) { "openai-compatible" })
+						.put("actModeOpenAiModelId", parts.getOrElse(1) { "" })
+					parts.getOrNull(2)?.takeIf { it.isNotEmpty() }?.let { options.put("openAiBaseUrl", it) }
+					sendProbeFrame(
+						current,
+						"ModelsService",
+						"updateApiConfigurationProto",
+						JSONObject().put("apiConfiguration", JSONObject().put("options", options)),
+					)
+					dumpFramesAfterwards()
+					return@post
+				}
+				// asking right now. Without these a headless probe stops at the first tool call, because every
+				// tool asks for permission and only the WebView has buttons.
+				// `approve` / `reject` / `respond:<type>` / `reply:<text>` answer whatever the session is
+				// asking right now. Without these a headless probe stops at the first tool call, because every
+				// tool asks for permission and only the WebView has buttons.
+				if (name == "approve" || name == "reject" || name.startsWith("respond:") || name.startsWith("reply:")) {
+					val responseType = when {
+						name == "approve" -> "yesButtonClicked"
+						name == "reject" -> "noButtonClicked"
+						name.startsWith("respond:") -> name.removePrefix("respond:")
+						else -> "messageResponse"
+					}
+					injectProbeAskResponse(
+						current,
+						responseType,
+						if (name.startsWith("reply:")) name.removePrefix("reply:") else "",
+					)
+					return@post
+				}
 				when (name) {
 					"host" -> {
 						val state = current.getExecutor("JSON.stringify(globalThis.__clineHost.state())").executeString()
@@ -298,11 +619,185 @@ class ClineHostEngine(private val context: Context) {
 						).executeString()
 						Log.i(TAG, "probe runtime -> $report")
 					}
+					// The last few frames leaving for the page (truncated in boot.js): what the agent actually
+					// streamed, which the per-frame Logcat line at 120 chars cannot show.
+					"frames" -> Log.i(TAG, "probe frames -> ${current.getExecutor("globalThis.__clineRecentFrames(6)").executeString()}")
+					// Can this runtime reach the configured endpoint? Separates "the phone cannot reach the
+					// provider" from "the agent loop never got as far as a request". The check itself lives in
+					// boot.js because it needs the provider file and fetch.
+					"net" -> {
+						current.getExecutor(
+							"""
+							globalThis.__clineNet = 'pending';
+							globalThis.__clineNetCheck().then(function (result) { globalThis.__clineNet = JSON.stringify(result); });
+							""".trimIndent(),
+						).executeVoid()
+						for (delayMs in PROBE_NET_DUMPS_MS) {
+							hostHandler.postDelayed({
+								val still = runtime ?: return@postDelayed
+								Log.i(TAG, "probe net at +${delayMs}ms -> ${still.getExecutor("String(globalThis.__clineNet)").executeString()}")
+							}, delayMs)
+						}
+					}
+					// Can the settings panel read its config and list models? This replays the two RPCs the panel issues
+					// when it opens, through the same router and bridged fetch a real tap would use — so "the picker is
+					// empty" gets an answer without needing a finger. Only the key's length is ever logged.
+					"models" -> {
+						current.getExecutor(
+							"""
+							globalThis.__clineModels = 'pending';
+							globalThis.__clineModelsCheck().then(
+								function (result) { globalThis.__clineModels = JSON.stringify(result); },
+								function (error) { globalThis.__clineModels = 'failed: ' + String(error && error.message ? error.message : error); }
+							);
+							""".trimIndent(),
+						).executeVoid()
+						for (delayMs in PROBE_NET_DUMPS_MS) {
+							hostHandler.postDelayed({
+								val still = runtime ?: return@postDelayed
+								Log.i(TAG, "probe models at +${delayMs}ms -> ${still.getExecutor("String(globalThis.__clineModels)").executeString()}")
+							}, delayMs)
+						}
+					}
+					// Would a turn see the workspace's rules? Probed through the SDK's own fs shim, so a passing probe
+					// means discovery works — not that a second read path works. Needs the `rules` reader installed at
+					// boot (see `installWorkspaceFsReader` in boot.js).
+					"rules" -> {
+						current.getExecutor(
+							"""
+							globalThis.__clineRules = 'pending';
+							if (!globalThis.__clineRulesCheck) { globalThis.__clineRules = 'no rules reader (no core bundle or no workspace root)'; }
+							else { globalThis.__clineRulesCheck().then(
+								function (result) { globalThis.__clineRules = JSON.stringify(result); },
+								function (error) { globalThis.__clineRules = 'failed: ' + String(error && error.message ? error.message : error); }
+							); }
+							""".trimIndent(),
+						).executeVoid()
+						for (delayMs in PROBE_NET_DUMPS_MS) {
+							hostHandler.postDelayed({
+								val still = runtime ?: return@postDelayed
+								Log.i(TAG, "probe rules at +${delayMs}ms -> ${still.getExecutor("String(globalThis.__clineRules)").executeString()}")
+							}, delayMs)
+						}
+					}
+					// The synchronous half of the workspace bridge: do `existsSync` / `readFileSync` reach Termux, and what
+					// does each round trip cost while the host thread is parked? Answered in one line — a sync call cannot
+					// come back "pending", which is precisely why it needed its own transport.
+					"syncfs" -> {
+						val report = current.getExecutor(
+							"""
+							(function () {
+								try {
+									return String(globalThis.__clineSyncFsCheck ? globalThis.__clineSyncFsCheck() : 'no sync fs reader (no core bundle or no workspace root)');
+								} catch (e) { return 'ERR: ' + (e && e.message ? e.message : e); }
+							})();
+							""".trimIndent(),
+						).executeString()
+						Log.i(TAG, "probe syncfs -> $report")
+					}
+					// Which async primitives actually complete in this runtime. The turn hangs somewhere, and
+					// everything that could be involved — timers, `fs/promises`, sockets — is libuv-driven, so
+					// the answer decides whether the fix is a shim or an event loop. Each probe records into its
+					// own key; whatever still says "pending" after 15s never completes.
+					"async" -> {
+						current.getExecutor(
+							"""
+							globalThis.__clineAsync = {};
+							var done = function (name) { return function (value) { globalThis.__clineAsync[name] = 'ran:' + String(value === undefined ? '' : JSON.stringify(value)).slice(0, 60); }; };
+							globalThis.setTimeout(function () { globalThis.__clineAsync.nativeTimer = 'ran'; }, 30);
+							Promise.resolve('microtask').then(done('promise'));
+							try {
+								var fs = require('node:fs');
+								var path = (process.env.CLINE_DIR || '/data/local/tmp') + '/async-probe.txt';
+								fs.promises.writeFile(path, 'probe').then(function () {
+									globalThis.__clineAsync.fsWrite = 'ran';
+									return fs.promises.readFile(path, 'utf8');
+								}).then(function (text) { globalThis.__clineAsync.fsRead = 'ran:' + String(text); }, function (e) { globalThis.__clineAsync.fs = 'failed: ' + e.message; });
+							} catch (e) { globalThis.__clineAsync.fs = 'threw: ' + e.message; }
+							try {
+								require('node:sqlite');
+								globalThis.__clineAsync.sqlite = 'loaded';
+							} catch (e) { globalThis.__clineAsync.sqlite = 'failed: ' + String(e.message).slice(0, 120); }
+							""".trimIndent(),
+						).executeVoid()
+						for (delayMs in PROBE_NET_DUMPS_MS) {
+							hostHandler.postDelayed({
+								val still = runtime ?: return@postDelayed
+								Log.i(TAG, "probe async at +${delayMs}ms -> ${still.getExecutor("JSON.stringify(globalThis.__clineAsync)").executeString()}")
+							}, delayMs)
+						}
+					}
 					else -> Log.i(TAG, "probe $name -> ${current.getExecutor(name).executeString()}")
 				}
 			} catch (error: Exception) {
 				Log.e(TAG, "host probe '$name' failed", error)
 			}
+		}
+	}
+
+	/**
+	 * Deliver a `TaskService.newTask` frame as if the page had sent it, then dump the frames that come back.
+	 * Used only by the debug `task` probe: a turn takes seconds and no other probe can run mid-session
+	 * (`onCreate` is the only place probes are read), so the follow-up dumps are what makes one adb command
+	 * enough to see the answer, not just that something started.
+	 */
+	private fun injectProbeTask(v8Runtime: V8Runtime, prompt: String) {
+		sendProbeFrame(
+			v8Runtime,
+			"TaskService",
+			"newTask",
+			JSONObject().put("text", prompt),
+		)
+		dumpFramesAfterwards()
+	}
+
+	/**
+	 * Deliver a `TaskService.askResponse` frame, which is what the WebView's Approve/Reject buttons send.
+	 * Every tool call pauses on an ask (`toolPolicies` default to asking), so without this a turn driven from
+	 * adb stops at the first tool and the thing worth verifying — does the executor reach Termux, what does
+	 * the bridge do with a real body — never happens.
+	 */
+	private fun injectProbeAskResponse(v8Runtime: V8Runtime, responseType: String, text: String) {
+		val message = JSONObject().put("responseType", responseType)
+		if (text.isNotEmpty()) {
+			message.put("text", text)
+		}
+		sendProbeFrame(v8Runtime, "TaskService", "askResponse", message)
+		dumpFramesAfterwards()
+	}
+
+	/** Send one webview-shaped `grpc_request` frame into the host runtime. */
+	private fun sendProbeFrame(v8Runtime: V8Runtime, service: String, method: String, message: JSONObject) {
+		val frame = JSONObject()
+			.put("type", "grpc_request")
+			.put(
+				"grpc_request",
+				JSONObject()
+					.put("service", service)
+					.put("method", method)
+					.put("request_id", "probe-${System.currentTimeMillis()}")
+					.put("is_streaming", false)
+					.put("message", message),
+			)
+		evaluate(v8Runtime, "globalThis.__clineHost.receive(${JSONObject.quote(frame.toString())});")
+		Log.i(TAG, "probe frame sent -> $frame")
+	}
+
+	/**
+	 * Log the frames that arrive after an injected request. A turn takes seconds and probes only run from
+	 * `onCreate`, so these follow-ups are what make one adb command enough to see a result rather than only
+	 * that something started.
+	 */
+	private fun dumpFramesAfterwards() {
+		for (delayMs in PROBE_FRAME_DUMPS_MS) {
+			hostHandler.postDelayed({
+				val still = runtime ?: return@postDelayed
+				try {
+					Log.i(TAG, "frames at +${delayMs}ms -> ${still.getExecutor("globalThis.__clineRecentFrames(4)").executeString()}")
+				} catch (error: Exception) {
+					Log.w(TAG, "frame dump at +${delayMs}ms failed", error)
+				}
+			}, delayMs)
 		}
 	}
 

@@ -9,7 +9,7 @@
 
 import type { AgentClient } from "./agent/agent-client";
 import { isHostInbound, type HostInbound, type HostOutbound } from "./protocol";
-import { registerBootServices, type BridgeLogger, type HostBridge } from "./rpc/boot-services";
+import { registerBootServices, type BridgeLogger, type HostBridge, type ProviderSettingsWriter } from "./rpc/boot-services";
 import { RpcRouter } from "./rpc/router";
 import type { HostStateSeed } from "./rpc/host-state";
 
@@ -34,9 +34,19 @@ export function createAndroidHost(options: {
 	logger?: BridgeLogger;
 	/** SDK-backed agent; omit until ClineCore is wired and task RPCs will fail loudly. */
 	agent?: AgentClient;
+	/**
+	 * Persists provider settings saved from the webview's settings screen. Omit it and those RPCs answer with an
+	 * error frame — better than accepting a save that goes nowhere.
+	 */
+	providerSettings?: ProviderSettingsWriter;
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
-	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger);
+	const bridge = registerBootServices(
+		router,
+		options.seed ?? {},
+		options.logger ?? defaultLogger,
+		options.providerSettings,
+	);
 	if (options.agent) {
 		bridge.attachAgent(options.agent);
 	}

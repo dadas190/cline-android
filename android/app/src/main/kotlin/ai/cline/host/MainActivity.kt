@@ -1,5 +1,6 @@
 package ai.cline.host
 
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
@@ -252,6 +253,11 @@ class MainActivity : AppCompatActivity() {
 			"bridge" ->
 				"JSON.stringify({clineAndroid: typeof window.ClineAndroid, post: typeof (window.ClineAndroid && window.ClineAndroid.postMessage), " +
 					"standalone: typeof window.standalonePostMessage, shim: typeof window.__clineShimInstalled, deliver: typeof window.__clineDeliverFrame})"
+			// The tail of what the user would actually see. Reading rendered text is the only way to tell
+			// "the agent answered" from "the host streamed frames nobody painted", so this is what a turn
+			// is verified against together with the `task` host probe.
+			"chat" ->
+				"JSON.stringify({len: (document.body.innerText || '').length, tail: (document.body.innerText || '').slice(-1800)})"
 			else -> requested
 		}
 		android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
@@ -270,6 +276,15 @@ class MainActivity : AppCompatActivity() {
 		android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
 			engine?.debugProbe(probe)
 		}, 4000)
+	}
+
+	override fun onNewIntent(intent: Intent) {
+		super.onNewIntent(intent)
+		// `singleTask` means a second `am start` lands here with the activity (and its Javet runtime, and the
+		// in-flight session) intact. Set the intent so the probe extras are readable, then run whatever probe
+		// this delivery carries — that is how a headless turn gets its `approve` while it is waiting on one.
+		setIntent(intent)
+		maybeRunHostProbe()
 	}
 
 	override fun onDestroy() {

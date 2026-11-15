@@ -33,21 +33,44 @@ export interface HostToolPolicy {
 }
 
 /**
- * Tools that only read and may run without a prompt. Everything else — `editor`, `apply_patch`,
- * `run_commands`, MCP tools, browser — is confirmed on device, which is stricter than the desktop
+ * Tools that only read and may run without a prompt. Everything else — `editor`, `run_commands`,
+ * MCP tools, browser — is confirmed on device, which is stricter than the desktop
  * defaults because a phone shows no diff preview before a call runs.
  */
 export const AUTO_APPROVED_TOOLS: readonly string[] = ["read_files", "search_codebase", "fetch_web_content"];
+
+/**
+ * Tools the SDK registers but this host cannot honour, whatever executor it spreads in.
+ *
+ * The SDK builds executors as `{ ...createDefaultExecutors(), ...(host overrides ?? {}) }`
+ * (`sdk/packages/core/src/extensions/tools/index.ts:217`), so **any tool the host does not implement gets the
+ * desktop implementation rather than nothing**. `apply_patch` is the dangerous one of those: it reads and writes
+ * through `node:fs/promises`, which in this runtime runs as the *app's* UID, while the workspace lives in
+ * Termux's private home (`/data/data/com.termux/files/home`) — so a patch would land somewhere the user cannot
+ * see and their shell cannot reach, behind an approval that promised a real edit. `editor`, which does go
+ * through Termux, covers the same need; `apply_patch` stays off until it has a Termux-backed implementation.
+ */
+export const UNSUPPORTED_TOOLS: readonly string[] = ["apply_patch"];
 
 /**
  * Android tool policies. The wildcard comes first on purpose: `autoApprove` defaults to true in the
  * SDK, so an allowlist alone would silently auto-approve any tool added later. `"*"` is the same
  * wildcard the SDK's own callers use (see `sdk/packages/core/src/cloud/controller.ts`).
  */
-export function buildAndroidToolPolicies(): Record<string, HostToolPolicy> {
+export function buildAndroidToolPolicies(
+	options: { webFetch?: boolean } = {},
+): Record<string, HostToolPolicy> {
 	const policies: Record<string, HostToolPolicy> = { "*": { autoApprove: false } };
 	for (const tool of AUTO_APPROVED_TOOLS) {
 		policies[tool] = { enabled: true, autoApprove: true };
+	}
+	// Without a bridged executor the SDK's own `fetch_web_content` would run, and its global fetch never
+	// settles here — a 30 s stall and then a failure, every time. Better an absent tool than a fake one.
+	if (!options.webFetch) {
+		policies.fetch_web_content = { enabled: false, autoApprove: false };
+	}
+	for (const tool of UNSUPPORTED_TOOLS) {
+		policies[tool] = { enabled: false, autoApprove: false };
 	}
 	return policies;
 }
@@ -109,7 +132,10 @@ export function buildCoreCreateOptions(deps: {
 		clientName: deps.clientName ?? "cline-android",
 		backendMode: "local",
 		...(logger ? { logger } : {}),
-		toolPolicies: { ...buildAndroidToolPolicies(), ...(deps.toolPolicies ?? {}) },
+		toolPolicies: {
+			...buildAndroidToolPolicies({ webFetch: Boolean(deps.executors.webFetch) }),
+			...(deps.toolPolicies ?? {}),
+		},
 		capabilities: {
 			// The SDK's `ask_question` tool is an executor, not a capability: it is the only place
 			// the model can prompt the user, so it must reach the same footer the approvals use.

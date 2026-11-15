@@ -73,7 +73,7 @@ This package is standalone (not yet in the root workspace), with its own lockfil
 cd android/host
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 90 tests, no device or emulator needed
+bun test            # 233 tests, no device or emulator needed
 ```
 
 Under WSL the `.bin` shims are Windows executables, so run the compiler through bun
@@ -373,21 +373,251 @@ adb logcat | grep -E 'ClineHost|ClineWeb|ClineDebug'
 ```
 
 `cline_probe` evaluates a script in the page (`dom` dumps `#root`, `bridge` checks that
-`window.ClineAndroid` / `standalonePostMessage` installed). `cline_host_probe` takes a name — `host` reports
-`{started, bufferedFrames, agentAttached, coreBundle}`; `timers` schedules a timeout, an interval, an
-`await sleep()` and `process.nextTick`/`setImmediate` and reads them back (all five must report `ran`);
-`runtime` prints what the V8 build actually provides (`icu`, `Intl`, `fetch`, `node:sqlite`, …) — the single
-most useful line when the SDK bundle refuses to load. Anything else is evaluated as a JS expression, so a
-frame can be injected directly; through `adb shell` that needs nested quoting, e.g.
+`window.ClineAndroid` / `standalonePostMessage` installed, `chat` prints the tail of the rendered text — what a
+turn is verified against). `cline_host_probe` takes a name:
+
+| Name | What it answers |
+| --- | --- |
+| `host` | `{started, bufferedFrames, agentAttached, coreBundle, providerFile, clineDir, provider}` — `provider` is redacted, never the key |
+| `timers` | schedules a timeout, an interval, an `await sleep()`, `process.nextTick` and `setImmediate`, reads them back (all five must report `ran`) |
+| `runtime` | what the V8 build actually provides (`icu`, `Intl`, `fetch`, `node:sqlite`, `Response`, `ReadableStream`, …) — the most useful line when the SDK bundle refuses to load |
+| `async` | which async primitives complete here. Anything still `pending` after 15 s never will: that is how `fs/promises` was proven to hang, and why it is shimmed |
+| `net` | runs boot.js's `__clineNetCheck()` — a request to `<baseUrl>/models` through the *bridged* fetch, reporting status and latency. Separates "the phone cannot reach the provider" from "the agent never asked" |
+| `models` | replays the two RPCs the settings panel issues on open — `readProviderConfig` (base URL, key **length**, selected model) and `refreshOpenAiModels` (the real listing from `<baseUrl>/models` over the bridged fetch). Answers "the model dropdown is empty" without a finger on the screen |
+| `rules` | what a turn would find in the workspace, read through the SDK's own fs shim: `{workspace:{entries…}, rulesDir:{entries, ruleBytes}}`. A passing probe means discovery works, not that a second read path works |
+| `syncfs` | the same question for `node:fs`'s **synchronous** API — `existsSync`, `readdirSync`, `readFileSync` — answered in one line with a round-trip time per answer, because those calls park the host thread and cannot come back "pending" |
+| `frames` | the last frames leaving for the page as digests (kind, transcript row count, tail of the last row) — a 4 KB Logcat entry cannot hold one state snapshot, so these are summarised in JS |
+| `task`, `task:<text>` | injects a `TaskService.newTask` frame exactly as the webview sends one and dumps frames back at +3/10/25/60/120 s. One command drives a whole turn with no keyboard and no settings screen |
+| `approve`, `reject` | answers whatever the session is asking right now (`TaskService.askResponse` with `yesButtonClicked` / `noButtonClicked`). Every tool asks, so without these a headless turn stops at its first tool call and the interesting part — does the executor reach Termux — never happens |
+| `respond:<type>`, `reply:<text>` | the same call with an explicit response type, or a `messageResponse` carrying text (answers a `followup`/`recall_user` ask) |
+| `saveprovider:<providerId>\|<modelId>[ \|<baseUrl>]` | drives `ModelsService.updateApiConfigurationProto` — the RPC the settings screen's Save button sends — and logs the redacted result. Confirms field mapping, the merge with what is on disk (a key the form did not resend survives) and the 0600 write, without a keyboard |
+
+Since `MainActivity` is `launchMode="singleTask"`, a second `am start` delivers a fresh probe to the **running** app
+(`onNewIntent`) instead of spawning another Javet runtime — that is what makes `task:` … wait … `approve` work as two
+adb commands against one in-flight turn.
+
+Anything else is evaluated as a JS expression, though through `adb shell` that needs nested quoting — which is
+why the named probes exist:
 
 ```bash
-adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe 'globalThis.__clineHost.receive(JSON.stringify({type:\"grpc_request\",grpc_request:{service:\"cline.TaskService\",method:\"newTask\",message:{text:\"hi\"},request_id:\"p1\"}}))'"
+adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe 'task:Reply with one short sentence'"
 ```
 
 Both probes are gated on `FLAG_DEBUGGABLE`. `WebChromeClient` forwards page console output (info at `D`, so the webview's chatty
 postMessage logging stays out of the default filter), and debuggable builds enable
 `setWebContentsDebuggingEnabled` for chrome://inspect over
 `adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>`.
+
+## Provider selection and the network path
+
+A turn needs three things the phone does not get from a desktop install: which model to call, a way to reach
+it, and somewhere writable to keep sessions. Each has one answer on Android, and none of them is a default.
+
+**`provider.json` — which model.** `ClineCore.start` takes provider config per turn, so the selection is read
+per turn from `<filesDir>/host/provider.json`:
+
+```json
+{ "providerId": "openai-compatible", "modelId": "unsloth/Qwen3.8-Flash-Next-GGUF",
+  "apiKey": "sk-…", "baseUrl": "https://example.test/v1",
+  "contextWindow": 32768, "maxOutputTokens": 2048, "temperature": 0.3,
+  "headers": { "X-Request-Tags": "phone" } }
+```
+
+`parseProviderSelection` accepts the flat form above and the SDK's own record shape (`id` plus a `settings`
+object), trims blanks, and returns undefined for anything unusable — a half-written file must not stop the host
+from booting. Values it cannot use are dropped rather than guessed at: `"contextWindow": "8k"` becomes unset (a
+NaN budget is worse than a default one), an unknown `reasoningEffort` becomes unset, and a header with an empty
+value disappears.
+
+Beyond provider/model/key/baseUrl, the file can declare what the model can actually do, because the SDK's
+per-provider defaults are wrong for most local GGUFs:
+
+| Field | Becomes | Why it matters here |
+|---|---|---|
+| `contextWindow`, `maxInputTokens` | `knownModels[modelId]` | What compaction and request budgets are computed against. Undeclared, a 8K model is treated like a 128K endpoint and the turn dies on a provider error. |
+| `maxOutputTokens` | `maxTokensPerTurn` + `knownModels[modelId].maxTokens` | Caps reply length; the one knob that fixes a model that truncates mid-sentence. |
+| `temperature` | `temperature` | Passed through, including `0`. |
+| `thinking`, `reasoningEffort` | same names | Only `low`/`medium`/`high` are accepted. |
+| `headers` | `headers` | Gateway/proxy headers on every call. |
+
+`buildTurnConfig` then composes the session config: provider fields at the top level *and* in `providerConfig`
+(different parts of the SDK read each, so the model knobs go into both), the workspace as `cwd`, Cline's system
+prompt from the core bundle, checkpoints off (they need a git the shell target may not have), and
+sub-agents/agent teams off (they need a hub). Editing the file takes effect on the next message — no restart.
+
+**The webview can write this file now.** `ModelsService.updateApiConfigurationProto` / `updateApiConfiguration`
+(the settings screen's Save button) map `ModelsApiOptions` onto a selection and merge it into what is on disk:
+`selectionFromApiConfigurationPatch` reads the provider-specific slots (`actModeOpenAiModelId`, `ollamaBaseUrl`, …)
+for the mode the session is in, and `mergeProviderSelection` fills the rest from the stored file — so an options-only
+save does not erase a key the page keeps to itself. A save that would leave no provider or no model is refused and
+the previous file survives; what gets logged is the redacted status. The snapshot carries the current selection as
+`apiConfiguration`, so the panel opens showing what is configured instead of an empty form. Still missing: a model
+catalog, so the picker cannot list anything — typing an id works, browsing does not.
+
+To provision or script a device instead of using the screen:
+
+```bash
+adb push provider.json /data/local/tmp/provider.json
+adb shell run-as ai.cline.host mkdir -p files/host
+adb shell run-as ai.cline.host cp /data/local/tmp/provider.json files/host/provider.json
+adb shell run-as ai.cline.host chmod 600 /data/data/ai.cline.host/files/host/provider.json
+```
+
+A file rather than an intent extra on purpose: intent arguments show up in `dumpsys` and Logcat. The credential
+never goes to Logcat either — `providerStatus()` reports only `{configured, providerId, modelId, baseUrl,
+credential: "provided" | "none"}`, which is what the `host` probe and the boot line print.
+
+**Home directory.** The SDK resolves its storage from `$CLINE_DIR` / `$HOME/.cline` at module load. Under Javet
+there is no `HOME`, so libuv falls back to the passwd entry and home becomes `/data`, which the app cannot
+write: a session start dies with `EACCES: permission denied, mkdir '/data/.cline/data/sessions'`. boot.js sets
+`HOME=<filesDir>` and `CLINE_DIR=<filesDir>/.cline` before it requires the core bundle, so sessions land in
+`files/.cline/data/sessions/<id>/` like any other host.
+
+**HTTP is bridged, not native.** Javet's Android Node build never pumps libuv's event loop. Timers were the
+first symptom (hence boot.js's queue), but it also means `fetch` never settles and every
+`node:fs/promises` call stays pending forever — no result, no rejection, no timeout. A turn made of those calls
+simply stops, with nothing in the log to read. So:
+
+- **Provider HTTP goes through the app.** `ClineNative.requestHttp(id, json)` starts a request on a Kotlin
+  thread (`HttpURLConnection`); Kotlin answers with `__clineHttpHead` / `__clineHttpChunk` (base64) /
+  `__clineHttpEnd` / `__clineHttpFail`. That turns into a real `Response` over a `ReadableStream` and is handed to
+  the SDK as `providerConfig.fetch` — the same hook proxy support uses on every other host, so no SDK change was
+  needed. The JS half lives in `host/src/net/http-bridge.ts` (boot.js only wires it up), because three things
+  about it are easy to get wrong and none of them fail loudly:
+  - **Backpressure.** Kotlin reads the socket flat out and posts every chunk onto the one host thread that also
+    carries webview frames, so an unbounded stream buffers the whole response and starves the UI. The bridge
+    counts undelivered bytes and calls `ClineNative.pauseHttp` / `resumeHttp` around a 1 MiB / 256 KiB mark; the
+    Kotlin read loop parks in between.
+  - **Cancellation.** A cancelled turn rejects with `name === "AbortError"` — otherwise the SDK files a user's
+    Stop press as a provider failure. Aborting also disconnects the socket via `cancelHttp`.
+  - **Bodies keep their bytes.** Text goes as `body`, `Uint8Array`/`ArrayBuffer` as base64 in `bodyBase64`; a body
+    that is neither (a stream, a plain object) is rejected rather than stringified into `[object Object]`.
+  Kotlin also drops any caller-supplied `Accept-Encoding` — `HttpURLConnection` only inflates transparently when
+  *it* added that header, so honouring the SDK's gzip request would feed compressed bytes to a JSON parser — and
+  reports the post-redirect URL in the head. Headers are never logged: they carry the key.
+- **`node:fs/promises` is shimmed over the sync API** by `src/shims/fs-promises.ts` + `fs-promises-impl.ts`,
+  wired in by esbuild's `fsPromisesShim` plugin (which also redirects `node:fs` so `.promises` reached through
+  the module object cannot hang either; both keep the real synchronous exports). Each `*Sync` call gets a
+  promise-returning twin automatically; `open()` returns a `FileHandle`-shaped object over an fd; `watch` throws
+  with an explanation instead of registering a handle nobody will ever poll. Blocking is fine here — the runtime
+  is single-threaded and Kotlin drives it tick by tick, so nothing else could progress during the write anyway.
+
+**Every tool must be implemented or disabled.** The SDK builds executors as
+`{ ...createDefaultExecutors(), ...(host overrides ?? {}) }` (`sdk/packages/core/src/extensions/tools/index.ts:217`),
+so a tool the host does not implement silently gets the **desktop** implementation rather than nothing. Two of
+those mattered here:
+
+- `fetch_web_content` → the built-in uses global `fetch`, which never settles on this runtime; it would stall for
+  its own 30 s timeout and then fail, every time. `src/exec/web-fetch.ts` implements it over the same bridged
+  fetch (HTML reduced to prose, byte cap, readable failures), and `buildAndroidToolPolicies({ webFetch })`
+  disables the tool when no bridge exists — an absent tool beats a fake one.
+- `apply_patch` → the built-in reads and writes `node:fs/promises`, which runs as the **app's** UID while the
+  workspace lives in Termux's private home, so a patch would land where neither the user nor their shell can see
+  it. It is disabled (`UNSUPPORTED_TOOLS`) until it has a Termux-backed implementation; `editor` covers the same
+  need through the execution target.
+**Two filesystems, and only one of them is the workspace.** The JS runtime and the execution target do not share
+a view of storage: `node:fs` (including the sync shim) runs as `ai.cline.host`, while the default workspace root
+is Termux's home, `/data/data/com.termux/files/home/cline-workspace`, which belongs to `com.termux`:
+
+```
+$ adb shell run-as ai.cline.host ls -d /data/data/com.termux/files/home/cline-workspace
+ls: Permission denied
+```
+
+Everything that reaches a file *through an executor* (`read_files`, `search_codebase`, `editor`, `run_commands`)
+is fine — those commands run as Termux. Anything in the SDK that touches a workspace path with `node:fs` directly
+gets `EACCES`, or sees nothing at all. Both halves of that API are now bridged: async reads retry in the execution
+target (below), and sync reads do too — which needed its own transport, because `existsSync` has no promise to await
+and no loop to pump while the caller blocks.
+
+**A synchronous command round trip, and why it cannot deadlock.** `ClineNative.runCommandSync` is a Javet callback that
+returns a value: it starts a Termux command and parks the host thread until the answer arrives. That is safe here for one
+reason — the answer comes back on Android's **main** thread (Termux's `PendingIntent` receiver, and the watchdog is posted
+to the main looper too), while every script evaluation in the engine is *posted* to the host thread rather than run from
+it. Nothing can try to enter V8 while it is held, so the parked thread simply queues work behind itself. The wait is
+capped at 6 s (`SYNC_COMMAND_WAIT_MS`) and any sync read slower than 1.5 s logs a warning, because that queue also carries
+the webview. It serves reads only: a write that has to be synchronous belongs on the async command channel, where a
+timeout is recoverable.
+
+**Workspace reads that fail here go and ask Termux.** `src/shims/fs-promises-impl.ts` accepts an optional reader
+(`setRemoteFsReader`, installed from `core-entry.ts` at boot) and consults it when a read of a path under the workspace
+root fails with `EACCES` / `EPERM` / `ENOENT` / `ENOTDIR`. boot.js implements that reader over `runCommand` — `cat` for
+a file, `find -maxdepth 1 -printf '%y\t%f\n'` for a directory, a `[ -d ] / [ -e ]` test for `stat` — plus a `sync` half
+over `runCommandSync`, so `readFile`, `readdir`, `stat`, `access` and `realpath` answer for the workspace, and `shims/fs.ts`
+shadows the seven synchronous names (`existsSync`, `readFileSync`, `readdirSync`, `statSync`, `lstatSync`, `accessSync`,
+`realpathSync`) that a caller importing `node:fs` directly would otherwise take from the builtin. What that buys, and what it costs:
+
+
+- **Project rules, workflows and skills are found.** The user-instruction loader imports `node:fs/promises` at module
+  top (`sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts:1`) with no injectable filesystem, so
+  the shim is the only place this fix could live. Rules reach the model because `composeSystemPrompt` merges discovered
+  rules onto the host's own `systemPrompt` (`runtime/orchestration/session-runtime-orchestrator.ts`) and every extension
+  kind is enabled unless a caller narrows the list (`DEFAULT_RUNTIME_CONFIG_EXTENSIONS`).
+- Only paths under the declared root are ever routed out, so a mistyped `CLINE_DIR` cannot turn into shell chatter, and
+  a read that works locally never pays a round trip. Each remote one costs a Termux command (~0.5 s), which is why this
+  serves discovery at session start rather than bulk file reads — those still belong to the executors.
+- A remote `stat` reports kind truthfully but zero for size and mtime. Anything that needs real metadata must use an
+  executor, and the fallback says so in its type rather than inventing numbers.
+
+Verified on device with `cline_host_probe rules`, which reads through the same shim a turn uses: before, it reported
+`{rulesDir:{ok:false,error:"ENOENT … scandir"}}`; after creating `.clinerules/style.md` in the workspace it reports
+`{rulesDir:{ok:true,entries:[{name:"style.md",bytes:36}]}}`.
+
+Two traps here, both paid for on device:
+
+- **An override has to forward every argument.** `statSync(path, { throwIfNoEntry: false })` is how `@cline/core` probes
+  an *optional* file (`getCachedSettings` for `global-settings.json`). A first cut of the workspace override called
+  `statSync(path)` and dropped the options, so a missing-but-optional file threw ENOENT instead of returning `undefined`,
+  plugin discovery caught it, and the session reported that as its start error — every task failed inside 70 ms with
+  something that read like a plugin bug. The same care applies to "no entry" answers that do not throw: `{ throwIfNoEntry:
+  false }` returns `undefined`, which is only *this process's* opinion, so the sync overrides treat it as a miss and ask
+  the target before answering.
+- **The fake target cannot catch a script that only a real shell rejects.** `test/support/minishell.ts` interprets
+  loosely, so `mkdir -p … || { …; exit 0; fi }` — a `{ …; }` group closed with `fi` — ran green while dash answered
+  `Syntax error: "fi" unexpected (expecting "}")`. That line guards the first chunk of every write in `writeBytes`, so
+  **every** file write from `editor` failed and the model worked around it with `printf`, which is what looked like a
+  sync-fs verification problem. Two things keep it from recurring: `test/support/shell-syntax.ts` + `generated-shell-syntax.test.ts`
+  check that every script the backend generates closes the clause groups it opens, and the executors now log what they
+  told the model (`[tools] editor failed: …`, `[tools] editor created …`) — a tool result returned as text used to leave
+  no trace in Logcat at all.
+
+
+With those three in place a turn runs end to end on an API 35 x86_64 emulator: `POST …/v1/chat/completions`
+through the bridge, the answer streamed into transcript rows (`[frame] transcript rows=2 last={"say":"text",…}`)
+and persisted to `files/.cline/data/sessions/<id>/<id>.messages.json`.
+
+**Three bugs stood between a turn and a real Termux command, and all three were ours.** Worth writing down because
+each one failed silently, in a direction that looked like the *other* party's fault:
+
+1. **Termux must have been opened once.** Its `$PREFIX` (`files/usr`) is unpacked on first run, so on a freshly
+   installed Termux `/data/data/com.termux/files/usr/bin/bash` does not exist and `RunCommandService` answers
+   `The executable regular file not found at path …` (err 150). Granting `com.termux.permission.RUN_COMMAND` changes
+   nothing — the gate is a missing filesystem, not a permission. On an emulator:
+   `adb shell am start -n com.termux/.app.TermuxActivity`, wait for `Bootstrap packages installed successfully.`
+2. **The result `PendingIntent` must be mutable.** Termux returns stdout/stderr/exit code as *fill-in* extras on
+   `pendingIntent.send(context, RESULT_OK, resultIntent)` (termux-shared `ResultSender`). Since Android 12 an
+   immutable PendingIntent refuses fill-in extras, so our receiver woke with only its own request id and no result —
+   every command, including a successful one, came back looking empty. The base intent still names our non-exported
+   receiver, so `FLAG_MUTABLE` only lets Termux add extras.
+3. **Success is not `err == 0`.** termux-shared fills `err` from `Activity.RESULT_OK`, which is **-1** in Android
+   (`RESULT_CANCELED` is 0), and the key is `err`, not `errCode`. Testing `!= 0` turned every success into
+   "Termux reported error -1". `onResult` therefore decides on facts instead of that number: no exit code, or a
+   non-blank `errmsg`, is the only failure shape.
+
+Also pass `com.termux.RUN_COMMAND_BACKGROUND=true`: without it the command opens Termux's terminal session on screen
+and its `[Process completed - press Enter]` trailer arrives inside captured stdout, which the model then reads as
+program output.
+
+To see *why* Termux refused, raise its log level (debuggable builds only) and re-run:
+`adb shell "run-as com.termux sed -i 's/name=\"log_level\" value=\"1\"/name=\"log_level\" value=\"2\"/' shared_prefs/com.termux_preferences.xml"`.
+At verbose level `RunCommandService` prints every result key it is about to use plus the reason — that log line is
+what found bugs 2 and 3, after guessing from source had produced a wrong answer (there is no per-app switch in
+Termux's settings UI; the gate is `allow-external-apps` in `~/.termux/termux.properties`, whose default is `false`).
+
+Verified on device with all three fixed: a turn calling `run_commands` with
+`echo OUT_TOKEN_9; echo ERR_TOKEN_9 >&2; exit 7` came back with stdout `OUT_TOKEN_9`, stderr `ERR_TOKEN_9` and exit
+code `7`, and `read_files` on `/data/data/com.termux/files/home/cline-workspace/probe.txt` returned the file. Driving
+that from adb needs the approval probes in the table earlier, since every tool asks.
 
 ## Status
 
@@ -399,17 +629,41 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   partial text/reasoning rows that survive a transcript refresh, the composition layer that builds
   real `ClineCore` options with Android-safe tool policies, the `createAndroidHost` root, the
   `startHost` Javet surface, the esbuild bundle (checked by requiring it in Node and driving an RPC
-  frame through it), and the executable fake-target test suite (155 tests). The conformance gate runs
+  frame through it), and the executable fake-target test suite. The conformance gate runs
   green against a built `@cline/core`, so the port matches the real SDK today rather than in principle.
-  The Kotlin shell now compiles, installs and runs on an emulator, the reused webview renders and talks to
-  the host over the bridge end to end, and **the SDK core loads and attaches on device**: with
-  `cline-core.cjs` bundled from `@cline/core`, a cold start reports `{ok: true, agentAttached: true}` on an
-  API 35 x86_64 emulator while the webview paints the real onboarding screen.
-- **Next:** provider credentials and the settings RPC surface behind them — the reused webview's onboarding
-  posts `StateService`/`ModelsService` methods that are still stubs, so there is no way yet to put an API key
-  on the device or pick a model, which is what a real turn needs (`ClineCore.start` takes provider config per
-  turn). Then the model catalog (currently answering empty), MCP host integration, and an arm64 run, which no
-  build here can execute.
+  The Kotlin shell compiles, installs and runs on an emulator, the reused webview renders and talks to the host
+  over the bridge end to end, and **a real model turn completes on device**: with a `provider.json` pointing at
+  an OpenAI-compatible endpoint, the bridged HTTP path, the sync fs shim and a pinned home directory, a cold
+  start reports `{ok: true, agentAttached: true}`, the provider answers, the reply streams into transcript rows
+  and the session persists under `files/.cline/data/sessions/` (API 35 x86_64 emulator). **A tool call driven from a
+  real turn now works on device too**: `run_commands` returned stdout, stderr and exit code `7` from Termux, and
+  `read_files` read a file from the Termux workspace — both answered through the debug `approve` probe, since every
+  tool asks. What it took is written up above under Termux; two of the three bugs would have looked like Termux's
+  fault forever without its verbose log. **Provider settings can be saved from the webview**: an
+  `updateApiConfigurationProto` frame on device mapped the field names, merged into the existing file (key and base
+  URL preserved), wrote it 0600, and published the new model back in the state snapshot. **The provider panel itself now
+  works** — `readProviderConfig` / `writeProviderConfig` / `commitModelSelection` are implemented, so the settings screen
+  opens showing the configured endpoint (key as a length, never the key) instead of empty fields that fail to save; note
+  that this panel is driven by `useProviderConfig`, *not* by the state snapshot, which is why saving alone was not enough.
+  **The model dropdown lists real models**: `refreshOpenAiModels` fetches `<baseUrl>/models` through the bridged fetch and
+  `cline_host_probe models` returned `{read:{baseUrl:"https://…/v1",apiKeyLength:43,model:"…"},list:{count:5,first:[…]}}`
+  on device. **Project rules are read**: the fs shim now retries failed workspace reads in Termux (see **two
+  filesystems**), and `cline_host_probe rules` lists `.clinerules/style.md` with its bytes where it used to report
+  `ENOENT … scandir`. **`node:fs`'s synchronous API reaches the workspace too**: `ClineNative.runCommandSync` answers a
+  Termux command inside the callback (safe because results arrive on the main thread while every script evaluation is
+  *posted* to the host thread), and `cline_host_probe syncfs` returned `{bridge:"present", workspace:{exists:true,
+  entries:["probe.txt",".clinerules","sync-check.txt","sync-check3.txt"], …}, rulesDir:{entries:["style.md"], …}}` with
+  round trips of 16–70 ms after a 690 ms cold first call. **And file writes now work**: `editor` created a new workspace
+  file and the model read it back in the same turn — `[tools] editor created …/sync-check3.txt (6 chars)`, no shell
+  fallback. The reason it used to loop was not the filesystem bridge but a typo in the write script's `mkdir` guard
+  (`… || { …; exit 0; fi }`), which dash — the backend runs scripts through `sh -c`, not bash — refused to parse, so
+  *every* write failed and the model fell back to `printf`; see **two filesystems** for why no test caught it.
+- **Next:** MCP host integration, which will hit the same wall as provider HTTP — its SSE/WebSocket transports also
+  depend on sockets that never complete here (the stdio transport needs a process this app cannot spawn as Termux).
+  Then an arm64 run, which no build here can execute; and a real provider catalog for the pickers that ask
+  `resolveProviderModels` / `listProviders`, which still answer "nothing resolved" rather than pretending. Worth doing
+  alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes
+  are now proven on device, the rest of that surface is not.
 
 ## Constraints worth knowing
 
@@ -446,7 +700,7 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   `@anthropic-ai/claude-agent-sdk`) are marked external: the SDK loads them inside a try/catch, esbuild hoists
   any bundled dynamic import into the output file, and that provider spawns a `claude` executable with ~250 MB
   platform binaries — there is no version of this that belongs on a phone.
-- **libuv never runs, so timers are ours.** Nothing in `javet-node-android:6.0.3` pumps the event loop: a
+- **libuv never runs, so timers, sockets and async fs are ours.** Nothing in `javet-node-android:6.0.3` pumps the event loop: a
   bare `setTimeout(fn, 50)` was still unfired a second later even with `performMicrotaskCheckpoint()`
   called in between, and `process.nextTick`/`setImmediate` (also loop phases) never fired either. So
   `boot.js` replaces `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` with a JS queue plus
@@ -459,6 +713,11 @@ postMessage logging stays out of the default filter), and debuggable builds enab
   `await new Promise(r => setTimeout(r, 80))`, the shape everything downstream waits on. Two consequences:
   timer precision is only as good as the tick, and a slow callback delays inbound WebView frames because
   they share the thread (hence the 64-callback cap per tick).
+  The same missing loop silences two louder things than timers: `fetch` never settles, and every
+  `node:fs/promises` call stays pending forever — no result, no rejection, no timeout, nothing in the log. A
+  turn therefore stops dead rather than failing, which is why provider HTTP is bridged through Kotlin and
+  `node:fs/promises` is shimmed over the sync API (see "Provider selection and the network path"). Confirm with
+  `cline_host_probe async`: whatever still says `pending` after 15 s cannot work here.
 - **Service names arrive fully qualified.** The generated webview client sends `cline.StateService`
   because every proto declares `package cline;`, while handlers register as `StateService`. `RpcRouter.key`
   strips the package so both spellings match; without it, *every* request from a real page failed with

@@ -11,17 +11,33 @@ import com.caoccao.javet.values.primitive.V8ValueString
  * The JS-visible half of the V8 &lt;-&gt; JVM boundary, bound onto `globalThis.ClineNative` by
  * [ClineHostEngine].
  *
- * Four methods, all strings in and Unit out. Nothing returns a Java object and nothing takes one:
+ * Nine methods, all strings in; eight return Unit. [runCommandSync] is the exception and returns a string, because its
+ * caller is `node:fs`'s synchronous API and cannot await anything.
+ * Nothing returns a Java object and nothing takes one:
  * Javet can marshal richer types, but every payload here is JSON text already, and keeping the
  * surface primitive means the JS side never depends on how a proxy resolves a method or when a
  * handle gets collected. Command results go back through `globalThis.__clineSettleCommand` (see
  * assets/host/boot.js) so that JS — not Java — owns the promise the agent awaits.
+ *
+ * [runCommandSync] is the one call that answers inside the callback, blocking the host thread until Termux replies.
+ * That is only safe because of how this engine is threaded: a command result arrives on the **main** thread (the
+ * PendingIntent receiver) and the watchdog runs there too, while every script evaluation — webview frames, inbound RPC,
+ * HTTP chunks, timer ticks — is *posted* to the host thread instead of run from it. So nothing tries to enter V8 while
+ * this callback holds it. The wait is bounded and short for that same reason: a Termux that never answers must not be
+ * able to stall the queue that carries the UI. Reads only, and only small ones — see `installWorkspaceFsReader`.
  */
 class ClineNativeBridge(
 	private val onFrame: (String) -> Unit,
 	private val onLog: (level: String, message: String) -> Unit,
 	private val onBeginCommand: (id: String, requestJson: String) -> Unit,
 	private val onStarted: (statusJson: String) -> Unit,
+	private val onRequestHttp: (id: String, requestJson: String) -> Unit,
+	private val onCancelHttp: (id: String) -> Unit,
+	private val onPauseHttp: (id: String) -> Unit,
+	private val onResumeHttp: (id: String) -> Unit,
+	private val onRunCommandSync: (requestJson: String) -> String,
+	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
+	private val runtimeProvider: () -> V8Runtime?,
 ) : IJavetDirectCallable {
 
 	private var callbackContexts: Array<JavetCallbackContext>? = null
@@ -57,13 +73,57 @@ class ClineNativeBridge(
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onStarted(args.stringAt(0)) },
 			),
+			// The runtime cannot do its own socket I/O (see ClineHostEngine.beginHttpRequest), so provider
+			// HTTP goes through these: JS starts a request by id and Kotlin answers with __clineHttp* calls.
+			JavetCallbackContext(
+				"requestHttp",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args ->
+					onRequestHttp(args.stringAt(0), args.stringAt(1))
+				},
+			),
+			JavetCallbackContext(
+				"cancelHttp",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onCancelHttp(args.stringAt(0)) },
+			),
+			// Backpressure: JS asks for no more chunks while its queue is deep. Without these the read loop
+			// would post unbounded scripts onto the host thread and buffer whole responses in memory.
+			JavetCallbackContext(
+				"pauseHttp",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onPauseHttp(args.stringAt(0)) },
+			),
+			JavetCallbackContext(
+				"resumeHttp",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onResumeHttp(args.stringAt(0)) },
+			),
+			// The synchronous half of the command channel. `node:fs`'s sync API has nothing to await, so the SDK's
+			// workspace checks (`existsSync`, `readFileSync`, `readdirSync`) get their answer before this returns.
+			// Reads only, bounded wait — see the class comment and `ClineHostEngine.runCommandSync`.
+			JavetCallbackContext(
+				"runCommandSync",
+				this,
+				JavetCallbackType.DirectCallNoThisAndResult,
+				IJavetDirectCallable.NoThisAndResult<Exception> { args ->
+					val runtime = runtimeProvider()
+						?: throw IllegalStateException("runCommandSync has no runtime to answer with")
+					V8ValueString(runtime, onRunCommandSync(args.stringAt(0)))
+				},
+			),
 		)
 		callbackContexts = contexts
 		return contexts
 	}
 
 	override fun setV8Runtime(v8Runtime: V8Runtime) {
-		// Nothing to hold: the engine owns the runtime and only calls back while it is alive.
+		// Deliberately not held. [runtimeProvider] reads the engine's own reference, which goes null when the runtime is
+		// closed — so a late `runCommandSync` fails loudly instead of writing into a dead isolate.
 	}
 }
 

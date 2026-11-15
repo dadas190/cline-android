@@ -107,6 +107,29 @@ const unicodePropertyRegex = {
 };
 
 /**
+ * `node:fs/promises` cannot work in Javet's Android Node build: libuv's thread pool never runs, so every
+ * promise it returns stays pending forever — a session start stalls before it reaches the network, with no
+ * error to read. Most of the SDK does its I/O through it, so the bundle gets the sync-backed shims in
+ * `src/shims/`. `node:fs` is redirected too, because `.promises` reached through the module object hangs the
+ * same way; both shims re-export the real synchronous API, so nothing else changes.
+ */
+const fsPromisesShim = {
+	name: "fs-promises-shim",
+	setup(build) {
+		const shimsDir = path.resolve(__dirname, "src/shims");
+		// The shims themselves must keep the real builtin — that is where their sync half comes from.
+		const fromShim = (importer) => String(importer || "").startsWith(shimsDir);
+
+		build.onResolve({ filter: /^(node:)?fs\/promises$/ }, (args) =>
+			fromShim(args.importer) ? undefined : { path: path.resolve(shimsDir, "fs-promises.ts") },
+		);
+		build.onResolve({ filter: /^(node:)?fs$/ }, (args) =>
+			fromShim(args.importer) ? undefined : { path: path.resolve(shimsDir, "fs.ts") },
+		);
+	},
+};
+
+/**
  * The optional core bundle. Built only when `@cline/core` is resolvable from this package — it is not a
  * declared dependency (this package must keep building and testing without the SDK), so the link is set up
  * once, by hand:
@@ -128,7 +151,7 @@ if (fs.existsSync(coreEntry) && fs.existsSync(coreLink)) {
 		platform: "node",
 		format: "cjs",
 		target: "node20",
-		plugins: [unicodePropertyRegex],
+		plugins: [unicodePropertyRegex, fsPromisesShim],
 		// No source map: it would be several times the bundle, and device debugging of SDK internals is
 		// done against the SDK's own dist, not a bundled copy of it.
 		sourcemap: false,

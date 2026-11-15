@@ -4,7 +4,13 @@
  *
  *   globalThis.ClineNative    the Kotlin object bound with IJavetDirectCallable
  *                             (postToWebView, log, beginCommand, onStarted)
- *   globalThis.__clinePaths   { bundle: "/data/.../cline-host.cjs", targetJson: "{...}" | null }
+ *   globalThis.__clinePaths   {
+ *                               bundle:      "/data/.../cline-host.cjs",
+ *                               coreBundle:  "/data/.../cline-core.cjs" | null,
+ *                               targetJson:  "{...}" | null,
+ *                               providerJson:"/data/.../files/host/provider.json" | null,
+ *                               homeDir:     "/data/.../files"
+ *                             }
  *
  * Everything crossing the V8 <-> JVM boundary is a string. Java objects marshalled into JS are a
  * source of subtle breakage (proxies, lifetime, method resolution), and the frames on this boundary
@@ -22,6 +28,27 @@
 	const paths = globalThis.__clinePaths;
 	if (!paths || typeof paths.bundle !== "string") {
 		throw new Error("boot.js: globalThis.__clinePaths.bundle is missing");
+	}
+
+	/* ---------------------------------------------------------------- data directory
+
+	 * The SDK resolves its storage from `$CLINE_DIR`, falling back to `$HOME/.cline`, and it reads both at
+	 * module load. Under Javet on Android there is no `HOME`, so libuv falls back to the passwd entry and
+	 * home resolves to `/data` — not writable by the app. A session start then dies with
+	 * `EACCES: permission denied, mkdir '/data/.cline/data/sessions'`, an error that never mentions the
+	 * home directory and looks like a storage bug.
+	 *
+	 * So point home at the app's private files dir before anything requires the core bundle; the SDK then
+	 * uses `<filesDir>/.cline` exactly as it would on a desktop, and sessions, machine-id and provider
+	 * settings all land somewhere writable. `CLINE_DIR` is set explicitly because relying on the fallback
+	 * means any library that reads it before us wins.
+	 */
+	if (paths.homeDir && typeof process !== "undefined" && process.env) {
+		process.env.HOME = paths.homeDir;
+		if (!process.env.CLINE_DIR) {
+			process.env.CLINE_DIR = paths.homeDir + "/.cline";
+		}
+		native.log("info", "[boot] cline data dir " + process.env.CLINE_DIR);
 	}
 
 	const hostModule = require(paths.bundle);
@@ -426,42 +453,631 @@
 	 * Logcat: the usual causes (a bundle built for another runtime, a missing native module, an unsupported
 	 * syntax feature) are otherwise indistinguishable from "not bundled".
 	 */
-	function resolveNewCore() {
+	let coreModule;
+	function loadCoreBundle() {
+		if (coreModule !== undefined) {
+			return coreModule;
+		}
+		coreModule = null;
 		if (!paths.coreBundle) {
-			return undefined;
+			return coreModule;
 		}
 		try {
 			const core = require(paths.coreBundle);
 			if (typeof core.newCore !== "function") {
 				native.log("warn", "[boot] " + paths.coreBundle + " exports no newCore(); running without an agent");
-				return undefined;
+				return coreModule;
 			}
+			coreModule = core;
 			native.log("info", "[boot] loaded core bundle " + paths.coreBundle);
-			return core.newCore;
+			return coreModule;
 		} catch (error) {
 			native.log("error", "[boot] core bundle failed to load: " + (error && error.stack ? error.stack : String(error)));
+			return coreModule;
+		}
+	}
+
+	/* ---------------------------------------------------------------- provider config
+
+	 * Which model a turn uses lives in one small JSON file under the app's private files dir, e.g.
+	 *
+	 *   { "providerId": "openai-compatible", "modelId": "…", "apiKey": "…", "baseUrl": "https://…/v1" }
+	 *
+	 * It is read per turn (stat + re-read only when the mtime moves) rather than once at boot, so a key or
+	 * model can be changed without restarting the runtime. The file — not an intent extra — is deliberate:
+	 * intent args are visible in `dumpsys` and logcat. Nothing here logs the credential; `providerStatus()`
+	 * from the bundle reports only how it was supplied.
+	 */
+	const providerPath = typeof paths.providerJson === "string" && paths.providerJson ? paths.providerJson : null;
+	let providerCache = { mtimeMs: -1, size: -1, selection: undefined };
+
+	function fileSystem() {
+		try {
+			return require("node:fs");
+		} catch (error) {
+			native.log("warn", "[provider] node:fs unavailable: " + String(error));
+			return null;
+		}
+	}
+
+	function readProviderSelection() {
+		if (!providerPath) {
 			return undefined;
 		}
+		const fs = fileSystem();
+		if (!fs) {
+			return providerCache.selection;
+		}
+		try {
+			const stats = fs.statSync(providerPath);
+			if (stats.mtimeMs !== providerCache.mtimeMs || stats.size !== providerCache.size) {
+				const parsed = JSON.parse(fs.readFileSync(providerPath, "utf8").toString().replace(/^\uFEFF/, ""));
+				providerCache = {
+					mtimeMs: stats.mtimeMs,
+					size: stats.size,
+					selection: hostModule.parseProviderSelection(parsed),
+				};
+				if (!providerCache.selection) {
+					native.log("warn", "[provider] " + providerPath + " has no usable providerId/modelId");
+				}
+			}
+		} catch (error) {
+			const code = error && error.code;
+			if (code !== "ENOENT") {
+				native.log("warn", "[provider] cannot read " + providerPath + ": " + String(error));
+			}
+			providerCache = { mtimeMs: -1, size: -1, selection: undefined };
+		}
+		return providerCache.selection;
+	}
+
+	/** Write a selection to disk and drop the read cache so the next turn sees it. */
+	function writeProviderSelection(selection) {
+		const fs = fileSystem();
+		if (!fs || !providerPath) {
+			return null;
+		}
+		fs.mkdirSync(require("node:path").dirname(providerPath), { recursive: true });
+		fs.writeFileSync(providerPath, JSON.stringify(selection, null, "\t"), { mode: 0o600 });
+		providerCache = { mtimeMs: -1, size: -1, selection: undefined };
+		return readProviderSelection();
+	}
+
+	/** Add the configured provider to the state seed so the settings screens open filled in, not blank. */
+	function seedWithProvider(seed) {
+		const apiConfiguration = hostModule.apiConfigurationForWebview(readProviderSelection());
+		if (apiConfiguration) {
+			seed.apiConfiguration = apiConfiguration;
+		}
+		return seed;
+	}
+
+	/**
+	 * Merge a patch from the webview's settings screen into what is on disk.
+	 *
+	 * Merging rather than replacing matters: an options-only save arrives with no secret (the page keeps keys in a
+	 * separate store and often does not resend them), and replacing would drop the credential that made the endpoint
+	 * work. Returns the redacted status of what is stored now, or undefined when the result would be unusable — the
+	 * RPC turns that into an error frame instead of reporting a save that did not happen.
+	 */
+	function saveProviderPatch(patch) {
+		if (!providerPath || !fileSystem()) {
+			native.log("warn", "[provider] cannot save settings: no provider file path or no filesystem");
+			return undefined;
+		}
+		const merged = hostModule.mergeProviderSelection(readProviderSelection(), patch);
+		if (!merged) {
+			native.log("warn", "[provider] settings save would leave no usable providerId/modelId; keeping the old file");
+			return undefined;
+		}
+		try {
+			writeProviderSelection(merged);
+		} catch (error) {
+			native.log("warn", "[provider] cannot write " + providerPath + ": " + String(error));
+			return undefined;
+		}
+		const status = hostModule.providerStatus(merged);
+		native.log("info", "[provider] saved from settings " + JSON.stringify(status));
+		return status;
+	}
+
+	/**
+	 * Write the provider file from JS — the hook a settings screen needs, and what QA uses before that
+	 * screen exists. Takes the same JSON shape it reads; returns the redacted status so the caller never
+	 * has to echo a credential back through Logcat.
+	 */
+	globalThis.__clineSaveProvider = function (json) {
+		if (!providerPath) {
+			return JSON.stringify({ ok: false, error: "no providerJson path was passed to boot.js" });
+		}
+		if (!fileSystem()) {
+			return JSON.stringify({ ok: false, error: "node:fs unavailable" });
+		}
+		let parsed;
+		try {
+			parsed = JSON.parse(json);
+		} catch (error) {
+			return JSON.stringify({ ok: false, error: "invalid JSON: " + String(error) });
+		}
+		const selection = hostModule.parseProviderSelection(parsed);
+		if (!selection) {
+			return JSON.stringify({ ok: false, error: "providerId and modelId are both required" });
+		}
+		try {
+			const stored = writeProviderSelection(selection);
+			const status = hostModule.providerStatus(stored);
+			native.log("info", "[provider] saved " + JSON.stringify(status));
+			return JSON.stringify({ ok: true, provider: status });
+		} catch (error) {
+			return JSON.stringify({ ok: false, error: "write failed: " + String(error) });
+		}
+	};
+
+	/* ---------------------------------------------------------------- http bridge
+
+	 * The runtime's own `fetch` never settles: its sockets need the libuv event loop, and that is not pumped
+	 * in Javet's Android Node build (the same reason timers needed a queue). So every provider call goes out
+	 * through Kotlin — `ClineNative.requestHttp(id, json)` — and comes back as `__clineHttpHead` /
+	 * `__clineHttpChunk` / `__clineHttpEnd` / `__clineHttpFail`. JS keeps the promise, like Termux commands.
+	 *
+	 * The implementation is `host/src/net/http-bridge.ts` (queueing, cancellation, body encoding — all under
+	 * test); this is only the wiring onto the native callbacks. The resulting function is handed to the SDK as
+	 * `providerConfig.fetch`, which is where the AI gateway looks for a host-supplied implementation, and to
+	 * the web-fetch executor for `fetch_web_content`.
+	 */
+	const httpBridge = hostModule.createHttpBridge({
+		requestHttp: function (id, json) {
+			native.requestHttp(id, json);
+		},
+		cancelHttp: function (id) {
+			native.cancelHttp(id);
+		},
+		// Backpressure: the bridge counts undelivered response bytes and asks the app to stop reading the
+		// socket while the host thread is behind. Older APKs lack these two; the bridge just runs unbounded.
+		pauseHttp: function (id) {
+			if (native.pauseHttp) {
+				native.pauseHttp(id);
+			}
+		},
+		resumeHttp: function (id) {
+			if (native.resumeHttp) {
+				native.resumeHttp(id);
+			}
+		},
+		log: function (level, message) {
+			native.log(level, message);
+		},
+	});
+
+	// Kotlin calls these by correlation id; the names are fixed because `ClineHostEngine.postScript` builds
+	// the call sites. They are plain functions of their arguments, so handing out the references is safe.
+	globalThis.__clineHttpHead = httpBridge.head;
+	globalThis.__clineHttpChunk = httpBridge.chunk;
+	globalThis.__clineHttpEnd = httpBridge.end;
+	globalThis.__clineHttpFail = httpBridge.fail;
+	globalThis.__clineHttpPending = httpBridge.pending;
+
+	// What the SDK gets as `providerConfig.fetch`, and what the `net` probe calls.
+	const clineFetch = function (input, init) {
+		return httpBridge.fetch(input, init);
+	};
+
+	/* ---------------------------------------------------------------- frame tee (debug)
+
+	 * Whether a turn produced anything is only visible in the frames leaving for the page, and Kotlin logs
+	 * 120 characters of each — enough to see that something streamed, not what it said. A raw dump is no
+	 * better: logcat truncates an entry at ~4 KB and one state snapshot exceeds that alone. So keep a small
+	 * ring of *digests* (what kind of frame, how many transcript rows, the tail of the last row) and log a
+	 * line whenever the transcript grows or a frame carries an error. That is a readable trail of a turn in
+	 * progress without shipping the whole state to Logcat.
+	 */
+	const RECENT_FRAMES = 12;
+	const recentFrames = [];
+	let lastMessageCount = -1;
+
+	function summarizeFrame(raw) {
+		try {
+			const response = (JSON.parse(raw) || {}).grpc_response || {};
+			if (response.error) {
+				return { kind: "error", id: response.request_id, error: String(response.error).slice(0, 300) };
+			}
+			const message = response.message || {};
+			if (typeof message.stateJson === "string") {
+				const state = JSON.parse(message.stateJson);
+				const messages = Array.isArray(state.clineMessages) ? state.clineMessages : [];
+				const last = messages[messages.length - 1];
+				return {
+					kind: "state",
+					count: messages.length,
+					last: last
+						? {
+								say: last.say,
+								ask: last.ask,
+								partial: last.partial,
+								text: String(last.text === undefined ? "" : last.text).slice(0, 220),
+							}
+						: null,
+				};
+			}
+			return { kind: "response", id: response.request_id, keys: Object.keys(message).slice(0, 8) };
+		} catch (error) {
+			return { kind: "raw", length: String(raw).length };
+		}
+	}
+
+	globalThis.__clineRecentFrames = function (limit) {
+		const want = typeof limit === "number" && limit > 0 ? Math.min(limit, recentFrames.length) : recentFrames.length;
+		return JSON.stringify(recentFrames.slice(recentFrames.length - want));
+	};
+
+	/**
+	 * Debug helper: can this runtime reach the configured endpoint? A turn that produces nothing has two
+	 * very different causes — no network from the phone, or an agent loop that never got as far as a
+	 * request — and this separates them in one probe. Reports status and a body snippet, never the key.
+	 */
+	globalThis.__clineNetCheck = function () {
+		const selection = readProviderSelection();
+		if (!selection) {
+			return Promise.resolve({ ok: false, error: "no provider configured" });
+		}
+		const base = String(selection.baseUrl || "").replace(/\/+$/, "");
+		const started = Date.now();
+		// The bridged fetch, not the runtime's own: this probe exists to test the path a turn will take.
+		return clineFetch(base + "/models", {
+			headers: selection.apiKey ? { Authorization: "Bearer " + selection.apiKey } : {},
+		}).then(
+			function (response) {
+				return response.text().then(function (body) {
+					return {
+						ok: response.ok,
+						status: response.status,
+						ms: Date.now() - started,
+						body: String(body).slice(0, 200),
+					};
+				});
+			},
+			function (error) {
+				return { ok: false, ms: Date.now() - started, error: String(error && error.message ? error.message : error) };
+			},
+		);
+	};
+
+	/* ---------------------------------------------------------------- rpc probe (debug)
+
+	 * "Can the settings screen read its config / list models?" is a question about the router, the provider file and
+	 * the bridged fetch together — all of which live on the host thread. Replaying the frame the webview would send is
+	 * how to answer it without a finger on the screen, and it also catches a handler that throws before a user has to.
+	 * Replies normally go out to the page, so frames carrying one of these request ids are resolved back here as well.
+	 */
+	const probeWaiters = new Map();
+
+	function resolveProbe(response) {
+		if (!response || typeof response.request_id !== "string") {
+			return;
+		}
+		const settle = probeWaiters.get(response.request_id);
+		if (!settle) {
+			return;
+		}
+		probeWaiters.delete(response.request_id);
+		settle(response);
+	}
+
+	globalThis.__clineRpcProbe = function (service, method, message, timeoutMs) {
+		const requestId = "probe-" + method + "-" + Math.random().toString(36).slice(2);
+		const limit = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 20000;
+		return new Promise(function (resolve) {
+			const timer = setTimeout(function () {
+				probeWaiters.delete(requestId);
+				resolve({ error: "no reply within " + limit + "ms" });
+			}, limit);
+			probeWaiters.set(requestId, function (response) {
+				clearTimeout(timer);
+				resolve(response);
+			});
+			globalThis.__clineHost.receive(
+				JSON.stringify({
+					type: "grpc_request",
+					grpc_request: {
+						service: service,
+						method: method,
+						message: message || {},
+						request_id: requestId,
+						is_streaming: false,
+					},
+				}),
+			);
+		});
+	};
+
+	/** Read the provider config and list models exactly as the settings panel does. Never includes the key. */
+	globalThis.__clineModelsCheck = function () {
+		return globalThis.__clineRpcProbe("ModelsService", "readProviderConfig", { value: "openai" }).then(function (read) {
+			return globalThis.__clineRpcProbe("ModelsService", "refreshOpenAiModels", {}).then(function (list) {
+				const message = (read && read.message) || {};
+				const ids = (list && list.message && list.message.values) || [];
+				return {
+					read: read.error
+						? { error: String(read.error).slice(0, 200) }
+						: {
+								baseUrl: message.baseUrl,
+								apiKeyLength: message.apiKeyLength,
+								model: message.actSelection ? message.actSelection.modelId : undefined,
+							},
+					list: list.error ? { error: String(list.error).slice(0, 200) } : { count: ids.length, first: ids.slice(0, 5) },
+				};
+			});
+		});
+	};
+
+	/* ---------------------------------------------------------------- workspace filesystem
+
+	 * The workspace is Termux's home, owned by a different UID: this process cannot open anything in it, so `.clinerules`,
+	 * skills and workflows were discovered as absent and skipped without a word. The core bundle's fs shim asks this
+	 * reader instead (see `host/src/shims/fs-promises-impl.ts`), and Termux can read the path. Each call is a command
+	 * round trip, which is why only paths under the workspace root are ever routed here — and why a rules directory is
+	 * worth reading once at startup rather than on every keystroke.
+	 */
+	function shq(value) {
+		return "'" + String(value).replace(/'/g, "'\\''") + "'";
+	}
+
+	/** A failed exec answers "not there" to the shim; the reason is logged so it cannot vanish with the answer. */
+	const fsFailures = new Set();
+	function reportFsFailure(what, path, detail) {
+		const key = what + ":" + path;
+		if (fsFailures.has(key)) {
+			return;
+		}
+		fsFailures.add(key);
+		native.log("warn", "[fs] " + what + " " + path + " failed in Termux: " + String(detail).slice(0, 200));
+	}
+
+	function fsCommand(script) {
+		return runCommand({ command: script, timeoutMs: 20000 });
+	}
+
+	/**
+	 * The synchronous transport's own ceiling — shorter than the async one on purpose. While this waits, the host thread
+	 * is parked inside a Javet callback and nothing else can run on it, so a slow answer must not become a stall.
+	 */
+	const SYNC_FS_TIMEOUT_MS = 5000;
+
+	/**
+	 * One Termux round trip, answered before this returns, for `node:fs`'s synchronous API.
+	 *
+	 * Null means "no answer to work with" — no bridge (an app built without `runCommandSync`), a timeout, or a transport
+	 * error — and the shim then lets the original ENOENT/EACCES stand rather than inventing one. A command that ran and
+	 * exited non-zero is not an error here; it is how "this path is not there" is reported.
+	 */
+	function runCommandSync(script) {
+		if (typeof native.runCommandSync !== "function") {
+			return null;
+		}
+		var answer;
+		try {
+			answer = JSON.parse(native.runCommandSync(JSON.stringify({ command: script, timeoutMs: SYNC_FS_TIMEOUT_MS })));
+		} catch (error) {
+			reportFsFailure("runCommandSync", script.slice(0, 60), error && error.message ? error.message : error);
+			return null;
+		}
+		if (!answer || answer.error) {
+			reportFsFailure("sync", script.slice(0, 60), answer && answer.error ? answer.error : "no answer at all");
+			return null;
+		}
+		return answer.result || null;
+	}
+
+	/** One line per child, kind then name. A file name containing a newline would confuse this, and is rare enough here not to be worth another round trip per entry. */
+	function listScript(directory) {
+		return "find " + shq(directory) + " -maxdepth 1 -mindepth 1 -printf '%y\\t%f\\n'";
+	}
+
+	/** `-L` before `-e`: a dangling symlink exists as a link but has no target to read. One command answers dir/file/missing. */
+	function kindScript(path) {
+		return (
+			"if [ -d " + shq(path) + " ]; then echo d; elif [ -e " + shq(path) + " ] || [ -L " + shq(path) + " ]; then echo f; else exit 1; fi"
+		);
+	}
+
+	function parseKind(stdout) {
+		var kind = String(stdout || "").trim();
+		if (kind === "d") {
+			return { isDirectory: true, isFile: false };
+		}
+		return kind === "f" ? { isDirectory: false, isFile: true } : null;
+	}
+
+	function parseEntries(stdout) {
+		var lines = String(stdout || "").split("\n");
+		var entries = [];
+		for (var i = 0; i < lines.length; i += 1) {
+			var tab = lines[i].indexOf("\t");
+			if (tab <= 0) {
+				continue;
+			}
+			entries.push({ name: lines[i].slice(tab + 1), isDirectory: lines[i].slice(0, tab) === "d" });
+		}
+		return entries;
+	}
+
+	function installWorkspaceFsReader(core) {
+		if (!core || typeof core.installWorkspaceFs !== "function") {
+			native.log("warn", "[fs] core bundle exports no installWorkspaceFs; workspace rules and skills stay invisible");
+			return;
+		}
+		const target = paths.targetJson ? JSON.parse(paths.targetJson) : null;
+		const root = target && target.workspaceRoot ? String(target.workspaceRoot) : "";
+		if (!root) {
+			native.log("warn", "[fs] no workspace root in the boot config; rules and skills stay invisible");
+			return;
+		}
+		core.installWorkspaceFs({
+			workspaceRoot: root,
+			log: function (message) {
+				native.log("info", message);
+			},
+			reader: {
+				readFile: function (path) {
+					// `cat` exits non-zero on a missing path, which is the honest "not there" rather than an error.
+					return fsCommand("cat -- " + shq(path)).then(
+						function (result) {
+							if (!result || result.exitCode !== 0) {
+								return null;
+							}
+							if (result.truncated) {
+								reportFsFailure("readFile(truncated)", path, "output capped by the shell channel");
+							}
+							return String(result.stdout || "");
+						},
+						function (error) {
+							reportFsFailure("readFile", path, error && error.message ? error.message : error);
+							return null;
+						},
+					);
+				},
+				readdir: function (directory) {
+					return fsCommand(listScript(directory)).then(
+						function (result) {
+							return result && result.exitCode === 0 ? parseEntries(result.stdout) : null;
+						},
+						function (error) {
+							reportFsFailure("readdir", directory, error && error.message ? error.message : error);
+							return null;
+						},
+					);
+				},
+				stat: function (path) {
+					return fsCommand(kindScript(path)).then(
+						function (result) {
+							return result && result.exitCode === 0 ? parseKind(result.stdout) : null;
+						},
+						function (error) {
+							reportFsFailure("stat", path, error && error.message ? error.message : error);
+							return null;
+						},
+					);
+				},
+				// The synchronous half: the same three answers for `node:fs` calls that have nothing to await
+				// (`existsSync`, `readFileSync`, `readdirSync`). Each one parks the host thread for a round trip, so this
+				// stays read-only and small — a stat, a modest file, one directory listing. Writes never come here; they
+				// go through the async tool executors, where a timeout is recoverable.
+				sync: {
+					readFileSync: function (path) {
+						var result = runCommandSync("cat -- " + shq(path));
+						if (!result || result.exitCode !== 0) {
+							return null;
+						}
+						if (result.truncated) {
+							reportFsFailure("readFileSync(truncated)", path, "output capped by the shell channel");
+						}
+						return String(result.stdout || "");
+					},
+					readdirSync: function (directory) {
+						var result = runCommandSync(listScript(directory));
+						return result && result.exitCode === 0 ? parseEntries(result.stdout) : null;
+					},
+					statSync: function (path) {
+						var result = runCommandSync(kindScript(path));
+						return result && result.exitCode === 0 ? parseKind(result.stdout) : null;
+					},
+				},
+			},
+		});
+		native.log("info", "[fs] reads under " + root + " fall back to the Termux execution target");
+
+		// Debug: what would a turn actually see? Probed through the same shim, so a passing probe means the SDK sees
+		// the files too — not that a second implementation of the read works.
+		globalThis.__clineRulesCheck = function () {
+			if (typeof core.probeWorkspaceFs !== "function") {
+				return Promise.resolve({ ok: false, error: "core bundle exports no probeWorkspaceFs" });
+			}
+			return Promise.all([core.probeWorkspaceFs(root), core.probeWorkspaceFs(root + "/.clinerules")]).then(
+				function (results) {
+					return { workspace: results[0], rulesDir: results[1] };
+				},
+			);
+		};
+
+		// The synchronous half, answered in one line because it cannot be pending: `existsSync` either got an answer or
+		// did not. Timings come back with it — each round trip parks the host thread, so "240ms" is as important as "true".
+		globalThis.__clineSyncFsCheck = function () {
+			if (typeof core.probeWorkspaceFsSync !== "function") {
+				return JSON.stringify({ ok: false, error: "core bundle exports no probeWorkspaceFsSync" });
+			}
+			try {
+				return JSON.stringify({
+					bridge: typeof native.runCommandSync === "function" ? "present" : "absent",
+					workspace: core.probeWorkspaceFsSync(root),
+					rulesDir: core.probeWorkspaceFsSync(root + "/.clinerules"),
+				});
+			} catch (error) {
+				return JSON.stringify({ ok: false, error: String((error && error.message) || error) });
+			}
+		};
 	}
 
 	globalThis.__clineHost = {
 		start: function (seedJson) {
+			const core = loadCoreBundle();
+			// Rules, skills and workflows live where this process cannot read; give the SDK a reader that can.
+			installWorkspaceFsReader(core);
 			return hostModule
 				.startHost({
 					bridge: {
 						postToWebView: function (json) {
+							if (probeWaiters.size > 0) {
+								// A debug probe is waiting on one of these ids; hand it the reply it asked for.
+								try {
+									const frame = JSON.parse(json);
+									if (frame && frame.grpc_response) {
+										resolveProbe(frame.grpc_response);
+									}
+								} catch (error) {
+									// A frame that will not parse is not a reply; the page still gets it untouched.
+								}
+							}
+							const digest = summarizeFrame(json);
+							recentFrames.push({ at: Date.now(), digest });
+							if (recentFrames.length > RECENT_FRAMES) {
+								recentFrames.shift();
+							}
+							if (digest.kind === "error") {
+								native.log("warn", "[frame] " + JSON.stringify(digest));
+							} else if (digest.kind === "state" && digest.count !== lastMessageCount) {
+								lastMessageCount = digest.count;
+								native.log("info", "[frame] transcript rows=" + digest.count + " last=" + JSON.stringify(digest.last));
+							}
 							native.postToWebView(json);
 						},
 						log: function (level, message) {
 							native.log(level, message);
 						},
 					},
-					seed: JSON.parse(seedJson),
+					// The settings panel reads the current provider out of the state snapshot; seeding it here means the
+					// form opens showing what is configured instead of an empty one.
+					seed: seedWithProvider(JSON.parse(seedJson)),
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
-					// Supplied when the APK carries cline-core.cjs (see resolveNewCore above); with none,
+					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,
 					// task RPCs answer "no agent client attached" and nothing else changes.
-					newCore: resolveNewCore(),
+					newCore: core ? core.newCore : undefined,
+					provider: {
+						selection: readProviderSelection,
+						saveSelection: saveProviderPatch,
+						// Every provider HTTP this process makes goes through the app: the runtime's own sockets
+						// never fire (see the http bridge above). The SDK passes it to the AI gateway as-is.
+						fetch: clineFetch,
+						// Cline's real system prompt comes from the core bundle; without it the model would
+						// be told nothing about the tools it is being handed.
+						...(core && typeof core.buildSystemPrompt === "function"
+							? {
+									systemPrompt: function (context) {
+										return core.buildSystemPrompt(context);
+									},
+								}
+							: {}),
+					},
 				})
 				.then(
 					function (started) {
@@ -495,6 +1111,10 @@
 				bufferedFrames: earlyFrames.length,
 				agentAttached: entry ? entry.agentAttached() : false,
 				coreBundle: !!paths.coreBundle,
+				providerFile: providerPath,
+				clineDir: typeof process !== "undefined" && process.env ? process.env.CLINE_DIR : undefined,
+				// Redacted on purpose: this reaches Logcat, so only the shape of the credential appears.
+				provider: hostModule.providerStatus(readProviderSelection()),
 			};
 		},
 
