@@ -11,6 +11,16 @@
 import { TurnTracker } from "../agent/turn-tracker";
 import { AskCoordinator } from "../agent/approvals";
 import type { AgentClient } from "../agent/agent-client";
+import {
+	apiConfigurationForWebview,
+	mergeProviderSelection,
+	selectionFromApiConfigurationPatch,
+	type HostFetch,
+	type HostProviderSelection,
+	type HostProviderStatus,
+	type ProtoApiConfigurationShape,
+} from "../agent/provider-config";
+import { registerModelsService } from "./services/models-service";
 import { HostStateStore, type HostStateSeed } from "./host-state";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
@@ -20,6 +30,30 @@ import { UiEventBus } from "./ui-events";
 
 export interface BridgeLogger {
 	warn(message: string): void;
+}
+
+/**
+ * Where a settings save from the webview gets persisted.
+ *
+ * The host deliberately does not know how provider config is stored — on Android it is a 0600 JSON file in the app's
+ * private dir, written by the boot layer that owns the filesystem shim. All the router needs is "merge this patch"
+ * and "tell me what is configured now", which keeps the handler testable without a disk.
+ */
+export interface ProviderSettingsWriter {
+	/**
+	 * Merge `patch` into the stored config. Return the redacted status of what is now stored, or undefined when the
+	 * result would be unusable (no provider, no model) or the write failed — the caller turns that into an error
+	 * frame rather than reporting a save that did not happen.
+	 */
+	save(patch: Partial<HostProviderSelection>): HostProviderStatus | undefined;
+	/** The current selection, for replying to a save whose patch changed nothing. */
+	current?(): HostProviderSelection | undefined;
+	/**
+	 * The app's bridged fetch. Listing models means calling the configured endpoint with its credential, and only
+	 * the host that owns provider config also owns the transport that can reach it — the runtime's own sockets never
+	 * complete here. Optional because a listing is a nicety: without it the RPC says so instead of returning empty.
+	 */
+	fetch?: HostFetch;
 }
 
 export interface HostBridge {
@@ -50,6 +84,7 @@ export function registerBootServices(
 	router: RpcRouter,
 	seed: HostStateSeed = {},
 	logger: BridgeLogger = consoleLogger,
+	providerSettings?: ProviderSettingsWriter,
 ): HostBridge {
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
@@ -72,7 +107,13 @@ export function registerBootServices(
 
 	// Streaming text/reasoning rides on state snapshots (`PartialStream` patches `clineMessages`),
 	// so the separate partial-message channel the desktop host uses stays unused here.
-	parkStream(router, "UiService", "subscribeToPartialMessage", logger, "streaming is delivered through state snapshots");
+	parkStream(
+		router,
+		"UiService",
+		"subscribeToPartialMessage",
+		logger,
+		"streaming is delivered through state snapshots",
+	);
 	// No MCP servers are managed by the host yet.
 	parkStream(router, "McpService", "subscribeToMcpServers", logger, "no MCP host integration yet");
 	// No Cline account sign-in on Android: parking keeps the webview's signed-out defaults instead of
@@ -98,6 +139,51 @@ export function registerBootServices(
 		ok: false,
 		models: {},
 	}));
+
+	// One place turns a patch into "stored and published", because four RPCs need it: the two `updateApiConfiguration`
+	// spellings, `writeProviderConfig`, and `commitModelSelection`. Publishing after writing is what keeps the panel's
+	// own view of the config from drifting away from the file the next turn reads.
+	const persistProviderPatch = (patch: Partial<HostProviderSelection>): void => {
+		if (!providerSettings) {
+			throw new Error("This host has no provider settings store; cannot save API configuration.");
+		}
+		if (Object.keys(patch).length === 0) {
+			throw new Error("The settings request carried no provider or model to save.");
+		}
+		const status = providerSettings.save(patch);
+		if (!status) {
+			throw new Error(
+				"Those settings were not saved: a provider id and a model id are both required, and the file must be writable.",
+			);
+		}
+		// `current()` is the store's own view; falling back to a merge of the patch keeps this correct for hosts that
+		// only implement `save`.
+		const stored = providerSettings.current?.() ?? mergeProviderSelection(undefined, patch);
+		const apiConfiguration = apiConfigurationForWebview(stored);
+		if (apiConfiguration) {
+			store.patch({ apiConfiguration });
+		}
+		logger.warn(`[host-bridge] provider settings saved: ${JSON.stringify(status)}`);
+	};
+
+	registerModelsService(router, {
+		selection: () => providerSettings?.current?.(),
+		persist: persistProviderPatch,
+		...(providerSettings?.fetch ? { fetch: providerSettings.fetch } : {}),
+		log: (message) => logger.warn(message),
+	});
+
+	// Saving provider settings. Without these two the settings screen's Save button fails with "No handler" and the
+	// only way to configure a device is `adb push` of provider.json — which no phone user can do. Both spellings are
+	// registered because the webview uses each in different flows: `updateApiConfigurationProto` takes
+	// `{ apiConfiguration: { options, secrets } }`, `updateApiConfiguration` takes `{ updates: { options, secrets } }`.
+	const saveApiConfiguration = (message: any): Record<string, never> => {
+		const payload = (message?.apiConfiguration ?? message?.updates ?? message) as ProtoApiConfigurationShape;
+		persistProviderPatch(selectionFromApiConfigurationPatch(payload, store.get().mode));
+		return {};
+	};
+	router.registerUnary("ModelsService", "updateApiConfigurationProto", saveApiConfiguration);
+	router.registerUnary("ModelsService", "updateApiConfiguration", saveApiConfiguration);
 
 	// Onboarding analytics has nowhere to go; accepting the call keeps the welcome flow from erroring.
 	router.registerUnary("StateService", "captureOnboardingProgress", () => ({}));

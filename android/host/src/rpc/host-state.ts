@@ -41,6 +41,13 @@ export interface HostBrowserSettings {
 /** The state shape posted to the webview. Field names must match `ExtensionState`. */
 export interface HostExtensionState {
 	version: string;
+	/**
+	 * Provider settings as the webview's settings screens read them: the flat `ApiHandlerOptions` keys
+	 * (`apiProvider`, `apiKey`, `openAiBaseUrl`, `actModeApiProvider`, `actModeApiModelId`, …). Absent when the
+	 * device has no usable `provider.json`; the host fills it at boot and after every settings save so the panel
+	 * shows what is actually configured rather than an empty form.
+	 */
+	apiConfiguration?: Record<string, unknown>;
 	clineMessages: unknown[];
 	queuedPrompts: unknown[];
 	taskHistory: unknown[];
@@ -140,6 +147,13 @@ export interface HostStateSeed {
 	/** Absolute workspace root on the execution target. */
 	workspaceRoot?: string;
 	mode?: HostMode;
+	/**
+	 * The provider the device is configured with, in the flat `ApiHandlerOptions` shape the webview's settings
+	 * screens read (`apiProvider`, `apiKey`, `openAiBaseUrl`, …). Optional because a device with no `provider.json`
+	 * genuinely has nothing to show; without it the API settings panel opens blank and the user cannot tell
+	 * "unset" from "the host never told me".
+	 */
+	apiConfiguration?: Record<string, unknown>;
 }
 
 
@@ -154,6 +168,7 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		browserSettings: DEFAULT_BROWSER_SETTINGS,
 		preferredLanguage: "English",
 		mode: seed.mode ?? "act",
+		...(seed.apiConfiguration ? { apiConfiguration: seed.apiConfiguration } : {}),
 		platform: seed.platform ?? "unknown",
 		hostName: seed.hostName ?? "Cline for Android",
 		environment: "production",

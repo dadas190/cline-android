@@ -170,3 +170,136 @@ describe("boot services: UiService", () => {
 		expect(frames).toHaveLength(0);
 	});
 });
+
+describe("boot services: ModelsService provider settings save", () => {
+	function setupWithWriter(writer?: {
+		save(patch: any): any;
+		current?(): any;
+	}): TestBridge {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, writer);
+		return { router, frames, bridge };
+	}
+
+	const openAiSave = {
+		apiConfiguration: {
+			options: {
+				actModeApiProvider: "openai-compatible",
+				actModeOpenAiModelId: "qwen3-32b",
+				openAiBaseUrl: "http://10.0.2.2:8000/v1",
+			},
+			secrets: { openAiApiKey: "sk-test" },
+		},
+	};
+
+	it("maps the webview's field names onto the host selection and answers with Empty", async () => {
+		const saved: any[] = [];
+		const { router, frames } = setupWithWriter({
+			save: (patch) => {
+				saved.push(patch);
+				return { providerId: "openai-compatible", configured: true, credential: "provided" };
+			},
+			current: () => ({
+				providerId: "openai-compatible",
+				modelId: "qwen3-32b",
+				apiKey: "sk-test",
+				baseUrl: "http://10.0.2.2:8000/v1",
+			}),
+		});
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", openAiSave);
+
+		expect(saved[0]).toEqual({
+			providerId: "openai-compatible",
+			modelId: "qwen3-32b",
+			apiKey: "sk-test",
+			baseUrl: "http://10.0.2.2:8000/v1",
+		});
+		expect(payloads(frames, "u-1")).toEqual([{}]);
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+	});
+
+	it("publishes what is stored so the settings panel shows the saved values", async () => {
+		const { router, bridge } = setupWithWriter({
+			save: () => ({ providerId: "openai-compatible", configured: true }),
+			current: () => ({ providerId: "openai-compatible", modelId: "llama-3.3-70b", baseUrl: "http://192.168.1.9:11434/v1" }),
+		});
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", openAiSave);
+
+		const published = JSON.parse(bridge.store.snapshotJson()).apiConfiguration;
+		expect(published.actModeApiModelId).toBe("llama-3.3-70b");
+		expect(published.openAiBaseUrl).toBe("http://192.168.1.9:11434/v1");
+	});
+
+	it("reads plan-mode fields when the session is in plan mode", async () => {
+		const saved: any[] = [];
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		const bridge = registerBootServices(
+			router,
+			{ platform: "android", mode: "plan" },
+			{ warn: () => {} },
+			{
+				save: (patch) => {
+					saved.push(patch);
+					return { providerId: "anthropic", configured: true };
+				},
+			},
+		);
+		expect(bridge.store.get().mode).toBe("plan");
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", {
+			apiConfiguration: { options: { planModeApiProvider: "anthropic", planModeApiModelId: "claude-sonnet-4-5" } },
+		});
+
+		expect(saved[0]).toEqual({ providerId: "anthropic", modelId: "claude-sonnet-4-5" });
+	});
+
+	it("accepts the `updates` envelope shape used by updateApiConfiguration", async () => {
+		const saved: any[] = [];
+		const { router } = setupWithWriter({
+			save: (patch) => {
+				saved.push(patch);
+				return { providerId: "openai", configured: true };
+			},
+		});
+
+		await call(router, "ModelsService", "updateApiConfiguration", { updates: openAiSave.apiConfiguration });
+
+		expect(saved[0].providerId).toBe("openai-compatible");
+		expect(saved[0].modelId).toBe("qwen3-32b");
+	});
+
+	it("fails the call rather than reporting a save when nothing can be stored", async () => {
+		const { router, frames } = setupWithWriter({ save: () => undefined });
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", openAiSave);
+
+		expect(frames[0]?.grpc_response.error).toContain("not saved");
+	});
+
+	it("fails with a clear message when the host has no settings store at all", async () => {
+		const { router, frames } = setupWithWriter(undefined);
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", openAiSave);
+
+		expect(frames[0]?.grpc_response.error).toContain("no provider settings store");
+	});
+
+	it("rejects a request that carries neither a provider nor a model", async () => {
+		const saved: any[] = [];
+		const { router, frames } = setupWithWriter({
+			save: (patch) => {
+				saved.push(patch);
+				return { providerId: "x", configured: true };
+			},
+		});
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", { apiConfiguration: { options: {} } });
+
+		expect(saved).toHaveLength(0);
+		expect(frames[0]?.grpc_response.error).toContain("no provider or model");
+	});
+});
