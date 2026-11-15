@@ -1,0 +1,134 @@
+name: android-host-test
+
+# Nothing else in CI touches `android/`: the host is a bun package outside the root workspaces, and the app is a
+# Gradle project that needs artifacts staged by `android/build-assets.sh`. Both silently rotted once already — a
+# Kotlin signature drift and a generated-shell typo each survived until a device run — so this runs on any change
+# under `android/` (and on the shared webview, whose output the APK carries).
+
+on:
+    push:
+        branches:
+            - main
+        paths:
+            - "android/**"
+            - "apps/vscode/webview-ui/**"
+            - ".github/workflows/android-host-test.yml"
+    pull_request:
+        paths:
+            - "android/**"
+            - "apps/vscode/webview-ui/**"
+            - ".github/workflows/android-host-test.yml"
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    host:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        name: Host bundle (bun)
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+
+            # `android/host` is deliberately not in the root workspaces (it pins its own deps and builds a bundle for
+            # Javet's runtime), so it installs on its own — the same command `build-assets.sh` runs.
+            - name: Install dependencies
+              working-directory: android/host
+              run: bun install --frozen-lockfile
+
+            - name: Typecheck
+              working-directory: android/host
+              run: bun run typecheck
+
+            # The unit suite is the fast signal: shim contracts, generated shell, RPC services, executor behaviour. It needs
+            # nothing but this package's own dev dependencies.
+            - name: Run tests
+              working-directory: android/host
+              run: bun test
+
+            - name: Build the bundle the APK carries
+              working-directory: android/host
+              run: bun esbuild.mjs
+
+    conformance:
+        runs-on: ubuntu-latest
+        timeout-minutes: 25
+        name: SDK conformance gate
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+
+            - name: Install dependencies
+              run: bun install
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            # `src/core-entry.ts` is excluded from the package typecheck because it imports `@cline/core`, which this package
+            # deliberately does not depend on; this gate compiles it against the built SDK instead, so a signature change in
+            # ClineCore shows up here rather than as a runtime failure on a phone.
+            - name: Build the SDK
+              run: bun run build:sdk
+
+            - name: Check the port against ClineCoreLike
+              working-directory: android/host
+              run: bun run check:sdk-conformance
+
+    app:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        name: App compile (gradle)
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+
+            # The app compiles against Java 17 (`sourceCompatibility` in app/build.gradle.kts).
+            - name: Setup Java
+              uses: actions/setup-java@v4
+              with:
+                  distribution: temurin
+                  java-version: "17"
+
+            - name: Setup Android SDK
+              uses: android-actions/setup-android@v3
+
+            # compileSdk is pinned to 34 (see app/build.gradle.kts); install exactly that so AGP does not depend on
+            # whichever platforms the runner image happens to ship this month.
+            - name: Install the pinned platform
+              run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+            - name: Cache Gradle
+              uses: gradle/actions/setup-gradle@v4
+
+            # The APK carries two bun-built artifacts that Gradle only copies (and demands present): the host bundle and a
+            # `PLATFORM=standalone` webview build. Building them here rather than stubbing them means CI compiles against
+            # what actually ships. `cline-core.cjs` stays optional — `esbuild.mjs` skips it when `@cline/core` is not built,
+            # and the app boots without an agent — so this job checks compilation, not a working session.
+            - name: Install workspace dependencies
+              run: bun install
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Stage host and webview assets
+              working-directory: android
+              run: ./build-assets.sh
+
+            - name: Assemble debug APK
+              working-directory: android
+              run: ./gradlew :app:assembleDebug --no-daemon
