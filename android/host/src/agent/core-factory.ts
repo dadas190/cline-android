@@ -173,6 +173,8 @@ export interface AndroidAgentDeps {
 	toolPolicies?: Record<string, HostToolPolicy>;
 	/** Per-turn `start()` config (provider id, model id, workspace root). */
 	buildConfig?: (userMessage?: string) => Record<string, unknown>;
+	/** Awaited before the first `start()` of each turn — see `ClineCoreAgentOptions.beforeStart`. */
+	beforeStart?: () => Promise<void>;
 }
 
 export interface AndroidAgent {
@@ -212,6 +214,7 @@ export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<Androi
 		store: deps.bridge.store,
 		tracker: deps.bridge.tracker,
 		buildConfig: deps.buildConfig ?? defaultBuildConfig,
+		...(deps.beforeStart ? { beforeStart: deps.beforeStart } : {}),
 		// A transcript refresh replaces the message list, so the adapter needs to know which rows
 		// the host appended (a pending approval, an answered question) and must keep.
 		interactions: deps.bridge.interactions,

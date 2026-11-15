@@ -110,6 +110,20 @@ describe("buildTurnConfig", () => {
 		});
 	});
 
+	it("contributes cached MCP tools and takes the SDK's own settings loader off with them", () => {
+		// The host runtime is the device's single MCP client; its tools ride `extraTools`, and `disableMcpSettingsTools` is
+		// what stops the SDK building a second client that cannot open a socket here and would stall the turn for 30s.
+		const tools = [{ name: "loopback__echo_text" }];
+		const config = buildTurnConfig({ ...deps(SELECTION), extraTools: () => tools, disableSettingsMcp: true })();
+		expect(config.extraTools).toEqual(tools);
+		expect(config.disableMcpSettingsTools).toBe(true);
+
+		// With no runtime attached neither key appears: an explicit empty `extraTools` would mean "no contributed tools", and
+		// the SDK's loader is only wrong for this host, not for a machine where it can actually connect.
+		const bare = buildTurnConfig(deps(SELECTION))();
+		expect(bare).not.toContainKeys(["extraTools", "disableMcpSettingsTools"]);
+	});
+
 	it("re-reads the selection per turn so a model change needs no restart", () => {
 		let current: HostProviderSelection | undefined = { providerId: "openai-compatible", modelId: "first" };
 		const build = buildTurnConfig({ selection: () => current, workspaceRoot: "/work" });

@@ -75,6 +75,34 @@ describe("http bridge", () => {
 		expect(await response.text()).toBe("hello android");
 	});
 
+	it("resolves the URL from a `URL` instance, not only a string", async () => {
+		// The MCP SDK's streamable-HTTP transport calls fetch with a `URL`, which carries `href` and no `url`. Reading only
+		// `.url` sent an empty string to Kotlin, and every remote MCP server on device failed as
+		// "MalformedURLException: no protocol:" — with nothing in the message pointing at the cause.
+		const native = fakeNative();
+		const pending = native.bridge.fetch(new URL("http://127.0.0.1:9321/mcp"), { method: "POST", body: "{}" });
+		const { id, json } = sent(native);
+		expect(json.url).toBe("http://127.0.0.1:9321/mcp");
+		expect(json.method).toBe("POST");
+
+		native.bridge.head(id, headOf(200));
+		native.bridge.end(id);
+		const response = (await pending) as Response;
+		expect(response.status).toBe(200);
+	});
+
+	it("still takes the url off a Request-shaped input", async () => {
+		// A real `Request` exposes `url`, and that path predates the `URL` fix — provider traffic depends on it.
+		const native = fakeNative();
+		const pending = native.bridge.fetch({ url: "https://api.test/v1/chat" });
+		const { id, json } = sent(native);
+		expect(json.url).toBe("https://api.test/v1/chat");
+
+		native.bridge.head(id, headOf(204));
+		native.bridge.end(id);
+		await pending;
+	});
+
 	it("delivers chunks that arrive before the head is read", async () => {
 		const native = fakeNative();
 		const pending = native.bridge.fetch("https://api.test/stream");

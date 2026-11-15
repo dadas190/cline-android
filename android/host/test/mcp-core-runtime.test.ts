@@ -13,7 +13,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -48,11 +48,55 @@ function readSettings(): Record<string, AnyRuntime> {
 suite("MCP runtime against the real settings file", () => {
 	beforeAll(() => {
 		dir = mkdtempSync(join(tmpdir(), "cline-mcp-"));
+		// The suite writes `settingsPath` directly, so its parent has to exist — the runtime only creates directories when it
+		// writes a file itself. Without this every test in here fails with ENOENT (and did, silently, while the suite skipped).
+		mkdirSync(join(dir, "settings"), { recursive: true });
 		settingsPath = join(dir, "settings", "cline_mcp_settings.json");
 	});
 
 	afterAll(() => {
 		rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("the first turn waits for boot's connects up to a cap, and only the first turn ever waits", async () => {
+		// Nothing is connecting, so the wait must be free — a message never pays for a settle that already happened.
+		writeFileSync(settingsPath, JSON.stringify({ mcpServers: {} }, null, 2));
+		const idle = createMcpRuntime!({ fetch: refusingFetch(), settingsPath, autoConnect: false });
+		const idleStart = Date.now();
+		await idle.waitForInitialConnect(5_000);
+		expect(Date.now() - idleStart).toBeLessThan(500);
+		await idle.dispose();
+
+		// A connect that never answers: the cap is the exit, so the first message still goes out — with whatever connected
+		// by then, which here is nothing. Not disposed: its connect can never settle, and `dispose` would await it.
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ mcpServers: { slow: { type: "streamableHttp", url: "http://127.0.0.1:1/mcp" } } }, null, 2),
+		);
+		const hanging = createMcpRuntime!({
+			fetch: (() => new Promise<never>(() => {})) as AnyRuntime,
+			settingsPath,
+			autoConnect: true,
+		});
+
+		// Registration is async; wait for the connect to actually be in flight, otherwise this asserts nothing.
+		const registered = Date.now() + 1_000;
+		while (
+			Date.now() < registered &&
+			!(hanging.servers() as AnyRuntime[]).some((server) => server.state === "connecting")
+		) {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+
+		const hangStart = Date.now();
+		await hanging.waitForInitialConnect(80);
+		expect(Date.now() - hangStart).toBeGreaterThanOrEqual(40);
+
+		// One-shot: it returns at once now even though that server is still mid-connect, so a dead server cannot add latency to
+		// every message after the first.
+		const againStart = Date.now();
+		await hanging.waitForInitialConnect(5_000);
+		expect(Date.now() - againStart).toBeLessThan(500);
 	});
 
 	test("a file written on a desktop reads back with its state and reason per entry", async () => {
@@ -151,6 +195,7 @@ suite("MCP runtime against the real settings file", () => {
 
 	test("a file that will not parse reports nothing rather than throwing at the panel", () => {
 		const broken = join(dir, "broken", "cline_mcp_settings.json");
+		mkdirSync(join(dir, "broken"), { recursive: true });
 		writeFileSync(broken, "{ this is not json");
 
 		const runtime = createMcpRuntime!({ fetch: refusingFetch(), settingsPath: broken, autoConnect: false });

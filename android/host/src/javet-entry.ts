@@ -129,6 +129,8 @@ export interface HostEntryPoint {
 	mcpStatus(): {
 		attached: boolean;
 		settingsPath?: string;
+		/** The tool names a turn would receive from `extraTools()`, which is not the same list the panel renders. */
+		agentToolNames: string[];
 		servers: Array<{
 			name: string;
 			transport: string;
@@ -269,6 +271,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 							// MCP tools, read from the runtime's cache at turn time — a server that connected after boot
 							// therefore contributes to the next message instead of needing a restart.
 							...(options.mcp ? { extraTools: () => (options.mcp as McpPort).extraTools() } : {}),
+							// ...and the SDK must not open a second client for the same settings file: its own loader has no
+							// bridged fetch, so on this runtime it can only stall until that server's timeout expires.
+							...(options.mcp ? { disableSettingsMcp: true } : {}),
 						})
 					: undefined);
 			if (options.provider) {
@@ -282,6 +287,15 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				bridge: host.bridge,
 				executors,
 				buildConfig: turnConfig ?? (() => ({})),
+				// The first turn waits up to 2.5s for boot's MCP connects so its session is not built from a tool cache that is
+				// still empty; later turns return at once, and an unreachable server costs one capped wait instead of slowing
+				// every message. Measured on device: a reachable server settles well inside this (initialize→tools/list ≈ 0.7s).
+				...(options.mcp
+					? {
+							beforeStart: () =>
+								Promise.resolve((options.mcp as McpPort).waitForInitialConnect?.(2_500)).catch(() => undefined),
+						}
+					: {}),
 				log: (message) => log("info", message),
 			});
 			log("info", "[host] SDK agent attached; task RPCs will start real sessions");
@@ -311,6 +325,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		mcpStatus: () => ({
 			attached: options.mcp !== undefined,
 			...(options.mcpSettingsPath ? { settingsPath: options.mcpSettingsPath } : {}),
+			// What a turn would actually contribute. The panel's per-server list and this cache are built by different calls, so
+			// a server can show two tools here and still hand the session nothing — a difference that is otherwise invisible
+			// unless the model happens to say which tools it was given.
+			agentToolNames: (options.mcp?.extraTools() ?? []).map((tool) => {
+				const name = (tool as { name?: unknown } | undefined)?.name;
+				return typeof name === "string" ? name : "?";
+			}),
 			servers: (options.mcp?.servers() ?? []).map((server) => ({
 				name: server.name,
 				transport: server.transport,

@@ -238,6 +238,48 @@ wait on a `tools/list` round trip mid-message. A server that connects after boot
 without a restart. Names come out namespaced (`<server>__<tool>`), which is why `normalizeServerName` rejects a name
 containing `__`.
 
+Two things that sentence hides, both found by running it on a device rather than reading it:
+
+- **`config.disableMcpSettingsTools: true`.** The SDK also loads MCP servers from the same file when a session starts, through a
+  client factory built *without* a fetch. From this runtime that connect can never open a socket, so every turn waited out the
+  server's timeout first — measured as `MCP request to "loopback" (connect) timed out after 30s`, thirty seconds before the
+  first model request, and then ran with no MCP tools at all. With one client per device there is nothing left for it to load,
+  so `buildTurnConfig` turns it off; the first request now leaves ~2 s after the task instead of ~31 s.
+- **The first turn waits for boot's connects.** Because `extraTools()` is read synchronously, a task started in the second after
+  launch built its session from a cache the boot connect had not filled yet, and the model reported — accurately — that no MCP
+  tools existed. `McpRuntime.waitForInitialConnect(cap)` resolves once per process when nothing is connecting any more, and the
+  adapter awaits it before the config is read (`beforeStart`). The cap is 2.5 s and a reachable server settles inside it; later
+  turns return immediately, so an unreachable server costs one capped pause instead of slowing every message.
+
+**An untyped URL entry means SSE.** `config-loader.ts` resolves `value.type ?? transportType ?? "sse"`, and VS Code and the CLI
+read this same file — so defaulting to streamable HTTP here would show one transport in the panel while connecting with another.
+`transportOf` follows the SDK's rule, and a test pins it.
+
+### Verified against a real server, on a device
+
+`scripts/mcp-loopback-server.ts` is a dependency-free MCP fixture that speaks JSON-RPC by hand — deliberately not the SDK, so a
+bug in it cannot hide behind a matching bug in our client. Every request prints (credentials masked), which is how you see that
+traffic came from the phone:
+
+```bash
+cd android/host && CLINE_LOOPBACK_MARKER=EMBER-7391 bun scripts/mcp-loopback-server.ts --port 9321
+adb reverse tcp:9321 tcp:9321                      # emulator alone can use http://10.0.2.2:9321/mcp instead
+# add to the settings file: {"mcpServers":{"loopback":{"type":"streamableHttp","url":"http://127.0.0.1:9321/mcp"}}}
+adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe mcp"
+adb shell "am start -n ai.cline.host/.MainActivity --es cline_host_probe 'task:Call loopback__loopback_marker once and reply with its text'"
+adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe approve
+```
+
+Confirmed on `emulator-5554` (API 35, x86_64): `initialize` → `notifications/initialized` → `tools/list` arriving over
+`Dalvik/2.1.0` with the configured header intact; the panel reaching `state:"connected"`, `toolCount:2`; the model asking
+`use_mcp_server`; and after approval a `tools/call` whose reply — `LOOPBACK_OK marker=EMBER-7391`, a value the model could not
+have invented — lands in the transcript. Both cold (launch, then task immediately) and warm turns work.
+
+It also caught the bug that section above would otherwise conceal: the HTTP bridge read `.url` off the fetch input, but the MCP
+SDK passes a **`URL` instance**, which carries `href`. Every remote connect therefore failed as
+`MalformedURLException: no protocol:` — an empty URL with nothing pointing back at the cause. Provider traffic had always passed
+a string, which is why no amount of provider testing surfaced it.
+
 Three things this does not do yet, each stated where the user would otherwise guess:
 
 - **stdio servers** — see above; they show as disconnected with the reason.
@@ -249,7 +291,8 @@ Three things this does not do yet, each stated where the user would otherwise gu
 
 `openMcpSettings` has no editor to open on a phone, so it answers with the file path and the `adb run-as` command rather
 than doing nothing. `cline_host_probe mcp` logs what the panel would show — transport, state and tool count per server,
-never a header value.
+never a header value — plus `agentToolNames`, the list a turn would actually receive from `extraTools()`. The two are built by
+different calls, so when a model claims it has no MCP tools while the panel shows two, that field says which side is wrong.
 
 ## Javet entry point (`startHost`)
 
@@ -776,12 +819,14 @@ that from adb needs the approval probes in the table earlier, since every tool a
 - **MCP host integration landed for remote servers** (see **MCP on a phone**): `McpService` is live over an
   `InMemoryMcpManager` whose transport is the bridged `fetch`, the server list is the same `cline_mcp_settings.json` every
   Cline client reads, and long-lived event streams now survive the HTTP bridge instead of timing out when a server goes
-  quiet. What has *not* been proven is a handshake against a real server on a device — the suites cover the file shape, the
-  `McpServers` payload and every RPC; the connect itself needs network from an emulator or phone. stdio servers stay
-  listed-but-refused (no process to spawn), OAuth sign-in refuses with a reason (no local listener for the redirect), and
-  per-tool auto-approve persists without changing Android's ask-every-time behaviour.
-- **Next:** point a phone at one real `streamableHttp` server and one `sse` server — `cline_host_probe mcp` reports what each
-  reached and how many tools it contributed — then an arm64 run, which no build here can execute; and a real provider
+  quiet. **A real handshake on a device is now proven** — `initialize` → `notifications/initialized` → `tools/list`, the panel
+  reaching `connected` with two tools, and an approved model turn whose `tools/call` returned a value the model could not have
+  invented (`LOOPBACK_OK marker=EMBER-7391`). That run is also what found the empty-URL fetch bug and the SDK's second MCP
+  client stalling every turn for 30 s; both are fixed here. stdio servers stay listed-but-refused (no process to spawn), OAuth
+  sign-in refuses with a reason (no local listener for the redirect), and per-tool auto-approve persists without changing
+  Android's ask-every-time behaviour.
+- **Next:** point a phone at one real `sse` server — streamable HTTP is proven, and SSE shares the bridge but not the framing
+  path — then an arm64 run, which no build here can execute; and a real provider
   catalog for the pickers that ask `resolveProviderModels` / `listProviders`, which still answer "nothing resolved" rather
   than pretending. Worth doing
   alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes

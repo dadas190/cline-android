@@ -114,8 +114,10 @@ export function registerBootServices(
 		logger,
 		"streaming is delivered through state snapshots",
 	);
-	// No MCP servers are managed by the host yet.
-	parkStream(router, "McpService", "subscribeToMcpServers", logger, "no MCP host integration yet");
+	// The MCP runtime attaches a beat later — the core bundle loads asynchronously — and `registerMcpService` takes this
+	// stream over when it does (the webview's first subscription, parked here, is what receives the first real update). The
+	// message is only ever a log line for that window, so it says what is missing rather than claiming none exists.
+	parkStream(router, "McpService", "subscribeToMcpServers", logger, "MCP runtime not attached yet");
 	// No Cline account sign-in on Android: parking keeps the webview's signed-out defaults instead of
 	// handing it an error frame that its auth context logs as a failed subscription.
 	parkStream(router, "AccountService", "subscribeToAuthStatusUpdate", logger, "no account integration on Android yet");

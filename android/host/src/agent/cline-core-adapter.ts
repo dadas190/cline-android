@@ -71,6 +71,11 @@ export interface ClineCoreAgentOptions {
 	tracker: TurnTracker;
 	/** Provider/model/workspace config for `start()`, from host settings. */
 	buildConfig: () => Record<string, unknown>;
+	/**
+	 * Awaited before `core.start()`. The host uses it to let boot-time MCP connects settle, because `buildConfig` snapshots a
+	 * cache those connects fill. It must not reject and must not hang — the caller treats a settled promise as permission.
+	 */
+	beforeStart?: () => Promise<void>;
 	logger?: { warn(message: string): void };
 	/**
 	 * Maps a session end reason to the phase the UI should show. The SDK's `reason` is a free
@@ -317,6 +322,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 	return {
 		async startTask(input: StartTaskInput): Promise<string> {
+			// Before the config is read: `buildConfig()` snapshots the MCP tool cache, which boot may still be filling. Never
+			// let a hook's failure cost the user their message.
+			await options.beforeStart?.().catch(() => undefined);
 			const started = await core.start({
 				config: options.buildConfig(),
 				prompt: input.text,

@@ -52,6 +52,8 @@ export interface McpRuntimeOptions {
 export interface McpRuntime extends McpPort {
 	/** Where the server list lives — shown by the RPC that replaces "open the settings file". */
 	settingsPath: string;
+	/** @see McpPort.waitForInitialConnect — required here; a fake port may omit it. */
+	waitForInitialConnect(timeoutMs: number): Promise<void>;
 	/** Re-read the file, sync registrations, and refresh tool caches. */
 	refresh(): Promise<void>;
 }
@@ -108,18 +110,25 @@ function readRawEntries(filePath: string, log: (message: string) => void): Recor
 }
 
 /**
- * Which transport an entry asks for, defaulting the way the SDK's parser does not.
+ * Which transport an entry asks for, matching the SDK's parser so the panel cannot disagree with the connection.
  *
- * A `command` with no URL is stdio whatever `type` says — that is how desktop files look, and it is the case that must not
- * be mistaken for a remote server (the connection attempt would then fail with "invalid URL" instead of the real reason).
+ * A `command` with no URL is stdio whatever `type` says — that is how desktop files look, and it is the case that must not be
+ * mistaken for a remote server (the connection attempt would then fail with "invalid URL" instead of the real reason).
+ *
+ * An entry with a URL and **no** type is SSE: `config-loader.ts` resolves `value.type ?? transportType ?? "sse"`, and VS Code
+ * and the CLI read this same file, so defaulting to streamableHttp here would show one transport in the panel while the SDK
+ * connected with another. `transportType: "http"` is the legacy spelling of streamable HTTP.
  */
 function transportOf(entry: RawEntry): McpTransportKind {
-	const declared = `${typeof entry.type === "string" ? entry.type : typeof entry.transportType === "string" ? entry.transportType : ""}`.toLowerCase();
-	if (declared === "stdio") {
+	const declared = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
+	const legacy = typeof entry.transportType === "string" ? entry.transportType.toLowerCase() : "";
+	if (declared === "stdio" || legacy === "stdio") {
 		return "stdio";
 	}
 	if (typeof entry.url === "string" && entry.url.length > 0) {
-		return declared === "sse" ? "sse" : "streamableHttp";
+		return declared === "streamablehttp" || declared === "http" || legacy === "http" || legacy === "streamablehttp"
+			? "streamableHttp"
+			: "sse";
 	}
 	return "stdio";
 }
@@ -143,6 +152,29 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 	/** Agent tools for `config.extraTools`; rebuilt on connect/restart/edit because a turn reads it synchronously. */
 	let agentTools: readonly unknown[] = [];
 
+	/**
+	 * Boot's connects are asynchronous while the first turn's tool list is not, so `waitForInitialConnect` parks that turn until
+	 * they settle. Memoized on purpose: only the first turn pays, and a server that never comes up cannot slow down every
+	 * message after it. Resolvers collect here while a wait is outstanding.
+	 */
+	let initialSettle: Promise<void> | null = null;
+	let settleResolvers: Array<() => void> = [];
+
+	/** True while any enabled, registered server is still mid-connect. */
+	const settling = (): boolean =>
+		manager.listServers().some((snapshot) => !snapshot.disabled && snapshot.status === "connecting");
+
+	const settleIfDone = (): void => {
+		if (settling()) {
+			return;
+		}
+		const pending = settleResolvers;
+		settleResolvers = [];
+		for (const resolve of pending) {
+			resolve();
+		}
+	};
+
 	const notify = (): void => {
 		for (const listener of [...listeners]) {
 			try {
@@ -151,6 +183,7 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 				log(`a MCP state listener threw: ${reason(error)}`);
 			}
 		}
+		settleIfDone();
 	};
 
 	const autoApproved = (entry: RawEntry): Set<string> => {
@@ -308,6 +341,21 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 			return () => listeners.delete(listener);
 		},
 		extraTools: () => agentTools,
+
+		waitForInitialConnect(timeoutMs) {
+			if (!initialSettle) {
+				initialSettle = settling()
+					? new Promise<void>((resolve) => {
+							settleResolvers.push(resolve);
+							// A server that never answers must not hold the user's first message hostage: the cap is the exit,
+							// and the turn then proceeds with whatever tools connected by then.
+							const timer = setTimeout(resolve, Math.max(0, timeoutMs));
+							(timer as { unref?: () => void }).unref?.();
+						})
+					: Promise.resolve();
+			}
+			return initialSettle;
+		},
 
 		async addServer(input) {
 			const entry: Record<string, unknown> = { type: input.transport ?? "streamableHttp", url: input.url };

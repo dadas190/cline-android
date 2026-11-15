@@ -306,9 +306,31 @@ export function createHttpBridge(native: HttpBridgeNative, options: HttpBridgeOp
 		request.reject?.(error);
 	}
 
+	/**
+	 * The URL a `fetch` call targets, from whichever shape the caller passed.
+	 *
+	 * A string covers provider traffic, which is what this bridge was written against. The MCP SDK passes a **`URL`
+	 * instance**, and that has `href` rather than `url` — reading only `.url` handed Kotlin an empty string, which surfaced on
+	 * device as `MalformedURLException: no protocol:` with nothing pointing back to the cause. A real `Request` does carry
+	 * `url`, so it is still checked first; unresolvable input stays empty and fails in Kotlin exactly as before.
+	 */
+	function resolveFetchUrl(input: unknown): string {
+		if (typeof input === "string") {
+			return input;
+		}
+		const candidate = input as { url?: unknown; href?: unknown } | null | undefined;
+		if (typeof candidate?.url === "string" && candidate.url.length > 0) {
+			return candidate.url;
+		}
+		if (typeof candidate?.href === "string" && candidate.href.length > 0) {
+			return candidate.href;
+		}
+		return "";
+	}
+
 	const bridge: HttpBridge = {
 		fetch(input: unknown, init?: unknown): Promise<unknown> {
-			const url = typeof input === "string" ? input : String((input as { url?: unknown })?.url || "");
+			const url = resolveFetchUrl(input);
 			const settings = (init || {}) as { method?: string; headers?: unknown; body?: unknown; signal?: AbortSignal };
 			const id = `http-${(sequence += 1)}`;
 			const request: PendingRequest = {

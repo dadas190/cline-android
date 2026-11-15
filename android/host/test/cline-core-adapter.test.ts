@@ -90,6 +90,50 @@ describe("createClineCoreAgent", () => {
 		expect(messages[0]).toMatchObject({ say: "task", text: "do the thing" });
 	});
 
+	it("awaits beforeStart before the turn config is read", async () => {
+		const order: string[] = [];
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => {
+				order.push("config");
+				return {};
+			},
+			beforeStart: async () => {
+				await Promise.resolve();
+				order.push("before");
+			},
+		});
+		const original = core.start.bind(core);
+		core.start = async (input: Parameters<typeof original>[0]) => {
+			order.push("start");
+			return original(input);
+		};
+
+		await agent.startTask({ text: "x" });
+		// The config snapshots the MCP tool cache, so the wait has to happen before it is read, not merely before `start`.
+		expect(order).toEqual(["before", "config", "start"]);
+	});
+
+	it("still starts the turn when beforeStart rejects", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({}),
+			beforeStart: async () => {
+				throw new Error("the wait itself failed");
+			},
+		});
+
+		await expect(agent.startTask({ text: "x" })).resolves.toBe("sess-1");
+	});
+
 	it("coalesces an event burst into one transcript read without dropping the last", async () => {
 		const { core, agent } = setup();
 		await agent.startTask({ text: "x" });

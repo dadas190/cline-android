@@ -75,5 +75,15 @@ export interface McpPort {
 	 */
 	extraTools(): readonly unknown[];
 
+	/**
+	 * Resolve once the connects started at boot have settled: every configured server connected, failed, or timed out.
+	 *
+	 * One-shot by design — only the first turn of a process waits, so an unreachable server cannot add latency to every message
+	 * after it. Needed because `extraTools()` is read synchronously when a session starts: a task launched in the second after
+	 * launch would otherwise build its tool list from a cache that boot has not filled yet, and the model would truthfully
+	 * report that no MCP tools exist.
+	 */
+	waitForInitialConnect?(timeoutMs: number): Promise<void>;
+
 	dispose(): Promise<void>;
 }

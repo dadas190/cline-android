@@ -341,6 +341,16 @@ export interface TurnConfigDeps {
 	 * connected after boot still contributes to the next message.
 	 */
 	extraTools?(): readonly unknown[];
+	/**
+	 * Tell the SDK not to load MCP servers from the settings file for this session.
+	 *
+	 * Android runs one MCP client — the host runtime, whose transport is the bridged `fetch` — and feeds its tools in through
+	 * `extraTools`. The SDK's own settings-backed loader builds a client factory without a fetch and cannot open a socket from
+	 * this runtime, so leaving it on means every turn waits out that server's timeout (30 s by default) before the first model
+	 * request, then proceeds with no MCP tools. Verified on device: `MCP request to "loopback" (connect) timed out after 30s`
+	 * while the host runtime had already listed the same server's tools in under a second.
+	 */
+	disableSettingsMcp?: boolean;
 }
 
 /**
@@ -413,6 +423,8 @@ export function buildTurnConfig(deps: TurnConfigDeps): () => Record<string, unkn
 				const extraTools = deps.extraTools?.() ?? [];
 				return extraTools.length > 0 ? { extraTools } : {};
 			})(),
+			// One MCP client per device: the host runtime's, whose tools arrived above.
+			...(deps.disableSettingsMcp ? { disableMcpSettingsTools: true } : {}),
 			checkpoint: { enabled: deps.enableCheckpoints ?? false },
 			// Sub-agents and agent teams need a hub the phone does not run.
 			enableSpawnAgent: false,
