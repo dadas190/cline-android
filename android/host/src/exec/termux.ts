@@ -302,8 +302,12 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 		for (let index = 0; index < chunks; index += 1) {
 			const slice = bytes.subarray(index * chunkRaw, Math.min(bytes.byteLength, (index + 1) * chunkRaw));
 			const redirect = index === 0 ? ">" : ">>";
+			// A brace group, closed with `}` — not `fi`. This line once ended `; fi }`, which dash (the backend runs
+			// scripts through `sh -c`, not bash) rejects at parse time: `Syntax error: "fi" unexpected (expecting "}")`.
+			// Because it is the guard on the first write chunk, every file write failed while the fake target in the
+			// tests, which parses loosely, ran it happily.
 			const prefix =
-				index === 0 ? [`mkdir -p ${shq(dir)} || { ${frameError("permission_denied")}; exit 0; fi }`] : [];
+				index === 0 ? [`mkdir -p ${shq(dir)} || { ${frameError("permission_denied")}; exit 0; }`] : [];
 			const script = [
 				...prefix,
 				// Base64's alphabet contains no quote characters, so this is safe verbatim.

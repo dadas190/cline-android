@@ -21,12 +21,20 @@ export function unwrapTimeout(command: string): string {
 
 export function makeBackend(
 	target: FakeTarget,
-	options: { maxOutputBytes?: number; maxInputBytes?: number; workspaceRoot?: string } = {},
+	options: {
+		maxOutputBytes?: number;
+		maxInputBytes?: number;
+		workspaceRoot?: string;
+		/** Sees every script the backend generates (already unwrapped from `timeout … sh -c`), for syntax checks. */
+		onCommand?: (script: string) => void;
+	} = {},
 ): TermuxRunCommandBackend {
 	const channel: ShellChannel = {
 		name: "fake-termux",
 		run: async (request) => {
-			const result = target.run(unwrapTimeout(request.command), request.cwd ?? "/");
+			const script = unwrapTimeout(request.command);
+			options.onCommand?.(script);
+			const result = target.run(script, request.cwd ?? "/");
 			return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
 		},
 	};
