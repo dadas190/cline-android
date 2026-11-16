@@ -66,6 +66,31 @@ class TermuxRunCommandClient(
 		const val NO_ANSWER_HINT =
 			"Termux never answered; is Termux installed, and has it been opened once so it can finish setting up?"
 
+		/**
+		 * Termux's policy gate on callers from outside its own process: `allow-external-apps` in
+		 * `~/.termux/termux.properties`, default `false`. Granting `com.termux.permission.RUN_COMMAND` does
+		 * not open it, and there is no per-app switch in Termux's settings UI — so a refusal that only quotes
+		 * Termux's sentence leaves the user with a failing tool call and nowhere to act. Name the command.
+		 */
+		const val ALLOW_EXTERNAL_APPS_HINT =
+			" To allow it, open Termux and run: mkdir -p ~/.termux && echo 'allow-external-apps=true' >> ~/.termux/termux.properties && termux-reload-settings (or restart Termux)."
+
+		/** Termux sometimes answers with nothing but a number — seen as `Error Code: \`150\`` when `$PREFIX` is missing. */
+		private val OPAQUE_ERROR_CODE = Regex("^Error Code:\\s*`?\\d+`?$")
+
+		const val OPAQUE_REFUSAL_HINT =
+			" Termux refused before running anything. The two usual reasons: Termux has never been opened, so its prefix (files/usr) and bash do not exist yet; or allow-external-apps is false in ~/.termux/termux.properties."
+
+		/** Quote Termux's refusal, and add the fix when it is its external-apps policy or a bare error code. */
+		fun describeRefusal(errmsg: String): String {
+			val trimmed = errmsg.trim()
+			return when {
+				trimmed.contains("allow-external-apps") -> errmsg + ALLOW_EXTERNAL_APPS_HINT
+				OPAQUE_ERROR_CODE.matches(trimmed) -> errmsg + OPAQUE_REFUSAL_HINT
+				else -> errmsg
+			}
+		}
+
 		// Result bundle keys, read off Termux 0.118.3 (`TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE*`) and then
 		// confirmed against a live `RunCommandService` log at verbose level, which prints every key it uses:
 		// "Result Err Code Key: `err`". The error code key is **`err`**, not `errCode` — reading the wrong key
@@ -262,7 +287,7 @@ class TermuxRunCommandClient(
 			settle(
 				id,
 				null,
-				"Termux: " + (errmsg ?: "the result had no exit code and no error message (err=${bundle.getInt(RESULT_ERR_CODE, RESULT_ERR_OK)})"),
+				"Termux: " + describeRefusal(errmsg ?: "the result had no exit code and no error message (err=${bundle.getInt(RESULT_ERR_CODE, RESULT_ERR_OK)})"),
 			)
 			return
 		}
