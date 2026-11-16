@@ -9,11 +9,23 @@ interface TestBridge {
 	bridge: HostBridge;
 }
 
-function setup(): TestBridge {
+function setup(persistWelcomeCompleted?: (completed: boolean) => void): TestBridge {
 	const frames: HostOutbound[] = [];
 	const router = new RpcRouter((frame) => frames.push(frame));
-	const bridge = registerBootServices(router, { platform: "android", workspaceRoot: "/sdcard/p" }, { warn: () => {} });
+	const bridge = registerBootServices(
+		router,
+		{ platform: "android", workspaceRoot: "/sdcard/p" },
+		{ warn: () => {} },
+		undefined,
+		persistWelcomeCompleted,
+	);
 	return { router, frames, bridge };
+}
+
+/** The same host with a stored answer to "has this device been set up". */
+function seeded(welcomeViewCompleted: boolean): HostBridge {
+	const router = new RpcRouter(() => {});
+	return registerBootServices(router, { platform: "android", welcomeViewCompleted }, { warn: () => {} });
 }
 
 /** Streams never resolve until cancelled, so they are fired and drained with a tick. */
@@ -112,6 +124,45 @@ describe("boot services: StateService unary", () => {
 		expect(bridge.store.get().welcomeViewCompleted).toBe(true);
 	});
 
+	it("setWelcomeViewCompleted writes through, so a restart keeps it", async () => {
+		const written: boolean[] = [];
+		const { router, bridge } = setup((completed) => written.push(completed));
+
+		await call(router, "StateService", "setWelcomeViewCompleted", { value: true });
+
+		// Patching only the in-memory store was the original bug: the next launch re-seeded false and opened
+		// onboarding over an already configured app.
+		expect(written).toEqual([true]);
+		expect(bridge.store.get().welcomeViewCompleted).toBe(true);
+	});
+
+	it("a failed welcome write does not fail the RPC", async () => {
+		const { router, frames, bridge } = setup(() => {
+			throw new Error("no host state directory");
+		});
+
+		await call(router, "StateService", "setWelcomeViewCompleted", { value: true });
+
+		// The page has already moved on to the chat; an error frame there would read as a crash.
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+		expect(bridge.store.get().welcomeViewCompleted).toBe(true);
+	});
+
+	it("seeds a device that finished onboarding as not needing it", () => {
+		const state = seeded(true).store.get();
+
+		expect(state.welcomeViewCompleted).toBe(true);
+		// The webview reads both flags, so they cannot disagree about whether this device is new.
+		expect(state.isNewUser).toBe(false);
+	});
+
+	it("seeds an untouched device as needing onboarding", () => {
+		const state = seeded(false).store.get();
+
+		expect(state.welcomeViewCompleted).toBe(false);
+		expect(state.isNewUser).toBe(true);
+	});
+
 	it("updateAutoApprovalSettings merges only the flags the request carries", async () => {
 		const { router, bridge } = setup();
 
@@ -175,10 +226,10 @@ describe("boot services: ModelsService provider settings save", () => {
 	function setupWithWriter(writer?: {
 		save(patch: any): any;
 		current?(): any;
-	}): TestBridge {
+	}, listings?: () => Promise<any[]>): TestBridge {
 		const frames: HostOutbound[] = [];
 		const router = new RpcRouter((frame) => frames.push(frame));
-		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, writer);
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, writer, undefined, listings);
 		return { router, frames, bridge };
 	}
 
@@ -301,5 +352,58 @@ describe("boot services: ModelsService provider settings save", () => {
 
 		expect(saved).toHaveLength(0);
 		expect(frames[0]?.grpc_response.error).toContain("no provider or model");
+	});
+
+	it("accepts the flat config a provider tap sends, filling that provider's default model", async () => {
+		// Captured off a device: choosing Google Gemini arrives as exactly this — no `options`/`secrets` wrapper, and no
+		// model, because the picker has not asked for one. Refusing it left the dropdown snapping back to its default.
+		const saved: any[] = [];
+		const { router, frames } = setupWithWriter(
+			{
+				save: (patch) => {
+					saved.push(patch);
+					return { providerId: "gemini", modelId: "gemini-4-argon", configured: true, credential: "none" };
+				},
+			},
+			async () => [{ id: "gemini", name: "Google Gemini", defaultModelId: "gemini-4-argon" }],
+		);
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", {
+			apiConfiguration: { planModeApiProvider: "gemini", actModeApiProvider: "gemini" },
+		});
+
+		expect(saved[0]).toEqual({ providerId: "gemini", modelId: "gemini-4-argon" });
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+	});
+
+	it("publishes the tapped provider so the panel renders its credential field", async () => {
+		const { router, bridge } = setupWithWriter(
+			{ save: () => ({ providerId: "gemini", configured: true }) },
+			async () => [{ id: "gemini", name: "Google Gemini", defaultModelId: "gemini-4-argon" }],
+		);
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", { apiConfiguration: { actModeApiProvider: "gemini" } });
+
+		const published = JSON.parse(bridge.store.snapshotJson()).apiConfiguration;
+		expect(published.actModeApiProvider).toBe("gemini");
+		expect(published.actModeApiModelId).toBe("gemini-4-argon");
+	});
+
+	it("keeps a stored model rather than overwriting it with the registry default", async () => {
+		const saved: any[] = [];
+		const { router } = setupWithWriter(
+			{
+				save: (patch) => {
+					saved.push(patch);
+					return { providerId: "gemini", configured: true };
+				},
+				current: () => ({ providerId: "openai-compatible", modelId: "qwen3-32b" }),
+			},
+			async () => [{ id: "gemini", name: "Google Gemini", defaultModelId: "gemini-4-argon" }],
+		);
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", { apiConfiguration: { actModeApiProvider: "gemini" } });
+
+		expect(saved[0]).toEqual({ providerId: "gemini" });
 	});
 });

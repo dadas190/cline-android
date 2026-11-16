@@ -10,6 +10,7 @@
 import type { AgentClient } from "./agent/agent-client";
 import { isHostInbound, type HostInbound, type HostOutbound } from "./protocol";
 import { registerBootServices, type BridgeLogger, type HostBridge, type ProviderSettingsWriter } from "./rpc/boot-services";
+import type { HostProviderListing } from "./rpc/services/models-service";
 import { RpcRouter } from "./rpc/router";
 import type { HostStateSeed } from "./rpc/host-state";
 
@@ -39,6 +40,16 @@ export function createAndroidHost(options: {
 	 * error frame — better than accepting a save that goes nowhere.
 	 */
 	providerSettings?: ProviderSettingsWriter;
+	/**
+	 * Persists that the user finished the welcome flow, so the next launch does not open it again. Omit it and the
+	 * flag lives only in memory — the app then re-onboards on every start.
+	 */
+	persistWelcomeCompleted?: (completed: boolean) => void;
+	/**
+	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
+	 * that picker has nothing to offer, so no provider can be chosen from the device.
+	 */
+	providerListings?: () => Promise<readonly HostProviderListing[]>;
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
 	const bridge = registerBootServices(
@@ -46,6 +57,8 @@ export function createAndroidHost(options: {
 		options.seed ?? {},
 		options.logger ?? defaultLogger,
 		options.providerSettings,
+		options.persistWelcomeCompleted,
+		options.providerListings,
 	);
 	if (options.agent) {
 		bridge.attachAgent(options.agent);

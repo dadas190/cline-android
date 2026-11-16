@@ -20,7 +20,7 @@ import {
 	type HostProviderStatus,
 	type ProtoApiConfigurationShape,
 } from "../agent/provider-config";
-import { registerModelsService } from "./services/models-service";
+import { registerModelsService, type HostProviderListing } from "./services/models-service";
 import { HostStateStore, type HostStateSeed } from "./host-state";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
@@ -85,6 +85,16 @@ export function registerBootServices(
 	seed: HostStateSeed = {},
 	logger: BridgeLogger = consoleLogger,
 	providerSettings?: ProviderSettingsWriter,
+	/**
+	 * Persists "the user finished the welcome flow" so the next launch does not open it again. Optional like
+	 * `providerSettings`: a host with nowhere to write still works, it just forgets.
+	 */
+	persistWelcomeCompleted?: (completed: boolean) => void,
+	/**
+	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what fills the settings
+	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
+	 */
+	providerListings?: () => Promise<readonly HostProviderListing[]>,
 ): HostBridge {
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
@@ -96,7 +106,7 @@ export function registerBootServices(
 	});
 	let agent: AgentClient | null = null;
 
-	registerStateService(router, store);
+	registerStateService(router, store, persistWelcomeCompleted);
 	registerUiService(router, events);
 	const tasks = registerTaskService(router, {
 		store,
@@ -145,14 +155,52 @@ export function registerBootServices(
 	// One place turns a patch into "stored and published", because four RPCs need it: the two `updateApiConfiguration`
 	// spellings, `writeProviderConfig`, and `commitModelSelection`. Publishing after writing is what keeps the panel's
 	// own view of the config from drifting away from the file the next turn reads.
-	const persistProviderPatch = (patch: Partial<HostProviderSelection>): void => {
+	// Choosing a provider in the picker arrives naming the provider and nothing else, and a config with no model cannot
+	// be stored at all — so without a fallback, the first tap of setup on a fresh device is an error. Every provider in
+	// the SDK registry carries a default model, which is what the desktop panel would have selected anyway. The list is
+	// fetched once and kept: `listProviders` has usually warmed it before anyone taps, and a cold cache costs the
+	// fallback rather than the save.
+	const noDefaults: ReadonlyMap<string, string> = new Map();
+	let defaultModels: Promise<ReadonlyMap<string, string>> | undefined;
+	const providerDefaultModels = (): Promise<ReadonlyMap<string, string>> => {
+		if (!providerListings) {
+			return Promise.resolve(noDefaults);
+		}
+		if (!defaultModels) {
+			defaultModels = providerListings()
+				.then((entries) => {
+					const byProvider = new Map<string, string>();
+					for (const entry of entries) {
+						if (entry.id && entry.defaultModelId) {
+							byProvider.set(entry.id, entry.defaultModelId);
+						}
+					}
+					return byProvider as ReadonlyMap<string, string>;
+				})
+				.catch((error) => {
+					logger.warn(`[host-bridge] provider default models unavailable: ${String(error)}`);
+					return noDefaults;
+				});
+		}
+		return defaultModels;
+	};
+
+	const persistProviderPatch = async (patch: Partial<HostProviderSelection>): Promise<void> => {
 		if (!providerSettings) {
 			throw new Error("This host has no provider settings store; cannot save API configuration.");
 		}
 		if (Object.keys(patch).length === 0) {
 			throw new Error("The settings request carried no provider or model to save.");
 		}
-		const status = providerSettings.save(patch);
+		let next = patch;
+		if (patch.providerId && !patch.modelId && !providerSettings.current?.()?.modelId) {
+			const fallback = (await providerDefaultModels()).get(patch.providerId);
+			if (fallback) {
+				next = { ...patch, modelId: fallback };
+				logger.warn(`[host-bridge] save named no model; using ${patch.providerId}'s default "${fallback}"`);
+			}
+		}
+		const status = providerSettings.save(next);
 		if (!status) {
 			throw new Error(
 				"Those settings were not saved: a provider id and a model id are both required, and the file must be writable.",
@@ -160,7 +208,7 @@ export function registerBootServices(
 		}
 		// `current()` is the store's own view; falling back to a merge of the patch keeps this correct for hosts that
 		// only implement `save`.
-		const stored = providerSettings.current?.() ?? mergeProviderSelection(undefined, patch);
+		const stored = providerSettings.current?.() ?? mergeProviderSelection(undefined, next);
 		const apiConfiguration = apiConfigurationForWebview(stored);
 		if (apiConfiguration) {
 			store.patch({ apiConfiguration });
@@ -172,6 +220,8 @@ export function registerBootServices(
 		selection: () => providerSettings?.current?.(),
 		persist: persistProviderPatch,
 		...(providerSettings?.fetch ? { fetch: providerSettings.fetch } : {}),
+		...(providerListings ? { listProviders: providerListings } : {}),
+
 		log: (message) => logger.warn(message),
 	});
 
@@ -179,9 +229,9 @@ export function registerBootServices(
 	// only way to configure a device is `adb push` of provider.json — which no phone user can do. Both spellings are
 	// registered because the webview uses each in different flows: `updateApiConfigurationProto` takes
 	// `{ apiConfiguration: { options, secrets } }`, `updateApiConfiguration` takes `{ updates: { options, secrets } }`.
-	const saveApiConfiguration = (message: any): Record<string, never> => {
+	const saveApiConfiguration = async (message: any): Promise<Record<string, never>> => {
 		const payload = (message?.apiConfiguration ?? message?.updates ?? message) as ProtoApiConfigurationShape;
-		persistProviderPatch(selectionFromApiConfigurationPatch(payload, store.get().mode));
+		await persistProviderPatch(selectionFromApiConfigurationPatch(payload, store.get().mode));
 		return {};
 	};
 	router.registerUnary("ModelsService", "updateApiConfigurationProto", saveApiConfiguration);

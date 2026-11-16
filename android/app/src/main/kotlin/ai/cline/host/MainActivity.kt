@@ -13,6 +13,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -41,6 +42,13 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
 	companion object {
 		private const val TAG = "ClineMainActivity"
+
+		/**
+		 * The page paints dark from the first frame (see webview-ui/src/standalone-theme.css), so a WebView left at
+		 * its default white flashes through during a cold start. Keep in step with `--vscode-editor-background`
+		 * there; the page itself decides the colours, this only removes the white behind it.
+		 */
+		private const val DARK_SURFACE = 0xFF1F1F1F.toInt()
 		/**
 		 * The origin `WebViewAssetLoader` serves from. It is not arbitrary: the loader only intercepts
 		 * requests for its own configured host (the default, `appassets.androidplatform.net`), so a
@@ -80,6 +88,9 @@ class MainActivity : AppCompatActivity() {
 	/** True once the page has its `__clineDeliverFrame`; frames before that would be dropped. */
 	private var pageReady = false
 
+	/** Back handling; enabled with [pageReady], because a half-loaded page cannot answer it. */
+	private var backCallback: OnBackPressedCallback? = null
+
 	/** Outbound frames produced while the page is still loading, in order. */
 	private val earlyFrames = ArrayDeque<String>()
 
@@ -88,6 +99,7 @@ class MainActivity : AppCompatActivity() {
 
 		val view = WebView(this)
 		setContentView(view)
+		view.setBackgroundColor(DARK_SURFACE)
 		webView = view
 
 		val assetLoader = WebViewAssetLoader.Builder()
@@ -104,6 +116,7 @@ class MainActivity : AppCompatActivity() {
 		}
 
 		installBridge(view)
+		installBackNavigation()
 
 		view.webChromeClient = object : WebChromeClient() {
 			/**
@@ -132,6 +145,8 @@ class MainActivity : AppCompatActivity() {
 
 			override fun onPageFinished(view: WebView, url: String) {
 				pageReady = true
+				// The page can answer Back now (see [installBackNavigation]).
+				backCallback?.isEnabled = true
 				flushEarlyFrames()
 			}
 		}
@@ -156,6 +171,41 @@ class MainActivity : AppCompatActivity() {
 		}
 		maybeRunDebugEval(view)
 		maybeRunHostProbe()
+	}
+
+	/**
+	 * Make System Back dismiss the view on screen instead of leaving the app.
+	 *
+	 * The reused webview is one page whose views are React state, so there is no history entry for
+	 * `WebView.goBack()` to pop: with no handler installed, Back from Settings fell straight through to finishing
+	 * the activity, which reads as the app closing. So the page answers instead — see
+	 * `webview-ui/src/hooks/useSystemBackNavigation.ts` — and only when it reports nothing to dismiss does the
+	 * press do what it would have done anyway.
+	 *
+	 * Registered disabled and enabled from `onPageFinished`: before the bundle has run there is no
+	 * `__clineHandleSystemBack`, and a Back during a slow cold start should leave the app rather than appear to do
+	 * nothing.
+	 */
+	private fun installBackNavigation() {
+		val view = webView ?: return
+		val callback = object : OnBackPressedCallback(false) {
+			override fun handleOnBackPressed() {
+				view.evaluateJavascript("window.__clineHandleSystemBack ? !!window.__clineHandleSystemBack() : false") { result ->
+					// `evaluateJavascript` hands back a JSON literal, so a handled press arrives as "true".
+					if (result == "true") {
+						return@evaluateJavascript
+					}
+					// Pass the same press on with this callback out of the way: that lands on no handler at all, so
+					// the system does what Back means by default. Reaching for `finish()` directly here would skip
+					// anything else in line — a dialog, an open keyboard.
+					isEnabled = false
+					onBackPressedDispatcher.onBackPressed()
+					isEnabled = true
+				}
+			}
+		}
+		backCallback = callback
+		onBackPressedDispatcher.addCallback(this, callback)
 	}
 
 	/** `HostStateSeed` in android/host: what the reused webview paints its first screen from. */

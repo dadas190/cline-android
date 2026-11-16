@@ -37,12 +37,14 @@ const WelcomeView = memo(() => {
 	}, [apiConfiguration, mode])
 
 	return (
-		<div className="fixed inset-0 p-0 flex flex-col">
-			<div className="h-full px-5 overflow-auto flex flex-col gap-2.5">
-				<h2 className="text-lg font-semibold">Hi, I'm Cline</h2>
-				<div className="flex justify-center my-5">
-					<ClineLogoWhite className="size-16" />
-				</div>
+		// `min-h-full` + `justify-center` on the scrolling child (not a fixed height) fills the viewport when
+		// the content is short — which is all of this screen on a phone — without clipping the top when the API
+		// options are open and it is not. The column width matches OnboardingViewContent so both welcome paths
+		// read the same on a wide standalone window.
+		<div className="fixed inset-0 overflow-y-auto">
+			<div className="min-h-full w-full max-w-lg mx-auto px-5 py-6 flex flex-col justify-center gap-3">
+				<ClineLogoWhite className="size-16 self-center" />
+				<h2 className="text-lg font-semibold text-center">Hi, I'm Cline</h2>
 				<p>
 					I can do all kinds of tasks thanks to breakthroughs in{" "}
 					<VSCodeLink className="inline" href="https://www.anthropic.com/claude/sonnet">
@@ -58,7 +60,7 @@ const WelcomeView = memo(() => {
 					Sonnet.
 				</p>
 
-				<VSCodeButton appearance="primary" className="w-full mt-1" disabled={isLoading} onClick={handleLogin}>
+				<VSCodeButton appearance="primary" className="w-full" disabled={isLoading} onClick={handleLogin}>
 					Get Started for Free
 					{isLoading && (
 						<span className="ml-1 animate-spin">
@@ -68,24 +70,20 @@ const WelcomeView = memo(() => {
 				</VSCodeButton>
 
 				{!showApiOptions && (
-					<VSCodeButton
-						appearance="secondary"
-						className="mt-2.5 w-full"
-						onClick={() => setShowApiOptions(!showApiOptions)}>
+					<VSCodeButton appearance="secondary" className="w-full" onClick={() => setShowApiOptions(!showApiOptions)}>
 						Use your own API key
 					</VSCodeButton>
 				)}
 
-				<div className="mt-4.5">
-					{showApiOptions && (
-						<div>
-							<ApiOptions currentMode={mode} showModelOptions={false} />
-							<VSCodeButton className="mt-0.75" disabled={disableLetsGoButton} onClick={handleSubmit}>
-								Let's go!
-							</VSCodeButton>
-						</div>
-					)}
-				</div>
+				{/* Rendered only when open: an always-present wrapper left a dead gap below the buttons. */}
+				{showApiOptions && (
+					<div className="flex flex-col gap-2">
+						<ApiOptions currentMode={mode} showModelOptions={false} />
+						<VSCodeButton disabled={disableLetsGoButton} onClick={handleSubmit}>
+							Let's go!
+						</VSCodeButton>
+					</div>
+				)}
 			</div>
 		</div>
 	)

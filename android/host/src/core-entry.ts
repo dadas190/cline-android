@@ -17,6 +17,8 @@
  */
 
 import { ClineCore, getClineDefaultSystemPrompt } from "@cline/core";
+import { getProvider, getProviderIds, resolveProviderUsageCostDisplay } from "@cline/llms";
+import type { HostProviderListing } from "./rpc/services/models-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
 import type { HostSystemPromptContext } from "./agent/provider-config";
@@ -211,3 +213,35 @@ export function probeWorkspaceFileBytes(path: string): Record<string, unknown> {
 	}
 }
 
+
+/**
+ * Every provider the SDK registry knows about, shaped for the settings screen's provider picker
+ * (`ModelsService/listProviders`).
+ *
+ * The webview builds its entire provider list from that one RPC (`useProviderListings`), so on Android this export is
+ * what stands between a fresh install and a picker with nothing in it. It reads only the registry's bundled metadata —
+ * no network, no credentials — which is why the list answers before anything is configured.
+ *
+ * `allowsCustomModelIds` is true for every provider here, unlike the desktop host's curated set: model lists are not
+ * resolved on Android yet (`resolveProviderModels` answers not-ok), so a picker that refused typed-in model ids could
+ * never be completed. Narrow this as soon as per-provider model resolution lands.
+ */
+export async function listProviderListings(): Promise<HostProviderListing[]> {
+	const listings = await Promise.all(
+		getProviderIds().map(async (id): Promise<HostProviderListing | undefined> => {
+			const info = await getProvider(id);
+			if (!info) {
+				return undefined;
+			}
+			return {
+				id,
+				name: info.name || id,
+				...(info.defaultModelId ? { defaultModelId: info.defaultModelId } : {}),
+				...(info.protocol ? { protocol: info.protocol } : {}),
+				allowsCustomModelIds: true,
+				usageCostDisplay: resolveProviderUsageCostDisplay(id),
+			};
+		}),
+	);
+	return listings.filter((entry): entry is HostProviderListing => entry !== undefined);
+}

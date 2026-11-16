@@ -47,6 +47,12 @@ declare global {
 		// !! Do not change the name of the handler without updating it on
 		// the JetBrains side as well. !!
 		standalonePostMessage?: (message: string) => void
+		/**
+		 * The page's answer to a hardware/gesture Back press, asked by hosts that have no history to pop —
+		 * currently Android's `MainActivity`. Return true when a view was dismissed; false lets the host do
+		 * what Back normally means (leave the app). Registered in `hooks/useSystemBackNavigation.ts`.
+		 */
+		__clineHandleSystemBack?: () => boolean
 	}
 	function acquireVsCodeApi(): any
 }

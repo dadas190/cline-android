@@ -9,7 +9,11 @@
 import type { HostAutoApprovalSettings, HostStateStore } from "../host-state";
 import { untilAborted, type RpcRouter } from "../router";
 
-export function registerStateService(router: RpcRouter, store: HostStateStore): void {
+export function registerStateService(
+	router: RpcRouter,
+	store: HostStateStore,
+	persistWelcomeCompleted?: (completed: boolean) => void,
+): void {
 	router.registerStream("StateService", "subscribeToState", async (_message, emit, context) => {
 		const unsubscribe = store.subscribe((stateJson) => emit({ stateJson }));
 		try {
@@ -26,7 +30,18 @@ export function registerStateService(router: RpcRouter, store: HostStateStore): 
 	router.registerUnary("StateService", "getAvailableTerminalProfiles", () => ({ profiles: [] }));
 
 	router.registerUnary("StateService", "setWelcomeViewCompleted", (message: { value?: boolean }) => {
-		store.patch({ welcomeViewCompleted: Boolean(message?.value) });
+		const completed = Boolean(message?.value);
+		store.patch({ welcomeViewCompleted: completed });
+		// Patching the store alone means the next launch forgets it and re-opens onboarding over a configured
+		// app, so write through. A failed write must not fail the RPC: the webview has already moved on to the
+		// chat screen, and an error frame there reads worse than a welcome flow that repeats.
+		if (persistWelcomeCompleted) {
+			try {
+				persistWelcomeCompleted(completed);
+			} catch (error) {
+				console.warn(`[state] could not persist welcomeViewCompleted=${completed}: ${String(error)}`);
+			}
+		}
 		return {};
 	});
 

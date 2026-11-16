@@ -336,6 +336,35 @@ describe("selectionFromApiConfigurationPatch: the webview's field names", () => 
 		expect(selectionFromApiConfigurationPatch({ options: {}, secrets: {} })).toEqual({});
 	});
 
+	it("reads the flat ApiConfiguration updateApiConfigurationProto sends, with no options/secrets wrapper", () => {
+		// What choosing a provider in the picker looks like on the wire (captured off a device). A reader that only
+		// understood `{ options, secrets }` saw every one of these as "nothing to save".
+		expect(selectionFromApiConfigurationPatch({ planModeApiProvider: "gemini", actModeApiProvider: "gemini" }, "act")).toEqual({
+			providerId: "gemini",
+		});
+	});
+
+	it("reads a credential carried inline in the flat form", () => {
+		const patch = selectionFromApiConfigurationPatch({ actModeApiProvider: "anthropic", apiKey: "sk-ant-1" }, "act");
+
+		expect(patch).toEqual({ providerId: "anthropic", apiKey: "sk-ant-1" });
+	});
+
+	it("prefers the split payload's secrets when both shapes name the same field", () => {
+		const patch = selectionFromApiConfigurationPatch(
+			{
+				actModeApiProvider: "openai-compatible",
+				openAiApiKey: "from-flat",
+				options: { actModeOpenAiModelId: "qwen3-32b" },
+				secrets: { openAiApiKey: "from-secrets" },
+			},
+			"act",
+		);
+
+		expect(patch.apiKey).toBe("from-secrets");
+		expect(patch.modelId).toBe("qwen3-32b");
+	});
+
 	it("drops blank strings instead of turning them into an empty model id", () => {
 		const patch = selectionFromApiConfigurationPatch(
 			{ options: { actModeApiProvider: "openai", actModeOpenAiModelId: "   ", openAiBaseUrl: "" }, secrets: { openAiApiKey: "  " } },

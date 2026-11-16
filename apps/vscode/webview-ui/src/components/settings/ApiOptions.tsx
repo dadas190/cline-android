@@ -329,6 +329,14 @@ const ApiOptions = ({
 					</VSCodeTextField>
 					{isDropdownVisible && (
 						<ProviderDropdownList ref={dropdownListRef} role="listbox">
+							{providerSearchResults.length === 0 && (
+								<ProviderDropdownEmptyState data-testid="provider-selector-empty">
+									{searchTerm && searchTerm !== currentProviderLabel
+										? `No provider matches "${searchTerm}"`
+										: "No providers available"}
+								</ProviderDropdownEmptyState>
+							)}
+
 							{providerSearchResults.map((item, index) => (
 								<ProviderDropdownItem
 									data-testid={`provider-option-${item.value}`}
@@ -537,4 +545,15 @@ const ProviderDropdownItem = styled.div<{ isSelected: boolean }>`
 		background-color: var(--vscode-list-activeSelectionBackground);
 		color: var(--vscode-list-activeSelectionForeground, inherit);
 	}
+`
+
+/**
+ * The row an empty provider list shows. Without it the list renders as a zero-height box, which reads as a broken
+ * control rather than as "there is nothing here" — the whole dropdown looks invisible.
+ */
+const ProviderDropdownEmptyState = styled.div`
+	padding: 5px 10px;
+	color: var(--vscode-descriptionForeground);
+	font-style: italic;
+	word-break: break-all;
 `

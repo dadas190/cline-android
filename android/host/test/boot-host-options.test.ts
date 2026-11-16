@@ -1,0 +1,74 @@
+/**
+ * The seam between `app/src/main/assets/host/boot.js` and the host's TypeScript entry point.
+ *
+ * boot.js is plain JavaScript, so an option name it hands to `startHost()` that the entry point does not declare is
+ * dropped without a word: the service behind it keeps reporting "not attached" and the screen that needs it renders
+ * empty. That is exactly how the provider picker came up blank — boot.js passed the core bundle's export name
+ * (`listProviders`) while `HostStartOptions` declares `providerListings`. These tests pin both sides of the seam: the
+ * keys boot.js may pass, and the core-bundle exports it calls by name.
+ */
+
+import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+function read(relative: string): string {
+	return readFileSync(join(here, relative), "utf8");
+}
+
+const bootSource = read("../../app/src/main/assets/host/boot.js");
+const entrySource = read("../src/javet-entry.ts");
+const coreSource = read("../src/core-entry.ts");
+
+/** Top-level keys of `export interface HostStartOptions`, which is what boot.js's options object must match. */
+function hostStartOptionKeys(source: string): string[] {
+	const start = source.indexOf("export interface HostStartOptions {");
+	if (start < 0) {
+		throw new Error("javet-entry.ts no longer declares HostStartOptions — update this test");
+	}
+	const end = source.indexOf("\n}", start);
+	if (end < 0) {
+		throw new Error("HostStartOptions in javet-entry.ts has no closing brace at column 0");
+	}
+	return [...source.slice(start, end).matchAll(/^\t([A-Za-z][\w$]*)\??[:(]/gm)]
+		.map((match) => match[1])
+		.filter((key): key is string => typeof key === "string");
+}
+
+describe("boot.js -> startHost options", () => {
+	it("passes the provider registry under the key the entry point declares", () => {
+		expect(hostStartOptionKeys(entrySource)).toContain("providerListings");
+		expect(bootSource).toContain("providerListings: function () {");
+	});
+
+	it("never passes the core bundle's export name where an option key belongs", () => {
+		// `listProviders` is the ModelsService method and its dependency's field; as a startHost key it is ignored.
+		expect(bootSource).not.toMatch(/^\s*listProviders\s*[:(]/m);
+	});
+
+	it("calls a core bundle export that actually exists", () => {
+		expect(bootSource).toContain("core.listProviderListings");
+		expect(coreSource).toMatch(/export async function listProviderListings\(/);
+	});
+
+	it("declares every option the app depends on", () => {
+		const declared = new Set(hostStartOptionKeys(entrySource));
+		for (const key of [
+			"bridge",
+			"seed",
+			"persistWelcomeCompleted",
+			"shell",
+			"target",
+			"newCore",
+			"provider",
+			"mcp",
+			"mcpSettingsPath",
+			"providerListings",
+		]) {
+			expect(declared.has(key), `HostStartOptions no longer declares "${key}"`).toBe(true);
+		}
+	});
+});

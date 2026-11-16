@@ -23,6 +23,45 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - Android MCP scope is **http(s) servers only** (SSE / streamable HTTP over the app's bridged fetch). stdio servers are listed but refused, and OAuth sign-in refuses — both by decision, not oversight. Do not re-propose file-redirection workarounds or an SSH execution target (`RemoteEnvironmentService` + `backendMode: "remote"`, which uploads a helper binary to the target — declined: no installing binaries on the user's machine); the worked-through reasons are in `android/README.md` under "MCP on a phone".
 - **A green suite can be a skipped suite.** `android/host/test/mcp-core-runtime.test.ts` imports `@cline/core` through a computed specifier and calls `describe.skip` when that import throws — so on Windows it skipped silently (an `EACCES` reading the `node_modules/nanoid` junction bun's isolated store creates), and three of its tests had never run: they wrote into temp subdirectories they never created. Check the skip count, not just "0 fail", when a suite is meant to cover your change; if it skips, repair the link (`rm node_modules/nanoid && cp -r node_modules/.bun/nanoid@*/node_modules/nanoid node_modules/nanoid`) and run it again. Device-only behavior is the other half: the MCP transport bugs that suite was written for were invisible until something ran on an emulator against a real server (`android/host/scripts/mcp-loopback-server.ts`).
 
+## Android app (`android/`): building, emulator, WebView debugging
+
+- **Gradle needs JDK 21, not the system JDK.** With a newer JDK on `PATH`, `./gradlew :app:assembleDebug` fails with the
+  useless body `* What went wrong:` / `26.0.2`. Build with Android Studio's JBR:
+  `JAVA_HOME="C:\Program Files\Android\Android Studio\jbr" ./gradlew :app:assembleDebug`. Only `boot.js`/webview assets
+  changed? Gradle packages `app/src/main/assets` directly, so no `build-assets.sh` rerun is needed.
+- **`boot.js` ↔ `javet-entry.ts` is an untyped seam.** `android/app/src/main/assets/host/boot.js` is plain JS, so a key in
+  the object it hands to `hostModule.startHost({ … })` that `HostStartOptions` does not declare is dropped without a word;
+  the service behind it keeps answering "not attached". An empty provider picker plus a host log of
+  `[models] listProviders: no provider registry` was exactly this — boot.js passed the core bundle's export name
+  (`listProviders`) instead of the declared option (`providerListings`). `android/host/test/boot-host-options.test.ts`
+  pins both sides; extend it when wiring a new option.
+- **Playwright cannot attach to this WebView.** `chromium.connectOverCDP` dies with `Browser.setDownloadBehavior: Browser
+  context management is not supported` (Chrome 124 WebView). Drive DevTools over the page's own websocket instead: `GET
+  http://127.0.0.1:9333/json/list`, then `Runtime.evaluate` against `webSocketDebuggerUrl`.
+- **`adb forward` does not survive between shell invocations here.** Recreate it in the same command that uses it:
+  `adb forward tcp:9333 "localabstract:webview_devtools_remote_$(adb shell pidof ai.cline.host)"`.
+- **The settings screen writes provider config in two shapes over two RPCs — read both.** Choosing a provider sends
+  `ModelsService/updateApiConfigurationProto` with a **flat** `ApiConfiguration` (`{apiConfiguration:{planModeApiProvider,
+  actModeApiProvider}}` — secrets inline, unset fields omitted), *not* `{ options, secrets }`; the credential then goes
+  through `writeProviderConfig {providerId, patch:{apiKey}}`. A host that reads only the split shape answers every tap
+  with "carried no provider or model to save", and the UI then looks like a different bug: the picker snaps back to
+  "Anthropic" (ApiOptions' `|| "anthropic"` fallback) and no API-key field renders, because every provider block in
+  `ApiOptions.tsx` is gated on `apiConfiguration` being truthy. Unit tests written against the split shape pass anyway —
+  capture the real frame off a device (`android/host/test/provider-config.test.ts` pins both shapes).
+- **A provider-only save still has to produce a storable selection.** `parseProviderSelection` requires provider *and*
+  model, so accepting a picker tap means filling the registry's `defaultModelId` (all 236 SDK providers carry one) —
+  see `persistProviderPatch`. Without it, choosing a provider on a fresh device is an error and the form never advances.
+- **Attribute a bad write before fixing it.** Kotlin logs frames truncated at ~280 chars; hook
+  `window.standalonePostMessage` over CDP (with `Page.addScriptToEvaluateOnNewDocument` + a property setter to catch
+  mount-time saves) to see whole payloads, and log the writes *after each* scripted action. Harness trap: focusing
+  `#api-provider` re-opens the 236-row dropdown, so coordinates measured before a scroll land on some other row — one
+  run "selected" ElevenLabs this way and looked exactly like an app bug that was not there.
+- **No `avdmanager`/`sdkmanager` in this SDK install** (no `cmdline-tools`). AVDs are hand-authored: a pointer
+  `~/.android/avd/<name>.ini` (`path=`, `path.rel=`, `target=`) plus `~/.android/avd/<name>.avd/config.ini`, where the data
+  partition is `disk.dataPartition.size=<bytes>` (the default 6 GB fills up on repeated ~260 MB installs). Launch with
+  `powershell -Command "Start-Process -FilePath '<sdk>\emulator\emulator.exe' -ArgumentList '-avd','<name>','-gpu','host','-no-snapshot-load','-no-boot-anim'"`.
+  Recreating an AVD also wipes Termux — keep a copy of its APK (`adb pull <pm path com.termux>`) to reinstall.
+
 ## Searching the Codebase — Avoiding Build Output
 
 Several directories contain build output or generated code that produces

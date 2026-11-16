@@ -14,6 +14,8 @@ import {
 	modelIdsFromOllamaTags,
 	modelIdsFromOpenAiPayload,
 	providerConfigResponse,
+	providerListingResponse,
+	type HostProviderListing,
 	sameProvider,
 } from "../src/rpc/services/models-service";
 import type { HostOutbound } from "../src/protocol";
@@ -391,3 +393,70 @@ describe("ModelsService.resolveModelInfo", () => {
 		expect(reply(frames).message.source).toBe("unknown");
 	});
 });
+/**
+ * The provider picker's whole list rides on `listProviders`: an empty answer shows "no providers", and no answer at all
+ * (the "No handler" error frame this RPC used to produce) leaves the dropdown looking like a broken control.
+ */
+describe("ModelsService/listProviders", () => {
+	function setupListings(listProviders?: () => Promise<readonly HostProviderListing[]>): Harness {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		registerBootServices(router, { platform: "android" }, { warn: () => {} }, undefined, undefined, listProviders);
+		return { router, frames, stored: () => undefined, requests: [] };
+	}
+
+	it("lists the providers the registry reports", async () => {
+		const { router, frames } = setupListings(async () => [
+			{ id: "anthropic", name: "Anthropic", defaultModelId: "claude-sonnet-4-5", protocol: "anthropic" },
+			{ id: "openai-compatible", name: "OpenAI Compatible", allowsCustomModelIds: true, usageCostDisplay: "show" },
+		]);
+
+		await call(router, "listProviders", {});
+
+		const providers = reply(frames).message.providers;
+		expect(providers.map((provider: { id: string }) => provider.id)).toEqual(["anthropic", "openai-compatible"]);
+		expect(providers[0].name).toBe("Anthropic");
+		expect(providers[0].defaultModelId).toBe("claude-sonnet-4-5");
+		expect(providers[0].protocol).toBe("anthropic");
+	});
+
+	it("names a nameless row by its id and drops a row with no id", async () => {
+		const { router, frames } = setupListings(async () => [
+			{ id: "ollama", name: "   " },
+			{ id: "  ", name: "Nameless" },
+		]);
+
+		await call(router, "listProviders", {});
+
+		expect(reply(frames).message.providers).toEqual([
+			{ id: "ollama", name: "ollama", allowsCustomModelIds: true, usageCostDisplay: "show" },
+		]);
+	});
+
+	it("answers an empty list instead of an error when no core bundle is attached", async () => {
+		const { router, frames } = setupListings();
+
+		await call(router, "listProviders", {});
+
+		expect(reply(frames).error).toBeUndefined();
+		expect(reply(frames).message.providers).toEqual([]);
+	});
+
+	it("answers an empty list instead of an error when the registry throws", async () => {
+		const { router, frames } = setupListings(async () => {
+			throw new Error("registry unavailable");
+		});
+
+		await call(router, "listProviders", {});
+
+		expect(reply(frames).error).toBeUndefined();
+		expect(reply(frames).message.providers).toEqual([]);
+	});
+
+	it("drops a provider id the page cannot select", () => {
+		expect(providerListingResponse([{ id: "", name: "Nope" }, { id: " x ", name: "X" }]).providers).toEqual([
+			{ id: "x", name: "X", allowsCustomModelIds: true, usageCostDisplay: "show" },
+		]);
+	});
+});
+

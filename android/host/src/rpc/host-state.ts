@@ -154,6 +154,13 @@ export interface HostStateSeed {
 	 * "unset" from "the host never told me".
 	 */
 	apiConfiguration?: Record<string, unknown>;
+	/**
+	 * Whether this device is past the welcome flow — because a usable provider is configured, or because the
+	 * user finished onboarding and that was persisted. The webview opens onboarding whenever the snapshot says
+	 * false (`ExtensionStateContext` sets `showWelcome` straight from it), so seeding it false made every launch
+	 * put "Getting started" over a working, configured app.
+	 */
+	welcomeViewCompleted?: boolean;
 }
 
 
@@ -188,8 +195,10 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		terminalReuseEnabled: true,
 		vscodeTerminalExecutionMode: "backgroundExec",
 		defaultTerminalProfile: "default",
-		isNewUser: true,
-		welcomeViewCompleted: false,
+		// Both halves of "has this device been set up": `welcomeViewCompleted` is what makes the webview skip
+		// onboarding, `isNewUser` is its mirror for anything that only wants to know whether to onboard.
+		isNewUser: !seed.welcomeViewCompleted,
+		welcomeViewCompleted: seed.welcomeViewCompleted ?? false,
 		mcpResponsesCollapsed: false,
 		useAutoCondense: true,
 		compactionStrategy: "basic",

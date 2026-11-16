@@ -543,12 +543,58 @@
 		return readProviderSelection();
 	}
 
-	/** Add the configured provider to the state seed so the settings screens open filled in, not blank. */
-	function seedWithProvider(seed) {
+	/**
+	 * Where "the user finished the welcome flow" is remembered: `welcome.json` next to `provider.json`, i.e.
+	 * `<filesDir>/host/`. Nothing but this file reads it, and it is written only by `writeWelcomeCompleted`.
+	 */
+	function welcomeFlagPath() {
+		if (!providerPath) {
+			return null;
+		}
+		const nodePath = require("node:path");
+		return nodePath.join(nodePath.dirname(providerPath), "welcome.json");
+	}
+
+	function readWelcomeCompleted() {
+		const flagPath = welcomeFlagPath();
+		const fs = flagPath ? fileSystem() : null;
+		if (!fs || !flagPath) {
+			return false;
+		}
+		try {
+			const parsed = JSON.parse(fs.readFileSync(flagPath, "utf8").toString().replace(/^\uFEFF/, ""));
+			return Boolean(parsed && parsed.completed === true);
+		} catch (error) {
+			// Absent is the normal state of a device that has not finished onboarding, not a problem to report.
+			return false;
+		}
+	}
+
+	function writeWelcomeCompleted(completed) {
+		const flagPath = welcomeFlagPath();
+		const fs = flagPath ? fileSystem() : null;
+		if (!fs || !flagPath) {
+			throw new Error("no host state directory: providerJson was never passed to boot.js");
+		}
+		fs.mkdirSync(require("node:path").dirname(flagPath), { recursive: true });
+		fs.writeFileSync(flagPath, JSON.stringify({ completed: Boolean(completed) }, null, "\t"), { mode: 0o600 });
+	}
+
+	/**
+	 * Tell the webview what this device already has: the provider it runs on (so the settings screens open filled
+	 * in rather than blank), and whether it still owes the user a welcome flow.
+	 *
+	 * The second half matters more than it looks. The webview opens onboarding over the chat whenever
+	 * `welcomeViewCompleted` is false, so a device with a working provider must not claim to be new — while a
+	 * device that signed in without ever writing a provider file has nothing on disk to infer from, which is what
+	 * `welcome.json` is for.
+	 */
+	function seedWithSetupState(seed) {
 		const apiConfiguration = hostModule.apiConfigurationForWebview(readProviderSelection());
 		if (apiConfiguration) {
 			seed.apiConfiguration = apiConfiguration;
 		}
+		seed.welcomeViewCompleted = readWelcomeCompleted() || Boolean(seed.apiConfiguration);
 		return seed;
 	}
 
@@ -1150,6 +1196,14 @@
 			// Rules, skills and workflows live where this process cannot read; give the SDK a reader that can.
 			installWorkspaceFsReader(core);
 			const mcp = createMcpRuntime(core);
+			if (core && typeof core.listProviderListings !== "function") {
+				// The provider picker's whole list comes from this export, so name the missing export and show what the
+				// bundle does carry rather than letting the page render an empty dropdown with no explanation.
+				native.log(
+					"warn",
+					"[boot] core bundle exports no listProviderListings(): " + Object.keys(core).slice(0, 12).join(","),
+				);
+			}
 			return hostModule
 				.startHost({
 					bridge: {
@@ -1183,13 +1237,28 @@
 						},
 					},
 					// The settings panel reads the current provider out of the state snapshot; seeding it here means the
-					// form opens showing what is configured instead of an empty one.
-					seed: seedWithProvider(JSON.parse(seedJson)),
+					// form opens showing what is configured instead of an empty one, and a device that has a provider
+					// no longer claims to be new.
+					seed: seedWithSetupState(JSON.parse(seedJson)),
+					// Finishing the welcome flow happens in the webview. Writing it down is what stops the next launch
+					// from reading a fresh seed and opening onboarding over a working app.
+					persistWelcomeCompleted: writeWelcomeCompleted,
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,
 					// task RPCs answer "no agent client attached" and nothing else changes.
 					newCore: core ? core.newCore : undefined,
+					// The provider picker lists whatever the SDK registry inside that bundle knows. With no bundle the
+					// host answers an empty list, and the page says "no providers" instead of showing a blank dropdown.
+					...(core && typeof core.listProviderListings === "function"
+						? {
+								// Keyed to `HostStartOptions.providerListings` in javet-entry.ts. Handing it over under the
+								// bundle's own export name is dropped silently, and the picker renders empty.
+								providerListings: function () {
+									return core.listProviderListings();
+								},
+							}
+						: {}),
 					// The MCP runtime only exists when the core bundle does, since that is where its client lives. Without it
 					// the host still serves the MCP panel — an empty list, and a sentence for each edit.
 					...(mcp ? { mcp: mcp } : {}),

@@ -26,10 +26,62 @@ export interface ModelsServiceDeps {
 	 * Merge a patch into the stored config and publish the new snapshot. Throws with a user-readable message when the
 	 * result would be unusable or the write failed — an error frame beats a panel that looks saved.
 	 */
-	persist(patch: Partial<HostProviderSelection>): void;
+	/** Writes a patch to disk. May be async: filling in a provider's default model reads the registry. */
+	persist(patch: Partial<HostProviderSelection>): void | Promise<void>;
 	/** The bridged fetch. Provider HTTP must go through the app, so a listing has to as well. */
 	fetch?: HostFetch;
+	/**
+	 * Every provider the device can be pointed at, straight from the SDK's provider registry inside the core bundle.
+	 * Omit it only when no core bundle is loaded; the picker then shows "no providers" instead of an error frame.
+	 */
+	listProviders?(): Promise<readonly HostProviderListing[]>;
 	log(message: string): void;
+}
+
+/**
+ * One row of the settings screen's provider picker. Field names match `ProviderListing` in
+ * `proto/cline/models.proto` on purpose, so answering the page is a filter rather than a translation.
+ */
+export interface HostProviderListing {
+	id: string;
+	name: string;
+	defaultModelId?: string;
+	protocol?: string;
+	allowsCustomModelIds?: boolean;
+	usageCostDisplay?: string;
+}
+
+/**
+ * Shape a registry listing into `ProviderListingsResponse`, dropping rows the page could not render.
+ *
+ * The entries cross a bundle boundary (core → host), so nothing here trusts the shape it was handed: an entry with no
+ * id or no name would land in the picker as a blank row that selects nothing, which is worse than not showing it.
+ */
+export function providerListingResponse(
+	entries: readonly HostProviderListing[] | undefined,
+): { providers: HostProviderListing[] } {
+	const providers: HostProviderListing[] = [];
+	for (const entry of entries ?? []) {
+		const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+		if (!id) {
+			continue;
+		}
+		const name = typeof entry?.name === "string" ? entry.name.trim() : "";
+		providers.push({
+			id,
+			name: name || id,
+			...(typeof entry.defaultModelId === "string" && entry.defaultModelId.trim()
+				? { defaultModelId: entry.defaultModelId.trim() }
+				: {}),
+			...(typeof entry.protocol === "string" && entry.protocol.trim() ? { protocol: entry.protocol.trim() } : {}),
+			// A provider whose model list cannot be fetched here has to accept a typed-in model id, or the panel can
+			// never be completed; `allowsCustomModelIds` is what unlocks that text field. Default it on rather than
+			// off so a registry that omits the flag cannot strand the form.
+			allowsCustomModelIds: entry.allowsCustomModelIds ?? true,
+			usageCostDisplay: entry.usageCostDisplay === "hide" ? "hide" : "show",
+		});
+	}
+	return { providers };
 }
 
 /** Ids that mean the same endpoint family. `openai-compatible` is our spelling of the SDK's `openai`. */
@@ -264,7 +316,7 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 	router.registerUnary(
 		"ModelsService",
 		"writeProviderConfig",
-		(message: { providerId?: string; patch?: WriteProviderConfigPatchShape }) => {
+		async (message: { providerId?: string; patch?: WriteProviderConfigPatchShape }) => {
 			const providerId = message?.providerId?.trim() ?? "";
 			if (!providerId) {
 				throw new Error("providerId is required.");
@@ -276,7 +328,7 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 				// and this line says why.
 				deps.log(`[models] switching provider ${stored.providerId} -> ${providerId}; re-pick the model`);
 			}
-			deps.persist({
+			await deps.persist({
 				...patchFromWriteProviderConfig(message?.patch),
 				providerId,
 			});
@@ -287,7 +339,7 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 	router.registerUnary(
 		"ModelsService",
 		"commitModelSelection",
-		(message: {
+		async (message: {
 			providerId?: string;
 			modelId?: string;
 			overrides?: {
@@ -301,7 +353,7 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 			if (!providerId || !modelId) {
 				throw new Error("A provider and a model id are both required.");
 			}
-			deps.persist({
+			await deps.persist({
 				providerId,
 				modelId,
 				...patchFromModelOverrides(message?.overrides),
@@ -358,5 +410,24 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 				...(known.maxOutputTokens ? { maxTokens: known.maxOutputTokens } : {}),
 			},
 		};
+	});
+
+	// The provider picker's list. The webview sources its whole provider list from this RPC (`useProviderListings`), so
+	// without a handler the dropdown opens as an empty box and there is no way to name a provider on the device at all.
+	// An empty list plus a log line is answered on purpose when the registry is missing or throws: the page renders that
+	// as "no providers", while an error frame only reaches logcat and leaves the user staring at nothing.
+	router.registerUnary("ModelsService", "listProviders", async () => {
+		if (!deps.listProviders) {
+			deps.log("[models] listProviders: no provider registry in this build (core bundle not attached)");
+			return { providers: [] };
+		}
+		try {
+			const response = providerListingResponse(await deps.listProviders());
+			deps.log(`[models] listProviders: ${response.providers.length} provider(s) from the SDK registry`);
+			return response;
+		} catch (error) {
+			deps.log(`[models] listProviders failed: ${String(error)}`);
+			return { providers: [] };
+		}
 	});
 }

@@ -186,10 +186,39 @@ const API_KEY_KEYS_BY_PROVIDER: Record<string, readonly string[]> = {
 	anthropic: ["apiKey", "anthropicApiKey"],
 };
 
-/** `ModelsApiConfiguration` as it arrives over the bridge: `{ options, secrets }`, both optional. */
+/**
+ * A settings save as it arrives over the bridge. Two shapes are seen and neither can be assumed:
+ *
+ * - **flat** — what `ModelsService/updateApiConfigurationProto` carries today: a whole `ApiConfiguration` with every
+ *   set field at the top level and secrets inline (`apiKey`, `openRouterApiKey`). Choosing a provider in the picker
+ *   arrives as just `{ planModeApiProvider, actModeApiProvider }`.
+ * - **split** — `{ options, secrets }`, the desktop controller's separate stores, where an options-only save arrives
+ *   with no secret at all.
+ */
 export interface ProtoApiConfigurationShape {
 	options?: Record<string, unknown> | null;
 	secrets?: Record<string, unknown> | null;
+	[key: string]: unknown;
+}
+
+function fieldRecord(value: unknown): Record<string, unknown> {
+	return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+/**
+ * Collapse either shape into one field lookup so the reader below never has to know which arrived.
+ *
+ * Secrets merge last: a split save that names only options must not clear a credential by omission, and a flat save
+ * carries its secrets beside everything else anyway. Returns undefined for a request that named nothing, which is how
+ * the caller tells "nothing to save" apart from "save this".
+ */
+export function apiConfigurationFields(patch: ProtoApiConfigurationShape | undefined): Record<string, unknown> | undefined {
+	if (typeof patch !== "object" || patch === null) {
+		return undefined;
+	}
+	const { options, secrets, ...flat } = patch;
+	const merged = { ...flat, ...fieldRecord(options), ...fieldRecord(secrets) };
+	return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 /**
@@ -205,9 +234,8 @@ export function selectionFromApiConfigurationPatch(
 	patch: ProtoApiConfigurationShape | undefined,
 	mode: "plan" | "act" = "act",
 ): Partial<HostProviderSelection> {
-	const options = patch?.options ?? undefined;
-	const secrets = patch?.secrets ?? undefined;
-	if (!options && !secrets) {
+	const options = apiConfigurationFields(patch);
+	if (!options) {
 		return {};
 	}
 	const prefix = mode === "plan" ? "planMode" : "actMode";
@@ -238,7 +266,7 @@ export function selectionFromApiConfigurationPatch(
 	const apiKeyKeys = providerId ? (API_KEY_KEYS_BY_PROVIDER[providerId] ?? []) : [];
 	let apiKey: string | undefined;
 	for (const key of [...apiKeyKeys, "apiKey"]) {
-		apiKey = text(secrets?.[key]);
+		apiKey = text(options[key]);
 		if (apiKey) {
 			break;
 		}

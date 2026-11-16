@@ -38,6 +38,7 @@ import { TermuxRunCommandBackend } from "./exec/termux";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import { registerMcpService } from "./mcp/service";
 import type { McpPort } from "./mcp/types";
+import type { HostProviderListing } from "./rpc/services/models-service";
 import type { ExecutionTargetKind, ExecutionTargetProfile } from "./exec/types";
 
 // boot.js validates and reports the provider file through these, so the parsing rules stay in one
@@ -113,6 +114,17 @@ export interface HostStartOptions {
 	mcp?: McpPort;
 	/** Where the MCP settings file lives; shown by the RPC that stands in for "open the settings file". */
 	mcpSettingsPath?: string;
+	/**
+	 * Called when the user finishes (or restarts) the welcome flow so the app can persist it; without this the
+	 * flag dies with the JS runtime and onboarding reopens on the next launch. The other direction is
+	 * `seed.welcomeViewCompleted`.
+	 */
+	persistWelcomeCompleted?: (completed: boolean) => void;
+	/**
+	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what the settings screen's
+	 * provider picker lists; with none the list comes back empty and the device cannot be pointed at a provider.
+	 */
+	providerListings?: () => Promise<readonly HostProviderListing[]>;
 }
 
 export interface HostEntryPoint {
@@ -216,6 +228,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 					},
 				}
 			: {}),
+		// Write-through for "the user finished the welcome flow". The seed carries it in; this carries it out.
+		...(options.persistWelcomeCompleted ? { persistWelcomeCompleted: options.persistWelcomeCompleted } : {}),
+		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
+		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 	});
 
 	// The MCP panel is registered whether or not a runtime came with this build: reads answer an empty list, and edits
