@@ -405,6 +405,24 @@ const contentStart = (event: Record<string, unknown>): CoreSessionEventLike => (
 });
 
 describe("streaming partial messages", () => {
+	it("streams over an unpersisted transcript instead of waiting for the turn to end", async () => {
+		// The runtime writes display messages at `iteration_end`, so mid-turn the read comes back empty.
+		// That must not take the prompt row with it: streamed rows are held back while the projection is
+		// empty, so a wiped projection hid the entire reply until the turn finished.
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "Hel", accumulated: "Hel" }));
+		await tick();
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.map((row) => [row.say, row.text])).toEqual([
+			["task", "go"],
+			["text", "Hel"],
+		]);
+		expect(rows.at(-1)?.partial).toBe(true);
+	});
+
 	it("grows one text row as deltas arrive", async () => {
 		const { core, store, agent } = streamSetup();
 		await agent.startTask({ text: "go" });
@@ -548,7 +566,7 @@ describe("streaming while the turn is still running", () => {
  * catches up shows twice.
  */
 describe("streamed rows and the transcript", () => {
-	it("holds streamed text back until the transcript has been projected at least once", async () => {
+	it("streams below the prompt even before the transcript persists anything", async () => {
 		const { core, store, agent } = streamSetup({ transcript: [] });
 		core.startDelayMs = 40;
 		core.duringStart = (emitSelf) => {
@@ -559,7 +577,14 @@ describe("streamed rows and the transcript", () => {
 		const running = agent.startTask({ text: "the prompt" });
 		await nap(15);
 
-		expect(store.get().clineMessages).toEqual([]);
+		// The prompt owns the first slot and the streamed paragraph follows it. Holding the stream back
+		// until something was persisted meant the whole reply landed in one shot at turn end — the reason a
+		// thought looked like it "appeared out of thin air" on device.
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.map((row) => [row.say, row.text])).toEqual([
+			["task", "the prompt"],
+			["text", "Half a thought"],
+		]);
 		await running;
 	});
 

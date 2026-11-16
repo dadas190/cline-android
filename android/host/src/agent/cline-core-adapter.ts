@@ -308,8 +308,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		const hostRows = options.interactions?.hostRows() ?? [];
 		// A streamed row has to sit *after* something. Its `ts` comes from the wall clock, so a row minted
 		// before any transcript row exists sorts above the prompt — and same-epoch webview merges never move
-		// it, which is how a half-finished reasoning line ended up as the task header. Host rows (a pending
-		// approval) aren't ordered relative to the transcript, so those still go out.
+		// it, which is how a half-finished reasoning line ended up as the task header. `startTask` seeds the
+		// prompt row and a refresh never clears it (see `doRefresh`), so this only holds before any task at
+		// all. Host rows (a pending approval) aren't ordered relative to the transcript, so those go out.
 		if (projected.length === 0) {
 			return [...hostRows];
 		}
@@ -342,8 +343,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			adoptTs,
 		});
 		seq = projected.nextSeq;
-		lastProjected = projected.messages;
-		store.patch({ clineMessages: composeMessages(projected.messages) });
+		// A turn that has not persisted anything yet reads back empty — display messages land at
+		// `iteration_end`. Overwriting with nothing would erase the prompt row this adapter put on screen at
+		// start, and `composeMessages` holds streamed rows back while the projection is empty (their
+		// wall-clock `ts` would sort them above the prompt). Together that made every reply invisible until
+		// the turn ended — text appearing in one shot, with no typing in between.
+		if (projected.messages.length > 0) {
+			lastProjected = projected.messages;
+		}
+		store.patch({ clineMessages: composeMessages(lastProjected) });
 		if (projected.unrenderedToolResults > reportedToolResults) {
 			reportedToolResults = projected.unrenderedToolResults;
 			// Intentional, but it should not be mysterious: a turn of reads and edits shows the
