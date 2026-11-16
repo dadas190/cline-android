@@ -22,6 +22,7 @@ import {
 	type ProtoApiConfigurationShape,
 } from "../agent/provider-config";
 import { registerModelsService, type HostProviderListing } from "./services/models-service";
+import { registerHistoryService, type HistoryService } from "./services/history-service";
 import { HostStateStore, type HostStateSeed } from "./host-state";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
@@ -62,6 +63,8 @@ export interface HostBridge {
 	events: UiEventBus;
 	tracker: TurnTracker;
 	tasks: ReturnType<typeof registerTaskService>;
+	/** Stored conversations: the list, opening one, favorites, deletion. */
+	history: HistoryService;
 	/**
 	 * Pending approval/question prompts. Pass `bridge.interactions.requestToolApproval` (and
 	 * `.askQuestion`) into `ClineCore`'s capabilities so tool gating renders in the webview;
@@ -112,12 +115,37 @@ export function registerBootServices(
 
 	registerStateService(router, store, persistWelcomeCompleted);
 	registerUiService(router, events);
+
+	// History follows the conversation, and the two need each other: `TaskService` reports which session is
+	// on screen (so deleting it can clear the transcript) and asks for a refresh when that changes. The
+	// indirection is because the history service is built after the task one — it needs the current id from
+	// it, while the task service only calls into history at runtime, never during construction.
+	let refreshHistory: () => void = () => {};
 	const tasks = registerTaskService(router, {
 		store,
 		tracker,
 		getAgent: () => agent,
 		interactions,
+		onSessionChange: () => refreshHistory(),
 	});
+
+	const history = registerHistoryService(router, {
+		store,
+		tracker,
+		events,
+		getAgent: () => agent,
+		interactions,
+		// TaskService knows the session it started; mid-turn that id only exists on the agent, which adopts it
+		// from the first event — so ask both, or deleting a task while it runs would leave its transcript up.
+		currentSessionId: () => tasks.currentSessionId() ?? agent?.currentSessionId?.() ?? null,
+		log: (message) => logger.warn(`[history] ${message}`),
+	});
+	refreshHistory = () => {
+		void history.refresh().catch((error) => logger.warn(`[history] refresh failed: ${String(error)}`));
+	};
+	// Opening the list re-reads it, so a task finished while another screen was up is there by the time the
+	// user looks for it. (Sessions persist on their own; this host keeps no second copy of the list.)
+	events.subscribe("historyButtonClicked", () => refreshHistory());
 
 	// Streaming text/reasoning rides on state snapshots (`PartialStream` patches `clineMessages`),
 	// so the separate partial-message channel the desktop host uses stays unused here.
@@ -249,6 +277,7 @@ export function registerBootServices(
 		events,
 		tracker,
 		tasks,
+		history,
 		interactions,
 		attachAgent: (next) => {
 			agent = next;

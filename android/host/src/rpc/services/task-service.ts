@@ -19,6 +19,13 @@ export interface TaskServiceDeps {
 	getAgent: () => AgentClient | null;
 	/** Pending approval/ask prompts, if the host enabled interactive approvals. */
 	interactions?: AskCoordinator | undefined;
+	/**
+	 * Called whenever the session on screen changes (started, adopted mid-turn, cleared).
+	 *
+	 * The history service listens so its list and the conversation being lived in cannot drift apart — a
+	 * finished task that never appears in history reads as a task that was never saved.
+	 */
+	onSessionChange?: (sessionId: string | null) => void;
 }
 
 export class TaskService {
@@ -41,6 +48,9 @@ export class TaskService {
 	private resolveSessionId(agent: AgentClient): string | null {
 		if (!this.sessionId) {
 			this.sessionId = agent.currentSessionId?.() ?? null;
+			if (this.sessionId) {
+				this.deps.onSessionChange?.(this.sessionId);
+			}
 		}
 		return this.sessionId;
 	}
@@ -75,6 +85,9 @@ export class TaskService {
 				...(request.files?.length ? { files: request.files } : {}),
 			});
 			this.sessionId = sessionId;
+			// The turn just ended, which is when its record lands in the session store — so this is the
+			// moment history gains an entry. Nothing else tells the user their conversation was saved.
+			this.deps.onSessionChange?.(sessionId);
 			return { value: sessionId };
 		} catch (error) {
 			this.deps.tracker.turnFailed();
@@ -103,6 +116,7 @@ export class TaskService {
 			await agent.stopTask(session);
 		}
 		this.sessionId = null;
+		this.deps.onSessionChange?.(null);
 		// A fence bump, not just an empty list: the webview merges same-epoch transcripts and never
 		// truncates, so without a new epoch the cleared conversation stays on screen.
 		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
@@ -149,10 +163,6 @@ export class TaskService {
 		return {};
 	}
 
-	/** Task transcripts are not persisted on-device yet, so there is nothing to size. */
-	getTotalTasksSize(): { value: string } {
-		return { value: "0" };
-	}
 }
 
 export function registerTaskService(router: RpcRouter, deps: TaskServiceDeps): TaskService {
@@ -162,7 +172,6 @@ export function registerTaskService(router: RpcRouter, deps: TaskServiceDeps): T
 	router.registerUnary("TaskService", "cancelTask", () => service.cancelTask());
 	router.registerUnary("TaskService", "clearTask", () => service.clearTask());
 	router.registerUnary("TaskService", "askResponse", (message) => service.askResponse(message));
-	router.registerUnary("TaskService", "getTotalTasksSize", () => service.getTotalTasksSize());
 
 	return service;
 }

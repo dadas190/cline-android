@@ -17,6 +17,7 @@
 
 import type { HostStateStore } from "../rpc/host-state";
 import { displayUserText, projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
+import type { HostSessionHistoryRecord } from "./history";
 import { PartialStream } from "./partial-stream";
 import type { TurnPhase, TurnTracker } from "./turn-tracker";
 import type { AgentClient, AgentEvent, StartTaskInput } from "./agent-client";
@@ -68,6 +69,28 @@ export interface ClineCoreLike {
 	stop(sessionId: string): unknown;
 	subscribe(listener: (event: CoreSessionEventLike) => void): () => void;
 	readDisplayMessages(sessionId: string): Promise<readonly DisplayMessageLike[]>;
+	/**
+	 * `ClineCore.listHistory`. Optional so a core built without the session-store surface still satisfies
+	 * the port; the history RPCs then report an empty list rather than failing.
+	 */
+	listHistory?(options?: { hydrate?: boolean; limit?: number; offset?: number }): Promise<readonly HostSessionHistoryRecord[]>;
+	/** `ClineCore.delete` (`RuntimeHost.deleteSession`). */
+	delete?(sessionId: string): unknown;
+	/** `ClineCore.update` (`RuntimeHost.updateSession`) — the metadata slice this host writes. */
+	update?(sessionId: string, updates: { metadata?: Record<string, unknown> | null }): unknown;
+}
+
+/**
+ * Did the runtime's session update land?
+ *
+ * `updateSession` answers `{ updated }`; a core that answers nothing at all is treated as having written,
+ * because the alternative is reporting a failure for an operation that has no way to report success.
+ */
+function updateReportedSuccess(result: unknown): boolean {
+	if (result && typeof result === "object" && "updated" in result) {
+		return Boolean((result as { updated?: unknown }).updated);
+	}
+	return true;
 }
 
 export interface ClineCoreAgentOptions {
@@ -524,6 +547,48 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// The cleared conversation must not survive in the cache: a later partial patch composes
 			// `lastProjected`, and same-epoch webview merges mean those rows would never go away again.
 			forgetTranscript();
+		},
+
+		// ---- Stored sessions (history screens) -------------------------------------------------------
+		// These read the session store rather than the live turn, so they work with no session running and
+		// must not touch `lastProjected`: a saved conversation loaded here is not what the current turn
+		// streams into.
+
+		async listHistory(options?: { limit?: number; offset?: number }): Promise<readonly HostSessionHistoryRecord[]> {
+			if (!core.listHistory) {
+				return [];
+			}
+			// `hydrate: false` is the extension's choice too (`SdkController.getTaskHistory`): the list needs
+			// each record's metadata, not every transcript, and hydrating turns a list into N file reads.
+			const records = await core.listHistory({
+				hydrate: false,
+				...(options?.limit ? { limit: options.limit } : {}),
+				...(options?.offset ? { offset: options.offset } : {}),
+			});
+			return records ?? [];
+		},
+
+		async readSessionTranscript(id: string): Promise<readonly HostClineMessage[]> {
+			const display = await core.readDisplayMessages(id);
+			// A fresh identity map: rows are keyed by message id, and a saved session's ids have nothing to do
+			// with the ones minted for the conversation being left behind.
+			return projectDisplayMessages(display, {
+				baseTs: nextTs(),
+				epoch: store.getTranscriptEpoch(),
+				startSeq: seq,
+				identity: new Map<string, number>(),
+			}).messages;
+		},
+
+		async deleteSession(id: string): Promise<boolean> {
+			return Boolean(await core.delete?.(id));
+		},
+
+		async updateSessionMetadata(id: string, metadata: Record<string, unknown>): Promise<boolean> {
+			if (!core.update) {
+				return false;
+			}
+			return updateReportedSuccess(await core.update(id, { metadata }));
 		},
 
 		/** Host subscribers get host vocabulary, never raw SDK envelopes. */

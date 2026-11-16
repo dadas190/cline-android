@@ -1,0 +1,272 @@
+import { describe, expect, it } from "bun:test";
+import type { AgentClient, AgentEvent, StartTaskInput } from "../src/agent/agent-client";
+import type { HostClineMessage } from "../src/agent/display-mapping";
+import type { HostSessionHistoryRecord } from "../src/agent/history";
+import { queryHistory, recordTitle } from "../src/agent/history";
+import { registerBootServices, type HostBridge } from "../src/rpc/boot-services";
+import { RpcRouter } from "../src/rpc/router";
+import type { HostOutbound } from "../src/protocol";
+
+/** A core with a session store: the history RPCs are tested against this, not the real SDK. */
+class HistoryAgent implements AgentClient {
+	sessions: HostSessionHistoryRecord[] = [];
+	deleted: string[] = [];
+	metadataWrites: Array<[string, Record<string, unknown>]> = [];
+	transcripts = new Map<string, HostClineMessage[]>();
+
+	async startTask(_input: StartTaskInput): Promise<string> {
+		return "sess-current";
+	}
+	currentSessionId(): string | null {
+		return "sess-current";
+	}
+	async sendInput(): Promise<void> {}
+	async abortTask(): Promise<void> {}
+	async stopTask(): Promise<void> {}
+	subscribe(_listener: (event: AgentEvent) => void): () => void {
+		return () => {};
+	}
+
+	async listHistory(): Promise<readonly HostSessionHistoryRecord[]> {
+		return this.sessions;
+	}
+	async readSessionTranscript(sessionId: string): Promise<readonly HostClineMessage[]> {
+		return this.transcripts.get(sessionId) ?? [];
+	}
+	async deleteSession(sessionId: string): Promise<boolean> {
+		const at = this.sessions.findIndex((record) => record.sessionId === sessionId);
+		if (at < 0) {
+			return false;
+		}
+		this.sessions.splice(at, 1);
+		this.deleted.push(sessionId);
+		return true;
+	}
+	async updateSessionMetadata(sessionId: string, metadata: Record<string, unknown>): Promise<boolean> {
+		const record = this.sessions.find((candidate) => candidate.sessionId === sessionId);
+		if (!record) {
+			return false;
+		}
+		record.metadata = metadata;
+		this.metadataWrites.push([sessionId, metadata]);
+		return true;
+	}
+}
+
+const record = (id: string, overrides: Partial<HostSessionHistoryRecord> = {}): HostSessionHistoryRecord => ({
+	sessionId: id,
+	prompt: `task ${id}`,
+	startedAt: "2026-01-01T00:00:00.000Z",
+	updatedAt: "2026-01-02T00:00:00.000Z",
+	cwd: "/sdcard/p",
+	metadata: {},
+	...overrides,
+});
+
+function setup(withAgent = true) {
+	const frames: HostOutbound[] = [];
+	const router = new RpcRouter((frame) => frames.push(frame));
+	const bridge: HostBridge = registerBootServices(
+		router,
+		{ platform: "android", workspaceRoot: "/sdcard/p" },
+		{ warn: () => {} },
+	);
+	const agent = new HistoryAgent();
+	if (withAgent) {
+		bridge.attachAgent(agent);
+	}
+	const call = (method: string, message: unknown = {}) =>
+		router.handle({
+			type: "grpc_request",
+			grpc_request: { service: "TaskService", method, message, request_id: `r-${Math.random()}`, is_streaming: false },
+		});
+	const rows = () => bridge.store.get().clineMessages as HostClineMessage[];
+	const stateHistory = () => bridge.store.get().taskHistory as Array<Record<string, unknown>>;
+	return { frames, router, bridge, agent, call, rows, stateHistory };
+}
+
+describe("queryHistory", () => {
+	it("prefers the stored title, strips the model's envelope, takes the newest timestamp", () => {
+		const items = queryHistory([
+			record("a", { metadata: { title: "<user_input mode=\"act\">Fix the bug</user_input>" } }),
+			record("plain", { prompt: "plain question", metadata: {} }),
+		]).tasks;
+
+		expect(items.map((task) => task.task)).toEqual(["Fix the bug", "plain question"]);
+		expect(items[0]?.ts).toBe(Date.parse("2026-01-02T00:00:00.000Z"));
+	});
+
+	it("drops records nobody could open, and subagent runs", () => {
+		const result = queryHistory([
+			record("no-ts", { startedAt: null, updatedAt: null, endedAt: null }),
+			record("no-text", { prompt: "" }),
+			record("sub", { isSubagent: true }),
+			record("kept"),
+		]);
+
+		expect(result.tasks.map((task) => task.id)).toEqual(["kept"]);
+	});
+
+	it("filters by favorite, workspace and search, and sorts by the requested key", () => {
+		const records = [
+			record("old", { updatedAt: "2026-01-01T00:00:00.000Z", metadata: { tokensIn: 5, tokensOut: 5 } }),
+			record("fav", { updatedAt: "2026-01-03T00:00:00.000Z", metadata: { isFavorited: true } }),
+			record("elsewhere", { cwd: "/other/path/", workspaceRoot: "/other/path" }),
+			record("newest", { updatedAt: "2026-01-09T00:00:00.000Z" }),
+		];
+
+		expect(queryHistory(records).tasks.map((t) => t.id)).toEqual(["newest", "fav", "elsewhere", "old"]);
+		expect(queryHistory(records, { favoritesOnly: true }).tasks.map((t) => t.id)).toEqual(["fav"]);
+		expect(queryHistory(records, { sortBy: "oldest" }).tasks.map((t) => t.id)).toEqual([
+			"old",
+			"elsewhere",
+			"fav",
+			"newest",
+		]);
+		// Ties keep the order they arrived in: only `old` recorded any usage.
+		expect(queryHistory(records, { sortBy: "mostTokens" }).tasks.map((t) => t.id)).toEqual([
+			"old",
+			"fav",
+			"elsewhere",
+			"newest",
+		]);
+		// The caller resolves the workspace; `queryHistory` only compares against what it is handed.
+		expect(
+			queryHistory(records, { currentWorkspaceOnly: true, workspaceRoot: "/sdcard/p" }).tasks.map((t) => t.id),
+		).toEqual(["newest", "fav", "old"]);
+		expect(queryHistory(records, { searchQuery: "FAV" }).tasks.map((t) => t.id)).toEqual(["fav"]);
+	});
+
+	it("pages with hasMore describing what was left behind", () => {
+		const records = [1, 2, 3, 4].map((n) => record(`s${n}`, { updatedAt: `2026-01-0${n}T00:00:00.000Z` }));
+
+		const first = queryHistory(records, { limit: 2 });
+		expect(first.tasks.map((t) => t.id)).toEqual(["s4", "s3"]);
+		expect(first.hasMore).toBe(true);
+
+		const last = queryHistory(records, { limit: 2, offset: 2 });
+		expect(last.tasks.map((t) => t.id)).toEqual(["s2", "s1"]);
+		expect(last.hasMore).toBe(false);
+	});
+});
+
+describe("history RPCs", () => {
+	it("registers the same TaskService methods the history screens call", () => {
+		const { router } = setup();
+
+		for (const method of [
+			"getTaskHistory",
+			"showTaskWithId",
+			"deleteTasksWithIds",
+			"deleteAllTaskHistory",
+			"toggleTaskFavorite",
+			"getTotalTasksSize",
+		]) {
+			expect(router.hasHandler("TaskService", method)).toBe(true);
+		}
+	});
+
+	it("answers an empty list instead of failing when no core is attached", async () => {
+		const { bridge } = setup(false);
+
+		await expect(bridge.history.getTaskHistory({})).resolves.toEqual({ tasks: [], hasMore: false });
+	});
+
+	it("resolves `currentWorkspaceOnly` against the workspace the host is in", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("here"), record("elsewhere", { cwd: "/storage/other" })];
+
+		const page = await bridge.history.getTaskHistory({ currentWorkspaceOnly: true });
+
+		expect(page.tasks.map((task) => task.id)).toEqual(["here"]);
+	});
+
+	it("publishes the list into state so the welcome preview and the history screen agree", async () => {
+		const { bridge, agent, stateHistory } = setup();
+		agent.sessions = [record("a"), record("b", { updatedAt: "2026-01-08T00:00:00.000Z" })];
+
+		const page = await bridge.history.getTaskHistory({});
+
+		expect(page.tasks.map((task) => task.id)).toEqual(["b", "a"]);
+		expect(stateHistory().map((task) => task.id)).toEqual(["b", "a"]);
+	});
+
+	it("opens a stored conversation by replacing the transcript, and switches to chat", async () => {
+		const { bridge, agent, rows } = setup();
+		const saved: HostClineMessage[] = [
+			{ ts: 10, type: "say", say: "task", text: "old question", partial: false },
+			{ ts: 11, type: "say", say: "text", text: "old answer", partial: false },
+		];
+		agent.sessions = [record("old")];
+		agent.transcripts.set("old", saved);
+
+		// A live conversation with a prompt nobody answered, which must not follow the user into the old one.
+		bridge.store.beginTranscript({ clineMessages: [{ ts: 99, type: "say", say: "text", text: "now", partial: false }] });
+		const pending = bridge.interactions.requestToolApproval({
+			toolCallId: "c1",
+			toolName: "editor",
+			input: { path: "a.ts" },
+			policy: { autoApprove: false },
+		});
+		const epochBefore = bridge.store.get().epoch;
+		let openedChat = 0;
+		bridge.events.subscribe("chatButtonClicked", () => {
+			openedChat += 1;
+		});
+
+		const item = await bridge.history.showTaskWithId({ value: "old" });
+
+		expect(item.id).toBe("old");
+		expect(rows().map((row) => row.text)).toEqual(["old question", "old answer"]);
+		// Same-epoch merges only ever add rows, so a replacement transcript needs a new fence.
+		expect(Number(bridge.store.get().epoch)).toBeGreaterThan(Number(epochBefore));
+		expect(openedChat).toBe(1);
+		await expect(pending).resolves.toMatchObject({ approved: false });
+	});
+
+
+	it("deletes sessions, and clears the transcript when what it deleted is on screen", async () => {
+		const { bridge, agent, rows, stateHistory } = setup();
+		agent.sessions = [record("sess-current"), record("other")];
+		bridge.store.beginTranscript({ clineMessages: [{ ts: 1, type: "say", say: "task", text: "live", partial: false }] });
+
+		await bridge.history.deleteTasksWithIds({ value: ["sess-current"] });
+
+		expect(agent.deleted).toEqual(["sess-current"]);
+		expect(rows()).toHaveLength(0);
+		expect(stateHistory().map((task) => task.id)).toEqual(["other"]);
+	});
+
+	it("keeps whatever else the runtime recorded when favoriting a task", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("a", { metadata: { totalCost: 0.25, tokensIn: 10 } })];
+
+		await bridge.history.toggleTaskFavorite({ id: "a", isFavorited: true });
+
+		expect(agent.metadataWrites).toEqual([["a", { totalCost: 0.25, tokensIn: 10, isFavorited: true }]]);
+		const page = await bridge.history.getTaskHistory({ favoritesOnly: true });
+		expect(page.tasks.map((task) => task.id)).toEqual(["a"]);
+	});
+
+	it("deletes history but not favorites, and reports how much went", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("keep", { metadata: { isFavorited: true } }), record("drop"), record("also-drop")];
+
+		const result = await bridge.history.deleteAllTaskHistory();
+
+		expect(result).toEqual({ tasksDeleted: 2 });
+		expect(agent.sessions.map((session) => session.sessionId)).toEqual(["keep"]);
+	});
+
+	it("sizes the stored transcripts from what the records report", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("a", { metadata: { size: 120 } }), record("b", { metadata: { size: 30 } })];
+
+		await expect(bridge.history.getTotalTasksSize()).resolves.toEqual({ value: "150" });
+	});
+
+	it("titles a record that has no metadata at all from its prompt", () => {
+		expect(recordTitle({ sessionId: "x", prompt: "no metadata here" })).toBe("no metadata here");
+	});
+});
+

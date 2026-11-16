@@ -11,6 +11,9 @@
  * are declared; the SDK's wider union stays assignable to it.
  */
 
+import type { HostClineMessage } from "./display-mapping";
+import type { HostSessionHistoryRecord } from "./history";
+
 export interface AgentChunkEvent {
 	type: "chunk";
 	payload: { sessionId: string; stream: "stdout" | "stderr" | "agent"; chunk: string; ts: number };
@@ -76,6 +79,25 @@ export interface AgentClient {
 	stopTask(sessionId: string): Promise<void>;
 	subscribe(listener: (event: AgentEvent) => void): () => void;
 	dispose?(): Promise<void>;
+	/**
+	 * Stored sessions, newest first — the backing list for the history screens.
+	 *
+	 * Optional because it belongs to the core rather than to a turn: an agent built without one (a test
+	 * double, a host with no session store) leaves the history UI empty instead of failing every task RPC.
+	 */
+	listHistory?(options?: { limit?: number; offset?: number }): Promise<readonly HostSessionHistoryRecord[]>;
+	/** A stored session's transcript, projected into webview rows, for opening a task from history. */
+	readSessionTranscript?(sessionId: string): Promise<readonly HostClineMessage[]>;
+	/** Permanently deletes a stored session along with its transcript. */
+	deleteSession?(sessionId: string): Promise<boolean>;
+	/**
+	 * Writes a session's metadata object.
+	 *
+	 * The caller supplies the whole object, merged over what is stored — the same order the extension uses
+	 * (`SdkTaskHistory.updateSession` reads, merges, then calls `update`), because favorites live in this
+	 * metadata and a blind write would drop whatever else the runtime recorded there.
+	 */
+	updateSessionMetadata?(sessionId: string, metadata: Record<string, unknown>): Promise<boolean>;
 }
 
 /** Thrown when a task RPC arrives before an agent has been attached to the bridge. */
