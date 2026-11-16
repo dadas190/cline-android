@@ -8,6 +8,7 @@ import { useMount } from "react-use"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { useShowNavbar } from "@/context/PlatformContext"
 import { useNormalizedApiConfiguration } from "@/hooks/useNormalizedApiConfiguration"
+import { setSystemBackNewChatHandler } from "@/hooks/useSystemBackNavigation"
 import { FileServiceClient, UiServiceClient } from "@/services/grpc-client"
 import { Navbar } from "../menu/Navbar"
 import AutoApproveBar from "./auto-approve-menu/AutoApproveBar"
@@ -219,6 +220,15 @@ const ChatView = ({ isHidden, showAnnouncement, hideAnnouncement, showHistoryVie
 
 	// Use message handlers hook
 	const messageHandlers = useMessageHandlers(messages, chatState)
+
+	// Android Back leaves a conversation the same way the navbar "+" does — `useSystemBackNavigation` calls this when
+	// nothing is layered over the chat. Unregistered on unmount so a stale closure can't clear a task behind it.
+	useEffect(() => {
+		setSystemBackNewChatHandler(() => {
+			void messageHandlers.startNewTask("navbar")
+		})
+		return () => setSystemBackNewChatHandler(undefined)
+	}, [messageHandlers.startNewTask])
 
 	const { selectedModelInfo } = useNormalizedApiConfiguration(mode)
 

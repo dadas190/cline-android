@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
-import { handleSystemBack, resolveSystemBackTarget, type SystemBackViews } from "./useSystemBackNavigation"
+import {
+	EXIT_CONFIRM_WINDOW_MS,
+	handleSystemBack,
+	resolveSystemBackAction,
+	resolveSystemBackTarget,
+	type SystemBackViews,
+} from "./useSystemBackNavigation"
 
 // The hook reads the whole extension state; these tests are about which surface Back closes, and nothing in
 // that answer needs the real context (or its gRPC clients) loaded.
@@ -57,5 +63,56 @@ describe("handleSystemBack", () => {
 
 		expect(handleSystemBack(nothingOpen, closers)).toBe(false)
 		expect(closed).toEqual([])
+	})
+})
+
+describe("resolveSystemBackAction", () => {
+	const base = { conversationOpen: false, canStartNewChat: true, lastBackAt: null as number | null }
+
+	it("prefers dismissing an open surface over leaving the conversation", () => {
+		const decision = resolveSystemBackAction(
+			{ ...nothingOpen, showSettings: true },
+			{ ...base, conversationOpen: true },
+			1_000,
+		)
+
+		expect(decision.action).toBe("dismiss")
+	})
+
+	it("leaves a conversation for a new chat rather than exiting the app", () => {
+		const decision = resolveSystemBackAction(nothingOpen, { ...base, conversationOpen: true }, 1_000)
+
+		expect(decision.action).toBe("new-chat")
+		expect(decision.lastBackAt).toBeNull()
+	})
+
+	it("warns on the first press at the base menu and exits only on the second", () => {
+		const first = resolveSystemBackAction(nothingOpen, base, 10_000)
+		expect(first.action).toBe("warn")
+		expect(first.lastBackAt).toBe(10_000)
+
+		const second = resolveSystemBackAction(nothingOpen, { ...base, lastBackAt: first.lastBackAt }, 11_500)
+		expect(second.action).toBe("exit")
+		expect(second.lastBackAt).toBeNull()
+	})
+
+	it("starts the window over when a press lands after it has expired", () => {
+		const atBoundary = resolveSystemBackAction(nothingOpen, { ...base, lastBackAt: 10_000 }, 10_000 + EXIT_CONFIRM_WINDOW_MS)
+
+		expect(atBoundary.action).toBe("warn")
+		expect(atBoundary.lastBackAt).toBe(10_000 + EXIT_CONFIRM_WINDOW_MS)
+	})
+
+	it("still requires two presses when the chat cannot start a new task", () => {
+		// Before ChatView registers its handler — or after it unmounts — there is no conversation to leave, so the
+		// double-press rule is all that stands between a stray tap and an exited app.
+		expect(resolveSystemBackAction(nothingOpen, { ...base, canStartNewChat: false }, 5_000).action).toBe("warn")
+
+		const second = resolveSystemBackAction(
+			nothingOpen,
+			{ conversationOpen: true, canStartNewChat: false, lastBackAt: 5_000 },
+			5_500,
+		)
+		expect(second.action).toBe("exit")
 	})
 })

@@ -107,6 +107,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `displayUserText()` in `display-mapping.ts` because `@cline/*` are external in the host bundle (`esbuild.mjs`) — requiring
   shared there would fail on device while passing every unit test. A WebView renders unknown elements' markup as text, so a
   missed boundary shows the tags verbatim in the task bubble.
+- **System Back: state for the double-press must live in a ref.** The Activity calls whatever closure was registered at the
+  last render, so two key events arriving before React re-renders both saw "no previous press" and only warned. Keep
+  `lastBackPress` in a `useRef` (`useSystemBackNavigation.ts`) and drive the hint with separate state. Testing traps: one
+  `adb shell input keyevent KEYCODE_BACK` call costs ~1 s, so send both presses in a single invocation
+  (`input keyevent KEYCODE_BACK KEYCODE_BACK`) to land inside a 2 s window; **`pidof` is not proof the app is still open**
+  (the process lingers) — check `dumpsys window | grep mCurrentFocus`; and CDP `Runtime.evaluate` hangs once the activity is
+  backgrounded, because the renderer is suspended.
+- **Leading `(` lines are an ASI hazard in this no-semicolon style.** A statement starting with `(window as any).x = …`
+  right after a line ending in `)` parses as a *call*, producing nonsense errors (`This expression is not callable`,
+  `'decision' used before its declaration`). Prefix such lines with `;`.
+- Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
+  `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
+
 ## Searching the Codebase — Avoiding Build Output
 
 Several directories contain build output or generated code that produces

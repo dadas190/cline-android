@@ -2,6 +2,7 @@ import type { Boolean, EmptyRequest } from "@shared/proto/cline/common"
 import { useCallback, useEffect } from "react"
 import AccountView from "./components/account/AccountView"
 import ChatView from "./components/chat/ChatView"
+import { SystemBackExitHint } from "./components/common/SystemBackExitHint"
 import HistoryView from "./components/history/HistoryView"
 import MarketplaceView from "./components/marketplace/MarketplaceView"
 import McpView from "./components/mcp/configuration/McpConfigurationView"
@@ -45,7 +46,7 @@ const AppContent = () => {
 
 	// Android has no browser history to pop, so Back only works if the page decides what it means. No-op on
 	// every other host.
-	useSystemBackNavigation()
+	const { exitHintVisible } = useSystemBackNavigation()
 
 	const showUpdateAnnouncementModal = useCallback(() => {
 		setShowAnnouncement(true)
@@ -112,6 +113,9 @@ const AppContent = () => {
 				showAnnouncement={showAnnouncement}
 				showHistoryView={navigateToHistory}
 			/>
+
+			{/* Back at the base menu warns before a second press exits; see useSystemBackNavigation. */}
+			<SystemBackExitHint visible={exitHintVisible} />
 		</div>
 	)
 }
