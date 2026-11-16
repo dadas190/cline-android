@@ -17,12 +17,22 @@ class FakeCore implements ClineCoreLike {
 	aborted: string[] = [];
 	stopped: string[] = [];
 	displayReads = 0;
+	/** Lets a test fire session events while `start` is still in flight. */
+	duringStart: ((emit: (event: CoreSessionEventLike) => void) => void) | null = null;
+	/** How long `start` stays pending, standing in for a turn that has not ended. */
+	startDelayMs = 0;
 	transcript: DisplayMessageLike[] = [{ message: { role: "user", content: "do the thing", id: "u1" } }];
 	private listener: ((event: CoreSessionEventLike) => void) | null = null;
 	unsubscribed = 0;
 
 	async start(input: ClineCoreStartInputLike): Promise<{ sessionId: string }> {
 		this.startInputs.push(input);
+		// Stands in for the real runtime, where `start` resolves only when the turn ends and events flow
+		// throughout it.
+		this.duringStart?.((event) => this.listener?.(event));
+		if (this.startDelayMs > 0) {
+			await nap(this.startDelayMs);
+		}
 		return { sessionId: "sess-1" };
 	}
 	send(input: { sessionId: string; prompt: string }): unknown {
@@ -327,6 +337,7 @@ describe("toHostEvent", () => {
 });
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const nap = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const entry = (role: string, content: unknown): DisplayMessageLike => ({ message: { role, content } });
 
 function streamSetup(options: { transcript?: DisplayMessageLike[]; hostRows?: HostClineMessage[] } = {}) {
@@ -421,3 +432,155 @@ describe("streaming partial messages", () => {
 		expect(rows.at(-1)).toMatchObject({ ts: 999_999, ask: "tool" });
 	});
 });
+
+/**
+ * A cleared chat must stay cleared. The webview merges same-epoch rows and never truncates, so any row
+ * the adapter republishes after a clear is permanent — which is what made "start a new chat" show the
+ * previous conversation once the first reply arrived.
+ */
+describe("a cleared conversation stays cleared", () => {
+	it("keeps one ts per message across refreshes of a session", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [entry("user", "prompt")] });
+		await agent.startTask({ text: "prompt" });
+		const before = (store.get().clineMessages as HostClineMessage[]).map((row) => row.ts);
+
+		core.transcript = [entry("user", "prompt"), entry("assistant", "answer")];
+		await agent.refreshTranscript();
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.slice(0, before.length).map((row) => row.ts)).toEqual(before);
+		expect(rows).toHaveLength(2);
+	});
+
+	it("does not put the previous conversation back on screen when the next read fails", async () => {
+		const { core, store, agent } = streamSetup({
+			transcript: [entry("user", "the old prompt"), entry("assistant", "the old answer")],
+		});
+		await agent.startTask({ text: "the old prompt" });
+
+		// The task-header X: stop the session, then raise the fence with an empty transcript.
+		await agent.stopTask("sess-1");
+		store.beginTranscript({ clineMessages: [] });
+
+		// The next chat's first read fails (a session that has not flushed yet). A streaming delta must
+		// not fall back to the cached transcript, because that cache is the conversation just cleared.
+		core.readDisplayMessages = async () => {
+			throw new Error("session not flushed yet");
+		};
+		core.transcript = [entry("user", "a brand new prompt")];
+		await expect(agent.startTask({ text: "a brand new prompt" })).rejects.toThrow();
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "Fresh" }));
+		await tick();
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.some((row) => String(row.text ?? "").includes("old"))).toBe(false);
+	});
+});
+
+/**
+ * The turn must show up while it runs. `core.start` resolves only when the turn ends, so an adapter that
+ * subscribes afterwards published nothing until the reply was already finished: the chat sat on
+ * "Thinking…", and a tool approval came up as the transcript's only row — no prompt above it, which read
+ * as if the agent had answered something else entirely.
+ */
+describe("streaming while the turn is still running", () => {
+	it("adopts the session id from events so mid-turn refreshes have something to read", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [entry("user", "the prompt")] });
+		core.startDelayMs = 40;
+		core.duringStart = (emitSelf) => emitSelf({ type: "chunk", payload: { sessionId: "sess-1" } });
+
+		const running = agent.startTask({ text: "the prompt" });
+		await nap(15); // still mid-turn: `start` has not resolved, so only adopted ids refresh
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.map((row) => row.say)).toEqual(["task"]);
+
+		await running;
+	});
+});
+
+/**
+ * Streaming rows are stamped from the wall clock, and the webview merges by `ts` without ever truncating —
+ * so a row minted before the transcript exists sits above the prompt forever (that is how a half-finished
+ * reasoning line became the task header), and a paragraph that mints a second id when the transcript
+ * catches up shows twice.
+ */
+describe("streamed rows and the transcript", () => {
+	it("holds streamed text back until the transcript has been projected at least once", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		core.startDelayMs = 40;
+		core.duringStart = (emitSelf) => {
+			emitSelf({ type: "chunk", payload: { sessionId: "sess-1" } });
+			emitSelf(contentStart({ type: "content_start", contentType: "text", text: "Half a thought" }));
+		};
+
+		const running = agent.startTask({ text: "the prompt" });
+		await nap(15);
+
+		expect(store.get().clineMessages).toEqual([]);
+		await running;
+	});
+
+	it("lets the projected row take over the streamed row's id instead of duplicating it", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [entry("user", "the prompt")] });
+		await agent.startTask({ text: "the prompt" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", text: "Done — plum." }));
+		await tick();
+		const streamed = (store.get().clineMessages as HostClineMessage[]).find((row) =>
+			String(row.text ?? "").includes("plum"),
+		);
+		expect(streamed?.ts).toBeNumber();
+
+		// The transcript catches up to the same paragraph.
+		core.transcript = [entry("user", "the prompt"), entry("assistant", "Done — plum.")];
+		await agent.refreshTranscript();
+
+		const rows = (store.get().clineMessages as HostClineMessage[]).filter((row) =>
+			String(row.text ?? "").includes("plum"),
+		);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.ts).toBe(streamed?.ts);
+	});
+});
+
+/**
+ * The prompt is the first row of a conversation, so it has to be published before anything else can. The
+ * transcript's first read may lag the turn (and `core.start` resolves only when it ends), and whichever row
+ * publishes first takes the top slot in the webview — the task header — permanently, because same-epoch
+ * merges never reorder. So the adapter shows the prompt itself and lets the projection take over its id.
+ */
+describe("the prompt goes up before the session does", () => {
+	it("shows the task row immediately rather than leaving the slot open", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		core.startDelayMs = 40;
+
+		const running = agent.startTask({ text: "the prompt" });
+		await nap(10);
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.map((row) => row.say)).toEqual(["task"]);
+		expect(rows[0]?.text).toBe("the prompt");
+		await running;
+	});
+
+	it("does not duplicate the prompt once the transcript carries it", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		core.startDelayMs = 30;
+
+		const running = agent.startTask({ text: "the prompt" });
+		await nap(10);
+		const optimisticTs = (store.get().clineMessages as HostClineMessage[])[0]?.ts;
+		expect(optimisticTs).toBeNumber();
+
+		core.transcript = [entry("user", "the prompt")];
+		await running;
+
+		const tasks = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "task");
+		expect(tasks).toHaveLength(1);
+		expect(tasks[0]?.ts).toBe(optimisticTs);
+	});
+});
+
+

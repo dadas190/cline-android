@@ -45,6 +45,13 @@ export class TaskService {
 			throw new NoAgentError("TaskService.newTask");
 		}
 
+		// Raise the fence *before* the session starts, not after it returns. `core.start()` resolves only
+		// once the turn ends, and the adapter publishes rows throughout it: bumping afterwards wiped the
+		// reply that had just landed (a finished chat went blank), and any row that arrived during the
+		// start merged into the previous conversation — which same-epoch webview merges can never undo.
+		// The trade-off matches the desktop, where New Task clears before sending: a turn that fails to
+		// start leaves an empty transcript rather than the old conversation.
+		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
 		this.deps.tracker.turnStarted();
 		try {
 			const sessionId = await agent.startTask({
@@ -79,7 +86,9 @@ export class TaskService {
 			await agent.stopTask(this.sessionId);
 		}
 		this.sessionId = null;
-		this.deps.store.patch({ clineMessages: [], queuedPrompts: [] });
+		// A fence bump, not just an empty list: the webview merges same-epoch transcripts and never
+		// truncates, so without a new epoch the cleared conversation stays on screen.
+		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
 		this.deps.interactions?.clearRows();
 		this.deps.tracker.idle();
 		return {};

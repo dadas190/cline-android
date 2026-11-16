@@ -28,6 +28,30 @@ describe("projectDisplayMessages", () => {
 		expect(messages.map((m) => m.type)).toEqual(["say", "say", "say"]);
 	});
 
+	it("strips the runtime's <user_input> envelope from user rows", () => {
+		// Every prompt is persisted wrapped (the durable record of the mode it was sent in), and a WebView renders
+		// an unknown element's markup as text — so the task bubble used to show the tags.
+		const { messages } = projectDisplayMessages([entry("user", '<user_input mode="act">test</user_input>')], opts);
+
+		expect(messages[0]?.say).toBe("task");
+		expect(messages[0]?.text).toBe("test");
+	});
+
+	it("hides a mode-switch notice but keeps what the user typed", () => {
+		const wrapped =
+			'<user_input mode="plan"><mode_notice>The user switched from act mode to plan mode before sending this message.</mode_notice>\nplan it</user_input>';
+		const { messages } = projectDisplayMessages([entry("user", wrapped)], opts);
+
+		expect(messages[0]?.text).toBe("plan it");
+	});
+
+	it("leaves assistant text alone — only user rows carry the envelope", () => {
+		const quoted = 'Wrap prompts like <user_input mode="act">do the thing</user_input>.';
+		const { messages } = projectDisplayMessages([entry("assistant", quoted)], opts);
+
+		expect(messages[0]?.text).toBe(quoted);
+	});
+
 	it("accepts a plain string or an array of content blocks", () => {
 		const fromString = projectDisplayMessages([entry("assistant", "hello")], opts);
 		const fromBlocks = projectDisplayMessages([entry("assistant", [textBlock("hello")])], opts);
@@ -171,4 +195,124 @@ describe("projectDisplayMessages", () => {
 		expect(nextSeq).toBe(12);
 		expect(messages.every((m) => m.epoch === 7)).toBe(true);
 	});
+
+/**
+ * The webview keys rows by `ts` and merges within an epoch, so a row must keep one `ts` for its whole
+ * life. Every refresh re-reads the transcript with `baseTs: Date.now()`, which is why the caller passes
+ * an identity map — without it each read mints fresh ids and the same message appears twice (or a newer
+ * row lands in an older row's slot, e.g. a shell command showing up as the task header).
+ */
+describe("row identity across refreshes", () => {
+	const toolUse = (id: string, name: string, input: unknown) => ({ type: "tool_use", id, name, input });
+
+	it("keeps a row's ts when the same transcript is re-projected at a later clock time", () => {
+		const identity = new Map<string, number>();
+		const turn = [
+			entry("user", "run ls", { id: "u1" }),
+			entry("assistant", [toolUse("t1", "run_commands", { commands: ["ls"] })], { id: "a1" }),
+		];
+
+		const first = projectDisplayMessages(turn, { ...opts, baseTs: 1_000, identity });
+		const second = projectDisplayMessages(turn, { ...opts, baseTs: 900_000, identity });
+
+		expect(second.messages.map((m) => m.ts)).toEqual(first.messages.map((m) => m.ts));
+	});
+
+	it("grows a transcript without renumbering the rows already on screen", () => {
+		const identity = new Map<string, number>();
+		const first = projectDisplayMessages([entry("user", "run ls", { id: "u1" })], { ...opts, baseTs: 1_000, identity });
+		const promptTs = first.messages[0]?.ts;
+
+		const second = projectDisplayMessages(
+			[
+				entry("user", "run ls", { id: "u1" }),
+				entry("assistant", [toolUse("t1", "run_commands", { commands: ["ls"] })], { id: "a1" }),
+			],
+			{ ...opts, baseTs: 900_000, identity },
+		);
+
+		expect(second.messages[0]?.ts).toBe(promptTs);
+		expect(second.messages[0]?.say).toBe("task");
+		// The new row still sorts after everything the user can already see.
+		expect(second.messages[1]!.ts).toBeGreaterThan(second.messages[0]!.ts);
+	});
+
+	it("identifies a tool call by its provider id so it survives re-projection", () => {
+		const identity = new Map<string, number>();
+		const call = entry("assistant", [toolUse("t1", "run_commands", { commands: ["ls"] })], { id: "a1" });
+
+		const first = projectDisplayMessages([call], { ...opts, baseTs: 1_000, identity });
+		const second = projectDisplayMessages([call], { ...opts, baseTs: 900_000, identity });
+
+		expect(second.messages[0]?.ts).toBe(first.messages[0]?.ts);
+	});
+
+	it("proves why the map is needed: without it every read renumbers the transcript", () => {
+		const first = projectDisplayMessages([entry("user", "run ls", { id: "u1" })], { ...opts, baseTs: 1_000 });
+		const second = projectDisplayMessages([entry("user", "run ls", { id: "u1" })], { ...opts, baseTs: 900_000 });
+
+		expect(second.messages[0]?.ts).not.toBe(first.messages[0]?.ts);
+	});
+});
+
+
+/**
+ * A paragraph that was streamed live already sits on screen under its own `ts`. When the transcript later
+ * describes it, the projection has to take that id over — the webview merges by `ts` and never truncates,
+ * so a second id means the same text twice.
+ */
+describe("adopting the id of a streamed row", () => {
+	it("uses the provisional ts instead of minting one", () => {
+		const projected = projectDisplayMessages(
+			[entry("user", "make it", { id: "u1" }), entry("assistant", "I'll create that file now.", { id: "a1" })],
+			{
+				baseTs: 9_000,
+				epoch: 3,
+				startSeq: 0,
+				identity: new Map<string, number>(),
+				adoptTs: (say, text) => (say === "text" && text.startsWith("I'll create") ? 5_000 : undefined),
+			},
+		);
+
+		expect(projected.messages.find((m) => m.say === "task")?.ts).not.toBe(5_000);
+		expect(projected.messages.find((m) => m.say === "text")?.ts).toBe(5_000);
+	});
+
+	it("keeps the adopted ts on later refreshes, when the stream is long gone", () => {
+		const identity = new Map<string, number>();
+		const transcript = [entry("user", "make it", { id: "u1" }), entry("assistant", "I'll create that file now.", { id: "a1" })];
+
+		const first = projectDisplayMessages(transcript, {
+			baseTs: 9_000,
+			epoch: 3,
+			startSeq: 0,
+			identity,
+			adoptTs: (say) => (say === "text" ? 5_000 : undefined),
+		});
+		const later = projectDisplayMessages(transcript, {
+			baseTs: 12_000,
+			epoch: 3,
+			startSeq: first.nextSeq,
+			identity,
+			adoptTs: () => undefined,
+		});
+
+		expect(later.messages.map((m) => m.ts)).toEqual(first.messages.map((m) => m.ts));
+	});
+
+	it("only adopts a row of the same kind", () => {
+		const projected = projectDisplayMessages([entry("assistant", [{ type: "reasoning", text: "thinking hard" }], { id: "a1" })], {
+			baseTs: 9_000,
+			epoch: 3,
+			startSeq: 0,
+			identity: new Map<string, number>(),
+			// Only a streamed *text* row is on screen; the reasoning row must mint its own id.
+			adoptTs: (say) => (say === "text" ? 7_000 : undefined),
+		});
+
+		expect(projected.messages[0]?.say).toBe("reasoning");
+		expect(projected.messages[0]?.ts).not.toBe(7_000);
+	});
+});
+
 });

@@ -240,6 +240,16 @@ export type StateListener = (snapshotJson: string) => void;
 export class HostStateStore {
 	private state: HostExtensionState;
 	private version = 0;
+	/**
+	 * The transcript fence, owned by the store so rows and snapshots can never disagree about it.
+	 *
+	 * The webview merges same-epoch transcripts and never truncates them (a snapshot that happens to be
+	 * missing a message must not erase one the stream already delivered), which means the only way to
+	 * replace a conversation is to raise the fence. With this pinned at 1 — as it was while the adapter
+	 * stamped every row itself — `clineMessages: []` was a no-op on screen and a cleared task kept
+	 * showing its old transcript.
+	 */
+	private transcriptEpoch = 1;
 	private readonly listeners = new Set<StateListener>();
 
 	constructor(seed: HostStateSeed = {}) {
@@ -256,15 +266,39 @@ export class HostStateStore {
 		return JSON.stringify(this.get());
 	}
 
+	/** The fence current rows must carry. Producers stamp with this rather than inventing one. */
+	getTranscriptEpoch(): number {
+		return this.transcriptEpoch;
+	}
+
 	/** Shallow-merge top-level fields, bump `stateVersion`, and notify. Returns the version. */
 	patch(changes: Partial<HostExtensionState>): number {
 		const next: HostExtensionState = { ...this.state, ...changes };
 		this.version += 1;
 		next.stateVersion = this.version;
-		next.epoch = next.epoch ?? 1;
+		next.epoch = next.epoch ?? this.transcriptEpoch;
+		// An unstamped row reads as epoch 0 to the webview's reducer and is dropped as stale, so partial
+		// rows and approval prompts (which mint their own rows without a fence) would never render.
+		// Stamping here means a producer cannot forget to.
+		if (Array.isArray(next.clineMessages)) {
+			next.clineMessages = (next.clineMessages as Array<Record<string, unknown>>).map((row) =>
+				row && typeof row === "object" && row.epoch === undefined ? { ...row, epoch: next.epoch } : row,
+			);
+		}
 		this.state = next;
 		this.notify();
 		return this.version;
+	}
+
+	/**
+	 * Replace the transcript instead of merging into it: raise the fence, then publish.
+	 *
+	 * Call this whenever the conversation on screen is meant to change wholesale — a cleared task, a new
+	 * task — because at the same epoch the webview only ever adds rows.
+	 */
+	beginTranscript(changes: Partial<HostExtensionState> = {}): number {
+		this.transcriptEpoch += 1;
+		return this.patch({ ...changes, epoch: this.transcriptEpoch });
 	}
 
 	subscribe(listener: StateListener): () => void {

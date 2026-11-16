@@ -61,7 +61,41 @@ This file is the secret sauce for working effectively in this codebase. It captu
   partition is `disk.dataPartition.size=<bytes>` (the default 6 GB fills up on repeated ~260 MB installs). Launch with
   `powershell -Command "Start-Process -FilePath '<sdk>\emulator\emulator.exe' -ArgumentList '-avd','<name>','-gpu','host','-no-snapshot-load','-no-boot-anim'"`.
   Recreating an AVD also wipes Termux — keep a copy of its APK (`adb pull <pm path com.termux>`) to reinstall.
-
+- **Clearing the transcript needs a new `epoch`, not just `clineMessages: []`.** The webview's replica
+  (`messageReducer.applyStateSnapshot`) merges same-epoch transcripts and *never truncates* — deliberately, so a snapshot
+  missing a message cannot erase one the partial stream delivered. So the only way to replace a conversation is to raise
+  the fence: use `HostStateStore.beginTranscript({ clineMessages: [] })` (see `TaskService.clearTask`/`newTask`). While
+  the adapter stamped rows with a hardcoded `epoch: 1`, Back and the navbar "+" cleared host state and left the screen
+  untouched. The store also stamps rows published without one — an unstamped row reads as epoch 0 and the reducer drops it
+  as stale, which is why partial/approval rows only appeared via full snapshots. Pinned by
+  `android/host/test/transcript-epoch.test.ts`.
+- **Row identity (`ts`) is the webview's only key — mint it once and never move it.** Three bugs came from
+  `projectDisplayMessages`/`PartialStream` stamping ids off `Date.now()`:
+  - Each refresh re-numbered every row, so a mid-turn refresh duplicated paragraphs and let a tool row land in the task
+    header's slot. Fix: the adapter owns a `Map<string, number>` (`ProjectOptions.identity`) keyed by message id (plus
+    `tool:<call id>` / `result:<call id>`); an existing row keeps its `ts`, only new rows mint one above everything on screen.
+  - A row streamed before the first projection sorts **above** the prompt it belongs to, forever. Fix: `composeMessages` drops
+    stream rows while nothing is projected (host rows like approvals still go out — they aren't ordered relative to the transcript).
+  - `PartialStream.end` drops a finished row before the next read produces its authoritative copy, so that copy minted a second
+    id and the streamed one lingered as a duplicate. Fix: `ProjectOptions.adoptTs` hands the projection the streamed row's id.
+  Related: the adapter publishes the prompt itself at `startTask` (an optimistic `say: "task"` row, adopted by the projected one
+  via the same mechanism). Without it the first row out — an approval card, a streamed paragraph — owns the task header slot.
+  Reset the identity map with the conversation (`startTask`/`stopTask`). Pinned by `display-mapping.test.ts` and
+  `cline-core-adapter.test.ts > streamed rows and the transcript`.
+- **Subscribe before `core.start`, and raise the fence before that.** In this runtime `core.start()` resolves only when the turn
+  ends, so subscribing afterwards meant nothing reached the screen while the agent worked (a tool approval arrived as the
+  transcript's only row). The session id isn't known until it resolves — adopt it from the first event (`startingSession` in
+  `cline-core-adapter.ts`). Likewise `TaskService.newTask` must call `beginTranscript` *before* `agent.startTask`: bumping after
+  wiped the reply that had just landed, so a finished chat went blank.
+- **Watching what the host actually sent**: wrap `window.__clineDeliverFrame` over CDP (`Runtime.evaluate`) to record every
+  host→webview frame, and read the host's own per-patch view with `adb logcat | grep 'transcript rows='` (tag `ClineHost`,
+  logged by `app/src/main/assets/host/boot.js`). Both were needed to tell a host refill from a reducer merge — guessing from the
+  screen alone produced two wrong diagnoses.
+- **Strip the `<user_input mode="…">` envelope at every display boundary.** Core persists prompts wrapped (plus
+  `<mode_notice>` after a plan/act switch); CLI/desktop call `formatDisplayUserInput`. The Android host reimplements it as
+  `displayUserText()` in `display-mapping.ts` because `@cline/*` are external in the host bundle (`esbuild.mjs`) — requiring
+  shared there would fail on device while passing every unit test. A WebView renders unknown elements' markup as text, so a
+  missed boundary shows the tags verbatim in the task bubble.
 ## Searching the Codebase — Avoiding Build Output
 
 Several directories contain build output or generated code that produces

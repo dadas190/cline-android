@@ -16,7 +16,7 @@
  */
 
 import type { HostStateStore } from "../rpc/host-state";
-import { projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
+import { displayUserText, projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
 import { PartialStream } from "./partial-stream";
 import type { TurnPhase, TurnTracker } from "./turn-tracker";
 import type { AgentClient, AgentEvent, StartTaskInput } from "./agent-client";
@@ -202,6 +202,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	const warn = options.logger?.warn ?? ((message: string) => console.warn(message));
 
 	let sessionId: string | null = null;
+	/**
+	 * True while `core.start()` is in flight. In this runtime that promise resolves only when the turn
+	 * ends, so subscribing afterwards (as this used to) meant nothing published until the reply was done:
+	 * the chat sat on "Thinking…" and an approval card came up as the transcript's only row. Events carry
+	 * their session id, so the adapter subscribes first and adopts the id from the first one it sees.
+	 */
+	let startingSession = false;
 	let unsubscribe: (() => void) | null = null;
 	let seq = 0;
 	let refreshInFlight: Promise<void> | null = null;
@@ -211,6 +218,19 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	let lastPartialTs = 0;
 	/** The last projected transcript; streaming patches reuse it instead of reading the SDK. */
 	let lastProjected: HostClineMessage[] = [];
+	/**
+	 * Row identity for the current session (see `ProjectOptions.identity`). It lives here rather than
+	 * in the projection because a projection call is stateless: this is the only place that knows two
+	 * reads belong to the same conversation.
+	 */
+	let rowIdentity = new Map<string, number>();
+
+	/** Forget everything about the conversation being shown; the next one starts from nothing. */
+	const forgetTranscript = (): void => {
+		lastProjected = [];
+		rowIdentity = new Map();
+		streamedRows.length = 0;
+	};
 
 	/** Unique and strictly increasing — the webview identifies rows by `ts`. */
 	const nextTs = (): number => {
@@ -222,9 +242,48 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 	const partial = new PartialStream({
 		nextTs,
-		onUpdate: () => store.patch({ clineMessages: composeMessages(lastProjected) }),
+		onUpdate: () => {
+			rememberStreamed();
+			store.patch({ clineMessages: composeMessages(lastProjected) });
+		},
 		...(options.streamCoalesceMs !== undefined ? { coalesceMs: options.streamCoalesceMs } : {}),
 	});
+
+	/**
+	 * Rows that went out while streaming, newest last, and whether the transcript has taken their id yet.
+	 * `PartialStream.end` drops a finished row before the next read produces its authoritative copy, so the
+	 * id has to be remembered here: the webview merges by `ts` and never truncates, so a projected row minted
+	 * with a fresh one shows the same paragraph twice.
+	 */
+	const streamedRows: Array<{ say?: string; text: string; ts: number; adopted: boolean }> = [];
+
+	const rememberStreamed = (): void => {
+		for (const row of partial.current()) {
+			const existing = streamedRows.find((seen) => seen.ts === row.ts);
+			if (existing) {
+				existing.text = String(row.text ?? "");
+				continue;
+			}
+			streamedRows.push({ say: row.say, text: String(row.text ?? ""), ts: row.ts, adopted: false });
+		}
+		if (streamedRows.length > 64) {
+			streamedRows.splice(0, streamedRows.length - 64);
+		}
+	};
+
+	/** The id a streamed paragraph already holds on screen, so the projection takes it over instead of duplicating. */
+	const adoptTs = (say: string | undefined, text: string): number | undefined => {
+		for (const candidate of streamedRows) {
+			if (candidate.adopted || candidate.say !== say || candidate.text.length === 0) {
+				continue;
+			}
+			if (text.startsWith(candidate.text) || candidate.text.startsWith(text)) {
+				candidate.adopted = true;
+				return candidate.ts;
+			}
+		}
+		return undefined;
+	};
 
 	/**
 	 * What the webview sees: transcript rows, then whatever is still streaming, then host rows.
@@ -236,6 +295,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * agent loop is blocked waiting for the answer.
 	 */
 	const composeMessages = (projected: readonly HostClineMessage[]): HostClineMessage[] => {
+		const hostRows = options.interactions?.hostRows() ?? [];
+		// A streamed row has to sit *after* something. Its `ts` comes from the wall clock, so a row minted
+		// before any transcript row exists sorts above the prompt — and same-epoch webview merges never move
+		// it, which is how a half-finished reasoning line ended up as the task header. Host rows (a pending
+		// approval) aren't ordered relative to the transcript, so those still go out.
+		if (projected.length === 0) {
+			return [...hostRows];
+		}
 		const out: HostClineMessage[] = [...projected];
 		for (const row of partial.current()) {
 			const tail = out[out.length - 1];
@@ -245,7 +312,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			}
 			out.push(row);
 		}
-		const hostRows = options.interactions?.hostRows() ?? [];
 		return hostRows.length > 0 ? [...out, ...hostRows] : out;
 	};
 
@@ -254,7 +320,17 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			return;
 		}
 		const display = await core.readDisplayMessages(sessionId);
-		const projected = projectDisplayMessages(display, { baseTs: Date.now(), epoch: 1, startSeq: seq });
+		const projected = projectDisplayMessages(display, {
+			// The allocator, not the clock: rows minted here must not collide with ids already published for
+			// streamed or optimistic rows, which also come from `nextTs`.
+			baseTs: nextTs(),
+			// The store owns the fence: rows must carry the one the published snapshot carries, or the
+			// webview's reducer drops them as stale (and a cleared transcript could never be replaced).
+			epoch: store.getTranscriptEpoch(),
+			startSeq: seq,
+			identity: rowIdentity,
+			adoptTs,
+		});
 		seq = projected.nextSeq;
 		lastProjected = projected.messages;
 		store.patch({ clineMessages: composeMessages(projected.messages) });
@@ -312,6 +388,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 	/** SDK envelopes in, host behavior out; unmapped variants still refresh the transcript. */
 	const handleEnvelope = (envelope: CoreSessionEventLike): void => {
+		if (startingSession && sessionId === null) {
+			const eventSessionId = (envelope.payload as { sessionId?: unknown } | undefined)?.sessionId;
+			if (typeof eventSessionId === "string") {
+				// `core.start` resolves only when the turn ends, so this is the first chance to learn the
+				// id — and without it every refresh during the turn would have nothing to read.
+				sessionId = eventSessionId;
+			}
+		}
 		const mapped = toHostEvent(envelope);
 		if (mapped) {
 			handleEvent(mapped);
@@ -325,15 +409,36 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// Before the config is read: `buildConfig()` snapshots the MCP tool cache, which boot may still be filling. Never
 			// let a hook's failure cost the user their message.
 			await options.beforeStart?.().catch(() => undefined);
-			const started = await core.start({
-				config: options.buildConfig(),
-				prompt: input.text,
-				...(input.images?.length ? { userImages: input.images } : {}),
-				...(input.files?.length ? { userFiles: input.files } : {}),
-			});
-			sessionId = started.sessionId;
-			unsubscribe ??= core.subscribe(handleEnvelope);
+			// A new session is a new conversation: drop the previous one's cached transcript and row
+			// identity before anything can stream. Otherwise the first patch of the new turn composes
+			// `lastProjected` — the conversation the user just cleared — back onto the screen.
+			forgetTranscript();
 			partial.reset();
+			// Put the prompt on screen now, the way the desktop does. Until the transcript's first read there
+			// is nothing to anchor a row, so whatever publishes next — an approval card, a streamed paragraph —
+			// takes the top slot and keeps it: same-epoch webview merges never reorder. `adoptTs` hands this id
+			// to the projected task row when the transcript catches up, so it is not duplicated.
+			const promptText = displayUserText(input.text);
+			const promptRow: HostClineMessage = { ts: nextTs(), type: "say", say: "task", text: promptText };
+			lastProjected = [promptRow];
+			streamedRows.push({ say: "task", text: promptText, ts: promptRow.ts, adopted: false });
+			store.patch({ clineMessages: composeMessages(lastProjected) });
+			// Subscribe *before* starting. `core.start` resolves only when the turn ends, so subscribing
+			// afterwards meant nothing reached the screen while the agent worked: the chat sat on
+			// "Thinking…", and an approval card arrived as the transcript's only row — no prompt above it.
+			startingSession = true;
+			unsubscribe ??= core.subscribe(handleEnvelope);
+			const started = await core
+				.start({
+					config: options.buildConfig(),
+					prompt: input.text,
+					...(input.images?.length ? { userImages: input.images } : {}),
+					...(input.files?.length ? { userFiles: input.files } : {}),
+				})
+				.finally(() => {
+					startingSession = false;
+				});
+			sessionId = started.sessionId;
 			await doRefresh();
 			return started.sessionId;
 		},
@@ -360,6 +465,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			unsubscribe = null;
 			sessionId = null;
 			partial.reset();
+			// The cleared conversation must not survive in the cache: a later partial patch composes
+			// `lastProjected`, and same-epoch webview merges mean those rows would never go away again.
+			forgetTranscript();
 		},
 
 		/** Host subscribers get host vocabulary, never raw SDK envelopes. */

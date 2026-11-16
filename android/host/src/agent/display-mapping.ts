@@ -19,6 +19,51 @@
 
 import { buildToolRow, isCommandTool } from "./tool-row";
 
+/**
+ * Delete `<tag>…</tag>` elements including their content.
+ *
+ * indexOf-based rather than a lazy dot-all regex: that pattern re-scans to the end of the string
+ * from every unmatched opening tag, which is polynomial on adversarial transcript content.
+ */
+function removeTagElements(input: string, tag: string): string {
+	const open = `<${tag}>`;
+	const close = `</${tag}>`;
+	let result = input;
+	let start = result.indexOf(open);
+	while (start !== -1) {
+		const end = result.indexOf(close, start + open.length);
+		if (end === -1) {
+			break;
+		}
+		result = result.slice(0, start) + result.slice(end + close.length);
+		start = result.indexOf(open, start);
+	}
+	return result;
+}
+
+/**
+ * Strip the runtime's own markup out of persisted user text before showing it.
+ *
+ * `@cline/core` stamps every outbound prompt in a `<user_input mode="…">` envelope and prepends
+ * `<mode_notice>` elements after a plan/act switch. Those stay on disk and in the model's context —
+ * they are the durable record of which mode each turn was sent in — so each display surface formats
+ * them away for its own user (`formatDisplayUserInput` does this for the CLI and the desktop panel).
+ * This is that boundary for the phone: a WebView has no rule that hides an unknown element, so the
+ * task bubble used to render the envelope verbatim.
+ *
+ * Deliberately reimplemented instead of imported from `@cline/shared`: the SDK packages are external
+ * in this bundle (`esbuild.mjs`), so requiring shared at runtime would fail on device while passing
+ * every unit test here. Keep in step with `normalizeUserInput` + `stripModeNotices`.
+ */
+export function displayUserText(input: string): string {
+	if (!input.trim()) {
+		return "";
+	}
+	const withoutNotices = removeTagElements(input, "mode_notice");
+	const unwrapped = withoutNotices.replace(/<\/?(?:user_input|user_command)\b[^>]*>/g, "");
+	return unwrapped.trim();
+}
+
 export interface HostClineMessage {
 	ts: number;
 	type: "say" | "ask";
@@ -47,6 +92,26 @@ export interface ProjectOptions {
 	epoch: number;
 	/** First `seq` to assign; the caller owns the counter across snapshots. */
 	startSeq: number;
+	/**
+	 * Row identity across snapshots: logical row key -> the `ts` first assigned to it.
+	 *
+	 * Required in practice. Every refresh re-reads and re-projects the transcript, and `baseTs` is the
+	 * wall clock at refresh time — so without a shared map the same paragraph gets a new `ts` on every
+	 * read. The webview keys rows by `ts` and merges (never truncates) within an epoch, so a re-minted
+	 * identity shows up as the same message twice, or worse as a newer row landing in an older row's
+	 * slot — a task header displaying a shell command instead of the prompt. Callers own the map and
+	 * reset it when the conversation does (`startTask`/`stopTask`).
+	 */
+	identity?: Map<string, number>;
+	/**
+	 * Take over the id of a row that is already on screen because it was streamed live.
+	 *
+	 * A streaming paragraph gets a `ts` from the wall clock, and the webview merges by `ts` and never
+	 * truncates — so when the transcript later describes that same paragraph, minting a second id leaves
+	 * the streamed copy behind as a duplicate. Called with each row's kind and text before an id is minted;
+	 * returning a `ts` means "this row is already out there under this id".
+	 */
+	adoptTs?: (say: string | undefined, text: string) => number | undefined;
 }
 
 export interface ProjectedTranscript {
@@ -166,18 +231,52 @@ export function projectDisplayMessages(
 	/** Guarantees uniqueness even when real timestamps collide or are absent. */
 	let lastTs = options.baseTs - 1;
 	const seenIds = new Set<string>();
+	/** Key -> `ts`, shared across a conversation's refreshes so a row keeps its identity. */
+	const identity = options.identity;
+	/** Position of the message being walked; the fallback half of a row key when it has no id. */
+	let messageIndex = -1;
+	/** Rows emitted for the current message; the last-resort key part when nothing stable exists. */
+	let partIndex = 0;
+	/** Key base for rows of the current message: its id when it has one, else its position. */
+	let rowKeyBase = "m-1";
 	/** `tool_use` id -> tool name, so a later `tool_result` knows what it belongs to. */
 	const toolNames = new Map<string, string>();
 	let taskRowEmitted = false;
 
 	/** Stamps identity (`ts`) plus freshness (`seq`, `epoch`) the webview merges on. */
-	const emit = (make: (ts: number) => HostClineMessage): void => {
+	const emit = (make: (ts: number) => HostClineMessage, partKey?: string): void => {
+		const key = `${rowKeyBase}#${partKey ?? `p${partIndex}`}`;
+		partIndex += 1;
+		const known = identity?.get(key);
+		if (known !== undefined) {
+			// A row stays the row it was: reuse its `ts`, and never let the cursor regress, so the order of
+			// a re-projected transcript matches the one already on screen.
+			lastTs = Math.max(lastTs, known);
+			seq += 1;
+			messages.push({ ...make(known), seq, epoch: options.epoch });
+			return;
+		}
+		// Minting an id: build the row first, since adopting a streamed row's id depends on what it says.
+		const row = make(options.baseTs);
+		const provisional = options.adoptTs?.(row.say, typeof row.text === "string" ? row.text : "");
+		if (provisional !== undefined) {
+			// This paragraph is already on screen as a streamed row; keep its id rather than appending a twin
+			// of it below.
+			lastTs = Math.max(lastTs, provisional);
+			identity?.set(key, provisional);
+			seq += 1;
+			messages.push({ ...row, ts: provisional, seq, epoch: options.epoch });
+			return;
+		}
 		lastTs += 1;
+		identity?.set(key, lastTs);
 		seq += 1;
-		messages.push({ ...make(lastTs), seq, epoch: options.epoch });
+		messages.push({ ...row, ts: lastTs, seq, epoch: options.epoch });
 	};
 
 	for (const entry of display) {
+		messageIndex += 1;
+		partIndex = 0;
 		const source = entry?.message;
 		const role = source?.role;
 		if (role !== "user" && role !== "assistant") {
@@ -192,6 +291,7 @@ export function projectDisplayMessages(
 			}
 			seenIds.add(id);
 		}
+		rowKeyBase = id ?? `m${messageIndex}`;
 
 		// Stay near the source timestamp while guaranteeing strict ordering.
 		const metadataTs = readTimestamp(source.metadata);
@@ -213,7 +313,9 @@ export function projectDisplayMessages(
 			// The opening user message is the task; later ones are feedback mid-conversation.
 			const say = taskRowEmitted ? "user_feedback" : "task";
 			taskRowEmitted = true;
-			emit((ts) => ({ ts, type: "say", say, text }));
+			// Persisted user text carries the runtime's `<user_input mode="…">` envelope; only the
+			// typed message belongs in the bubble.
+			emit((ts) => ({ ts, type: "say", say, text: displayUserText(text) }));
 		};
 
 		for (const block of readBlocks(source.content)) {
@@ -238,7 +340,7 @@ export function projectDisplayMessages(
 					if (block.id && toolName) {
 						toolNames.set(block.id, toolName);
 					}
-					emit((ts) => buildToolRow(toolName, block.input, ts, "say"));
+					emit((ts) => buildToolRow(toolName, block.input, ts, "say"), block.id ? `tool:${block.id}` : undefined);
 					break;
 				}
 
@@ -246,12 +348,14 @@ export function projectDisplayMessages(
 					flushText();
 					const toolName = block.name ?? (block.tool_use_id ? toolNames.get(block.tool_use_id) : undefined);
 					const output = resultToText(block.content);
+					// The result belongs to its call, so the call's id is the row's identity.
+					const resultKey = block.tool_use_id ? `result:${block.tool_use_id}` : undefined;
 					if (block.is_error === true) {
-						emit((ts) => ({ ts, type: "say", say: "error", text: `${toolName ?? "Tool"} failed:\n${output}` }));
+						emit((ts) => ({ ts, type: "say", say: "error", text: `${toolName ?? "Tool"} failed:\n${output}` }), resultKey);
 						break;
 					}
 					if (isCommandTool(toolName)) {
-						emit((ts) => ({ ts, type: "say", say: "command_output", text: output }));
+						emit((ts) => ({ ts, type: "say", say: "command_output", text: output }), resultKey);
 						break;
 					}
 					unrenderedToolResults += 1;
