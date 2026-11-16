@@ -407,3 +407,41 @@ describe("boot services: ModelsService provider settings save", () => {
 		expect(saved[0]).toEqual({ providerId: "gemini" });
 	});
 });
+
+describe("boot services: the AutoApproveBar drives approvals", () => {
+	it("prompts only for tools whose toggle is off, and follows a flip made mid-conversation", async () => {
+		const { router, bridge } = setup();
+		const { store, interactions } = bridge;
+		const rows = () => (store.get().clineMessages as unknown[]).length;
+		const askEdit = () =>
+			interactions.requestToolApproval({
+				toolCallId: "call-1",
+				toolName: "editor",
+				input: { path: "app.ts", old_text: "a", new_text: "b" },
+				policy: { autoApprove: false },
+			});
+
+		// Android ships with Edit off, so an edit is confirmed.
+		const before = rows();
+		const prompted = askEdit();
+		expect(interactions.hasPending()).toBe(true);
+		expect(rows()).toBe(before + 1);
+		interactions.cancelPending("test teardown");
+		await prompted;
+
+		// The bar's Edit toggle, sent exactly as the webview sends it. No restart, no new session.
+		await call(router, "StateService", "updateAutoApprovalSettings", { version: 2, actions: { editFiles: true } });
+		const held = rows();
+		await expect(askEdit()).resolves.toMatchObject({ approved: true });
+		expect(interactions.hasPending()).toBe(false);
+		expect(rows()).toBe(held);
+
+		// And flipping it back off prompts again — the decision is per call, not per session.
+		await call(router, "StateService", "updateAutoApprovalSettings", { version: 3, actions: { editFiles: false } });
+		const reprompted = askEdit();
+		expect(interactions.hasPending()).toBe(true);
+		interactions.cancelPending("test teardown");
+		await reprompted;
+	});
+});
+

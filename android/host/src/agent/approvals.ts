@@ -40,6 +40,14 @@ export interface AskCoordinatorDeps {
 	store: HostStateStore;
 	tracker: TurnTracker;
 	log?: (message: string) => void;
+	/**
+	 * The AutoApproveBar's answer for a tool, read at the moment the call is made. When it says yes the
+	 * call runs without ever reaching the screen — no ask row, no phase change, nothing to tap.
+	 *
+	 * Optional because a host with no auto-approval UI can leave prompts unconditional; see
+	 * `agent/auto-approve.ts` for the settings-backed implementation.
+	 */
+	shouldAutoApprove?: (toolName: string) => boolean;
 }
 
 type Pending =
@@ -97,6 +105,15 @@ export class AskCoordinator {
 	readonly requestToolApproval = (request: HostToolApprovalRequest): Promise<HostToolApprovalResult> => {
 		if (request?.policy?.autoApprove === true) {
 			this.deps.log?.(`auto-approving tool: ${request.toolName}`);
+			return Promise.resolve({ approved: true });
+		}
+
+		// The user's toggles decide next, per call rather than per session: a policy is fixed at start, so
+		// this is the only place a settings change mid-conversation can take effect. Nothing is published
+		// when it says yes — an approval card for something already agreed to is noise the desktop does not
+		// make either.
+		if (this.deps.shouldAutoApprove?.(request.toolName)) {
+			this.deps.log?.(`auto-approved by settings: ${request.toolName}`);
 			return Promise.resolve({ approved: true });
 		}
 

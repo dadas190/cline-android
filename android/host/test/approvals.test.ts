@@ -386,3 +386,60 @@ describe("host-owned rows", () => {
 		expect(turnState()?.anchorTs).toBeUndefined();
 	});
 });
+
+describe("AskCoordinator auto-approval", () => {
+	/** The same coordinator as `setup()`, but answering from a fixed set of toggles. */
+	function withToggles(approve: (toolName: string) => boolean) {
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const logs: string[] = [];
+		const coordinator = new AskCoordinator({
+			store,
+			tracker,
+			shouldAutoApprove: approve,
+			log: (message) => logs.push(message),
+		});
+		return { store, coordinator, logs, messages: () => store.get().clineMessages as HostClineMessage[] };
+	}
+
+	it("runs a tool the user already allowed without putting a card on screen", async () => {
+		const { coordinator, logs, messages } = withToggles((tool) => tool === "read_files");
+
+		const result = await coordinator.requestToolApproval(approvalRequest({ toolName: "read_files" }));
+
+		expect(result.approved).toBe(true);
+		expect(coordinator.hasPending()).toBe(false);
+		expect(messages()).toHaveLength(0);
+		expect(logs.join("\n")).toContain("auto-approved by settings");
+	});
+
+	it("still prompts for a tool the user did not allow", async () => {
+		const { coordinator, messages } = withToggles(() => false);
+
+		const pending = coordinator.requestToolApproval(approvalRequest({ toolName: "write_to_file" }));
+
+		// The card and its phase are published before the promise settles, so the footer has buttons to press.
+		expect(coordinator.hasPending()).toBe(true);
+		expect(messages()).toHaveLength(1);
+
+		coordinator.cancelPending("test teardown");
+		await expect(pending).resolves.toMatchObject({ approved: false });
+	});
+
+	it("re-asks on the next call, so a toggle flipped mid-conversation takes effect", async () => {
+		let allowEdits = false;
+		const { coordinator, messages } = withToggles((tool) => allowEdits && tool === "editor");
+
+		const first = coordinator.requestToolApproval(approvalRequest({ toolName: "editor" }));
+		expect(coordinator.hasPending()).toBe(true);
+		coordinator.cancelPending("test teardown");
+		await first;
+
+		allowEdits = true;
+		await expect(coordinator.requestToolApproval(approvalRequest({ toolName: "editor" }))).resolves.toMatchObject({
+			approved: true,
+		});
+		expect(messages()).toHaveLength(1); // only the first call's card
+	});
+});
+

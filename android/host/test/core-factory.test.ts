@@ -58,13 +58,12 @@ describe("buildAndroidToolPolicies", () => {
 		expect(buildAndroidToolPolicies()["*"]).toEqual({ autoApprove: false });
 	});
 
-	it("auto-approves read-only tools, web fetch included only when the host can perform it", () => {
+	it("asks about read-only tools too, so the AutoApproveBar's Read toggle is what decides", () => {
+		// Reads used to be auto-approved here by policy, which made the bar's toggles decorative: they could
+		// not turn reads off, and a flip mid-conversation could not take effect either (`toolPolicies` are read
+		// once, at session start). The wildcard now sends every call to `isToolAutoApproved`.
 		const policies = buildAndroidToolPolicies({ webFetch: true });
-		expect(policies.read_files).toEqual({ enabled: true, autoApprove: true });
-		expect(policies.search_codebase?.autoApprove).toBe(true);
-		expect(policies.fetch_web_content?.autoApprove).toBe(true);
-		// Anything that can touch the workspace or run code gets no entry, so the wildcard asks.
-		for (const tool of ["editor", "run_commands", "mcp__server__tool"]) {
+		for (const tool of ["read_files", "search_codebase", "fetch_web_content", "editor", "run_commands"]) {
 			expect(policies[tool]).toBeUndefined();
 		}
 	});
@@ -100,10 +99,10 @@ describe("buildCoreCreateOptions", () => {
 			buildCoreCreateOptions({ executors, interactions }).toolPolicies.fetch_web_content?.enabled,
 		).toBe(false);
 
+		// With a bridged executor the tool exists, and no policy entry means the wildcard asks this host —
+		// which then honors the Web Fetch toggle rather than a decision baked in at session start.
 		const bridged: RemoteToolExecutors = { ...executors, webFetch: async () => "fetched" };
-		expect(buildCoreCreateOptions({ executors: bridged, interactions }).toolPolicies.fetch_web_content).toEqual(
-			{ enabled: true, autoApprove: true },
-		);
+		expect(buildCoreCreateOptions({ executors: bridged, interactions }).toolPolicies.fetch_web_content).toBeUndefined();
 	});
 
 
@@ -124,17 +123,34 @@ describe("buildCoreCreateOptions", () => {
 		await expect(pending).resolves.toEqual({ approved: true });
 	});
 
-	it("auto-approves a read-only tool without emitting a row", async () => {
+	it("auto-approves a tool whose policy says so, without emitting a row", async () => {
 		const { store, interactions, executors } = setup();
 		const options = buildCoreCreateOptions({ executors, interactions });
-		const policies = buildAndroidToolPolicies();
 
 		await expect(
 			options.capabilities.requestToolApproval({
 				toolCallId: "tc-1",
 				toolName: "read_files",
 				input: {},
-				policy: policies.read_files ?? {},
+				policy: { autoApprove: true },
+			}),
+		).resolves.toEqual({ approved: true });
+		expect(store.get().clineMessages).toHaveLength(0);
+	});
+
+	it("auto-approves from the bridge's toggles when the policy says to ask", async () => {
+		// Reads are no longer listed in `toolPolicies`, so nothing short of a settings check stops a card
+		// appearing here — and a settings check is what lets the AutoApproveBar change its mind mid-task.
+		const { store, tracker, executors } = setup();
+		const interactions = new AskCoordinator({ store, tracker, shouldAutoApprove: (tool) => tool === "read_files" });
+		const options = buildCoreCreateOptions({ executors, interactions });
+
+		await expect(
+			options.capabilities.requestToolApproval({
+				toolCallId: "tc-2",
+				toolName: "read_files",
+				input: {},
+				policy: options.toolPolicies["*"] ?? {},
 			}),
 		).resolves.toEqual({ approved: true });
 		expect(store.get().clineMessages).toHaveLength(0);

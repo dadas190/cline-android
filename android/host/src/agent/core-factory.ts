@@ -33,11 +33,15 @@ export interface HostToolPolicy {
 }
 
 /**
- * Tools that only read and may run without a prompt. Everything else — `editor`, `run_commands`,
- * MCP tools, browser — is confirmed on device, which is stricter than the desktop
- * defaults because a phone shows no diff preview before a call runs.
+ * Nothing is auto-approved here on purpose.
+ *
+ * The AutoApproveBar's toggles (Read / Edit / Commands / Web Fetch / MCP) are what decide whether a call
+ * prompts, and they can change mid-conversation — `toolPolicies` are read once at session start, so any
+ * allowlist baked in here would both override the user's choice and go stale when they flip it. Every
+ * tool therefore resolves to `{ autoApprove: false }` below, which makes the SDK ask this host, and
+ * `isToolAutoApproved` answers from live settings (`agent/auto-approve.ts`, mirroring
+ * `shouldAutoApproveTool` in `apps/vscode/src/sdk/SdkController.ts`).
  */
-export const AUTO_APPROVED_TOOLS: readonly string[] = ["read_files", "search_codebase", "fetch_web_content"];
 
 /**
  * Tools the SDK registers but this host cannot honour, whatever executor it spreads in.
@@ -69,9 +73,6 @@ export function buildAndroidToolPolicies(
 	options: { webFetch?: boolean } = {},
 ): Record<string, HostToolPolicy> {
 	const policies: Record<string, HostToolPolicy> = { "*": { autoApprove: false } };
-	for (const tool of AUTO_APPROVED_TOOLS) {
-		policies[tool] = { enabled: true, autoApprove: true };
-	}
 	// Without a bridged executor the SDK's own `fetch_web_content` would run, and its global fetch never
 	// settles here — a 30 s stall and then a failure, every time. Better an absent tool than a fake one.
 	if (!options.webFetch) {

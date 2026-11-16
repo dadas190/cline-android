@@ -10,6 +10,7 @@
 
 import { TurnTracker } from "../agent/turn-tracker";
 import { AskCoordinator } from "../agent/approvals";
+import { isToolAutoApproved } from "../agent/auto-approve";
 import type { AgentClient } from "../agent/agent-client";
 import {
 	apiConfigurationForWebview,
@@ -102,6 +103,9 @@ export function registerBootServices(
 	const interactions = new AskCoordinator({
 		store,
 		tracker,
+		// Read from the live snapshot, not a captured copy: the AutoApproveBar writes into `store`, and a
+		// toggle flipped while the agent is working has to apply to the very next call.
+		shouldAutoApprove: (toolName) => isToolAutoApproved(toolName, store.get().autoApprovalSettings),
 		log: (message) => logger.warn(`[approvals] ${message}`),
 	});
 	let agent: AgentClient | null = null;
