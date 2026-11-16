@@ -88,10 +88,12 @@ describe("buildToolApprovalAskMessage", () => {
 		expect(write).toEqual({ tool: "newFileCreated", path: "/a.ts", content: "x" });
 	});
 
-	it("falls back to the more alarming label for unknown tools", () => {
-		// Mislabeling a change as a read could get it approved unseen; over-warning is safer.
+	it("passes an unknown tool through under its own name", () => {
+		// It used to be labelled `editedExistingFile` "to be safe", which showed a phone user a blank card
+		// titled "Cline wants to edit this file:" for a call that touched no file. The extension passes the
+		// name through, and the host log naming the tool is what makes an unmapped one findable.
 		const payload = JSON.parse(buildToolApprovalAskMessage("mystery_tool", { path: "/a.ts" }, 1).text ?? "{}");
-		expect(payload).toEqual({ tool: "editedExistingFile", path: "/a.ts" });
+		expect(payload).toEqual({ tool: "mystery_tool", path: "/a.ts" });
 	});
 });
 
