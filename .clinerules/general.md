@@ -120,6 +120,38 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
   `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
 
+- **Android sessions must start with `interactive: true`** (`cline-core-adapter.ts`). A non-interactive session is a
+  one-shot run: `local-runtime-host.finalizeSingleRun()` shuts it down and deletes it the moment its turn ends, so the
+  next message — the webview always sends follow-ups as `TaskService.askResponse` → `core.send` — dies in
+  `getSessionOrThrow`, the RPC rejects, and the webview just rolls its optimistic bubble back: **typing a second message
+  looked like nothing happened**. Consequences of interactive: there is no `ended` between turns (the boundary is the
+  `status` envelope flipping `running` → `idle`, which is what now drives the footer's `completed` phase — never override
+  an `awaiting_approval`/`awaiting_followup` phase with it), and sessions outlive turns, so `startTask` stops the previous
+  session (unsubscribed first, because `stop` emits `ended` and its refresh would republish the old transcript).
+- **`core.start()` resolves only when the *first* turn ends**, so any id the caller stores from that promise lags reality
+  by a whole reply. Adopt it from the first session event and expose it (`AgentClient.currentSessionId()`); route
+  `askResponse`/`cancelTask`/`clearTask` through that, or every mid-turn approval reply fails with "no active session".
+- **A rejected RPC is invisible.** The webview swallows `askResponse` rejections (unhandled promise rejection in the page,
+  draft restored, nothing said), so any host-side failure path must also move the turn phase (`tracker.turnFailed()`) —
+  that is the only thing the user can see. Grep logcat for `Uncaught (in promise)` before concluding "the tap did nothing".
+- **Termux has three gates, and the Android permission is not one of them.** (1) `com.termux.permission.RUN_COMMAND`
+  granted (`dumpsys package ai.cline.host | grep RUN_COMMAND`); (2) Termux's own `allow-external-apps=true` in
+  `~/.termux/termux.properties` — default false, no per-app UI switch; (3) **Termux must have been opened once**, or
+  `$PREFIX` (`files/usr`) does not exist and there is no bash to exec. Failure shapes: gate 2 → errmsg "RunCommandService
+  requires `allow-external-apps`…"; gate 3 → the useless `Error Code: 150`. Check with
+  `adb shell "run-as com.termux ls /data/data/com.termux/files/usr/bin/bash"`; fix 2 and 3 from adb / by launching Termux
+  (`monkey -p com.termux -c android.intent.category.LAUNCHER 1`). Every workspace file read goes through Termux too, so
+  when it is blocked the agent loses `AGENTS.md`/rules silently.
+- **Host→webview state frames carry their payload as a JSON *string***: `{type:"grpc_response",grpc_response:{message:
+  {stateJson:"…"}}}`, and outbound is `{type:"grpc_request",grpc_request:{service:"cline.TaskService",method,text,…}}`.
+  A CDP hook that walks the frame for `clineMessages` finds nothing and reports "no rows" — parse `stateJson` first. Same
+  trap for measuring streaming: count frames whose parsed state has a `partial:true` row.
+- **Streaming deltas do reach the local runtime** (`AgentConfig.onEvent` → `AgentEventBridge` → `emit({type:"agent_event"})`,
+  and `toHostEvent` maps `content_start` → `stream_delta`). If no partial rows ever appear on device, suspect the
+  provider buffering whole messages (one `content_start` with the full text, then `content_end`) — verify by counting
+  partial frames on a long reply before touching the mapping.
+
+
 ## Searching the Codebase — Avoiding Build Output
 
 Several directories contain build output or generated code that produces

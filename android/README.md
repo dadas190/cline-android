@@ -453,6 +453,32 @@ on, which is a normal outcome rather than an error.
 Host subscribers receive mapped events only. Forwarding raw envelopes was the original code (behind
 a cast that hid it), and every host-side `switch` would have missed them silently.
 
+## One session per conversation: sessions are interactive
+
+`startTask` passes `interactive: true`. That flag is the difference between a chat and a one-shot run,
+and getting it wrong made the composer look dead:
+
+- A **non-interactive** session ends with its turn. `local-runtime-host.finalizeSingleRun()` shuts it
+  down and `sessions.delete()`s it, so the next message — which the webview sends as
+  `TaskService.askResponse` → `core.send` — fails in `getSessionOrThrow` with `SessionNotFoundError`.
+  The RPC rejects, the webview only rolls its optimistic bubble back, and nothing is said: typing a
+  second message appeared to do nothing at all.
+- An **interactive** session goes `running` → `idle` per turn (`completeInteractiveTurn` →
+  `markTurnIdle`) and stays alive until the host stops it. So there is no `ended` between turns: the
+  turn boundary the footer needs comes from the `status` envelope, which the adapter maps
+  `idle` → `completed`, `running`/`starting` → `streaming` — never over an `awaiting_approval` /
+  `awaiting_followup` phase, or a status flip would steal the pending prompt's buttons.
+- Because interactive sessions outlive their turn, `startTask` stops the previous session first (and
+  unsubscribes while doing it, since `stop` emits `ended` and that refresh would read the old
+  conversation back into the new one).
+
+`core.start()` resolves only when the *first* turn ends, so `TaskService.sessionId` lags reality by a
+whole reply. The adapter adopts the id from the first session event and exposes it as
+`currentSessionId()`, which is what `askResponse`/`cancelTask`/`clearTask` route through — otherwise a
+message typed during or right after the first reply hits the "no active session" guard. A message sent
+while the agent is still working is queued by the runtime and drained when that turn ends, matching
+desktop.
+
 ## The Kotlin app shell (`app/`)
 
 Four rules keep the V8 &lt;-&gt; JVM boundary from becoming the bug tracker:
@@ -803,6 +829,19 @@ To see *why* Termux refused, raise its log level (debuggable builds only) and re
 At verbose level `RunCommandService` prints every result key it is about to use plus the reason — that log line is
 what found bugs 2 and 3, after guessing from source had produced a wrong answer (there is no per-app switch in
 Termux's settings UI; the gate is `allow-external-apps` in `~/.termux/termux.properties`, whose default is `false`).
+
+**Granting the Android permission does not open that gate.** `com.termux.permission.RUN_COMMAND` can read
+`granted=true, flags=[USER_SET]` in `dumpsys package ai.cline.host` while every command still fails — including the
+workspace reads for `AGENTS.md`, so the agent silently loses project rules as well as shell access. On a fresh emulator
+the whole fix is two commands (Termux is debuggable there):
+
+```bash
+adb shell "run-as com.termux sh -c 'mkdir -p /data/data/com.termux/files/home/.termux && echo allow-external-apps=true > /data/data/com.termux/files/home/.termux/termux.properties'"
+adb shell am force-stop com.termux   # RunCommandService reads the properties when it starts
+```
+
+`TermuxRunCommandClient.describeRefusal()` appends those steps to Termux's own sentence, so a tool result says what to
+run instead of ending at "RunCommandService requires `allow-external-apps`…".
 
 Verified on device with all three fixed: a turn calling `run_commands` with
 `echo OUT_TOKEN_9; echo ERR_TOKEN_9 >&2; exit 7` came back with stdout `OUT_TOKEN_9`, stderr `ERR_TOKEN_9` and exit
