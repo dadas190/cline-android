@@ -33,6 +33,36 @@ describe("buildToolApprovalAskMessage", () => {
 		expect(message).toEqual({ ts: 100, type: "ask", ask: "command", text: "ls && pwd", partial: false });
 	});
 
+	it("renders structured run_commands entries as the shell line that will actually run", () => {
+		// `normalizeRunCommandsInput` in core accepts `{ command, args }` alongside bare strings, so a row that only
+		// reads strings showed nothing at all — the approval card came up blank on a device.
+		const structured = buildToolApprovalAskMessage(
+			"run_commands",
+			{ commands: [{ command: "git", args: ["status", "--short"] }, "pwd"] },
+			1,
+		);
+		expect(structured.text).toBe("git status --short && pwd");
+
+		const quoted = buildToolApprovalAskMessage("run_commands", { commands: [{ command: "echo", args: ["two words"] }] }, 1);
+		expect(quoted.text).toBe('echo "two words"');
+
+		const single = buildToolApprovalAskMessage("execute_command", { command: "ls -la" }, 1);
+		expect(single.text).toBe("ls -la");
+
+		// Args arrive JSON-encoded when the model serialised them; echo the decoded line, not the escaped string.
+		const serialized = buildToolApprovalAskMessage("run_commands", '{"commands":["pwd"]}', 1);
+		expect(serialized.text).toBe("pwd");
+	});
+
+	it("never emits a blank command row, because an empty approval cannot be decided", () => {
+		const unrecognisedEntry = buildToolApprovalAskMessage("run_commands", { commands: [{ script: "echo hi" }] }, 1);
+		expect(unrecognisedEntry.text).toContain("run_commands");
+		expect(unrecognisedEntry.text).toContain("echo hi");
+
+		const empty = buildToolApprovalAskMessage("run_commands", {}, 1);
+		expect((empty.text ?? "").length).toBeGreaterThan(0);
+	});
+
 	it("renders MCP tools as a use_mcp_server row with the server/tool split", () => {
 		expect(parseMcpToolName("github__create_issue")).toEqual({ serverName: "github", toolName: "create_issue" });
 		expect(parseMcpToolName("read_files")).toBeUndefined();

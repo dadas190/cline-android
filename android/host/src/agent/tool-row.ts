@@ -76,21 +76,71 @@ export function isCommandTool(toolName: string | undefined): boolean {
 	return toolName !== undefined && COMMAND_TOOLS.has(toolName);
 }
 
+/**
+ * Render one `run_commands` entry as the shell line it will run.
+ *
+ * The SDK accepts both spellings — a bare line, or `{ command, args }` (see `normalizeRunCommandsInput`
+ * in `@cline/core`, which is what actually executes them) — so a row that only reads strings shows
+ * nothing at all for the structured form: an approval card with no command in it, which is exactly as
+ * unhelpful as it sounds. Quoting matches core's rendering so the text on screen is what would run.
+ */
+function renderCommandEntry(entry: unknown): string {
+	if (typeof entry === "string") {
+		return entry.trim();
+	}
+	const record = asRecord(entry);
+	if (!record) {
+		return typeof entry === "number" || typeof entry === "boolean" ? String(entry) : "";
+	}
+	const program = stringField(record, "command") ?? stringField(record, "cmd");
+	if (!program) {
+		return "";
+	}
+	if (!Array.isArray(record.args)) {
+		return program.trim();
+	}
+	const args = record.args.filter((arg): arg is string => typeof arg === "string" && arg.length > 0);
+	const quoted = args.map((arg) => (/[\s"]/.test(arg) ? JSON.stringify(arg) : arg));
+	return [program.trim(), ...quoted].join(" ");
+}
+
+/** The shape-independent list of command entries an input carries, in the order it lists them. */
+function commandEntries(input: unknown): unknown[] {
+	if (typeof input === "string" || typeof input === "number" || typeof input === "boolean") {
+		return [input];
+	}
+	const commands = asRecord(input)?.["commands"];
+	if (Array.isArray(commands)) {
+		return commands;
+	}
+	if (commands === undefined) {
+		// `{ command: "…" }` with no list, and the object-map form some models emit (`{"0": "ls"}`).
+		const record = asRecord(input);
+		if (!record) {
+			return [];
+		}
+		if (typeof record.command === "string" || typeof record.cmd === "string") {
+			return [record];
+		}
+		return Object.values(record);
+	}
+	return [commands];
+}
+
 export function commandText(input: unknown): string {
 	if (typeof input === "string") {
-		return input;
+		// A raw shell line arrives here most of the time; JSON args arrive as a string too when the
+		// model serialized them, and that must not be echoed back quoted-and-escaped.
+		const parsed = asRecord(input);
+		if (!parsed) {
+			return input.trim();
+		}
+		input = parsed;
 	}
-	const record = asRecord(input);
-	const commands = record?.["commands"];
-	if (Array.isArray(commands)) {
-		return commands.filter((entry): entry is string => typeof entry === "string").join(" && ");
-	}
-	if (commands && typeof commands === "object") {
-		return Object.values(commands as Record<string, unknown>)
-			.filter((entry): entry is string => typeof entry === "string")
-			.join(" && ");
-	}
-	return stringField(input, "command") ?? "";
+	const rendered = commandEntries(input)
+		.map(renderCommandEntry)
+		.filter((entry) => entry.length > 0);
+	return rendered.join(" && ");
 }
 
 /**
@@ -165,10 +215,25 @@ export function buildToolRow(toolName: string, input: unknown, ts: number, type:
 	}
 
 	if (isCommandTool(toolName)) {
-		return kindedRow(ts, type, "command", commandText(input));
+		// Never emit an empty command row: the user is being asked to approve whatever this is, and a
+		// blank card gives them nothing to decide on. Fall back to the raw arguments rather than silence.
+		return kindedRow(ts, type, "command", commandText(input) || describeUnknownInput(toolName, input));
 	}
 
 	return kindedRow(ts, type, "tool", JSON.stringify(toolRowPayload(toolName, input)));
+}
+
+/** Last-resort row text for a command tool whose arguments no shape above recognised. */
+function describeUnknownInput(toolName: string, input: unknown): string {
+	if (typeof input === "string") {
+		return input.trim();
+	}
+	try {
+		const json = JSON.stringify(input ?? {});
+		return json && json !== "{}" ? `${toolName} ${json}` : toolName;
+	} catch {
+		return toolName;
+	}
 }
 
 /**

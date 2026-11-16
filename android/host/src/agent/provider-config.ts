@@ -242,10 +242,22 @@ export function selectionFromApiConfigurationPatch(
 	const optionValue = (key: string): unknown => options?.[`${prefix}${key}`] ?? options?.[key];
 
 	const providerId = text(optionValue("ApiProvider"));
-	const modelKeys = providerId ? (MODEL_ID_KEYS_BY_PROVIDER[providerId] ?? []) : [];
+	// A save that names its provider reads that provider's own slot first. One that does not — an edit made
+	// while nothing was stored yet, or a patch carrying only the changed field — still has to land, so try
+	// every known provider slot before falling back to the generic one: requiring the provider id in the
+	// same request is what silently discarded a model id typed into OpenAI Compatible.
+	const modelKeys = providerId
+		? (MODEL_ID_KEYS_BY_PROVIDER[providerId] ?? [])
+		: [...new Set(Object.values(MODEL_ID_KEYS_BY_PROVIDER).flat())];
 	// Provider-specific slot first, generic `…ApiModelId` last: a provider that fills both keeps them in sync, and
-	// the specific one is what that provider's own screen writes.
-	const modelIdCandidates = [...modelKeys.map((key) => `${prefix}${key}`), `${prefix}ApiModelId`];
+	// the specific one is what that provider's own screen writes. The unprefixed spellings come after those, since
+	// they are what this host publishes back (so they can only ever be the value it already has).
+	const modelIdCandidates = [
+		...modelKeys.map((key) => `${prefix}${key}`),
+		`${prefix}ApiModelId`,
+		...modelKeys.map((key) => `${key.charAt(0).toLowerCase()}${key.slice(1)}`),
+		"apiModelId",
+	];
 	let modelId: string | undefined;
 	for (const key of modelIdCandidates) {
 		modelId = text(options?.[key]);
@@ -302,6 +314,28 @@ export function mergeProviderSelection(
 }
 
 /**
+ * The model-id fields this provider's own screens read, in both modes.
+ *
+ * The webview keeps a model id per provider (`actModeOpenAiModelId`, `actModeOllamaModelId`, …) and resolves the
+ * selected one through that map: `useNormalizedApiConfiguration` folds `openai-compatible` back onto the legacy
+ * `openai` spelling and reads `actModeOpenAiModelId`. Publishing only the generic pair therefore left the settings
+ * field and the chat footer showing whatever stale value the page still held — the phone had stored
+ * `unsloth/Qwen3.8-Flash-Next-GGUF` while the footer went on saying `scribe_v2`, which is indistinguishable from a
+ * save that never happened.
+ */
+function modelIdFields(providerId: string, modelId: string): Record<string, unknown> {
+	const fields: Record<string, unknown> = {
+		actModeApiModelId: modelId,
+		planModeApiModelId: modelId,
+	};
+	for (const key of MODEL_ID_KEYS_BY_PROVIDER[providerId] ?? []) {
+		fields[`actMode${key}`] = modelId;
+		fields[`planMode${key}`] = modelId;
+	}
+	return fields;
+}
+
+/**
  * The selection in the flat shape the webview's settings screens read.
  *
  * `apiProvider` plus both mode-specific pairs, because different panels read different keys (the API provider
@@ -319,8 +353,8 @@ export function apiConfigurationForWebview(
 		apiProvider: selection.providerId,
 		actModeApiProvider: selection.providerId,
 		planModeApiProvider: selection.providerId,
-		actModeApiModelId: selection.modelId,
-		planModeApiModelId: selection.modelId,
+		...modelIdFields(selection.providerId, selection.modelId),
+		// Readers that predate the per-provider split still look here.
 		openAiModelId: selection.modelId,
 		...(selection.apiKey ? { apiKey: selection.apiKey, openAiApiKey: selection.apiKey } : {}),
 		...(selection.baseUrl ? { openAiBaseUrl: selection.baseUrl } : {}),

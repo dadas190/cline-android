@@ -330,6 +330,16 @@ describe("selectionFromApiConfigurationPatch: the webview's field names", () => 
 		expect(patch.modelId).toBe("claude-sonnet-4-5");
 	});
 
+	it("saves a model typed while the patch carries no provider id", () => {
+		// A settings save normally round-trips the whole config, but a patch that names only the field the user
+		// edited has to land too: requiring the provider in the same request is what silently discarded a model id
+		// typed into OpenAI Compatible, because it lives in `actModeOpenAiModelId` rather than the generic slot.
+		const patch = selectionFromApiConfigurationPatch({ actModeOpenAiModelId: "qwen-flash-next" }, "act");
+
+		expect(patch.providerId).toBeUndefined();
+		expect(patch.modelId).toBe("qwen-flash-next");
+	});
+
 	it("returns nothing for a request with no options and no secrets, so the caller can refuse it", () => {
 		expect(selectionFromApiConfigurationPatch({})).toEqual({});
 		expect(selectionFromApiConfigurationPatch(undefined)).toEqual({});
@@ -423,6 +433,28 @@ describe("apiConfigurationForWebview: what the settings panel reads back", () =>
 
 	it("is undefined when nothing is configured, so the panel sees unset rather than an empty object", () => {
 		expect(apiConfigurationForWebview(undefined)).toBeUndefined();
+	});
+
+	it("publishes the model slot the selected provider's own screen reads", () => {
+		// `useNormalizedApiConfiguration` folds `openai-compatible` onto the legacy `openai` spelling and reads
+		// `actModeOpenAiModelId`. Publishing only the generic pair left the chat footer showing whatever the page
+		// still held — a saved model looked unsaved forever.
+		const published = apiConfigurationForWebview({
+			providerId: "openai-compatible",
+			modelId: "unsloth/Qwen3.8-Flash-Next-GGUF",
+		});
+
+		expect(published?.actModeOpenAiModelId).toBe("unsloth/Qwen3.8-Flash-Next-GGUF");
+		expect(published?.planModeOpenAiModelId).toBe("unsloth/Qwen3.8-Flash-Next-GGUF");
+		// …without leaking into another provider's slot, which would show up if the user switched providers.
+		expect(published?.actModeOllamaModelId).toBeUndefined();
+	});
+
+	it("publishes the ollama slot for an ollama selection", () => {
+		const published = apiConfigurationForWebview({ providerId: "ollama", modelId: "llama3.1" });
+
+		expect(published?.actModeOllamaModelId).toBe("llama3.1");
+		expect(published?.actModeOpenAiModelId).toBeUndefined();
 	});
 });
 

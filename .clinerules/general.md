@@ -91,6 +91,17 @@ This file is the secret sauce for working effectively in this codebase. It captu
   host→webview frame, and read the host's own per-patch view with `adb logcat | grep 'transcript rows='` (tag `ClineHost`,
   logged by `app/src/main/assets/host/boot.js`). Both were needed to tell a host refill from a reducer merge — guessing from the
   screen alone produced two wrong diagnoses.
+- **Publish the provider's *own* model-id slot, or a saved model looks unsaved.** The chat footer and the settings field
+  resolve the selected model through `useNormalizedApiConfiguration`, which folds `openai-compatible` back onto the legacy
+  `openai` spelling and reads `actModeOpenAiModelId` (ollama → `actModeOllamaModelId`, …). Publishing only the generic
+  `actModeApiModelId`/`planModeApiModelId` pair left both showing whatever stale value the page still held: `provider.json`
+  had `unsloth/Qwen3.8-Flash-Next-GGUF` while the footer kept saying `scribe_v2`. `apiConfigurationForWebview` derives
+  those slots from `MODEL_ID_KEYS_BY_PROVIDER`; symmetrically, `selectionFromApiConfigurationPatch` must try every known
+  provider slot when a patch carries no provider id, or a model typed before any provider is stored is dropped silently.
+- **`run_commands` input is not always `string[]`.** Core's `normalizeRunCommandsInput` also accepts `{ commands: [{
+  command, args }] }`, a bare string, `{ command, cmd }`, and an object map. A row builder that filters to strings renders
+  *nothing* — the approval card came up with Approve/Reject and no command. Mirror core in `tool-row.ts` and never emit a
+  blank command row (`describeUnknownInput` falls back to the raw args).
 - **Strip the `<user_input mode="…">` envelope at every display boundary.** Core persists prompts wrapped (plus
   `<mode_notice>` after a plan/act switch); CLI/desktop call `formatDisplayUserInput`. The Android host reimplements it as
   `displayUserText()` in `display-mapping.ts` because `@cline/*` are external in the host bundle (`esbuild.mjs`) — requiring
