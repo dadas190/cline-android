@@ -95,6 +95,9 @@ describe("createClineCoreAgent", () => {
 		expect(core.startInputs[0]).toMatchObject({
 			prompt: "do the thing",
 			config: { providerId: "anthropic", modelId: "claude-sonnet-4-5" },
+			// A one-shot session is deleted when its turn ends, and every follow-up message then dies on
+			// `SessionNotFoundError`. The chat has to be interactive.
+			interactive: true,
 		});
 		const messages = store.get().clineMessages as Array<{ say: string; text: string }>;
 		expect(messages[0]).toMatchObject({ say: "task", text: "do the thing" });
@@ -174,6 +177,44 @@ describe("createClineCoreAgent", () => {
 		await agent.flush();
 
 		expect(store.get().turnState).toMatchObject({ phase: "completed" });
+	});
+
+	it("closes an interactive turn on the runtime's idle status", async () => {
+		const { core, store, tracker, agent } = setup();
+		await agent.startTask({ text: "x" });
+		expect(tracker.current()).toBeUndefined();
+
+		// An interactive session never emits `ended` between turns — it flips `running` → `idle` each time
+		// the model stops, and that is the only turn boundary the host gets.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "completed" });
+	});
+
+	it("does not let a status flip steal a pending approval", async () => {
+		const { core, store, tracker, agent } = setup();
+		core.duringStart = (emit) => {
+			tracker.awaitingApproval(7);
+			emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+			emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		};
+
+		await agent.startTask({ text: "x" });
+
+		expect(store.get().turnState).toMatchObject({ phase: "awaiting_approval", anchorTs: 7 });
+	});
+
+	it("stops the previous session before starting the next conversation", async () => {
+		const { core, agent } = setup();
+		await agent.startTask({ text: "first" });
+
+		await agent.startTask({ text: "second" });
+
+		// Interactive sessions outlive their turn, so without this every chat in an app session keeps a
+		// live runtime session behind it.
+		expect(core.stopped).toEqual(["sess-1"]);
+		expect(core.startInputs).toHaveLength(2);
 	});
 
 	it("honours a host-supplied end-reason classification", async () => {

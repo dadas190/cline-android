@@ -30,6 +30,21 @@ export class TaskService {
 		return this.sessionId;
 	}
 
+	/**
+	 * The session to route this RPC into, adopting the id the agent learned from its first event.
+	 *
+	 * `newTask` only returns once the turn has ended, so `this.sessionId` lags the running session by a
+	 * whole reply. Every message typed during or right after that reply used to hit the `!this.sessionId`
+	 * guard and come back as "no active session" — which the webview swallows, so the send looked like
+	 * nothing at all happened.
+	 */
+	private resolveSessionId(agent: AgentClient): string | null {
+		if (!this.sessionId) {
+			this.sessionId = agent.currentSessionId?.() ?? null;
+		}
+		return this.sessionId;
+	}
+
 	/** `NewTaskRequest` as JSON (camelCase). */
 	async newTask(request: { text?: string; images?: string[]; files?: string[]; executionTarget?: string }): Promise<{ value: string }> {
 		const text = request?.text?.trim();
@@ -72,8 +87,9 @@ export class TaskService {
 		// user can no longer answer it.
 		this.deps.interactions?.cancelPending("The task was cancelled before this request was answered.");
 		const agent = this.deps.getAgent();
-		if (agent && this.sessionId) {
-			await agent.abortTask(this.sessionId);
+		const session = agent ? this.resolveSessionId(agent) : null;
+		if (agent && session) {
+			await agent.abortTask(session);
 		}
 		this.deps.tracker.turnAborted();
 		return {};
@@ -82,8 +98,9 @@ export class TaskService {
 	async clearTask(): Promise<Record<string, never>> {
 		this.deps.interactions?.cancelPending("The task was cleared before this request was answered.");
 		const agent = this.deps.getAgent();
-		if (agent && this.sessionId) {
-			await agent.stopTask(this.sessionId);
+		const session = agent ? this.resolveSessionId(agent) : null;
+		if (agent && session) {
+			await agent.stopTask(session);
 		}
 		this.sessionId = null;
 		// A fence bump, not just an empty list: the webview merges same-epoch transcripts and never
@@ -111,12 +128,23 @@ export class TaskService {
 		if (!agent) {
 			throw new NoAgentError("TaskService.askResponse");
 		}
-		if (!this.sessionId) {
+		const session = this.resolveSessionId(agent);
+		if (!session) {
+			// Fail visibly. A rejected ask response is swallowed by the webview (it only rolls its
+			// optimistic state back), so without a phase change the user just watches their message sit
+			// in the composer with nothing said about why.
+			this.deps.tracker.turnFailed();
 			throw new Error(`Cannot respond to an ask (${responseType ?? "unknown"}) with no active session`);
 		}
 		// Any answer hands the turn back to the agent, streaming or not; the adapter sets
-		// awaiting_approval/awaiting_followup again when the next ask arrives.
-		await agent.sendInput(this.sessionId, text ?? responseType ?? "");
+		// awaiting_approval/awaiting_followup again when the next ask arrives. A message typed while the
+		// agent is still working is queued by the runtime and drained when that turn ends.
+		try {
+			await agent.sendInput(session, text ?? "");
+		} catch (error) {
+			this.deps.tracker.turnFailed();
+			throw error;
+		}
 		this.deps.tracker.turnStarted();
 		return {};
 	}

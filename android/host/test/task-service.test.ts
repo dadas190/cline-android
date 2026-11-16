@@ -10,6 +10,9 @@ class FakeAgent implements AgentClient {
 	aborted: string[] = [];
 	stopped: string[] = [];
 	failNextStart: Error | null = null;
+	failNextSend: Error | null = null;
+	/** What the agent knows mid-turn, before `startTask` resolves. */
+	liveSessionId: string | null = null;
 
 	async startTask(input: StartTaskInput): Promise<string> {
 		if (this.failNextStart) {
@@ -18,9 +21,18 @@ class FakeAgent implements AgentClient {
 			throw error;
 		}
 		this.started.push(input);
-		return `sess-${this.started.length}`;
+		this.liveSessionId = `sess-${this.started.length}`;
+		return this.liveSessionId;
+	}
+	currentSessionId(): string | null {
+		return this.liveSessionId;
 	}
 	async sendInput(sessionId: string, text: string): Promise<void> {
+		if (this.failNextSend) {
+			const error = this.failNextSend;
+			this.failNextSend = null;
+			throw error;
+		}
 		this.sent.push([sessionId, text]);
 	}
 	async abortTask(sessionId: string): Promise<void> {
@@ -139,6 +151,30 @@ describe("TaskService lifecycle", () => {
 		await call("askResponse", { responseType: "yesButtonClicked" });
 
 		expect(frameFor(frames, "r-askResponse")?.error).toInclude("no active session");
+	});
+
+	it("routes a follow-up into the session the agent is already on", async () => {
+		const { bridge, agent, call } = setup();
+		// The first turn is still in flight — `newTask` resolves only when it ends, so TaskService has not
+		// stored an id yet. The agent learned one from its events, and that is what a follow-up needs.
+		agent.liveSessionId = "sess-mid-turn";
+
+		await call("askResponse", { responseType: "messageResponse", text: "and then?" });
+
+		expect(agent.sent).toEqual([["sess-mid-turn", "and then?"]]);
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "streaming" });
+	});
+
+	it("fails visibly when a follow-up cannot be delivered", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		agent.failNextSend = new Error("session not found");
+
+		await call("askResponse", { responseType: "messageResponse", text: "again" }, "r-fail");
+
+		expect(frameFor(frames, "r-fail")?.error).toInclude("session not found");
+		// The webview swallows a rejected ask response, so the phase is the only thing the user can see.
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "error" });
 	});
 
 	it("keeps turn seq strictly increasing so the webview never drops a phase", async () => {

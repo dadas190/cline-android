@@ -35,6 +35,11 @@ export interface ClineCoreStartInputLike {
 	prompt?: string;
 	userImages?: string[];
 	userFiles?: string[];
+	/**
+	 * Keep the session alive after its turn ends. Non-interactive runs are one-shot: the runtime shuts
+	 * them down and deletes them as soon as the single turn finishes, so a later `send` finds nothing.
+	 */
+	interactive?: boolean;
 }
 
 /**
@@ -195,6 +200,11 @@ function longerRow(projected: HostClineMessage, streaming: HostClineMessage): Ho
 	const projectedText = projected.text ?? "";
 	const streamingText = streaming.text ?? "";
 	return { ...projected, text: streamingText.length >= projectedText.length ? streamingText : projectedText, partial: true };
+}
+
+/** Phases where the user owes the next input, so a runtime status flip must not steal the footer. */
+function isPendingAskPhase(phase: TurnPhase | undefined): boolean {
+	return phase === "awaiting_approval" || phase === "awaiting_followup";
 }
 
 export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreAgent {
@@ -372,6 +382,25 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? "completed");
 				void doRefresh();
 				return;
+			case "status": {
+				// An interactive session has no `ended` between turns: it flips `running` → `idle` each time
+				// the model stops (`completeInteractiveTurn` → `markTurnIdle`) and only ends when the host
+				// stops it. So this is where a turn boundary shows up, and the phase has to follow it —
+				// otherwise the footer would sit on "Thinking…" forever after a reply.
+				const status = event.payload.status;
+				if (status === "idle") {
+					partial.reset();
+					if (!isPendingAskPhase(tracker.current())) {
+						tracker.setPhase("completed");
+					}
+					void doRefresh();
+				} else if ((status === "running" || status === "starting") && !isPendingAskPhase(tracker.current())) {
+					tracker.setPhase("streaming");
+				} else {
+					scheduleRefresh();
+				}
+				return;
+			}
 			case "stream_delta":
 				partial.delta(event.payload.kind, event.payload.chunk, event.payload.accumulated);
 				return;
@@ -409,6 +438,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// Before the config is read: `buildConfig()` snapshots the MCP tool cache, which boot may still be filling. Never
 			// let a hook's failure cost the user their message.
 			await options.beforeStart?.().catch(() => undefined);
+			// Interactive sessions outlive their turn, so the conversation the user is leaving still owns a
+			// live session. Stop it first — and unsubscribe while doing it, because `stop` emits `ended`,
+			// whose refresh would otherwise read the old transcript back into the fresh conversation.
+			if (sessionId) {
+				const previous = sessionId;
+				sessionId = null;
+				unsubscribe?.();
+				unsubscribe = null;
+				await Promise.resolve(core.stop(previous)).catch(() => undefined);
+			}
 			// A new session is a new conversation: drop the previous one's cached transcript and row
 			// identity before anything can stream. Otherwise the first patch of the new turn composes
 			// `lastProjected` — the conversation the user just cleared — back onto the screen.
@@ -432,6 +471,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				.start({
 					config: options.buildConfig(),
 					prompt: input.text,
+					// A chat, not a one-shot run. Without this the runtime treats the session as a single
+					// turn: `finalizeSingleRun` shuts it down and deletes it the moment the reply ends, so the
+					// next message (`TaskService.askResponse` → `core.send`) died on `SessionNotFoundError`
+					// and the composer looked dead. Interactive is what the CLI's TUI runs on, and it also
+					// gives a message typed mid-turn queued delivery instead of an error.
+					interactive: true,
 					...(input.images?.length ? { userImages: input.images } : {}),
 					...(input.files?.length ? { userFiles: input.files } : {}),
 				})
@@ -442,6 +487,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			await doRefresh();
 			return started.sessionId;
 		},
+
+		/** The id adopted from the first session event, so asks and follow-ups work mid-turn. */
+		currentSessionId: () => sessionId,
 
 		async sendInput(id: string, text: string): Promise<void> {
 			await Promise.resolve(core.send({ sessionId: id, prompt: text }));
