@@ -156,6 +156,43 @@ describe("projectDisplayMessages", () => {
 		expect(messages[1]?.text).toBe("a.ts\nb.ts");
 	});
 
+	it("marks a command row completed once its result is in the transcript", () => {
+		// `ChatRow` labels a command row "Skipped" unless it is the last row, executing, or completed — so
+		// every finished shell command read as if the user had skipped it. The call's result is completion.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [{ type: "tool_use", id: "call-9", name: "run_commands", input: { commands: ["ls"] } }]),
+				entry("user", [{ type: "tool_result", tool_use_id: "call-9", content: "a.ts\nb.ts" }]),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["command", "command_output"]);
+		expect(messages[0]?.commandCompleted).toBe(true);
+	});
+
+	it("marks a command whose result failed as finished too", () => {
+		// It ran and did not work; "Skipped" would be a different claim.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [{ type: "tool_use", id: "call-9", name: "run_commands", input: { commands: ["false"] } }]),
+				entry("user", [{ type: "tool_result", tool_use_id: "call-9", is_error: true, content: "exit 1" }]),
+			],
+			opts,
+		);
+
+		expect(messages[0]?.commandCompleted).toBe(true);
+	});
+
+	it("leaves a command row unmarked while its result is still outstanding", () => {
+		const { messages } = projectDisplayMessages(
+			[entry("assistant", [{ type: "tool_use", id: "call-9", name: "run_commands", input: { commands: ["ls"] } }])],
+			opts,
+		);
+
+		expect(messages[0]?.commandCompleted).toBeUndefined();
+	});
+
 	it("surfaces failed tool results as an error row", () => {
 		const { messages } = projectDisplayMessages(
 			[entry("user", [{ type: "tool_result", name: "editor", is_error: true, content: "old_text not found" }])],

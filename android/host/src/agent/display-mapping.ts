@@ -73,6 +73,14 @@ export interface HostClineMessage {
 	partial?: boolean;
 	seq?: number;
 	epoch?: number;
+	/**
+	 * For `say: "command"` rows: the call's result is in the transcript.
+	 *
+	 * `ChatRow` labels a command row "Skipped" unless it is executing, pending (the last row), or completed,
+	 * and completion only ever arrives through this flag — without it every finished shell command reads as
+	 * if the user had skipped it.
+	 */
+	commandCompleted?: boolean;
 }
 
 /** Structural subset of `SessionDisplayMessage`. */
@@ -300,6 +308,22 @@ export function projectDisplayMessages(
 		messages.push({ ...row, ts: lastTs, seq, epoch: options.epoch });
 	};
 
+	/**
+	 * Tool calls whose result is already in the transcript, so the row for the call can say it finished.
+	 *
+	 * Results land in a later display message than the call that produced them, so this cannot be decided
+	 * while walking; and `emit` mints ids as it goes, which means the flag has to be known when the call's
+	 * row is first published (a row keeps its identity, and the webview merges by `ts`).
+	 */
+	const settledToolCalls = new Set<string>();
+	for (const entry of display) {
+		for (const block of readBlocks(entry?.message?.content)) {
+			if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
+				settledToolCalls.add(block.tool_use_id);
+			}
+		}
+	}
+
 	for (const entry of display) {
 		messageIndex += 1;
 		partIndex = 0;
@@ -392,7 +416,15 @@ export function projectDisplayMessages(
 						toolNames.set(block.id, toolName);
 					}
 					emit(
-						(ts) => buildToolRow(toolName, block.input, ts, "say", options.cwd),
+						(ts) => {
+							const row = buildToolRow(toolName, block.input, ts, "say", options.cwd);
+							// Done, not skipped: the result is in the transcript. Without this the row reads
+							// "Skipped" as soon as anything lands after it.
+							if (isCommandTool(toolName) && block.id && settledToolCalls.has(block.id)) {
+								return { ...row, commandCompleted: true };
+							}
+							return row;
+						},
 						block.id ? `tool:${block.id}` : undefined,
 					);
 					break;

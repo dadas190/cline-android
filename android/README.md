@@ -447,6 +447,13 @@ projection is the only consumer of that API in the repo, so the choices below ar
   output does render, truncated at 4 KB with a visible `[truncated N chars]` suffix.
 - **Failed results become `error` rows** carrying the tool name and output, because "it failed"
   without the reason is unactionable on a phone where you cannot easily open a log.
+- **`ts` decides order as well as identity, so a row must be minted before anything that follows it.**
+  `messageReducer.applyMessage` appends any unseen `ts` and never re-sorts within an epoch: whichever
+  row reaches the webview first keeps the higher slot. That is why both `startTask` (prompt) and
+  `sendInput` (follow-up) publish their user row *before* handing the text to the runtime — streaming
+  mints ids as it goes, and display messages only land at `iteration_end`, so a user message left to the
+  projection always arrives after its own answer and renders above it, permanently. Each of those rows is
+  registered for `adoptTs` so the projected copy takes the same id instead of adding a second bubble.
 
 ## Reviewing an edit: inline diffs, readable paths, opening the file
 
