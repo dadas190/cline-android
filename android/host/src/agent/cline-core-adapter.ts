@@ -288,7 +288,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * id has to be remembered here: the webview merges by `ts` and never truncates, so a projected row minted
 	 * with a fresh one shows the same paragraph twice.
 	 */
-	const streamedRows: Array<{ say?: string; text: string; ts: number; adopted: boolean }> = [];
+	const streamedRows: Array<{
+		say?: string;
+		text: string;
+		ts: number;
+		adopted: boolean;
+		/** Went out through the partial stream, so a copy of it is on screen flagged as still arriving. */
+		streamed: boolean;
+		/** Already corrected with `partial` cleared (see `collectStaleRows`); corrections are one-shot. */
+		retired: boolean;
+	}> = [];
 
 	const rememberStreamed = (): void => {
 		for (const row of partial.current()) {
@@ -297,11 +306,45 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				existing.text = String(row.text ?? "");
 				continue;
 			}
-			streamedRows.push({ say: row.say, text: String(row.text ?? ""), ts: row.ts, adopted: false });
+			streamedRows.push({
+				say: row.say,
+				text: String(row.text ?? ""),
+				ts: row.ts,
+				adopted: false,
+				streamed: true,
+				retired: false,
+			});
 		}
 		if (streamedRows.length > 64) {
 			streamedRows.splice(0, streamedRows.length - 64);
 		}
+	};
+
+	/**
+	 * Streamed rows to publish one last time, complete.
+	 *
+	 * `partial: true` is how a row tells the webview "still arriving": a thinking row renders expanded with
+	 * a shimmering title and its toggle disabled (`ChatRow.tsx`'s reasoning case), a command row spins. The
+	 * replica merges rows by `ts` within an epoch and never truncates one, so a streaming row nothing ever
+	 * supersedes — the user cancelled mid-block, the turn failed before `assistant-message` persisted it, or
+	 * the provider streamed thinking it never wrote down — would claim to be streaming for the rest of the
+	 * conversation: an expanded, un-clickable "Thinking…" that outlived its own turn.
+	 *
+	 * So once a row is no longer live and the transcript read still has not taken its id, it goes back out
+	 * with `partial` cleared — collapsed by default and toggleable, exactly what the desktop shows for a
+	 * finished thinking block. Each row is corrected once: the webview keeps it from there.
+	 */
+	const collectStaleRows = (): HostClineMessage[] => {
+		const live = new Set(partial.current().map((row) => row.ts));
+		const closed: HostClineMessage[] = [];
+		for (const seen of streamedRows) {
+			if (seen.adopted || seen.retired || !seen.streamed || seen.text.length === 0 || live.has(seen.ts)) {
+				continue;
+			}
+			seen.retired = true;
+			closed.push({ ts: seen.ts, type: "say", say: seen.say, text: seen.text, partial: false });
+		}
+		return closed;
 	};
 
 	/** The id a streamed paragraph already holds on screen, so the projection takes it over instead of duplicating. */
@@ -319,7 +362,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	};
 
 	/**
-	 * What the webview sees: transcript rows, then whatever is still streaming, then host rows.
+	 * What the webview sees: transcript rows, then whatever is still streaming, then streamed rows closing
+	 * for good, then host rows.
 	 *
 	 * A partial text row and a projected text row are the same paragraph at different ages — display
 	 * messages can already carry it while deltas are still arriving. The longer one wins, so the
@@ -327,7 +371,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * answered question) go last: nothing else can be appended while one is outstanding, because the
 	 * agent loop is blocked waiting for the answer.
 	 */
-	const composeMessages = (projected: readonly HostClineMessage[]): HostClineMessage[] => {
+	const composeMessages = (
+		projected: readonly HostClineMessage[],
+		closedRows: readonly HostClineMessage[] = [],
+	): HostClineMessage[] => {
 		const hostRows = options.interactions?.hostRows() ?? [];
 		// A streamed row has to sit *after* something. Its `ts` comes from the wall clock, so a row minted
 		// before any transcript row exists sorts above the prompt — and same-epoch webview merges never move
@@ -335,7 +382,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// prompt row and a refresh never clears it (see `doRefresh`), so this only holds before any task at
 		// all. Host rows (a pending approval) aren't ordered relative to the transcript, so those go out.
 		if (projected.length === 0) {
-			return [...hostRows];
+			return [...closedRows, ...hostRows];
 		}
 		const out: HostClineMessage[] = [...projected];
 		for (const row of partial.current()) {
@@ -345,6 +392,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				continue;
 			}
 			out.push(row);
+		}
+		// Rows closing for good ride along with the snapshot that noticed them. The replica keys on `ts`, so
+		// this updates the copy already on screen in place rather than appending a second one.
+		for (const row of closedRows) {
+			if (!out.some((existing) => existing.ts === row.ts)) {
+				out.push(row);
+			}
 		}
 		return hostRows.length > 0 ? [...out, ...hostRows] : out;
 	};
@@ -374,7 +428,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		if (projected.messages.length > 0) {
 			lastProjected = projected.messages;
 		}
-		store.patch({ clineMessages: composeMessages(lastProjected) });
+		// Whatever this read did not take over is as finished as it is going to get, so it stops being
+		// published as a streaming row. Collected before the patch: the snapshot has to carry the correction.
+		store.patch({ clineMessages: composeMessages(lastProjected, collectStaleRows()) });
 		if (projected.unrenderedToolResults > reportedToolResults) {
 			reportedToolResults = projected.unrenderedToolResults;
 			// Intentional, but it should not be mysterious: a turn of reads and edits shows the
@@ -491,7 +547,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			const promptText = displayUserText(input.text);
 			const promptRow: HostClineMessage = { ts: nextTs(), type: "say", say: "task", text: promptText };
 			lastProjected = [promptRow];
-			streamedRows.push({ say: "task", text: promptText, ts: promptRow.ts, adopted: false });
+			streamedRows.push({
+				say: "task",
+				text: promptText,
+				ts: promptRow.ts,
+				adopted: false,
+				// The prompt never goes out as a streaming row, so it has no `partial` flag to clear.
+				streamed: false,
+				retired: false,
+			});
 			store.patch({ clineMessages: composeMessages(lastProjected) });
 			// Subscribe *before* starting. `core.start` resolves only when the turn ends, so subscribing
 			// afterwards meant nothing reached the screen while the agent worked: the chat sat on

@@ -469,7 +469,7 @@ describe("streaming partial messages", () => {
 		expect(rows[0]).toMatchObject({ text: "Hello world", partial: true });
 	});
 
-	it("drops the live row when the block closes and lets the transcript take over", async () => {
+	it("closes the live row instead of leaving it streaming when the transcript has no copy", async () => {
 		const { core, agent, store } = streamSetup();
 		await agent.startTask({ text: "go" });
 
@@ -478,8 +478,62 @@ describe("streaming partial messages", () => {
 		core.emit(contentStart({ type: "content_end", contentType: "text", text: "half a paragraph" }));
 		await agent.flush();
 
+		// The block closed and the transcript has nothing to replace it with. Dropping it would lose what the
+		// user watched being written; leaving it would leave a row claiming to still arrive. It goes back out
+		// once, complete.
 		const rows = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "text");
-		expect(rows).toHaveLength(0);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.partial ?? false).toBe(false);
+	});
+
+	it("stops streaming a thinking row the turn ended without persisting", async () => {
+		// The reported bug's shape: reasoning streamed, then the turn ended (cancelled, failed, or a provider
+		// that streamed thinking it never wrote down) with no transcript copy. `partial: true` renders the
+		// block expanded with its toggle disabled, so an unreplaced row is a "Thinking…" that never stops and
+		// can never be collapsed.
+		const { core, agent, store } = streamSetup({ transcript: [entry("user", "the prompt")] });
+		await agent.startTask({ text: "the prompt" });
+
+		core.emit(
+			contentStart({ type: "content_start", contentType: "reasoning", reasoning: "weighing two options" }),
+		);
+		await tick();
+		const streaming = (store.get().clineMessages as HostClineMessage[]).find((row) => row.say === "reasoning");
+		expect(streaming?.partial).toBe(true);
+
+		core.emit(endedEvent("aborted"));
+		await tick();
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		const thinking = rows.filter((row) => row.say === "reasoning");
+		expect(thinking).toHaveLength(1);
+		expect(thinking[0]?.text).toBe("weighing two options");
+		expect(thinking[0]?.partial ?? false).toBe(false);
+		// Nothing on screen may still claim to be arriving once the turn is over.
+		expect(rows.some((row) => row.partial === true)).toBe(false);
+	});
+
+	it("corrects an unreplaced streaming row exactly once", async () => {
+		const { core, agent, store } = streamSetup({ transcript: [entry("user", "the prompt")] });
+		const snapshots: HostClineMessage[][] = [];
+		store.subscribe((json) => snapshots.push(JSON.parse(json).clineMessages as HostClineMessage[]));
+
+		await agent.startTask({ text: "the prompt" });
+		core.emit(contentStart({ type: "content_start", contentType: "reasoning", reasoning: "a thought" }));
+		await tick();
+		core.emit(endedEvent("aborted"));
+		await tick();
+		await agent.refreshTranscript();
+		await agent.refreshTranscript();
+
+		const withThinking = snapshots.filter((rows) => rows.some((row) => row.say === "reasoning"));
+		expect(withThinking.length).toBeGreaterThan(0);
+		// Streaming snapshots carry it as `partial`; the closing correction is the only non-partial copy. The
+		// replica keeps that row from then on, so repeating it in later snapshots would show a second
+		// paragraph rather than update the one already on screen.
+		expect(
+			withThinking.filter((rows) => rows.some((row) => row.say === "reasoning" && !row.partial)),
+		).toHaveLength(1);
 	});
 
 	it("keeps host-owned rows through a refresh", async () => {
