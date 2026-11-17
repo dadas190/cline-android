@@ -366,6 +366,47 @@ describe("createClineCoreAgent", () => {
 		expect(core.startInputs.map((input) => input.prompt)).toEqual(["first", "second"]);
 		expect(warnings.join("\n")).toInclude("did not finish within 20ms");
 	});
+
+	it("keeps settling the abandoned session's prompts until its stop finishes", async () => {
+		const core = new FakeCore();
+		core.hangOnStop = true;
+		const store = new HostStateStore({ platform: "android" });
+		const settled: string[] = [];
+		let cleared = 0;
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({}),
+			stopPreviousSessionMs: 60,
+			settlePendingDuringStopMs: 10,
+			interactions: {
+				hostRows: () => [],
+				cancelPending: (reason) => {
+					settled.push(reason);
+				},
+				clearRows: () => {
+					cleared += 1;
+				},
+			},
+			logger: { warn: () => {} },
+		});
+		await agent.startTask({ text: "first" });
+
+		await agent.startTask({ text: "second" });
+
+		// One denial is not enough: the abandoned loop takes it as a tool result and asks again, parking the
+		// stop on the next prompt. Settling repeatedly is what lets it unwind inside the budget.
+		expect(settled.length).toBeGreaterThanOrEqual(3);
+		// …and whatever card that session left behind goes with it, rather than surfacing in the new task.
+		expect(cleared).toBe(1);
+		expect(core.startInputs.map((input) => input.prompt)).toEqual(["first", "second"]);
+
+		const settledAfter = settled.length;
+		await nap(30);
+		// The settle loop is a timer; leaking it would deny prompts the *new* session legitimately asks for.
+		expect(settled.length).toBe(settledAfter);
+	});
 });
 
 describe("toHostEvent", () => {
