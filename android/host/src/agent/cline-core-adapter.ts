@@ -263,6 +263,17 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * that had finished minutes ago.
 	 */
 	let turnInFlight = false;
+	/**
+	 * The session this adapter deliberately left, whose events must be ignored.
+	 *
+	 * Stopping an interactive session does not silence it. On device its teardown arrived as a `status`
+	 * flip plus mistake/error bookkeeping roughly 80 ms into the next task — and because the new session's
+	 * id is unknown until its first envelope, an unguarded adapter adopted that id, read the abandoned
+	 * conversation back through it, and republished those rows into the fresh epoch while the footer flipped
+	 * to Thinking under a task that had already answered. One slot is enough: only the most recently left
+	 * conversation can still be producing events.
+	 */
+	let abandonedSessionId: string | null = null;
 	let unsubscribe: (() => void) | null = null;
 	let seq = 0;
 	let refreshInFlight: Promise<void> | null = null;
@@ -588,12 +599,19 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 	/** SDK envelopes in, host behavior out; unmapped variants still refresh the transcript. */
 	const handleEnvelope = (envelope: CoreSessionEventLike): void => {
+		const eventSessionId = (envelope.payload as { sessionId?: unknown } | undefined)?.sessionId;
+		// The conversation the user left is still tearing down and its events arrive here — dropping them is
+		// what keeps that transcript, and the phase change that comes with it, out of the new one.
+		if (typeof eventSessionId === "string" && eventSessionId === abandonedSessionId) {
+			return;
+		}
 		if (startingSession && sessionId === null) {
-			const eventSessionId = (envelope.payload as { sessionId?: unknown } | undefined)?.sessionId;
 			if (typeof eventSessionId === "string") {
 				// `core.start` resolves only when the turn ends, so this is the first chance to learn the
-				// id — and without it every refresh during the turn would have nothing to read.
+				// id — and without it every refresh during the turn would have nothing to read. Any id that
+				// gets this far is not the abandoned one (that case returned above), so the fence moves on.
 				sessionId = eventSessionId;
+				abandonedSessionId = null;
 			}
 		}
 		const mapped = toHostEvent(envelope);
@@ -615,6 +633,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			if (sessionId) {
 				const previous = sessionId;
 				sessionId = null;
+				// Its teardown events land after this point; see `abandonedSessionId`.
+				abandonedSessionId = previous;
 				unsubscribe?.();
 				unsubscribe = null;
 				await stopWithinBudget(previous);
@@ -666,6 +686,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					startingSession = false;
 				});
 			sessionId = started.sessionId;
+			// The live session is known now; nothing from the one we left can be mistaken for it.
+			abandonedSessionId = null;
 			await doRefresh();
 			return started.sessionId;
 		},
@@ -706,6 +728,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			unsubscribe?.();
 			unsubscribe = null;
 			sessionId = null;
+			// Its teardown events keep arriving after the stop; see `abandonedSessionId`.
+			abandonedSessionId = id;
 			partial.reset();
 			// The cleared conversation must not survive in the cache: a later partial patch composes
 			// `lastProjected`, and same-epoch webview merges mean those rows would never go away again.

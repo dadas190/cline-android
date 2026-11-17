@@ -32,6 +32,9 @@ class FakeCore implements ClineCoreLike {
 	private listener: ((event: CoreSessionEventLike) => void) | null = null;
 	unsubscribed = 0;
 
+	/** What `start` reports as the new session id; tests move it to stand in for a second conversation. */
+	nextSessionId = "sess-1";
+
 	async start(input: ClineCoreStartInputLike): Promise<{ sessionId: string }> {
 		this.startInputs.push(input);
 		// Stands in for the real runtime, where `start` resolves only when the turn ends and events flow
@@ -40,7 +43,7 @@ class FakeCore implements ClineCoreLike {
 		if (this.startDelayMs > 0) {
 			await nap(this.startDelayMs);
 		}
-		return { sessionId: "sess-1" };
+		return { sessionId: this.nextSessionId };
 	}
 	send(input: { sessionId: string; prompt: string }): unknown {
 		this.sent.push(input);
@@ -342,6 +345,29 @@ describe("createClineCoreAgent", () => {
 		await agent.sendInput("sess-1", "and again");
 
 		expect(tracker.current()).toBe("streaming");
+	});
+
+	it("ignores events from a session it stopped", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const agent = createClineCoreAgent({ core, store, tracker, buildConfig: () => ({}) });
+		await agent.startTask({ text: "first" });
+
+		// Stopping a session does not silence it: teardown events arrive during the next task. The new
+		// session's id is unknown until its first envelope, so an unguarded adapter adopts the old one and
+		// reads that abandoned conversation back into the fresh epoch.
+		core.nextSessionId = "sess-2";
+		core.duringStart = (emit) => {
+			emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+			emit({ type: "ended", payload: { sessionId: "sess-1", reason: "aborted", ts: 5 } });
+		};
+
+		await agent.startTask({ text: "second" });
+
+		// The abandoned session's `status: running` must not drive the footer of the task that just started.
+		expect(tracker.current()).toBeUndefined();
+		expect(agent.currentSessionId?.()).toBe("sess-2");
 	});
 
 	it("starts the next task even when stopping the previous session never finishes", async () => {
