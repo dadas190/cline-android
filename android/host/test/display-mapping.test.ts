@@ -171,8 +171,10 @@ describe("projectDisplayMessages", () => {
 		expect(messages[0]?.commandCompleted).toBe(true);
 	});
 
-	it("marks a command whose result failed as finished too", () => {
-		// It ran and did not work; "Skipped" would be a different claim.
+	it("does not mark a call whose result was an error as completed", () => {
+		// That is how a rejection comes back, and "Completed" would claim the command ran when the user
+		// declined it. The webview's fallback label — "Skipped" — is the accurate one. A command that ran
+		// and exited non-zero keeps its "Completed", because `run_commands` reports that in the payload.
 		const { messages } = projectDisplayMessages(
 			[
 				entry("assistant", [{ type: "tool_use", id: "call-9", name: "run_commands", input: { commands: ["false"] } }]),
@@ -181,7 +183,54 @@ describe("projectDisplayMessages", () => {
 			opts,
 		);
 
-		expect(messages[0]?.commandCompleted).toBe(true);
+		expect(messages[0]?.commandCompleted).toBeUndefined();
+	});
+
+	it("skips the error row for a call the user declined", () => {
+		// The card already reads "Skipped" and the feedback bubble says why; the runtime echoes the denial
+		// reason as the result, which would otherwise be a third copy of one sentence.
+		const transcript = [
+			entry("assistant", [{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["ls"] } }]),
+			entry("user", [
+				{
+					type: "tool_result",
+					tool_use_id: "c1",
+					name: "run_commands",
+					is_error: true,
+					content: '{"error":"The run_commands call was rejected and did NOT run."}',
+				},
+			]),
+		];
+
+		const declined = projectDisplayMessages(transcript, {
+			...opts,
+			toolRowLifecycle: { isPending: () => false, claim: () => undefined, wasDenied: (id) => id === "c1" },
+		});
+		expect(declined.messages.map((m) => m.say)).toEqual(["command"]);
+
+		const failed = projectDisplayMessages(transcript, opts);
+		expect(failed.messages.map((m) => m.say)).toEqual(["command", "error"]);
+		// The envelope becomes a sentence, not a wall of braces.
+		expect(failed.messages[1]?.text).toContain("The run_commands call was rejected and did NOT run.");
+		expect(failed.messages[1]?.text).not.toContain('{"error"');
+	});
+
+	it("keeps JSON that a command legitimately printed", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", [
+					{
+						type: "tool_result",
+						tool_use_id: "c1",
+						name: "run_commands",
+						content: [{ query: "cat package.json", result: '{"error": "not a real envelope"}', success: true }],
+					},
+				]),
+			],
+			opts,
+		);
+
+		expect(messages[0]?.text).toContain('{"error": "not a real envelope"}');
 	});
 
 	it("leaves a command row unmarked while its result is still outstanding", () => {

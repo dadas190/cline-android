@@ -134,6 +134,8 @@ export interface ProjectOptions {
 		isPending(toolCallId: string): boolean;
 		/** The card was answered; its id is this row's now. Called once per call. */
 		claim(toolCallId: string): number | undefined;
+		/** The user declined this call, so its error result needs no row of its own. */
+		wasDenied?(toolCallId: string): boolean;
 	};
 	/**
 	 * Workspace root used to shorten the paths a tool row shows. Omit it and rows carry whatever the model wrote —
@@ -221,7 +223,7 @@ function reasoningText(block: ContentBlock): string {
 /** Tool output can be a string or text/image/file blocks; rows only carry text. */
 function resultToText(content: unknown): string {
 	if (typeof content === "string") {
-		return truncateResult(content);
+		return truncateResult(unwrapErrorEnvelope(content));
 	}
 	if (!Array.isArray(content)) {
 		if (content === undefined) {
@@ -262,6 +264,37 @@ function resultToText(content: unknown): string {
 }
 
 /**
+ * Pull the sentence out of an error envelope, when a payload is nothing but one.
+ *
+ * A rejected call comes back as `{"error": "The run_commands call was rejected…"}`, and shown verbatim that
+ * reads on screen as a wall of braces around a sentence. Unwrap only when `error` is the whole message: a
+ * command that legitimately printed JSON (`cat package.json`) must keep its bytes.
+ */
+function unwrapErrorEnvelope(text: string): string {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+		return text;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(trimmed);
+	} catch {
+		return text;
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return text;
+	}
+	const record = parsed as Record<string, unknown>;
+	if (typeof record.error !== "string") {
+		return text;
+	}
+	if (firstString(record, ["result", "output", "stdout", "content", "query"]) !== undefined) {
+		return text;
+	}
+	return record.error;
+}
+
+/**
  * The shape a tool really returned, when it is not a content block.
  *
  * `{ type: "text", text }` is the documented form, but the runtime persists whatever a tool produced, and
@@ -276,7 +309,8 @@ function structuredText(value: unknown, labelCommands: boolean): string | undefi
 	}
 	const record = value as Record<string, unknown>;
 	const command = firstString(record, ["query", "command", "cmd"]);
-	const body = firstString(record, ["result", "output", "stdout", "message"]) ?? firstString(record, ["content"]);
+	const body =
+		firstString(record, ["result", "output", "stdout", "message", "error"]) ?? firstString(record, ["content"]);
 	if (body === undefined && command === undefined) {
 		return undefined;
 	}
@@ -392,17 +426,23 @@ export function projectDisplayMessages(
 	};
 
 	/**
-	 * Tool calls whose result is already in the transcript, so the row for the call can say it finished.
+	 * Tool calls that ran to an outcome, so the row for the call can say it finished.
 	 *
 	 * Results land in a later display message than the call that produced them, so this cannot be decided
 	 * while walking; and `emit` mints ids as it goes, which means the flag has to be known when the call's
 	 * row is first published (a row keeps its identity, and the webview merges by `ts`).
+	 *
+	 * An error result deliberately does NOT count. That is how a rejected call comes back (`is_error: true`
+	 * with the denial reason), and a command the user declined must not read as one that ran — the webview's
+	 * fallback label for an unfinished command row is "Skipped", which is exactly right for a decline. A
+	 * command that ran and exited non-zero still counts, because `run_commands` reports that inside the
+	 * payload (`success: false`) rather than as an error result.
 	 */
-	const settledToolCalls = new Set<string>();
+	const completedToolCalls = new Set<string>();
 	for (const entry of display) {
 		for (const block of readBlocks(entry?.message?.content)) {
-			if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
-				settledToolCalls.add(block.tool_use_id);
+			if (block.type === "tool_result" && block.is_error !== true && typeof block.tool_use_id === "string") {
+				completedToolCalls.add(block.tool_use_id);
 			}
 		}
 	}
@@ -505,7 +545,7 @@ export function projectDisplayMessages(
 							const row = buildToolRow(toolName, block.input, ts, "say", options.cwd);
 							// Done, not skipped: the result is in the transcript. Without this the row reads
 							// "Skipped" as soon as anything lands after it.
-							if (isCommandTool(toolName) && callId && settledToolCalls.has(callId)) {
+							if (isCommandTool(toolName) && callId && completedToolCalls.has(callId)) {
 								return { ...row, commandCompleted: true };
 							}
 							return row;
@@ -526,7 +566,16 @@ export function projectDisplayMessages(
 					// The result belongs to its call, so the call's id is the row's identity.
 					const resultKey = block.tool_use_id ? `result:${block.tool_use_id}` : undefined;
 					if (block.is_error === true) {
-						emit((ts) => ({ ts, type: "say", say: "error", text: `${toolName ?? "Tool"} failed:\n${output}` }), resultKey);
+						// A call the user declined needs no error row: the command row above already reads
+						// "Skipped" and their own feedback bubble says why. What comes back from the runtime is
+						// the denial reason, which would otherwise appear as a third copy of the same sentence.
+						const denied = block.tool_use_id ? options.toolRowLifecycle?.wasDenied?.(block.tool_use_id) : false;
+						if (!denied) {
+							emit(
+								(ts) => ({ ts, type: "say", say: "error", text: `${toolName ?? "Tool"} failed:\n${output}` }),
+								resultKey,
+							);
+						}
 						break;
 					}
 					if (isCommandTool(toolName)) {

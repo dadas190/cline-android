@@ -348,6 +348,45 @@ describe("createClineCoreAgent", () => {
 		expect(tracker.current()).toBe("streaming");
 	});
 
+	it("leaves a rejected command as one Skipped row plus the user's reason", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const interactions = new AskCoordinator({ store, tracker });
+		const agent = createClineCoreAgent({ core, store, tracker, buildConfig: () => ({}), interactions });
+		await agent.startTask({ text: "list files" });
+
+		const deciding = interactions.requestToolApproval({
+			toolCallId: "c1",
+			toolName: "run_commands",
+			input: { commands: ["ls"] },
+		});
+		await Promise.resolve();
+		core.transcript = [
+			entry("user", "do the thing"),
+			entry("assistant", [{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["ls"] } }]),
+			entry("user", [
+				{
+					type: "tool_result",
+					tool_use_id: "c1",
+					name: "run_commands",
+					is_error: true,
+					content: '{"error":"The run_commands call was rejected and did NOT run."}',
+				},
+			]),
+		];
+
+		interactions.resolvePending("noButtonClicked", "use tabs instead");
+		await deciding;
+		await agent.flush();
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.filter((row) => row.say === "command")).toHaveLength(1);
+		expect(rows.some((row) => row.say === "error")).toBe(false);
+		expect(rows.some((row) => row.say === "user_feedback" && row.text === "use tabs instead")).toBe(true);
+		expect(rows.some((row) => (row.text ?? "").includes('{"error"'))).toBe(false);
+	});
+
 	it("replaces an answered approval card with the transcript row instead of stacking them", async () => {
 		const core = new FakeCore();
 		const store = new HostStateStore({ platform: "android" });

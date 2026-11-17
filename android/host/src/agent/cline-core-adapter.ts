@@ -122,6 +122,8 @@ export interface ClineCoreAgentOptions {
 		pendingToolCallId?(): string | undefined;
 		/** A resolved card's row id, handed over once so the projected row replaces it in place. */
 		claimRetiredRow?(toolCallId: string): number | undefined;
+		/** The user pressed Reject on this call. */
+		wasDenied?(toolCallId: string): boolean;
 	};
 	/** Coalescing window for streaming snapshots; tests shrink or widen it. */
 	streamCoalesceMs?: number;
@@ -514,6 +516,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				? {
 						isPending: (callId) => options.interactions?.pendingToolCallId?.() === callId,
 						claim: (callId) => options.interactions?.claimRetiredRow?.(callId),
+						wasDenied: (callId) => options.interactions?.wasDenied?.(callId) === true,
 					}
 				: undefined,
 			// Rows speak the workspace's relative paths; see `ProjectOptions.cwd`.

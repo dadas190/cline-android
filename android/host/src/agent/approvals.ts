@@ -112,6 +112,12 @@ export class AskCoordinator {
 	 * turn was aborted before its tool call persisted will never be claimed.
 	 */
 	private readonly retiredCards = new Map<string, number>();
+	/**
+	 * Calls the user declined. Their error result carries the denial reason back to the model, and the
+	 * projection skips a row for it: the command row already reads "Skipped" and the feedback bubble says
+	 * why, so an extra row would be a third copy of one sentence.
+	 */
+	private readonly deniedCalls = new Set<string>();
 
 	constructor(private readonly deps: AskCoordinatorDeps) {}
 
@@ -202,6 +208,11 @@ export class AskCoordinator {
 		return ts;
 	}
 
+	/** True when the user pressed Reject on this call, so its error result should not become a row. */
+	wasDenied(toolCallId: string): boolean {
+		return this.deniedCalls.has(toolCallId);
+	}
+
 	/**
 	 * Route a webview `askResponse`. Returns true when it settled the pending ask; false means
 	 * nothing was pending, or the reply was a typed chat message and the caller should treat the
@@ -248,6 +259,9 @@ export class AskCoordinator {
 		// card's id so the webview updates that row rather than appending a second one under a dead prompt.
 		this.dropRow(pending.messageTs);
 		this.retainCard(pending.toolCallId, pending.messageTs);
+		if (!approved) {
+			this.retainDenial(pending.toolCallId);
+		}
 		if (!approved && text?.trim()) {
 			this.append({ ts: this.nextTs(), type: "say", say: "user_feedback", text, partial: false });
 		}
@@ -282,6 +296,7 @@ export class AskCoordinator {
 	clearRows(): void {
 		this.rows.length = 0;
 		this.retiredCards.clear();
+		this.deniedCalls.clear();
 	}
 
 	private messages(): HostClineMessage[] {
@@ -328,6 +343,21 @@ export class AskCoordinator {
 				break;
 			}
 			this.retiredCards.delete(oldest.value);
+		}
+	}
+
+	/** Remember a refusal for as long as the transcript row it produced could be re-projected. */
+	private retainDenial(toolCallId: string | undefined): void {
+		if (!toolCallId) {
+			return;
+		}
+		this.deniedCalls.add(toolCallId);
+		while (this.deniedCalls.size > 64) {
+			const oldest = this.deniedCalls.values().next();
+			if (oldest.done === true) {
+				break;
+			}
+			this.deniedCalls.delete(oldest.value);
 		}
 	}
 

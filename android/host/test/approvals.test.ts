@@ -174,6 +174,30 @@ describe("AskCoordinator.resolvePending", () => {
 		expect(messages().some((row) => row.ask === "tool")).toBe(true);
 	});
 
+	it("remembers a refusal so its error result does not become a row", async () => {
+		const { coordinator } = setup();
+
+		const rejected = coordinator.requestToolApproval(approvalRequest({ toolName: "run_commands" }));
+		await Promise.resolve();
+		expect(coordinator.wasDenied("call-1")).toBe(false);
+
+		coordinator.resolvePending("noButtonClicked", "no thanks");
+		await rejected;
+
+		expect(coordinator.wasDenied("call-1")).toBe(true);
+	});
+
+	it("does not treat an approval as a refusal", async () => {
+		const { coordinator } = setup();
+
+		const approved = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+		coordinator.resolvePending("yesButtonClicked");
+		await approved;
+
+		expect(coordinator.wasDenied("call-1")).toBe(false);
+	});
+
 	it("forgets retired card ids when the conversation is reset", async () => {
 		const { coordinator } = setup();
 
