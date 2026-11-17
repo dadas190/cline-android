@@ -339,6 +339,27 @@ describe("projectDisplayMessages", () => {
 		expect(claims).toEqual(["c1"]);
 	});
 
+	it("hides a machine-authored context message instead of showing the envelope", () => {
+		// Hooks ride in as their own user message (`<hook_context>` from `@cline/core`), and a WebView
+		// renders unknown markup as text — so the phone showed a wall of XML attributed to the user.
+		const hook = '<hook_context source="ToolSuccess" tool_name="ask__question" tool_call_id="abc">\nThe user has answered the question. Continue working on their task using that answer.\n</hook_context>';
+		const { messages } = projectDisplayMessages([entry("user", "do a thing"), entry("assistant", "ok"), entry("user", hook)], opts);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "text"]);
+		expect(messages.some((m) => (m.text ?? "").includes("hook_context"))).toBe(false);
+	});
+
+	it("keeps what the user typed when a hook context travels with it", () => {
+		const mixed = `<hook_context source="ToolSuccess">ignored</hook_context>\n${'<user_input mode="act">and here is my actual reply</user_input>'}`;
+		const { messages } = projectDisplayMessages(
+			[entry("user", "first"), entry("user", mixed)],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "user_feedback"]);
+		expect(messages[1]?.text).toBe("and here is my actual reply");
+	});
+
 	it("gives the question tool no row of its own", () => {
 		// The host prompts for these itself — a question card, then the answer bubble that replaces it — so
 		// a generic tool row would be a third copy of one exchange.

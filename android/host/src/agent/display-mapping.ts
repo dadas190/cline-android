@@ -26,30 +26,54 @@ import { buildToolRow, isCommandTool, isUserInteractionTool } from "./tool-row";
  * from every unmatched opening tag, which is polynomial on adversarial transcript content.
  */
 function removeTagElements(input: string, tag: string): string {
-	const open = `<${tag}>`;
+	const open = `<${tag}`;
 	const close = `</${tag}>`;
 	let result = input;
-	let start = result.indexOf(open);
+	let start = findOpenTag(result, open);
 	while (start !== -1) {
 		const end = result.indexOf(close, start + open.length);
 		if (end === -1) {
 			break;
 		}
 		result = result.slice(0, start) + result.slice(end + close.length);
-		start = result.indexOf(open, start);
+		start = findOpenTag(result, open, start);
 	}
 	return result;
 }
 
 /**
+ * The next opening tag, with or without attributes.
+ *
+ * `<mode_notice>` never carries any, but `<hook_context source="ToolSuccess" tool_name="…">` always does,
+ * and matching the bare form left every real one on screen. Requires the character after the name to be a
+ * delimiter so `<hook_contextual>` is not mistaken for it.
+ */
+function findOpenTag(text: string, open: string, from = 0): number {
+	let at = text.indexOf(open, from);
+	while (at !== -1) {
+		const next = text[at + open.length];
+		if (next === undefined || next === ">" || next === "/" || /\s/.test(next)) {
+			return at;
+		}
+		at = text.indexOf(open, at + 1);
+	}
+	return -1;
+}
+
+/**
  * Strip the runtime's own markup out of persisted user text before showing it.
  *
- * `@cline/core` stamps every outbound prompt in a `<user_input mode="…">` envelope and prepends
- * `<mode_notice>` elements after a plan/act switch. Those stay on disk and in the model's context —
- * they are the durable record of which mode each turn was sent in — so each display surface formats
- * them away for its own user (`formatDisplayUserInput` does this for the CLI and the desktop panel).
+ * `@cline/core` stamps every outbound prompt in a `<user_input mode="…">` envelope, prepends
+ * `<mode_notice>` elements after a plan/act switch, and injects `<hook_context>` payloads as their own user
+ * messages when a hook has something to tell the model (see `sdk/packages/shared/src/agent.ts`). Those stay
+ * on disk and in the model's context — they are the durable record of which mode each turn was sent in and
+ * what the runtime told the model alongside it — so each display surface formats them away for its own user
+ * (`formatDisplayUserInput` does this for the CLI and the desktop panel).
  * This is that boundary for the phone: a WebView has no rule that hides an unknown element, so the
  * task bubble used to render the envelope verbatim.
+ *
+ * A message that is nothing but machine-authored context yields nothing at all — it is not the user speaking,
+ * and on screen it read as a wall of XML attributed to them.
  *
  * Deliberately reimplemented instead of imported from `@cline/shared`: the SDK packages are external
  * in this bundle (`esbuild.mjs`), so requiring shared at runtime would fail on device while passing
@@ -59,7 +83,7 @@ export function displayUserText(input: string): string {
 	if (!input.trim()) {
 		return "";
 	}
-	const withoutNotices = removeTagElements(input, "mode_notice");
+	const withoutNotices = removeTagElements(removeTagElements(input, "hook_context"), "mode_notice");
 	const unwrapped = withoutNotices.replace(/<\/?(?:user_input|user_command)\b[^>]*>/g, "");
 	return unwrapped.trim();
 }
@@ -485,10 +509,15 @@ export function projectDisplayMessages(
 			}
 			// The opening user message is the task; later ones are feedback mid-conversation.
 			const say = taskRowEmitted ? "user_feedback" : "task";
+			// Persisted user text carries the runtime's `<user_input mode="…">` envelope and its
+			// `<hook_context>` injections; only what the user actually typed belongs in a bubble. A message
+			// that is nothing but machine context gets no row at all.
+			const shown = displayUserText(text);
+			if (!shown) {
+				return;
+			}
 			taskRowEmitted = true;
-			// Persisted user text carries the runtime's `<user_input mode="…">` envelope; only the
-			// typed message belongs in the bubble.
-			emit((ts) => ({ ts, type: "say", say, text: displayUserText(text) }));
+			emit((ts) => ({ ts, type: "say", say, text: shown }));
 		};
 
 		/**

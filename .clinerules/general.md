@@ -112,7 +112,10 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `<mode_notice>` after a plan/act switch); CLI/desktop call `formatDisplayUserInput`. The Android host reimplements it as
   `displayUserText()` in `display-mapping.ts` because `@cline/*` are external in the host bundle (`esbuild.mjs`) — requiring
   shared there would fail on device while passing every unit test. A WebView renders unknown elements' markup as text, so a
-  missed boundary shows the tags verbatim in the task bubble.
+  missed boundary shows the tags verbatim in the task bubble. **`<hook_context source="…" tool_name="…">` is a third envelope**
+  (hooks inject it as their own user message — `sdk/packages/shared/src/agent.ts`) and must produce *no row at all*: it is not
+  the user speaking, and on screen it read as XML attributed to them. Tag-stripping helpers that match the literal `<tag>` miss
+  every real one, since these carry attributes — require a delimiter after the name (`findOpenTag`).
 - **System Back: state for the double-press must live in a ref.** The Activity calls whatever closure was registered at the
   last render, so two key events arriving before React re-renders both saw "no previous press" and only warned. Keep
   `lastBackPress` in a `useRef` (`useSystemBackNavigation.ts`) and drive the hint with separate state. Testing traps: one
@@ -184,10 +187,18 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `commandCompleted` / output-present / is-last (`ChatRow.tsx`), and this host set none of them, so every finished shell command
   showed "Skipped". Read the flag's derivation before blaming the renderer — and note `commandCompleted` has no field in
   `proto/cline/ui.proto`, so it only travels on hosts that post rows as plain JSON (Android) rather than through proto.
-- **Two display gaps left open after the ordering fix:** an answered approval card stays on screen (`dropRow` cannot remove a
-  row the webview already merged at the current epoch — only an epoch bump truncates; the way through is to hand the projected
-  command row the card's `ts` instead of dropping it), and a `command_output` projection can come out empty when the SDK's tool
-  result carries no text, so output appears only inside the model's prose.
+- **Cards cannot be deleted, only retagged or adopted.** The webview replica merges by `ts` and never truncates within an epoch,
+  so an answered approval card that the host simply stopped publishing stays on screen forever. Two mechanisms fix it
+  (`approvals.ts` `toolRowLifecycle` + `cline-core-adapter.ts`): when the runtime projects a row for the same tool call, hand
+  that row the **card's `ts`** so it lands in the card's slot; when nothing is projected (the user refused), retag the card in
+  place to what actually happened — a refusal keeps its `ask: "command"` card so `ChatRow` can still render "Skipped".
+- **Interactive tools must not get a generic Approve/Reject gate.** `ask_question` (and friends — see `isUserInteractionTool`
+  in `tool-row.ts`) already renders its own card from the runtime's ask; gating it behind an approval prompt means the user is
+  asked permission to be asked a question. Pass those calls straight through and skip the generic tool row in the projection,
+  or the question bubble arrives under a stray "Cline wants to execute…" card.
+- **Tool results are not always text blocks.** `run_commands` persists `{ query, result, success }` per command (not
+  `{ type: "text" }`), so a projection that only reads text blocks emits empty `command_output` rows; refusals come back as
+  `is_error: true` holding a JSON error envelope that must be unwrapped to a sentence before it reaches a bubble.
 - Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
   `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
 
