@@ -89,6 +89,18 @@ export function isCommandTool(toolName: string | undefined): boolean {
 }
 
 /**
+ * Tools whose entire job is talking to the user, and which this host answers with a prompt of its own.
+ *
+ * Both spellings appear because the SDK names the executor `askQuestion` while the model calls the tool
+ * `ask_question`.
+ */
+const USER_INTERACTION_TOOLS = new Set(["ask_question", "askQuestion"]);
+
+export function isUserInteractionTool(toolName: string | undefined): boolean {
+	return toolName !== undefined && USER_INTERACTION_TOOLS.has(toolName);
+}
+
+/**
  * Render one `run_commands` entry as the shell line it will run.
  *
  * The SDK accepts both spellings — a bare line, or `{ command, args }` (see `normalizeRunCommandsInput`

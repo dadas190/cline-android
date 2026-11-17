@@ -17,7 +17,7 @@
  * render nothing — see `unrenderedToolResults`.
  */
 
-import { buildToolRow, isCommandTool } from "./tool-row";
+import { buildToolRow, isCommandTool, isUserInteractionTool } from "./tool-row";
 
 /**
  * Delete `<tag>…</tag>` elements including their content.
@@ -538,6 +538,11 @@ export function projectDisplayMessages(
 					const callId = block.id;
 					if (callId && toolName) {
 						toolNames.set(callId, toolName);
+					}
+					// The host prompts for these itself (a question card, and the answer bubble that replaces
+					// it), so a generic tool row would only be a third copy of the same exchange.
+					if (isUserInteractionTool(toolName)) {
+						break;
 					}
 					const lifecycle = options.toolRowLifecycle;
 					emit(

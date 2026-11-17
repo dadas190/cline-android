@@ -21,7 +21,7 @@
 import type { HostStateStore } from "../rpc/host-state";
 import type { TurnTracker } from "./turn-tracker";
 import type { HostClineMessage } from "./display-mapping";
-import { buildToolRow } from "./tool-row";
+import { buildToolRow, isUserInteractionTool } from "./tool-row";
 
 /** Structural subset of `ToolApprovalRequest` from `@cline/shared`. */
 export interface HostToolApprovalRequest {
@@ -139,6 +139,14 @@ export class AskCoordinator {
 		// make either.
 		if (this.deps.shouldAutoApprove?.(request.toolName)) {
 			this.deps.log?.(`auto-approved by settings: ${request.toolName}`);
+			return Promise.resolve({ approved: true });
+		}
+
+		// Asking permission to ask the user a question is a prompt about a prompt. The executor publishes
+		// the question itself, so gating it put an Approve/Reject card in front of the thing the user was
+		// supposed to read — two cards to get through, and the first one said nothing useful.
+		if (isUserInteractionTool(request.toolName)) {
+			this.deps.log?.(`passing through the user's own prompt tool: ${request.toolName}`);
 			return Promise.resolve({ approved: true });
 		}
 

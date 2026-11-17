@@ -210,6 +210,18 @@ describe("AskCoordinator.resolvePending", () => {
 		expect(coordinator.claimRetiredRow("call-1")).toBeUndefined();
 	});
 
+	it("does not gate the tool that asks the user a question", async () => {
+		const { coordinator, messages, logs } = setup();
+
+		// Gating it put an Approve/Reject card in front of the question itself: two prompts to reach one.
+		await expect(coordinator.requestToolApproval(approvalRequest({ toolName: "ask_question" }))).resolves.toEqual({
+			approved: true,
+		});
+
+		expect(messages()).toHaveLength(0);
+		expect(logs.join("\n")).toContain("passing through the user's own prompt tool");
+	});
+
 	it("denies with a reason that says the call did not run, and records the feedback", async () => {
 		const { coordinator, messages, turnState } = setup();
 

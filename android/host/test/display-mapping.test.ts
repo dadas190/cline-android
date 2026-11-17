@@ -339,6 +339,23 @@ describe("projectDisplayMessages", () => {
 		expect(claims).toEqual(["c1"]);
 	});
 
+	it("gives the question tool no row of its own", () => {
+		// The host prompts for these itself — a question card, then the answer bubble that replaces it — so
+		// a generic tool row would be a third copy of one exchange.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [
+					textBlock("let me ask"),
+					{ type: "tool_use", id: "q1", name: "ask_question", input: { question: "which one?" } },
+				]),
+				entry("user", [{ type: "tool_result", tool_use_id: "q1", name: "ask_question", content: "the second one" }]),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["text"]);
+	});
+
 	it("surfaces failed tool results as an error row", () => {
 		const { messages } = projectDisplayMessages(
 			[entry("user", [{ type: "tool_result", name: "editor", is_error: true, content: "old_text not found" }])],
