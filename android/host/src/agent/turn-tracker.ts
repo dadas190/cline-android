@@ -30,6 +30,11 @@ export interface TurnState {
 	seq: number;
 }
 
+/** Phases where the user owes the next input, so a runtime status flip must not steal the footer. */
+export function isPendingAskPhase(phase: TurnPhase | undefined): boolean {
+	return phase === "awaiting_approval" || phase === "awaiting_followup";
+}
+
 export class TurnTracker {
 	private seq = 0;
 	private phase: TurnPhase | undefined;

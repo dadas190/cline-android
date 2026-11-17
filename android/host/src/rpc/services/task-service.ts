@@ -8,7 +8,7 @@
 
 import { NoAgentError, type AgentClient } from "../../agent/agent-client";
 import type { AskCoordinator } from "../../agent/approvals";
-import type { TurnTracker } from "../../agent/turn-tracker";
+import { isPendingAskPhase, type TurnTracker } from "../../agent/turn-tracker";
 import type { HostStateStore } from "../host-state";
 import type { RpcRouter } from "../router";
 
@@ -78,6 +78,14 @@ export class TaskService {
 		if (!agent) {
 			throw new NoAgentError("TaskService.newTask");
 		}
+
+		// Settle anything the conversation being left behind is still waiting on, before its session is
+		// stopped. The agent loop blocks on an unanswered approval/question, and stopping that session does
+		// not finish until the prompt settles — while `startTask` stops it first. Without this, starting a
+		// new task over a pending ask cleared the transcript and then never sent anything: a blank chat with
+		// no request in flight and nothing on screen to explain it. `cancelTask`/`clearTask` already settle
+		// prompts for exactly this reason.
+		this.deps.interactions?.cancelPending("A new task was started before this request was answered.");
 
 		// Raise the fence *before* the session starts, not after it returns. `core.start()` resolves only
 		// once the turn ends, and the adapter publishes rows throughout it: bumping afterwards wiped the
@@ -167,13 +175,21 @@ export class TaskService {
 		// Any answer hands the turn back to the agent, streaming or not; the adapter sets
 		// awaiting_approval/awaiting_followup again when the next ask arrives. A message typed while the
 		// agent is still working is queued by the runtime and drained when that turn ends.
+		//
+		// Stamp the phase *before* the await, not after it: `core.send` runs an interactive turn to
+		// completion before resolving (`runTurn` → `completeInteractiveTurn`), so stamping afterwards wrote
+		// `streaming` over the `completed` phase that turn's own `status: idle` had just set — and nothing
+		// flipped it back. The footer sat on Thinking… + Cancel beneath a reply that had already finished.
+		// A prompt still open on screen keeps its footer; its text routes as a follow-up either way.
+		if (!isPendingAskPhase(this.deps.tracker.current())) {
+			this.deps.tracker.turnStarted();
+		}
 		try {
 			await agent.sendInput(session, text ?? "");
 		} catch (error) {
 			this.deps.tracker.turnFailed();
 			throw error;
 		}
-		this.deps.tracker.turnStarted();
 		return {};
 	}
 	/**

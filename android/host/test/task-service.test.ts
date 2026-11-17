@@ -13,6 +13,9 @@ class FakeAgent implements AgentClient {
 	failNextSend: Error | null = null;
 	/** What the agent knows mid-turn, before `startTask` resolves. */
 	liveSessionId: string | null = null;
+	/** The footer at the moment input was handed over — pins *when* the phase gets stamped. */
+	observePhase?: () => unknown;
+	phaseAtSend: unknown;
 
 	async startTask(input: StartTaskInput): Promise<string> {
 		if (this.failNextStart) {
@@ -33,6 +36,7 @@ class FakeAgent implements AgentClient {
 			this.failNextSend = null;
 			throw error;
 		}
+		this.phaseAtSend = this.observePhase?.();
 		this.sent.push([sessionId, text]);
 	}
 	async abortTask(sessionId: string): Promise<void> {
@@ -54,6 +58,7 @@ function setup(withAgent = true) {
 	if (withAgent) {
 		bridge.attachAgent(agent);
 	}
+	agent.observePhase = () => (bridge.store.get().turnState as { phase?: string } | undefined)?.phase;
 	const call = (method: string, message: unknown = {}, requestId = `r-${method}`) =>
 		router.handle({
 			type: "grpc_request",
@@ -189,5 +194,53 @@ describe("TaskService lifecycle", () => {
 
 		expect(afterStart.seq).toBeLessThan(afterCancel.seq);
 		expect(afterCancel.seq).toBeLessThan(afterClear.seq);
+	});
+
+	it("stamps streaming before handing a follow-up over, not after its turn ends", async () => {
+		const { bridge, agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		// The reply finished while the user read it, so the footer already left streaming.
+		bridge.tracker.turnCompleted();
+
+		await call("askResponse", { responseType: "messageResponse", text: "again" });
+
+		// `core.send` runs an interactive turn to completion before resolving (`runTurn` →
+		// `completeInteractiveTurn`). Stamping the phase after that await wrote `streaming` over the
+		// boundary the turn itself reported, and nothing flipped it back: Thinking… + Cancel forever.
+		expect(agent.phaseAtSend).toBe("streaming");
+	});
+
+	it("leaves a pending approval's footer alone when a message is typed into it", async () => {
+		const { bridge, agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		let decision: boolean | undefined;
+		void bridge.interactions
+			.requestToolApproval({ toolCallId: "t1", toolName: "execute_command", input: { command: "ls" } })
+			.then((result) => {
+				decision = result.approved;
+			});
+
+		await call("askResponse", { responseType: "messageResponse", text: "the second file" });
+
+		// A typed message is not an approval decision: it routes as a follow-up while the card stays open.
+		expect(agent.sent).toEqual([["sess-1", "the second file"]]);
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "awaiting_approval" });
+		expect(decision).toBeUndefined();
+	});
+
+	it("settles an unanswered question before starting the next task", async () => {
+		const { bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		let rejection: string | undefined;
+		void bridge.interactions.askQuestion("which one?").catch((error: Error) => {
+			rejection = error.message;
+		});
+
+		await call("newTask", { text: "second" });
+
+		// The agent loop blocks on that prompt and stopping its session waits for it, so starting a new task
+		// over an unanswered ask used to wedge here: transcript cleared, no request sent, nothing shown.
+		expect(rejection).toInclude("new task");
+		expect(agent.started.map((input) => input.text)).toEqual(["first", "second"]);
 	});
 });

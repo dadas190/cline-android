@@ -19,6 +19,13 @@ class FakeCore implements ClineCoreLike {
 	displayReads = 0;
 	/** Lets a test fire session events while `start` is still in flight. */
 	duringStart: ((emit: (event: CoreSessionEventLike) => void) => void) | null = null;
+	/**
+	 * Fires while `send` is still in flight — the shape of a follow-up sent into an idle session, where
+	 * `runTurn` awaits `completeInteractiveTurn` before resolving.
+	 */
+	duringSend: ((emit: (event: CoreSessionEventLike) => void) => void) | null = null;
+	/** Stands in for a stop that never finishes because the loop is parked on a host prompt. */
+	hangOnStop = false;
 	/** How long `start` stays pending, standing in for a turn that has not ended. */
 	startDelayMs = 0;
 	transcript: DisplayMessageLike[] = [{ message: { role: "user", content: "do the thing", id: "u1" } }];
@@ -37,6 +44,7 @@ class FakeCore implements ClineCoreLike {
 	}
 	send(input: { sessionId: string; prompt: string }): unknown {
 		this.sent.push(input);
+		this.duringSend?.((event) => this.listener?.(event));
 		return undefined;
 	}
 	abort(sessionId: string): unknown {
@@ -45,6 +53,9 @@ class FakeCore implements ClineCoreLike {
 	}
 	stop(sessionId: string): unknown {
 		this.stopped.push(sessionId);
+		if (this.hangOnStop) {
+			return new Promise(() => {});
+		}
 		return undefined;
 	}
 	subscribe(listener: (event: CoreSessionEventLike) => void): () => void {
@@ -299,6 +310,61 @@ describe("createClineCoreAgent", () => {
 		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
 
 		expect(seen.map((event) => event.type)).toEqual(["status"]);
+	});
+
+	it("closes the turn when a follow-up's boundary arrives before `send` resolves", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const agent = createClineCoreAgent({ core, store, tracker, buildConfig: () => ({}) });
+		await agent.startTask({ text: "write an essay" });
+		tracker.turnStarted();
+
+		// An interactive follow-up sent into an idle session runs its whole turn inside `send`, boundary
+		// event included, so the phase must already be settled by the time the promise resolves.
+		core.duringSend = (emit) => emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.sendInput("sess-1", "again");
+
+		expect(tracker.current()).toBe("completed");
+	});
+
+	it("keeps a follow-up queued into a running turn streaming", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const agent = createClineCoreAgent({ core, store, tracker, buildConfig: () => ({}) });
+		await agent.startTask({ text: "write an essay" });
+		tracker.turnStarted();
+
+		// Queued delivery resolves while the turn is still going: no boundary has been reported, so nothing
+		// may close it — a blanket "send resolved, therefore done" would cut the footer mid-reply.
+		core.duringSend = (emit) => emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await agent.sendInput("sess-1", "and again");
+
+		expect(tracker.current()).toBe("streaming");
+	});
+
+	it("starts the next task even when stopping the previous session never finishes", async () => {
+		const core = new FakeCore();
+		core.hangOnStop = true;
+		const store = new HostStateStore({ platform: "android" });
+		const warnings: string[] = [];
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({}),
+			stopPreviousSessionMs: 20,
+			logger: { warn: (message) => warnings.push(message) },
+		});
+		await agent.startTask({ text: "first" });
+
+		await agent.startTask({ text: "second" });
+
+		// The transcript was already cleared for the new task; blocking on a wedged stop left a blank chat
+		// with no request in flight and no error the user could act on.
+		expect(core.startInputs.map((input) => input.prompt)).toEqual(["first", "second"]);
+		expect(warnings.join("\n")).toInclude("did not finish within 20ms");
 	});
 });
 

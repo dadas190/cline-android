@@ -19,7 +19,7 @@ import { primaryWorkspaceRoot, type HostStateStore } from "../rpc/host-state";
 import { displayUserText, projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
 import type { HostSessionHistoryRecord } from "./history";
 import { PartialStream } from "./partial-stream";
-import type { TurnPhase, TurnTracker } from "./turn-tracker";
+import { isPendingAskPhase, type TurnPhase, type TurnTracker } from "./turn-tracker";
 import type { AgentClient, AgentEvent, StartTaskInput } from "./agent-client";
 import { asRecord } from "./tool-row";
 
@@ -119,6 +119,12 @@ export interface ClineCoreAgentOptions {
 	interactions?: { hostRows(): readonly HostClineMessage[] };
 	/** Coalescing window for streaming snapshots; tests shrink or widen it. */
 	streamCoalesceMs?: number;
+	/**
+	 * How long to wait for a previous session to stop before starting the next task anyway. Stopping an
+	 * interactive session whose loop is parked on a host prompt does not finish until that prompt
+	 * settles, and a new task must never be held hostage by the conversation the user just left.
+	 */
+	stopPreviousSessionMs?: number;
 }
 
 export interface ClineCoreAgent extends AgentClient {
@@ -225,11 +231,6 @@ function longerRow(projected: HostClineMessage, streaming: HostClineMessage): Ho
 	return { ...projected, text: streamingText.length >= projectedText.length ? streamingText : projectedText, partial: true };
 }
 
-/** Phases where the user owes the next input, so a runtime status flip must not steal the footer. */
-function isPendingAskPhase(phase: TurnPhase | undefined): boolean {
-	return phase === "awaiting_approval" || phase === "awaiting_followup";
-}
-
 export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreAgent {
 	const { core, store, tracker } = options;
 	const warn = options.logger?.warn ?? ((message: string) => console.warn(message));
@@ -242,6 +243,19 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * their session id, so the adapter subscribes first and adopts the id from the first one it sees.
 	 */
 	let startingSession = false;
+	/**
+	 * Whether the runtime has a turn running that has not reported its boundary yet.
+	 *
+	 * The footer's Thinking/Cancel comes from `turnState.phase`, and for an interactive session the only
+	 * thing that closes a turn is its `status: idle` (or `ended`) envelope — there is no `ended` between
+	 * turns. This records that such a boundary is still owed, so a call whose promise resolves only *after*
+	 * the whole turn ran (`core.send` on an idle session runs it to completion in `runTurn`) can tell
+	 * "the reply is over" from "the message was queued into a turn that is still going", and stamp the
+	 * phase accordingly. Without it, a follow-up's completion event arrived and was then overwritten by a
+	 * `streaming` phase set after the await: the footer sat on Thinking… with a Cancel button on a turn
+	 * that had finished minutes ago.
+	 */
+	let turnInFlight = false;
 	let unsubscribe: (() => void) | null = null;
 	let seq = 0;
 	let refreshInFlight: Promise<void> | null = null;
@@ -334,6 +348,36 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * with `partial` cleared — collapsed by default and toggleable, exactly what the desktop shows for a
 	 * finished thinking block. Each row is corrected once: the webview keeps it from there.
 	 */
+	/**
+	 * Stop the session the user is leaving without letting it hold up the one they are starting.
+	 *
+	 * Stopping an interactive session whose loop is parked on a host prompt (an approval or a question nobody
+	 * answered) does not finish until that prompt settles. `TaskService.newTask` clears the transcript before
+	 * calling this, so an unbounded await produced exactly what was reported from a device: a blank chat, no
+	 * request in flight, and no error the user could act on. `newTask` settles pending prompts first; this is
+	 * the backstop for any other way a stop can wedge.
+	 */
+	const stopWithinBudget = async (id: string): Promise<void> => {
+		const budgetMs = options.stopPreviousSessionMs ?? 5000;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const stalled = new Promise<"stalled">((resolve) => {
+			timer = setTimeout(() => resolve("stalled"), budgetMs);
+		});
+		const outcome = await Promise.race([
+			Promise.resolve(core.stop(id)).then(
+				() => "stopped" as const,
+				() => "failed" as const,
+			),
+			stalled,
+		]);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+		if (outcome === "stalled") {
+			warn(`[host-bridge] stopping session ${id} did not finish within ${budgetMs}ms; starting the new task anyway`);
+		}
+	};
+
 	const collectStaleRows = (): HostClineMessage[] => {
 		const live = new Set(partial.current().map((row) => row.ts));
 		const closed: HostClineMessage[] = [];
@@ -467,6 +511,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			case "ended":
 				// The transcript is authoritative once the turn closes; drop the live rows so the
 				// final snapshot cannot carry a half-finished paragraph alongside the real one.
+				turnInFlight = false;
 				partial.reset();
 				tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? "completed");
 				void doRefresh();
@@ -478,13 +523,21 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// otherwise the footer would sit on "Thinking…" forever after a reply.
 				const status = event.payload.status;
 				if (status === "idle") {
+					// The boundary an interactive turn closes on. Whatever a caller was waiting for,
+					// it is owed no more.
+					turnInFlight = false;
 					partial.reset();
 					if (!isPendingAskPhase(tracker.current())) {
 						tracker.setPhase("completed");
 					}
 					void doRefresh();
-				} else if ((status === "running" || status === "starting") && !isPendingAskPhase(tracker.current())) {
-					tracker.setPhase("streaming");
+				} else if (status === "running" || status === "starting") {
+					turnInFlight = true;
+					if (isPendingAskPhase(tracker.current())) {
+						scheduleRefresh();
+					} else {
+						tracker.setPhase("streaming");
+					}
 				} else {
 					scheduleRefresh();
 				}
@@ -535,7 +588,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				sessionId = null;
 				unsubscribe?.();
 				unsubscribe = null;
-				await Promise.resolve(core.stop(previous)).catch(() => undefined);
+				await stopWithinBudget(previous);
 			}
 			// A new session is a new conversation: drop the previous one's cached transcript and row
 			// identity before anything can stream. Otherwise the first patch of the new turn composes
@@ -563,6 +616,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// afterwards meant nothing reached the screen while the agent worked: the chat sat on
 			// "Thinking…", and an approval card arrived as the transcript's only row — no prompt above it.
 			startingSession = true;
+			// `core.start` resolves when the turn ends, so the boundary is owed from here on — including
+			// for a session that never emits one because it was stopped instead of finished.
+			turnInFlight = true;
 			unsubscribe ??= core.subscribe(handleEnvelope);
 			const started = await core
 				.start({
@@ -589,7 +645,17 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		currentSessionId: () => sessionId,
 
 		async sendInput(id: string, text: string): Promise<void> {
+			// A follow-up sent into an idle session runs its entire turn inside this promise: `runTurn`
+			// awaits `completeInteractiveTurn`, so the turn's `status: idle` envelope can arrive before
+			// `send` resolves. Marking the boundary as owed first is what lets the check below tell that
+			// case apart from a message queued into a turn that is still running.
+			turnInFlight = true;
 			await Promise.resolve(core.send({ sessionId: id, prompt: text }));
+			// The reply finished while we were awaiting it and nothing else claimed the boundary: land the
+			// phase now, or the footer keeps showing Thinking… + Cancel for a turn that is already over.
+			if (!turnInFlight && tracker.current() === "streaming") {
+				tracker.turnCompleted();
+			}
 			scheduleRefresh();
 		},
 
@@ -606,6 +672,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				refreshQueued = false;
 			}
 			await Promise.resolve(core.stop(id));
+			// A stopped session reports no boundary of its own, and nothing is owed after it.
+			turnInFlight = false;
 			unsubscribe?.();
 			unsubscribe = null;
 			sessionId = null;
