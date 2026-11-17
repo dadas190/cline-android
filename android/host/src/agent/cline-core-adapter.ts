@@ -116,16 +116,7 @@ export interface ClineCoreAgentOptions {
 	 * feedback. A transcript refresh replaces `clineMessages` wholesale, so without this the row a
 	 * user is being asked to act on would disappear mid-prompt.
 	 */
-	interactions?: {
-		hostRows(): readonly HostClineMessage[];
-		/**
-		 * Settle an outstanding approval/question prompt. Present on the real `AskCoordinator`; used when
-		 * leaving a session, where the abandoned loop keeps re-asking until it stops being able to.
-		 */
-		cancelPending?(reason: string): void;
-		/** Drop host-owned rows (an approval card, an answered question) — see `cancelPending`. */
-		clearRows?(): void;
-	};
+	interactions?: { hostRows(): readonly HostClineMessage[] };
 	/** Coalescing window for streaming snapshots; tests shrink or widen it. */
 	streamCoalesceMs?: number;
 	/**
@@ -134,11 +125,6 @@ export interface ClineCoreAgentOptions {
 	 * settles, and a new task must never be held hostage by the conversation the user just left.
 	 */
 	stopPreviousSessionMs?: number;
-	/**
-	 * How often to settle an outstanding prompt while the previous session is being stopped, so its agent
-	 * loop cannot re-arm on a fresh approval and wedge that stop. 0 disables the retry; tests shrink it.
-	 */
-	settlePendingDuringStopMs?: number;
 	/**
 	 * Ship streaming rows down a dedicated channel (`UiService/subscribeToPartialMessage`) instead of
 	 * patching them into the state snapshot. Returns how many subscribers took them: zero means nobody is
@@ -386,40 +372,22 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 */
 	const stopWithinBudget = async (id: string): Promise<void> => {
 		const budgetMs = options.stopPreviousSessionMs ?? 5000;
-		const settleMs = options.settlePendingDuringStopMs ?? 250;
-		const reason = "The task was abandoned for a new one before this request was answered.";
-		const settle = options.interactions?.cancelPending;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const stalled = new Promise<"stalled">((resolve) => {
 			timer = setTimeout(() => resolve("stalled"), budgetMs);
 		});
-		// Denying a prompt does not end an abandoned turn. The loop takes the denial as a tool result and
-		// asks again — measured on device: cancel at +0 ms, a fresh `run_commands` approval at +103 ms, and
-		// the stop still unfinished 5 s later. So keep settling while waiting; each denial gives the aborted
-		// loop another chance to unwind instead of parking on a new prompt. Whatever it managed to publish
-		// goes with it: that card belongs to the conversation the user just left, and the webview's replica
-		// merges host rows into whatever epoch they were patched at.
-		const settleTimer = settle && settleMs > 0 ? setInterval(() => settle(reason), settleMs) : undefined;
-		try {
-			const outcome = await Promise.race([
-				Promise.resolve(core.stop(id)).then(
-					() => "stopped" as const,
-					() => "failed" as const,
-				),
-				stalled,
-			]);
-			if (outcome === "stalled") {
-				warn(`[host-bridge] stopping session ${id} did not finish within ${budgetMs}ms; starting the new task anyway`);
-			}
-		} finally {
-			if (timer !== undefined) {
-				clearTimeout(timer);
-			}
-			if (settleTimer !== undefined) {
-				clearInterval(settleTimer);
-			}
-			settle?.(reason);
-			options.interactions?.clearRows?.();
+		const outcome = await Promise.race([
+			Promise.resolve(core.stop(id)).then(
+				() => "stopped" as const,
+				() => "failed" as const,
+			),
+			stalled,
+		]);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+		if (outcome === "stalled") {
+			warn(`[host-bridge] stopping session ${id} did not finish within ${budgetMs}ms; starting the new task anyway`);
 		}
 	};
 
