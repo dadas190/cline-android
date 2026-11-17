@@ -109,8 +109,20 @@ export interface HostExtensionState {
 	[key: string]: unknown;
 }
 
+/**
+ * What this host ships with — deliberately stricter than the desktop (see `AutoApprovalSettings.ts` in
+ * `apps/vscode/src/shared`, where nearly everything is on). On a phone, nothing edits files or runs commands
+ * until the user turns those capabilities on.
+ *
+ * `version` is 2 rather than 1 because of how the webview decides whether to believe a snapshot: it keeps its
+ * own bundled defaults at version 1 and adopts incoming settings only when `incomingVersion > currentVersion`
+ * (`ExtensionStateContext.tsx:442`). At version 1 these settings lost every one of those comparisons, so the
+ * AutoApproveBar rendered the desktop's permissive defaults — "Read, Edit, Web Fetch, MCP" — while this host
+ * held `editFiles: false` and prompted for every edit. The bar advertised a permission the host did not have.
+ * Starting above 1 makes the first snapshot win; later user toggles arrive with higher versions still.
+ */
 const DEFAULT_AUTO_APPROVAL_SETTINGS: HostAutoApprovalSettings = {
-	version: 1,
+	version: 2,
 	enabled: true,
 	favorites: [],
 	maxRequests: 20,
@@ -161,8 +173,36 @@ export interface HostStateSeed {
 	 * put "Getting started" over a working, configured app.
 	 */
 	welcomeViewCompleted?: boolean;
+	/**
+	 * Auto-approval settings restored from disk, as the user last left them.
+	 *
+	 * The desktop keeps these in global state; without a file behind them here, a permission granted on the
+	 * bar evaporates when the app is killed and the next launch prompts for everything again — which reads to
+	 * the user exactly like the toggle being ignored. Every field is optional because what comes off disk may
+	 * have been written by an older build: it is merged over the shipped defaults, never replaces them.
+	 */
+	autoApprovalSettings?: {
+		version?: number;
+		enableNotifications?: boolean;
+		actions?: Partial<HostAutoApprovalSettings["actions"]>;
+	};
 }
 
+/** Restored settings over shipped defaults, field by field so a partial file cannot blank the rest. */
+function mergeAutoApprovalSettings(
+	restored: HostStateSeed["autoApprovalSettings"],
+): HostAutoApprovalSettings {
+	if (!restored) {
+		return DEFAULT_AUTO_APPROVAL_SETTINGS;
+	}
+	return {
+		...DEFAULT_AUTO_APPROVAL_SETTINGS,
+		...restored,
+		// A stored file with no version would land at 0 and lose the webview's adoption comparison forever.
+		version: restored.version ?? DEFAULT_AUTO_APPROVAL_SETTINGS.version,
+		actions: { ...DEFAULT_AUTO_APPROVAL_SETTINGS.actions, ...(restored.actions ?? {}) },
+	};
+}
 
 function buildSeed(seed: HostStateSeed): HostExtensionState {
 	return {
@@ -171,7 +211,7 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		queuedPrompts: [],
 		taskHistory: [],
 		shouldShowAnnouncement: false,
-		autoApprovalSettings: DEFAULT_AUTO_APPROVAL_SETTINGS,
+		autoApprovalSettings: mergeAutoApprovalSettings(seed.autoApprovalSettings),
 		browserSettings: DEFAULT_BROWSER_SETTINGS,
 		preferredLanguage: "English",
 		mode: seed.mode ?? "act",

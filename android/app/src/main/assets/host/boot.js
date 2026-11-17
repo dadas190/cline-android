@@ -581,6 +581,47 @@
 	}
 
 	/**
+	 * Where auto-approval settings are remembered: `approvals.json` next to `provider.json`, i.e.
+	 * `<filesDir>/host/`. The desktop keeps these in global state; this file is the only thing standing in for it.
+	 */
+	function autoApprovalPath() {
+		if (!providerPath) {
+			return null;
+		}
+		const nodePath = require("node:path");
+		return nodePath.join(nodePath.dirname(providerPath), "approvals.json");
+	}
+
+	/** The settings as the user left them, or undefined on a device that has never changed a toggle. */
+	function readAutoApprovalSettings() {
+		const approvalsPath = autoApprovalPath();
+		const fs = approvalsPath ? fileSystem() : null;
+		if (!fs || !approvalsPath) {
+			return undefined;
+		}
+		try {
+			const parsed = JSON.parse(fs.readFileSync(approvalsPath, "utf8").toString().replace(/^\uFEFF/, ""));
+			// Anything that is not the shape the host expects (a leftover file, a half-written one) is treated as
+			// absent so the shipped defaults apply rather than a half-populated permission set.
+			return parsed && typeof parsed === "object" && parsed.actions && typeof parsed.actions === "object"
+				? parsed
+				: undefined;
+		} catch (error) {
+			return undefined;
+		}
+	}
+
+	function writeAutoApprovalSettings(settings) {
+		const approvalsPath = autoApprovalPath();
+		const fs = approvalsPath ? fileSystem() : null;
+		if (!fs || !approvalsPath) {
+			throw new Error("no host state directory: providerJson was never passed to boot.js");
+		}
+		fs.mkdirSync(require("node:path").dirname(approvalsPath), { recursive: true });
+		fs.writeFileSync(approvalsPath, JSON.stringify(settings, null, "\t"), { mode: 0o600 });
+	}
+
+	/**
 	 * Tell the webview what this device already has: the provider it runs on (so the settings screens open filled
 	 * in rather than blank), and whether it still owes the user a welcome flow.
 	 *
@@ -595,6 +636,12 @@
 			seed.apiConfiguration = apiConfiguration;
 		}
 		seed.welcomeViewCompleted = readWelcomeCompleted() || Boolean(seed.apiConfiguration);
+		// What the user allowed last time is what this session runs on; with nothing stored the host's own
+		// defaults apply.
+		const storedApprovals = readAutoApprovalSettings();
+		if (storedApprovals) {
+			seed.autoApprovalSettings = storedApprovals;
+		}
 		return seed;
 	}
 
@@ -1243,6 +1290,9 @@
 					// Finishing the welcome flow happens in the webview. Writing it down is what stops the next launch
 					// from reading a fresh seed and opening onboarding over a working app.
 					persistWelcomeCompleted: writeWelcomeCompleted,
+					// Same for the AutoApproveBar: a permission granted here has to be the permission the next launch
+					// starts with, or the bar resets to defaults and every tool asks again.
+					persistAutoApprovalSettings: writeAutoApprovalSettings,
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,

@@ -23,7 +23,7 @@ import {
 } from "../agent/provider-config";
 import { registerModelsService, type HostProviderListing } from "./services/models-service";
 import { registerHistoryService, type HistoryService } from "./services/history-service";
-import { HostStateStore, type HostStateSeed } from "./host-state";
+import { HostStateStore, type HostAutoApprovalSettings, type HostStateSeed } from "./host-state";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
 import { registerTaskService } from "./services/task-service";
@@ -84,22 +84,38 @@ const consoleLogger: BridgeLogger = {
 	warn: (message) => console.warn(message),
 };
 
-export function registerBootServices(
-	router: RpcRouter,
-	seed: HostStateSeed = {},
-	logger: BridgeLogger = consoleLogger,
-	providerSettings?: ProviderSettingsWriter,
+/**
+ * Everything a host can supply beyond the router, seed and logger. An options object rather than more positional
+ * parameters: callers used to line up five `undefined`s to reach the ones they cared about, and a seventh slot
+ * would only have made that worse.
+ */
+export interface BootServiceHooks {
+	/** Persists provider settings saved from the settings screen; omit and those RPCs answer an error. */
+	providerSettings?: ProviderSettingsWriter;
 	/**
 	 * Persists "the user finished the welcome flow" so the next launch does not open it again. Optional like
 	 * `providerSettings`: a host with nowhere to write still works, it just forgets.
 	 */
-	persistWelcomeCompleted?: (completed: boolean) => void,
+	persistWelcomeCompleted?: (completed: boolean) => void;
+	/**
+	 * Persists auto-approval settings as the user leaves them, so a permission granted on the AutoApproveBar is
+	 * still granted after the app is killed. The other direction is `seed.autoApprovalSettings`.
+	 */
+	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void;
 	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what fills the settings
 	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
 	 */
-	providerListings?: () => Promise<readonly HostProviderListing[]>,
+	providerListings?: () => Promise<readonly HostProviderListing[]>;
+}
+
+export function registerBootServices(
+	router: RpcRouter,
+	seed: HostStateSeed = {},
+	logger: BridgeLogger = consoleLogger,
+	hooks: BootServiceHooks = {},
 ): HostBridge {
+	const { providerSettings, persistWelcomeCompleted, persistAutoApprovalSettings, providerListings } = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
 	const tracker = new TurnTracker(store);
@@ -113,7 +129,7 @@ export function registerBootServices(
 	});
 	let agent: AgentClient | null = null;
 
-	registerStateService(router, store, persistWelcomeCompleted);
+	registerStateService(router, store, persistWelcomeCompleted, persistAutoApprovalSettings);
 	registerUiService(router, events);
 
 	// History follows the conversation, and the two need each other: `TaskService` reports which session is
@@ -121,12 +137,20 @@ export function registerBootServices(
 	// indirection is because the history service is built after the task one — it needs the current id from
 	// it, while the task service only calls into history at runtime, never during construction.
 	let refreshHistory: () => void = () => {};
+	// The stored conversation currently on screen, if any. Starting a task clears it: from then on the
+	// transcript belongs to a live session again.
+	const viewed = { storedSessionId: null as string | null };
 	const tasks = registerTaskService(router, {
 		store,
 		tracker,
 		getAgent: () => agent,
 		interactions,
-		onSessionChange: () => refreshHistory(),
+		openedSessionId: () => viewed.storedSessionId,
+		onSessionChange: () => {
+			// Any task transition means the screen is no longer just a stored conversation being read.
+			viewed.storedSessionId = null;
+			refreshHistory();
+		},
 	});
 
 	const history = registerHistoryService(router, {
@@ -138,6 +162,9 @@ export function registerBootServices(
 		// TaskService knows the session it started; mid-turn that id only exists on the agent, which adopts it
 		// from the first event — so ask both, or deleting a task while it runs would leave its transcript up.
 		currentSessionId: () => tasks.currentSessionId() ?? agent?.currentSessionId?.() ?? null,
+		onOpenStoredSession: (sessionId) => {
+			viewed.storedSessionId = sessionId;
+		},
 		log: (message) => logger.warn(`[history] ${message}`),
 	});
 	refreshHistory = () => {

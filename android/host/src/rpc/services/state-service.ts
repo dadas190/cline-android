@@ -13,6 +13,11 @@ export function registerStateService(
 	router: RpcRouter,
 	store: HostStateStore,
 	persistWelcomeCompleted?: (completed: boolean) => void,
+	/**
+	 * Persists auto-approval settings so a permission the user granted survives the app being killed. Optional
+	 * like `persistWelcomeCompleted`: without it the toggle still works for this session and is forgotten after.
+	 */
+	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void,
 ): void {
 	router.registerStream("StateService", "subscribeToState", async (_message, emit, context) => {
 		const unsubscribe = store.subscribe((stateJson) => emit({ stateJson }));
@@ -45,16 +50,27 @@ export function registerStateService(
 		return {};
 	});
 
+	// The AutoApproveBar's toggles land here. `version` is what the webview bumps on every change, and it is
+	// also what the webview compares against before believing a snapshot back (see the note on
+	// `DEFAULT_AUTO_APPROVAL_SETTINGS`), so echo the incoming one rather than inventing a different number.
 	router.registerUnary("StateService", "updateAutoApprovalSettings", (message: AutoApprovalSettingsRequestShape) => {
 		const current = store.get().autoApprovalSettings;
-		store.patch({
-			autoApprovalSettings: {
-				...current,
-				version: message?.version ?? current.version + 1,
-				enableNotifications: message?.enableNotifications ?? current.enableNotifications,
-				actions: mergeActions(current.actions, message?.actions),
-			},
-		});
+		const next: HostAutoApprovalSettings = {
+			...current,
+			version: message?.version ?? current.version + 1,
+			enableNotifications: message?.enableNotifications ?? current.enableNotifications,
+			actions: mergeActions(current.actions, message?.actions),
+		};
+		store.patch({ autoApprovalSettings: next });
+		// Same rule as the welcome flag: a failed write must not fail the RPC. The toggle is live in this
+		// session either way; only its survival past a restart depends on the file.
+		if (persistAutoApprovalSettings) {
+			try {
+				persistAutoApprovalSettings(next);
+			} catch (error) {
+				console.warn(`[state] could not persist autoApprovalSettings: ${String(error)}`);
+			}
+		}
 		return {};
 	});
 }

@@ -12,7 +12,7 @@ import { isHostInbound, type HostInbound, type HostOutbound } from "./protocol";
 import { registerBootServices, type BridgeLogger, type HostBridge, type ProviderSettingsWriter } from "./rpc/boot-services";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import { RpcRouter } from "./rpc/router";
-import type { HostStateSeed } from "./rpc/host-state";
+import type { HostAutoApprovalSettings, HostStateSeed } from "./rpc/host-state";
 
 export interface HostTransport {
 	/** Deliver one frame to the webview. Receives a serializable object; JSON is Kotlin's job. */
@@ -46,20 +46,25 @@ export function createAndroidHost(options: {
 	 */
 	persistWelcomeCompleted?: (completed: boolean) => void;
 	/**
+	 * Persists auto-approval settings changed on the AutoApproveBar, so a permission granted in one session is
+	 * still granted after the app restarts. Omit it and the toggle lives only in memory.
+	 */
+	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void;
+	/**
 	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
 	 */
 	providerListings?: () => Promise<readonly HostProviderListing[]>;
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
-	const bridge = registerBootServices(
-		router,
-		options.seed ?? {},
-		options.logger ?? defaultLogger,
-		options.providerSettings,
-		options.persistWelcomeCompleted,
-		options.providerListings,
-	);
+	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger, {
+		...(options.providerSettings ? { providerSettings: options.providerSettings } : {}),
+		...(options.persistWelcomeCompleted ? { persistWelcomeCompleted: options.persistWelcomeCompleted } : {}),
+		...(options.persistAutoApprovalSettings
+			? { persistAutoApprovalSettings: options.persistAutoApprovalSettings }
+			: {}),
+		...(options.providerListings ? { providerListings: options.providerListings } : {}),
+	});
 	if (options.agent) {
 		bridge.attachAgent(options.agent);
 	}

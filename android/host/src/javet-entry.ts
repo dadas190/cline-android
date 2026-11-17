@@ -19,7 +19,7 @@
  */
 
 import { createAndroidHost, type AndroidHost, type HostTransport } from "./host";
-import type { HostStateSeed } from "./rpc/host-state";
+import type { HostAutoApprovalSettings, HostStateSeed } from "./rpc/host-state";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
@@ -120,6 +120,12 @@ export interface HostStartOptions {
 	 * `seed.welcomeViewCompleted`.
 	 */
 	persistWelcomeCompleted?: (completed: boolean) => void;
+	/**
+	 * Called when the user changes an auto-approval toggle so it survives the app being killed. The other direction
+	 * is `seed.autoApprovalSettings`. Without this the bar's state resets to the shipped defaults on next launch,
+	 * which looks to the user exactly like the toggle being ignored.
+	 */
+	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void;
 	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what the settings screen's
 	 * provider picker lists; with none the list comes back empty and the device cannot be pointed at a provider.
@@ -230,6 +236,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			: {}),
 		// Write-through for "the user finished the welcome flow". The seed carries it in; this carries it out.
 		...(options.persistWelcomeCompleted ? { persistWelcomeCompleted: options.persistWelcomeCompleted } : {}),
+		// And the same round trip for auto-approval: `seed.autoApprovalSettings` in, this out.
+		...(options.persistAutoApprovalSettings
+			? { persistAutoApprovalSettings: options.persistAutoApprovalSettings }
+			: {}),
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 	});

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { registerBootServices, type HostBridge } from "../src/rpc/boot-services";
 import { RpcRouter } from "../src/rpc/router";
 import type { HostInbound, HostOutbound } from "../src/protocol";
+
+const here = dirname(fileURLToPath(import.meta.url));
 
 interface TestBridge {
 	router: RpcRouter;
@@ -16,8 +21,7 @@ function setup(persistWelcomeCompleted?: (completed: boolean) => void): TestBrid
 		router,
 		{ platform: "android", workspaceRoot: "/sdcard/p" },
 		{ warn: () => {} },
-		undefined,
-		persistWelcomeCompleted,
+		{ ...(persistWelcomeCompleted ? { persistWelcomeCompleted } : {}) },
 	);
 	return { router, frames, bridge };
 }
@@ -179,6 +183,69 @@ describe("boot services: StateService unary", () => {
 		// Untouched flags keep their conservative default.
 		expect(settings.actions.executeSafeCommands).toBe(false);
 	});
+
+	it("ships an auto-approval version the webview will adopt rather than ignore", () => {
+		// The webview keeps its own bundled defaults and takes incoming settings only when
+		// `incomingVersion > currentVersion` (ExtensionStateContext.tsx:442). At the desktop's version 1, these
+		// stricter defaults lost every comparison: the AutoApproveBar rendered the desktop's permissive set —
+		// "Read, Edit, Web Fetch, MCP" — while this host held `editFiles: false` and prompted for each edit.
+		const bundled = readFileSync(join(here, "../../../apps/vscode/src/shared/AutoApprovalSettings.ts"), "utf8");
+		const bundledVersion = Number(bundled.match(/\bversion:\s*(\d+)/)?.[1]);
+
+		expect(Number.isFinite(bundledVersion)).toBe(true);
+		const { bridge } = setup();
+		expect(bridge.store.get().autoApprovalSettings.version).toBeGreaterThan(bundledVersion);
+	});
+
+	it("writes an auto-approval change through, so the next launch starts from it", async () => {
+		const saved: any[] = [];
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			persistAutoApprovalSettings: (settings) => saved.push({ ...settings }),
+		});
+
+		await call(router, "StateService", "updateAutoApprovalSettings", { version: 3, actions: { editFiles: true } });
+
+		expect(saved.length).toBe(1);
+		expect(saved[0].actions.editFiles).toBe(true);
+		// The version the webview sent is what gets stored — it is also what that page compares the next snapshot
+		// against, so a number invented here would make future updates lose.
+		expect(saved[0].version).toBe(3);
+	});
+
+	it("restores stored auto-approval settings over the shipped defaults", () => {
+		const router = new RpcRouter(() => {});
+		const bridge = registerBootServices(
+			router,
+			{ platform: "android", autoApprovalSettings: { version: 7, actions: { editFiles: true } } },
+			{ warn: () => {} },
+		);
+
+		const settings = bridge.store.get().autoApprovalSettings;
+		expect(settings.version).toBe(7);
+		expect(settings.actions.editFiles).toBe(true);
+		// A file written before a field existed must not switch the fields it never mentioned off.
+		expect(settings.actions.readFiles).toBe(true);
+		expect(settings.actions.executeSafeCommands).toBe(false);
+	});
+
+	it("answers the toggle even when the write-through fails", async () => {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			persistAutoApprovalSettings: () => {
+				throw new Error("disk full");
+			},
+		});
+
+		await call(router, "StateService", "updateAutoApprovalSettings", { version: 4, actions: { useMcp: true } });
+
+		// The toggle is live regardless; only its survival past a restart needed the file. An error frame here
+		// would tell the user their tap failed when it did not.
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+		expect(bridge.store.get().autoApprovalSettings.actions.useMcp).toBe(true);
+	});
 });
 
 describe("boot services: UiService", () => {
@@ -229,7 +296,10 @@ describe("boot services: ModelsService provider settings save", () => {
 	}, listings?: () => Promise<any[]>): TestBridge {
 		const frames: HostOutbound[] = [];
 		const router = new RpcRouter((frame) => frames.push(frame));
-		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, writer, undefined, listings);
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			...(writer ? { providerSettings: writer } : {}),
+			...(listings ? { providerListings: listings } : {}),
+		});
 		return { router, frames, bridge };
 	}
 
@@ -293,9 +363,11 @@ describe("boot services: ModelsService provider settings save", () => {
 			{ platform: "android", mode: "plan" },
 			{ warn: () => {} },
 			{
-				save: (patch) => {
-					saved.push(patch);
-					return { providerId: "anthropic", configured: true };
+				providerSettings: {
+					save: (patch) => {
+						saved.push(patch);
+						return { providerId: "anthropic", configured: true };
+					},
 				},
 			},
 		);

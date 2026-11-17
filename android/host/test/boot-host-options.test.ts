@@ -60,6 +60,7 @@ describe("boot.js -> startHost options", () => {
 			"bridge",
 			"seed",
 			"persistWelcomeCompleted",
+			"persistAutoApprovalSettings",
 			"shell",
 			"target",
 			"newCore",
@@ -70,5 +71,14 @@ describe("boot.js -> startHost options", () => {
 		]) {
 			expect(declared.has(key), `HostStartOptions no longer declares "${key}"`).toBe(true);
 		}
+	});
+
+	it("hands the auto-approval writer to the entry point, not just a local function", () => {
+		// boot.js defines writeAutoApprovalSettings; if it stops being passed up, toggles work for one session
+		// and reset on the next launch — which is indistinguishable from the host ignoring them.
+		expect(bootSource).toMatch(/function writeAutoApprovalSettings\(/);
+		expect(bootSource).toMatch(/persistAutoApprovalSettings: writeAutoApprovalSettings,/);
+		// And the file has to be read back into the seed, or nothing restores it.
+		expect(bootSource).toMatch(/seed\.autoApprovalSettings = storedApprovals/);
 	});
 });

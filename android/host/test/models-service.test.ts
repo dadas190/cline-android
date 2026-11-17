@@ -37,11 +37,8 @@ function setup(options: {
 	const router = new RpcRouter((frame) => frames.push(frame));
 	let current = options.selection;
 	const requests: string[] = [];
-	registerBootServices(
-		router,
-		{ platform: "android" },
-		{ warn: () => {} },
-		{
+	registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+		providerSettings: {
 			save: (patch) => {
 				const merged = mergeProviderSelection(current, patch);
 				if (!merged) {
@@ -65,7 +62,7 @@ function setup(options: {
 						},
 					}),
 		},
-	);
+	});
 	return { router, frames, stored: () => current, requests };
 }
 
@@ -223,11 +220,8 @@ describe("ModelsService.writeProviderConfig / commitModelSelection", () => {
 		const frames: HostOutbound[] = [];
 		const router = new RpcRouter((frame) => frames.push(frame));
 		let current = configured;
-		const bridge = registerBootServices(
-			router,
-			{ platform: "android" },
-			{ warn: () => {} },
-			{
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			providerSettings: {
 				save: (patch) => {
 					const merged = mergeProviderSelection(current, patch);
 					if (!merged) {
@@ -238,7 +232,7 @@ describe("ModelsService.writeProviderConfig / commitModelSelection", () => {
 				},
 				current: () => current,
 			},
-		);
+		});
 
 		await call(router, "commitModelSelection", {
 			providerId: "openai-compatible",
@@ -401,7 +395,9 @@ describe("ModelsService/listProviders", () => {
 	function setupListings(listProviders?: () => Promise<readonly HostProviderListing[]>): Harness {
 		const frames: HostOutbound[] = [];
 		const router = new RpcRouter((frame) => frames.push(frame));
-		registerBootServices(router, { platform: "android" }, { warn: () => {} }, undefined, undefined, listProviders);
+		registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			...(listProviders ? { providerListings: listProviders } : {}),
+		});
 		return { router, frames, stored: () => undefined, requests: [] };
 	}
 
