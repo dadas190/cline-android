@@ -166,9 +166,16 @@ first screen:
 - `UiService.initializeWebview`, `scrollToSettings`, `onDidShowAnnouncement`, and the
   navigation event streams (`subscribeToHistoryButtonClicked`, …) fed by `UiEventBus`, so
   the Kotlin layer can post navigation events without touching protos.
-- Parked streams: `subscribeToPartialMessage` stays open and emits nothing (the webview keeps its defaults instead of
-  getting an error frame), and logs once at registration so the gap stays visible until the turn-state adapter lands.
-  `subscribeToMcpServers` is live — see **MCP on a phone** below.
+- `UiService.subscribeToPartialMessage` — streaming text/reasoning rows, one frame per row (`agent/partial-bus.ts`).
+  This is the desktop's channel and it exists to keep repaints cheap: patching `clineMessages` into a state snapshot
+  re-serializes the whole conversation for one paragraph of new text, which on a phone made typing look choppy even
+  though the provider batches were identical to VS Code's (~20 tokens per flush). Rows carry the current transcript
+  `epoch` (an unstamped row reads as epoch 0 to `messageReducer.applyMessage` and is dropped as stale once any task
+  has raised the fence) and a `seq` from the adapter's own counter, so each publish wins over the last for that `ts`.
+  With no subscriber — the page not mounted yet, or recreated mid-turn — `publish` returns 0 and the adapter patches
+  snapshots instead, so streaming cannot silently stop.
+- Parked streams: `subscribeToMcpServers` is live — see **MCP on a phone** below; parked ones stay open and emit
+  nothing (the webview keeps its defaults instead of getting an error frame) and log once at registration.
 - `TaskService.newTask` / `cancelTask` / `clearTask` / `askResponse` drive an `AgentClient`
   port (`src/agent/agent-client.ts`). The only implementation that imports `@cline/core`
   will be `cline-core-adapter.ts`, so everything else — RPC services included — runs and is
@@ -516,6 +523,39 @@ whole reply. The adapter adopts the id from the first session event and exposes 
 message typed during or right after the first reply hits the "no active session" guard. A message sent
 while the agent is still working is queued by the runtime and drained when that turn ends, matching
 desktop.
+
+**`core.send()` has the same shape as `start()`:** for an idle interactive session, `runTurn` awaits
+`completeInteractiveTurn` before resolving, so a follow-up's whole turn — boundary envelope included —
+runs inside that promise. Anything that stamps the footer must do it *before* awaiting, not after:
+`askResponse` used to call `tracker.turnStarted()` on the far side of the await, which stamped
+`streaming` over the `completed` the turn had just reported, and nothing flipped it back — Thinking… +
+Cancel under a reply that finished minutes ago. The adapter keeps `turnInFlight` (owed a boundary; cleared
+by `status: idle` / `ended`) so `sendInput` can tell "the reply is over" from "queued into a turn still
+running" and close the phase only in the first case.
+
+### New Task over an unanswered ask
+
+An unanswered approval/question blocks the agent loop, and stopping that session does not finish until the
+prompt settles — while `startTask` stops it first, after `newTask` had already bumped the fence. That was a
+blank chat with no request in flight and no error to act on. So `newTask` settles the prompt
+(`interactions.cancelPending`) and drops its rows before starting, and `startTask` gives the stop a bounded
+wait (`stopPreviousSessionMs`, 5 s) rather than blocking forever.
+
+Two things measured on device, which constrain any further work here:
+
+- **Denying a prompt once does not end the abandoned turn.** The loop takes the denial as a tool result and asks
+  again (~100 ms later), parking the stop on the new prompt. Settling it *repeatedly* while waiting makes that
+  session tear down fast — and then `core.start()` throws `Cannot read properties of undefined (reading
+  'pending')`, because a new session is being created while the runtime is still tearing the old one down. That
+  turned a stuck card into a failed task, so it was reverted (`61d0f79`); do not re-add the retry loop without
+  addressing the start/stop race first.
+- **A stopped session keeps producing events**, and because the new session's id is unknown until its first
+  envelope, the adapter adopted the dying one and republished its transcript into the fresh epoch (stale rows,
+  plus a footer that flipped back to Thinking under a task that had already answered). `abandonedSessionId`
+  drops those envelopes. **Residual:** rows from the replaced conversation can still surface ~20 s later in the
+  same session (`text`/`command`/`error`, minted consecutively by one refresh) — the leak has a second source
+  not yet identified, and it is cosmetic: the new task answers correctly. Fixing it needs approval prompts to
+  carry their session id, or the SDK to serialise stop-then-start.
 
 ## The Kotlin app shell (`app/`)
 

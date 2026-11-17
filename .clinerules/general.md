@@ -158,8 +158,15 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `settings.json` (the whole preference slice, rewritten on each change — not a diff, so the file stays readable). The
   key list is `PERSISTED_STATE_KEYS` in `host-state.ts`; reads go through `sanitizeUserSettings` so an edited file can only
   supply preferences, never `clineMessages`/`turnState`/availability flags.
-- **Long builds beat the 30s tool timeout only in the background:** `setsid nohup … > /tmp/x.log 2>&1 &` then poll the log
-  (a foreground `sleep 45; tail` dies at 30s). Applies to Gradle, `adb install` of the ~260 MB APK, and the esbuild bundles.
+- **Detached builds: verify artifacts, never log tails.** A job detached from `run_commands` (`setsid nohup … &` inside
+  `wsl.exe`, or `Start-Process`) can be killed before it writes anything, leaving the *previous* run's log behind — which
+  then reads as `BUILD SUCCESSFUL` while nothing was staged. The WSL distro idles out when no console stays attached;
+  Gradle/`adb install` detached from Windows usually work but must still be confirmed. Confirm by artifact size + mtime,
+  and grep the bundle for a symbol you just added (`grep -c subscribeToPartialMessage app/build/generated/assets/host/cline-host.cjs`)
+  before trusting a device result — one "the fix didn't work" run was an APK that never contained it.
+- **The host bundle in the 30 s window:** `timeout 28 env ESBUILD_BINARY_PATH=$HOME/tools/package/bin/esbuild ~/.bun/bin/bun esbuild.mjs`
+  in the foreground is enough — `dist/cline-host.cjs` is written before the slow ~19 MB `cline-core.cjs` step, so a timeout
+  kill leaves a good host bundle and the previous core bundle intact. Rebuild core only when SDK code changed.
 - Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
   `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
 
