@@ -171,6 +171,23 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **The host bundle in the 30 s window:** `timeout 28 env ESBUILD_BINARY_PATH=$HOME/tools/package/bin/esbuild ~/.bun/bin/bun esbuild.mjs`
   in the foreground is enough — `dist/cline-host.cjs` is written before the slow ~19 MB `cline-core.cjs` step, so a timeout
   kill leaves a good host bundle and the previous core bundle intact. Rebuild core only when SDK code changed.
+- **Gradle stages the host bundle; never copy it into `src/main/assets`.** `:app:stageHostBundle` syncs
+  `host/dist/{cline-host.cjs,cline-core.cjs}` into `app/build/generated/assets/host`. Dropping a copy beside the committed
+  `boot.js` makes `mergeDebugAssets` fail with "Duplicate resources". Build the bundle in WSL, then run Gradle on Windows.
+- **Windows git commits need gitleaks and bun on PATH.** The husky pre-commit runs `gitleaks git …` then `bunx lint-staged`;
+  neither is installed on this machine's Windows PATH by default (the hook fails with "gitleaks is required", then
+  "bunx: command not found"). Both now live under `%LOCALAPPDATA%\Programs\{gitleaks,bun}` — `bunx.exe` is a copy of
+  `bun.exe`, which dispatches on argv[0] — so export them before committing:
+  `PATH="/c/Users/David/AppData/Local/Programs/gitleaks:/c/Users/David/AppData/Local/Programs/bun:$PATH"`. lint-staged's
+  globs cover only `sdk/**` and `apps/{cli,cline-hub,examples}/**`, so android changes are scanned but not reformatted.
+- **A wrong label in the chat usually means a row field the host never set.** Command rows read their status from
+  `commandCompleted` / output-present / is-last (`ChatRow.tsx`), and this host set none of them, so every finished shell command
+  showed "Skipped". Read the flag's derivation before blaming the renderer — and note `commandCompleted` has no field in
+  `proto/cline/ui.proto`, so it only travels on hosts that post rows as plain JSON (Android) rather than through proto.
+- **Two display gaps left open after the ordering fix:** an answered approval card stays on screen (`dropRow` cannot remove a
+  row the webview already merged at the current epoch — only an epoch bump truncates; the way through is to hand the projected
+  command row the card's `ts` instead of dropping it), and a `command_output` projection can come out empty when the SDK's tool
+  result carries no text, so output appears only inside the model's prose.
 - Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
   `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
 
