@@ -18,12 +18,26 @@ export const UI_EVENTS = [
 
 export type UiEventName = (typeof UI_EVENTS)[number];
 
-type Listener = () => void;
+/**
+ * Channels whose events carry something beyond "it happened".
+ *
+ * `addToInput` pushes text into the composer (proto `String.value`) and `showWebview` asks the page to come to
+ * the front (proto `ShowWebviewEvent.preserveEditorFocus`). Both are subscribed to on every boot, so an
+ * unregistered stream is two console errors per launch plus a feature that does nothing when it is finally wired up.
+ */
+export const UI_VALUE_EVENTS = ["addToInput", "showWebview"] as const;
+
+export type UiValueEventName = (typeof UI_VALUE_EVENTS)[number];
+
+/** Payload-carrying events: `addToInput` sends a string, `showWebview` the preserveEditorFocus flag. */
+export type UiValueEventPayload = string | boolean;
+
+type Listener = (payload?: UiValueEventPayload) => void;
 
 export class UiEventBus {
-	private readonly listeners = new Map<UiEventName, Set<Listener>>();
+	private readonly listeners = new Map<string, Set<Listener>>();
 
-	subscribe(name: UiEventName, listener: Listener): () => void {
+	subscribe(name: UiEventName | UiValueEventName, listener: Listener): () => void {
 		let set = this.listeners.get(name);
 		if (!set) {
 			set = new Set();
@@ -39,18 +53,18 @@ export class UiEventBus {
 		};
 	}
 
-	emit(name: UiEventName): number {
+	emit(name: UiEventName | UiValueEventName, payload?: UiValueEventPayload): number {
 		const set = this.listeners.get(name);
 		if (!set) {
 			return 0;
 		}
 		for (const listener of [...set]) {
-			listener();
+			listener(payload);
 		}
 		return set.size;
 	}
 
-	subscriberCount(name: UiEventName): number {
+	subscriberCount(name: UiEventName | UiValueEventName): number {
 		return this.listeners.get(name)?.size ?? 0;
 	}
 }

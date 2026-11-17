@@ -275,6 +275,31 @@ describe("boot services: UiService", () => {
 		await pending;
 	});
 
+	it("carries text into the composer and raises the page for the app", async () => {
+		const { router, frames, bridge } = setup();
+
+		// Both streams are opened by the page on every boot. Without a handler each launch logged
+		// "No streaming handler for UiService/…" and the feature silently did nothing.
+		const addPending = openStream(router, "UiService", "subscribeToAddToInput", "sub-add");
+		await tick();
+		bridge.events.emit("addToInput", "@file:app.ts");
+		await tick();
+		expect(payloads(frames, "sub-add")).toEqual([{ value: "@file:app.ts" }]);
+		await cancel(router, "sub-add");
+		await addPending;
+
+		const showPending = openStream(router, "UiService", "subscribeToShowWebview", "sub-show");
+		await tick();
+		bridge.events.emit("showWebview", true);
+		await tick();
+		expect(payloads(frames, "sub-show")).toEqual([{ preserveEditorFocus: true }]);
+		await cancel(router, "sub-show");
+		await showPending;
+
+		// A cancelled subscription leaves nothing behind to receive the next event.
+		expect(bridge.events.emit("addToInput", "ignored")).toBe(0);
+	});
+
 	it("keeps parked streams open instead of answering with an error", async () => {
 		const { router, frames } = setup();
 
