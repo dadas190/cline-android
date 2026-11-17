@@ -104,6 +104,14 @@ export class AskCoordinator {
 	 * pending approval prompt out from under the user, or an answer they just typed.
 	 */
 	private readonly rows: HostClineMessage[] = [];
+	/**
+	 * Approval cards the user already answered: tool call id -> the card's row id, kept so the transcript
+	 * row for that call can take it over (`toolRowLifecycle`, wired in `cline-core-adapter`). Removing a
+	 * row from host state cannot remove it from the screen — same-epoch webview merges never truncate — so
+	 * without this an answered prompt sits under its own replacement forever. Bounded because a card whose
+	 * turn was aborted before its tool call persisted will never be claimed.
+	 */
+	private readonly retiredCards = new Map<string, number>();
 
 	constructor(private readonly deps: AskCoordinatorDeps) {}
 
@@ -174,6 +182,26 @@ export class AskCoordinator {
 		return this.pending !== undefined;
 	}
 
+	/** The tool call whose approval card is on screen awaiting the user. */
+	pendingToolCallId(): string | undefined {
+		return this.pending?.kind === "approval" ? this.pending.toolCallId : undefined;
+	}
+
+	/**
+	 * Give a resolved approval card's row id to the transcript row for the same call, once.
+	 *
+	 * The projection asks here so the answered card is replaced in place instead of being left on screen
+	 * under the row that stands for what the user decided.
+	 */
+	claimRetiredRow(toolCallId: string): number | undefined {
+		const ts = this.retiredCards.get(toolCallId);
+		if (ts === undefined) {
+			return undefined;
+		}
+		this.retiredCards.delete(toolCallId);
+		return ts;
+	}
+
 	/**
 	 * Route a webview `askResponse`. Returns true when it settled the pending ask; false means
 	 * nothing was pending, or the reply was a typed chat message and the caller should treat the
@@ -216,9 +244,10 @@ export class AskCoordinator {
 		this.pending = undefined;
 
 		const approved = responseType === "yesButtonClicked";
-		// The ask row has done its job: an approved call gets a transcript row of its own, and a
-		// rejection is carried by the feedback row below plus whatever the model says next.
+		// The ask row has done its job: the transcript's own row for this call replaces it, taking the
+		// card's id so the webview updates that row rather than appending a second one under a dead prompt.
 		this.dropRow(pending.messageTs);
+		this.retainCard(pending.toolCallId, pending.messageTs);
 		if (!approved && text?.trim()) {
 			this.append({ ts: this.nextTs(), type: "say", say: "user_feedback", text, partial: false });
 		}
@@ -240,6 +269,8 @@ export class AskCoordinator {
 		}
 		this.pending = undefined;
 		if (pending.kind === "approval") {
+			// The card stays on screen — the user should still see what was asked — and every caller pairs a
+			// cancel with a conversation reset, so it cannot end up duplicated beside a later transcript row.
 			pending.resolve({ approved: false, reason });
 		} else {
 			pending.reject(new Error(reason));
@@ -250,6 +281,7 @@ export class AskCoordinator {
 	/** Drop host-owned rows too; a new task must not inherit the last one's prompts and answers. */
 	clearRows(): void {
 		this.rows.length = 0;
+		this.retiredCards.clear();
 	}
 
 	private messages(): HostClineMessage[] {
@@ -282,6 +314,21 @@ export class AskCoordinator {
 			this.rows.splice(at, 1);
 		}
 		this.patchMessages(this.messages().filter((row) => row.ts !== ts));
+	}
+
+	/** Keep an answered card's id available for the transcript row that replaces it; newest entries win. */
+	private retainCard(toolCallId: string | undefined, ts: number): void {
+		if (!toolCallId) {
+			return;
+		}
+		this.retiredCards.set(toolCallId, ts);
+		while (this.retiredCards.size > 32) {
+			const oldest = this.retiredCards.keys().next();
+			if (oldest.done === true) {
+				break;
+			}
+			this.retiredCards.delete(oldest.value);
+		}
 	}
 
 	/** Publish the ask row together with its phase as a single webview snapshot. */

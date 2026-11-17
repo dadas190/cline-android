@@ -121,6 +121,21 @@ export interface ProjectOptions {
 	 */
 	adoptTs?: (say: string | undefined, text: string) => number | undefined;
 	/**
+	 * Reconcile a tool row with an approval prompt the host put on screen for the same call.
+	 *
+	 * A card is a host row, and the webview appends unseen `ts` values without ever truncating within an
+	 * epoch: dropping the card after the user answers leaves a dead prompt on screen forever, while the
+	 * transcript's own row for that call appears beside it. So while the card is open the projection emits
+	 * nothing (the card *is* the row), and once it has been answered the projected row takes the card's id
+	 * and replaces it in place.
+	 */
+	toolRowLifecycle?: {
+		/** A card for this call is on screen awaiting the user. */
+		isPending(toolCallId: string): boolean;
+		/** The card was answered; its id is this row's now. Called once per call. */
+		claim(toolCallId: string): number | undefined;
+	};
+	/**
 	 * Workspace root used to shorten the paths a tool row shows. Omit it and rows carry whatever the model wrote —
 	 * on Termux that is an absolute path whose first 45 characters are the same prefix every row repeats.
 	 */
@@ -209,10 +224,17 @@ function resultToText(content: unknown): string {
 		return truncateResult(content);
 	}
 	if (!Array.isArray(content)) {
-		return content === undefined ? "" : truncateResult(JSON.stringify(content));
+		if (content === undefined) {
+			return "";
+		}
+		const record = structuredText(content, false);
+		return truncateResult(record ?? JSON.stringify(content));
 	}
 	const parts: string[] = [];
 	let media = 0;
+	// Several commands share one result, so name each output with the command that produced it; a single
+	// command needs no label, because its row sits right above this one.
+	const labelCommands = content.filter((item) => item !== null && typeof item === "object").length > 1;
 	for (const raw of content) {
 		if (typeof raw === "string") {
 			parts.push(raw);
@@ -226,12 +248,61 @@ function resultToText(content: unknown): string {
 			parts.push(record.text);
 		} else if (record.type === "image" || record.type === "file") {
 			media += 1;
+		} else {
+			const structured = structuredText(record, labelCommands);
+			if (structured !== undefined) {
+				parts.push(structured);
+			}
 		}
 	}
 	if (media > 0) {
 		parts.push(`[${media} non-text output block(s)]`);
 	}
 	return truncateResult(parts.join("\n"));
+}
+
+/**
+ * The shape a tool really returned, when it is not a content block.
+ *
+ * `{ type: "text", text }` is the documented form, but the runtime persists whatever a tool produced, and
+ * `run_commands` answers with one `{ query, result, success }` per command. Reading only `text` turned
+ * every shell run into an empty output row on device — stdout survived nowhere but the model's prose.
+ * Returns `undefined` when nothing readable is in there, so a genuinely unknown payload still falls
+ * through rather than being dressed up.
+ */
+function structuredText(value: unknown, labelCommands: boolean): string | undefined {
+	if (value === null || typeof value !== "object") {
+		return undefined;
+	}
+	const record = value as Record<string, unknown>;
+	const command = firstString(record, ["query", "command", "cmd"]);
+	const body = firstString(record, ["result", "output", "stdout", "message"]) ?? firstString(record, ["content"]);
+	if (body === undefined && command === undefined) {
+		return undefined;
+	}
+	const lines: string[] = [];
+	if (labelCommands && command !== undefined) {
+		lines.push(`$ ${command}`);
+	}
+	if (body !== undefined) {
+		lines.push(body);
+	}
+	// `run_commands` reports a failing command inside the payload and leaves `is_error` unset, so without
+	// this a non-zero exit would read as a clean run.
+	if (record.success === false) {
+		lines.push("[command reported failure]");
+	}
+	return lines.join("\n");
+}
+
+function firstString(record: Record<string, unknown>, keys: string[]): string | undefined {
+	for (const key of keys) {
+		const value = record[key];
+		if (typeof value === "string") {
+			return value;
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -278,7 +349,12 @@ export function projectDisplayMessages(
 	let taskRowEmitted = false;
 
 	/** Stamps identity (`ts`) plus freshness (`seq`, `epoch`) the webview merges on. */
-	const emit = (make: (ts: number) => HostClineMessage, partKey?: string): void => {
+	const emit = (
+		make: (ts: number) => HostClineMessage,
+		partKey?: string,
+		/** An approval card the host put on screen for this tool call, if there is one. */
+		callCard?: { isPending(): boolean; claim(): number | undefined },
+	): void => {
 		const key = `${rowKeyBase}#${partKey ?? `p${partIndex}`}`;
 		partIndex += 1;
 		const known = identity?.get(key);
@@ -290,9 +366,16 @@ export function projectDisplayMessages(
 			messages.push({ ...make(known), seq, epoch: options.epoch });
 			return;
 		}
+		// A card for this call is on screen waiting for the user: it *is* the row until it gets an answer,
+		// and emitting a second one would show the same command twice. Nothing is minted while hidden, so the
+		// claim below still has the card's id to take.
+		if (callCard?.isPending()) {
+			return;
+		}
 		// Minting an id: build the row first, since adopting a streamed row's id depends on what it says.
 		const row = make(options.baseTs);
-		const provisional = options.adoptTs?.(row.say, typeof row.text === "string" ? row.text : "");
+		const provisional =
+			callCard?.claim() ?? options.adoptTs?.(row.say, typeof row.text === "string" ? row.text : "");
 		if (provisional !== undefined) {
 			// This paragraph is already on screen as a streamed row; keep its id rather than appending a twin
 			// of it below.
@@ -412,20 +495,25 @@ export function projectDisplayMessages(
 					flushText();
 					flushReasoning();
 					const toolName = block.name ?? "";
-					if (block.id && toolName) {
-						toolNames.set(block.id, toolName);
+					const callId = block.id;
+					if (callId && toolName) {
+						toolNames.set(callId, toolName);
 					}
+					const lifecycle = options.toolRowLifecycle;
 					emit(
 						(ts) => {
 							const row = buildToolRow(toolName, block.input, ts, "say", options.cwd);
 							// Done, not skipped: the result is in the transcript. Without this the row reads
 							// "Skipped" as soon as anything lands after it.
-							if (isCommandTool(toolName) && block.id && settledToolCalls.has(block.id)) {
+							if (isCommandTool(toolName) && callId && settledToolCalls.has(callId)) {
 								return { ...row, commandCompleted: true };
 							}
 							return row;
 						},
-						block.id ? `tool:${block.id}` : undefined,
+						callId ? `tool:${callId}` : undefined,
+						callId && lifecycle
+							? { isPending: () => lifecycle.isPending(callId), claim: () => lifecycle.claim(callId) }
+							: undefined,
 					);
 					break;
 				}

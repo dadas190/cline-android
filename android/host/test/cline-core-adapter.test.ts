@@ -7,6 +7,7 @@ import {
 	type CoreSessionEventLike,
 } from "../src/agent/cline-core-adapter";
 import type { AgentEvent } from "../src/agent/agent-client";
+import { AskCoordinator } from "../src/agent/approvals";
 import type { DisplayMessageLike, HostClineMessage } from "../src/agent/display-mapping";
 import { HostStateStore } from "../src/rpc/host-state";
 import { TurnTracker } from "../src/agent/turn-tracker";
@@ -345,6 +346,51 @@ describe("createClineCoreAgent", () => {
 		await agent.sendInput("sess-1", "and again");
 
 		expect(tracker.current()).toBe("streaming");
+	});
+
+	it("replaces an answered approval card with the transcript row instead of stacking them", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const interactions = new AskCoordinator({ store, tracker });
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig: () => ({}),
+			interactions,
+		});
+		await agent.startTask({ text: "list files" });
+
+		const deciding = interactions.requestToolApproval({
+			toolCallId: "c1",
+			toolName: "run_commands",
+			input: { commands: ["ls"] },
+		});
+		await Promise.resolve();
+		// The runtime persists the assistant message (tool call included) while the prompt is still open.
+		core.transcript = [
+			entry("user", "do the thing"),
+			entry("assistant", [{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["ls"] } }]),
+		];
+		await agent.flush();
+
+		const whilePending = store.get().clineMessages as HostClineMessage[];
+		const card = whilePending.find((row) => row.ask === "command");
+		expect(card).toBeDefined();
+		// One row per command: the card on screen stands in for the transcript's.
+		expect(whilePending.filter((row) => row.say === "command")).toHaveLength(0);
+
+		interactions.resolvePending("yesButtonClicked");
+		await deciding;
+		await agent.flush();
+
+		const after = store.get().clineMessages as HostClineMessage[];
+		const commandRows = after.filter((row) => row.say === "command");
+		expect(commandRows).toHaveLength(1);
+		// It landed on the card's id, so the webview updates that row rather than appending under it.
+		expect(commandRows[0]?.ts).toBe(card?.ts);
+		expect(after.some((row) => row.ask === "command")).toBe(false);
 	});
 
 	it("puts a follow-up above the reply it asks for", async () => {

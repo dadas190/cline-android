@@ -193,6 +193,103 @@ describe("projectDisplayMessages", () => {
 		expect(messages[0]?.commandCompleted).toBeUndefined();
 	});
 
+	it("reads the { query, result, success } shape run_commands actually returns", () => {
+		// Straight off a device session file: the runtime persists whatever the tool returned, and reading
+		// only `{ type: "text" }` blocks turned every shell run into an empty output row — stdout survived
+		// nowhere but the model's prose.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["echo hi"] } }]),
+				entry("user", [
+					{ type: "tool_result", tool_use_id: "c1", name: "run_commands", content: [{ query: "echo hi", result: "hi", success: true }] },
+				]),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["command", "command_output"]);
+		expect(messages[1]?.text).toBe("hi");
+	});
+
+	it("names each output with its command when one call ran several", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", [
+					{
+						type: "tool_result",
+						tool_use_id: "c1",
+						name: "run_commands",
+						content: [
+							{ query: "pwd", result: "/repo", success: true },
+							{ query: "ls", result: "a.ts\nb.ts", success: true },
+						],
+					},
+				]),
+			],
+			opts,
+		);
+
+		expect(messages[0]?.text).toBe("$ pwd\n/repo\n$ ls\na.ts\nb.ts");
+	});
+
+	it("says when a command reported failure, since is_error stays unset", () => {
+		// `run_commands` carries the outcome inside the payload; without this a non-zero exit reads as a
+		// clean run.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", [
+					{
+						type: "tool_result",
+						tool_use_id: "c1",
+						name: "run_commands",
+						content: [{ query: "exit 3", result: "", success: false }],
+					},
+				]),
+			],
+			opts,
+		);
+
+		expect(messages[0]?.text).toContain("[command reported failure]");
+	});
+
+	it("lets an open approval card stand in for its tool row", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [
+					{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["ls"] } },
+					{ type: "tool_use", id: "c2", name: "read_file", input: { path: "/a.ts" } },
+				]),
+			],
+			{ ...opts, toolRowLifecycle: { isPending: (id) => id === "c1", claim: () => undefined } },
+		);
+
+		// The card on screen IS the row for `c1`; emitting it again would show the same command twice.
+		expect(messages.map((m) => m.say)).toEqual(["tool"]);
+	});
+
+	it("takes over an answered card's id instead of leaving it under the real row", () => {
+		const claims: string[] = [];
+		const lifecycle = {
+			isPending: () => false,
+			claim: (id: string) => {
+				claims.push(id);
+				return 777;
+			},
+		};
+		const identity = new Map<string, number>();
+		const transcript = [
+			entry("assistant", [{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["ls"] } }]),
+		];
+
+		const first = projectDisplayMessages(transcript, { ...opts, identity, toolRowLifecycle: lifecycle });
+		expect(first.messages[0]?.ts).toBe(777);
+
+		// Identity holds across refreshes, and the card is only taken once.
+		const second = projectDisplayMessages(transcript, { ...opts, baseTs: 9000, identity, toolRowLifecycle: lifecycle });
+		expect(second.messages[0]?.ts).toBe(777);
+		expect(claims).toEqual(["c1"]);
+	});
+
 	it("surfaces failed tool results as an error row", () => {
 		const { messages } = projectDisplayMessages(
 			[entry("user", [{ type: "tool_result", name: "editor", is_error: true, content: "old_text not found" }])],

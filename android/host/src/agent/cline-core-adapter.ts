@@ -116,7 +116,13 @@ export interface ClineCoreAgentOptions {
 	 * feedback. A transcript refresh replaces `clineMessages` wholesale, so without this the row a
 	 * user is being asked to act on would disappear mid-prompt.
 	 */
-	interactions?: { hostRows(): readonly HostClineMessage[] };
+	interactions?: {
+		hostRows(): readonly HostClineMessage[];
+		/** The tool call whose approval card is on screen awaiting the user. */
+		pendingToolCallId?(): string | undefined;
+		/** A resolved card's row id, handed over once so the projected row replaces it in place. */
+		claimRetiredRow?(toolCallId: string): number | undefined;
+	};
 	/** Coalescing window for streaming snapshots; tests shrink or widen it. */
 	streamCoalesceMs?: number;
 	/**
@@ -502,6 +508,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			startSeq: seq,
 			identity: rowIdentity,
 			adoptTs,
+			// An approval card stands in for its tool row while it is open and hands over its id once the
+			// user answers, so the transcript row lands on top of the card instead of beside it.
+			toolRowLifecycle: options.interactions
+				? {
+						isPending: (callId) => options.interactions?.pendingToolCallId?.() === callId,
+						claim: (callId) => options.interactions?.claimRetiredRow?.(callId),
+					}
+				: undefined,
 			// Rows speak the workspace's relative paths; see `ProjectOptions.cwd`.
 			cwd: primaryWorkspaceRoot(store.get()),
 		});

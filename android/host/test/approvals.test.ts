@@ -142,6 +142,50 @@ describe("AskCoordinator.requestToolApproval", () => {
 });
 
 describe("AskCoordinator.resolvePending", () => {
+	it("retires an answered card's id for the transcript row that replaces it", async () => {
+		const { coordinator, messages } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest({ toolName: "run_commands", input: { commands: ["ls"] } }));
+		await Promise.resolve();
+		const cardTs = messages()[0]?.ts;
+		expect(coordinator.pendingToolCallId()).toBe("call-1");
+
+		coordinator.resolvePending("yesButtonClicked");
+		await pending;
+
+		expect(coordinator.pendingToolCallId()).toBeUndefined();
+		expect(coordinator.claimRetiredRow("call-1")).toBe(cardTs);
+		// Once only: the next refresh must mint its own id rather than collide with the row already out.
+		expect(coordinator.claimRetiredRow("call-1")).toBeUndefined();
+	});
+
+	it("leaves a cancelled card in place rather than retiring it for adoption", async () => {
+		const { coordinator, messages } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+
+		coordinator.cancelPending("The task was cleared.");
+		await pending;
+
+		// Deliberate: the user should still see what was asked, and every cancel path resets the
+		// conversation, so an adopted id would only strand a row the next transcript never claims.
+		expect(coordinator.claimRetiredRow("call-1")).toBeUndefined();
+		expect(messages().some((row) => row.ask === "tool")).toBe(true);
+	});
+
+	it("forgets retired card ids when the conversation is reset", async () => {
+		const { coordinator } = setup();
+
+		const pending = coordinator.requestToolApproval(approvalRequest());
+		await Promise.resolve();
+		coordinator.resolvePending("yesButtonClicked");
+		await pending;
+
+		coordinator.clearRows();
+		expect(coordinator.claimRetiredRow("call-1")).toBeUndefined();
+	});
+
 	it("denies with a reason that says the call did not run, and records the feedback", async () => {
 		const { coordinator, messages, turnState } = setup();
 
