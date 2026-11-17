@@ -86,6 +86,10 @@ export class TaskService {
 		// no request in flight and nothing on screen to explain it. `cancelTask`/`clearTask` already settle
 		// prompts for exactly this reason.
 		this.deps.interactions?.cancelPending("A new task was started before this request was answered.");
+		// …and drop the rows those prompts put on screen. Host-owned rows (an approval card, an answered
+		// question, rejection feedback) are appended after the transcript by the adapter, so a settled card
+		// from the conversation being left behind would otherwise reappear at the end of the new one.
+		this.deps.interactions?.clearRows();
 
 		// Raise the fence *before* the session starts, not after it returns. `core.start()` resolves only
 		// once the turn ends, and the adapter publishes rows throughout it: bumping afterwards wiped the

@@ -242,5 +242,10 @@ describe("TaskService lifecycle", () => {
 		// over an unanswered ask used to wedge here: transcript cleared, no request sent, nothing shown.
 		expect(rejection).toInclude("new task");
 		expect(agent.started.map((input) => input.text)).toEqual(["first", "second"]);
+
+		// The prompt's row belonged to the conversation being left behind; host-owned rows are appended
+		// after the transcript, so a settled card would otherwise reappear at the end of the new one.
+		const rows = bridge.store.get().clineMessages as Array<{ ask?: string }>;
+		expect(rows.every((row) => row.ask === undefined)).toBe(true);
 	});
 });
