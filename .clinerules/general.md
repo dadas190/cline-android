@@ -145,6 +145,13 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `registerBootServices` (plus `mcp/service.ts`, which registers late from `javet-entry`), and fails unless each method is
   handled, listed in `UNAVAILABLE` with a reason, or in `DECLARED_ONLY` (generated but uncalled). Adding a handler means
   deleting its line; the tier checks fail if a list goes stale. Write the handler *and* shrink the list together.
+- **Auto-approval defaults live twice, and `test/auto-approval-defaults-parity.test.ts` reads the desktop's file to keep
+  them honest.** Android must ship stricter defaults than `apps/vscode/src/shared/AutoApprovalSettings.ts`, so values are
+  allowed to differ — but the *version* must stay strictly greater than the desktop's literal (the webview adopts an
+  incoming snapshot only when `incomingVersion > currentVersion`; matching versions made the AutoApproveBar render
+  desktop's permissive set while the host held `editFiles: false`), and every `actions` flag the desktop declares must
+  exist here or its toggle has nowhere to store. Both are parsed out of the desktop source, so moving that file breaks
+  this test with a message telling you to follow it.
 - **Host state that must survive an app kill lives next to `provider.json`:** `welcome.json`, `approvals.json`, and
   `settings.json` (the whole preference slice, rewritten on each change — not a diff, so the file stays readable). The
   key list is `PERSISTED_STATE_KEYS` in `host-state.ts`; reads go through `sanitizeUserSettings` so an edited file can only
