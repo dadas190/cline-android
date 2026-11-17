@@ -78,6 +78,10 @@ This file is the secret sauce for working effectively in this codebase. It captu
     stream rows while nothing is projected (host rows like approvals still go out — they aren't ordered relative to the transcript).
   - `PartialStream.end` drops a finished row before the next read produces its authoritative copy, so that copy minted a second
     id and the streamed one lingered as a duplicate. Fix: `ProjectOptions.adoptTs` hands the projection the streamed row's id.
+  - `ts` is also the **insertion order**: `applyMessage` appends an unseen `ts` and never re-sorts, so whoever appears first keeps
+    the slot. A follow-up left to the projection minted its id *after* its own streamed reply — the answer rendered above the
+    request that caused it, for good. Fix: `sendInput` publishes (and reserves) the `user_feedback` row before awaiting `core.send`,
+    like `startTask` does for the prompt. Pinned by `cline-core-adapter.test.ts > puts a follow-up above the reply it asks for`.
   Related: the adapter publishes the prompt itself at `startTask` (an optimistic `say: "task"` row, adopted by the projected one
   via the same mechanism). Without it the first row out — an approval card, a streamed paragraph — owns the task header slot.
   Reset the identity map with the conversation (`startTask`/`stopTask`). Pinned by `display-mapping.test.ts` and

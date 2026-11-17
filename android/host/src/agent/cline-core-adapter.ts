@@ -701,6 +701,29 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// `send` resolves. Marking the boundary as owed first is what lets the check below tell that
 			// case apart from a message queued into a turn that is still running.
 			turnInFlight = true;
+			// Put the follow-up on screen *before* its turn can stream a single row.
+			//
+			// `ts` is both the webview's merge key and its order: `applyMessage` appends any row with an unseen
+			// `ts` and never re-sorts or truncates within an epoch. Rows mint their id when they first appear, so
+			// leaving this to the transcript put the reply out first (streaming mints as it goes) and the user's own
+			// message in afterwards - a response rendered above the request that caused it, permanently. Minting
+			// here gives the request the lower id; `adoptTs` passes it to the projected row when the transcript
+			// catches up, so it is not duplicated. Same mechanism as the prompt row in `startTask`.
+			const feedbackText = displayUserText(text);
+			if (feedbackText.length > 0) {
+				const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: "user_feedback", text: feedbackText };
+				lastProjected = [...lastProjected, feedbackRow];
+				streamedRows.push({
+					say: "user_feedback",
+					text: feedbackText,
+					ts: feedbackRow.ts,
+					adopted: false,
+					// Published once and never as a streaming row, so there is no `partial` flag to clear.
+					streamed: false,
+					retired: false,
+				});
+				store.patch({ clineMessages: composeMessages(lastProjected) });
+			}
 			await Promise.resolve(core.send({ sessionId: id, prompt: text }));
 			// The reply finished while we were awaiting it and nothing else claimed the boundary: land the
 			// phase now, or the footer keeps showing Thinking… + Cancel for a turn that is already over.

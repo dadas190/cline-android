@@ -347,6 +347,51 @@ describe("createClineCoreAgent", () => {
 		expect(tracker.current()).toBe("streaming");
 	});
 
+	it("puts a follow-up above the reply it asks for", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const agent = createClineCoreAgent({ core, store, tracker: new TurnTracker(store), buildConfig: () => ({}) });
+		core.transcript = [entry("user", "first"), entry("assistant", "one")];
+		await agent.startTask({ text: "first" });
+
+		core.transcript = [
+			entry("user", "first"),
+			entry("assistant", "one"),
+			entry("user", "again"),
+			entry("assistant", "two"),
+		];
+		// The invariant is *when the row appears*, not where it sits in an array: the webview's replica
+		// appends every unseen `ts` and never re-sorts within an epoch, so a request whose id is minted
+		// after its reply's rows renders above them for the rest of the conversation. Streaming mints ids as
+		// it goes, and display messages are only written at `iteration_end`, so waiting for the transcript
+		// always loses that race.
+		let beforeStream: Array<{ say?: string; text?: string; ts: number }> = [];
+		core.duringSend = (emit) => {
+			beforeStream = (store.get().clineMessages as HostClineMessage[]).map((row) => ({
+				say: row.say,
+				text: row.text,
+				ts: row.ts,
+			}));
+			emit(contentStart({ type: "content_start", contentType: "text", accumulated: "two" }));
+		};
+
+		await agent.sendInput("sess-1", "again");
+		await nap(20);
+
+		// The request is on screen the moment the runtime takes it, before anything of its turn exists.
+		const early = beforeStream.filter((row) => row.say === "user_feedback");
+		expect(early).toHaveLength(1);
+		expect(early[0]?.text).toBe("again");
+		expect(beforeStream.some((row) => row.text === "two")).toBe(false);
+
+		// The transcript's own copy takes that id rather than adding a second bubble, and stays above the answer.
+		const rows = store.get().clineMessages as HostClineMessage[];
+		const feedback = rows.filter((row) => row.say === "user_feedback");
+		expect(feedback).toHaveLength(1);
+		expect(feedback[0]?.ts).toBe(early[0]?.ts);
+		expect(rows.findIndex((row) => row.say === "user_feedback")).toBeLessThan(rows.length - 1);
+	});
+
 	it("ignores events from a session it stopped", async () => {
 		const core = new FakeCore();
 		const store = new HostStateStore({ platform: "android" });
