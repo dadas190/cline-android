@@ -265,6 +265,23 @@ describe("history RPCs", () => {
 		await expect(bridge.history.getTotalTasksSize()).resolves.toEqual({ value: "150" });
 	});
 
+	it("says so when a follow-up is typed into a saved conversation", async () => {
+		const { bridge, agent, rows } = setup();
+		// Nothing live to send into: the stored session was stopped when it ended, and cannot be resumed.
+		agent.currentSessionId = () => null;
+		agent.sessions = [record("old")];
+		agent.transcripts.set("old", [{ ts: 5, type: "say", say: "task", text: "saved question", partial: false }]);
+
+		await bridge.history.showTaskWithId({ value: "old" });
+
+		await expect(bridge.tasks.askResponse({ responseType: "messageResponse", text: "and again?" })).rejects.toThrow(
+			/no active session/,
+		);
+		const last = rows().at(-1);
+		expect(last?.say).toBe("error");
+		expect(String(last?.text)).toContain("cannot be continued");
+	});
+
 	it("titles a record that has no metadata at all from its prompt", () => {
 		expect(recordTitle({ sessionId: "x", prompt: "no metadata here" })).toBe("no metadata here");
 	});

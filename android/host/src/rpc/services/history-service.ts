@@ -37,6 +37,11 @@ export interface HistoryServiceDeps {
 	interactions?: AskCoordinator;
 	/** The session currently on screen, so deleting it can also clear it. */
 	currentSessionId?: () => string | null;
+	/**
+	 * Reports that a stored conversation is now what the user is looking at, so the chat input can tell them
+	 * what happens if they type into it (see `TaskService.openedSessionId`).
+	 */
+	onOpenStoredSession?: (sessionId: string) => void;
 	log?: (message: string) => void;
 }
 
@@ -135,6 +140,7 @@ export class HistoryService {
 		this.deps.store.beginTranscript({ clineMessages: [...rows], queuedPrompts: [] });
 		this.deps.tracker.idle();
 		this.deps.events.emit("chatButtonClicked");
+		this.deps.onOpenStoredSession?.(id);
 
 		const record = (await this.records()).find((candidate) => candidate.sessionId === id);
 		return record ? taskItemFromRecord(record) : { id };

@@ -26,6 +26,15 @@ export interface TaskServiceDeps {
 	 * finished task that never appears in history reads as a task that was never saved.
 	 */
 	onSessionChange?: (sessionId: string | null) => void;
+	/**
+	 * A stored conversation the user opened from history, if that is what is on screen.
+	 *
+	 * Reading a saved task works; continuing one does not — `ClineCore` has no resume, and stopping a session
+	 * is terminal (`sdk/packages/core/src/ClineCore.ts:386`). The desktop can do it because its Controller
+	 * reloads the task into memory as the live one. Until the SDK offers it, a follow-up typed here gets an
+	 * explanation rather than a message that vanishes into a session that no longer exists.
+	 */
+	openedSessionId?: () => string | null;
 }
 
 export class TaskService {
@@ -148,6 +157,11 @@ export class TaskService {
 			// optimistic state back), so without a phase change the user just watches their message sit
 			// in the composer with nothing said about why.
 			this.deps.tracker.turnFailed();
+			if (this.deps.openedSessionId?.()) {
+				this.noteInTranscript(
+					"This is a saved conversation, so it cannot be continued — starting a new task is the way forward from here.",
+				);
+			}
 			throw new Error(`Cannot respond to an ask (${responseType ?? "unknown"}) with no active session`);
 		}
 		// Any answer hands the turn back to the agent, streaming or not; the adapter sets
@@ -162,6 +176,19 @@ export class TaskService {
 		this.deps.tracker.turnStarted();
 		return {};
 	}
+	/**
+	 * Put a line in the transcript, at the current fence.
+	 *
+	 * The webview swallows a rejected RPC — the draft comes back and nothing is said — so anything the user
+	 * needs to know has to arrive as a message. An `error` row is what the desktop uses for this.
+	 */
+	private noteInTranscript(text: string): void {
+		const rows = this.deps.store.get().clineMessages as unknown[];
+		this.deps.store.patch({
+			clineMessages: [...rows, { ts: Date.now(), type: "say", say: "error", text, partial: false }],
+		});
+	}
+
 
 }
 
