@@ -128,6 +128,9 @@ export interface ProjectedTranscript {
 interface ContentBlock {
 	type: string;
 	text?: string;
+	/** `thinking` / `reasoning` — the same payload under three field names; see `reasoningText`. */
+	thinking?: string;
+	reasoning?: string;
 	/** `tool_use` */
 	id?: string;
 	name?: string;
@@ -159,6 +162,8 @@ function readBlocks(content: unknown): ContentBlock[] {
 		blocks.push({
 			type,
 			...(typeof record.text === "string" ? { text: record.text } : {}),
+			...(typeof record.thinking === "string" ? { thinking: record.thinking } : {}),
+			...(typeof record.reasoning === "string" ? { reasoning: record.reasoning } : {}),
 			...(typeof record.id === "string" ? { id: record.id } : {}),
 			...(typeof record.name === "string" ? { name: record.name } : {}),
 			...("input" in record ? { input: record.input } : {}),
@@ -168,6 +173,21 @@ function readBlocks(content: unknown): ContentBlock[] {
 		});
 	}
 	return blocks;
+}
+
+/**
+ * The body of a thinking block, whichever field its producer used.
+ *
+ * Three shapes reach this projection: `{ type: "thinking", thinking }` is what the runtime persists —
+ * Anthropic's block name, written by `sdk/packages/core/src/services/session-import/*` and confirmed in
+ * the transcripts on device storage; `{ type: "reasoning", text }` is the `@cline/llms` message part
+ * (`providers/ai-sdk.ts`); `{ type: "reasoning", reasoning }` is the streaming chunk
+ * (`ApiStreamReasoningChunk`). Reading only `text` dropped every persisted thinking block, so the live
+ * streamed row stayed the only copy of it on screen — permanently `partial`, which the webview renders
+ * expanded under a shimmering "Thinking…" header with the toggle deliberately disabled.
+ */
+function reasoningText(block: ContentBlock): string {
+	return block.thinking ?? block.reasoning ?? block.text ?? "";
 }
 
 /** Tool output can be a string or text/image/file blocks; rows only carry text. */
@@ -219,7 +239,8 @@ function readTimestamp(metadata: Record<string, unknown> | undefined): number | 
  * Project a session display transcript into webview rows.
  *
  * Blocks are walked in document order — a turn interleaves narration, reasoning, tool calls and
- * results, and grouping by kind would scramble that. Consecutive text blocks join into one row.
+ * results, and grouping by kind would scramble that. Consecutive text blocks join into one row, as do
+ * consecutive thinking blocks: each run is one paragraph the user already watched stream in.
  */
 export function projectDisplayMessages(
 	display: readonly DisplayMessageLike[],
@@ -318,24 +339,49 @@ export function projectDisplayMessages(
 			emit((ts) => ({ ts, type: "say", say, text: displayUserText(text) }));
 		};
 
+		/**
+		 * Consecutive thinking blocks join into one row.
+		 *
+		 * That is the paragraph the live stream showed (`PartialStream` accumulates a block's reasoning deltas
+		 * into a single row) and what the SDK does when it closes a message (`extractReasoningPart` in
+		 * `runtime-event-adapter.ts` joins all reasoning parts). Emitting two rows for one streamed paragraph
+		 * would leave the streamed copy behind on screen, since same-epoch webview merges never truncate.
+		 */
+		let reasoningRun: string[] = [];
+		const flushReasoning = (): void => {
+			const text = reasoningRun.join("");
+			reasoningRun = [];
+			if (text.length === 0) {
+				return;
+			}
+			// Never `partial`: this is the transcript's authoritative copy, and the webview folds a finished
+			// thinking row away until the user clicks it (`ChatRow.tsx`'s "reasoning" case).
+			emit((ts) => ({ ts, type: "say", say: "reasoning", text }));
+		};
+
 		for (const block of readBlocks(source.content)) {
 			switch (block.type) {
 				case "text":
+					// Thinking above a paragraph belongs to the row above it, so close that run first.
+					flushReasoning();
 					if (block.text) {
 						textRun.push(block.text);
 					}
 					break;
 
 				case "reasoning":
-				case "thinking":
+				case "thinking": {
 					flushText();
-					if (block.text) {
-						emit((ts) => ({ ts, type: "say", say: "reasoning", text: block.text }));
+					const text = reasoningText(block);
+					if (text.length > 0) {
+						reasoningRun.push(text);
 					}
 					break;
+				}
 
 				case "tool_use": {
 					flushText();
+					flushReasoning();
 					const toolName = block.name ?? "";
 					if (block.id && toolName) {
 						toolNames.set(block.id, toolName);
@@ -346,6 +392,7 @@ export function projectDisplayMessages(
 
 				case "tool_result": {
 					flushText();
+					flushReasoning();
 					const toolName = block.name ?? (block.tool_use_id ? toolNames.get(block.tool_use_id) : undefined);
 					const output = resultToText(block.content);
 					// The result belongs to its call, so the call's id is the row's identity.
@@ -368,7 +415,10 @@ export function projectDisplayMessages(
 			}
 		}
 
+		// Only one of the two runs can be open here — each block kind closes the other's — so flushing in
+		// this order still matches the document order of the message.
 		flushText();
+		flushReasoning();
 	}
 
 	return { messages, unrenderedToolResults, nextSeq: seq };

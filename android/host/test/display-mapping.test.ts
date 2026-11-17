@@ -69,6 +69,63 @@ describe("projectDisplayMessages", () => {
 		// Document order: the model thought, then answered.
 		expect(messages.map((m) => m.say)).toEqual(["reasoning", "text"]);
 	});
+	it("reads the thinking block shape the runtime actually persists", () => {
+		// `{ type: "thinking", thinking }` is Anthropic's block name and what every session on device storage
+		// carries. Reading only `text` dropped all of them, so the streamed row stayed the transcript's only
+		// copy of the paragraph — permanently `partial`, which the webview renders expanded under a shimmering
+		// "Thinking…" header with its toggle disabled: a thinking block that could never be collapsed.
+		const { messages } = projectDisplayMessages(
+			[entry("assistant", [{ type: "thinking", thinking: "let me think" }, textBlock("done")])],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["reasoning", "text"]);
+		expect(messages[0]?.text).toBe("let me think");
+	});
+
+	it("reads the streaming reasoning shape as well", () => {
+		const { messages } = projectDisplayMessages(
+			[entry("assistant", [{ type: "reasoning", reasoning: "chunked thought" }])],
+			opts,
+		);
+
+		expect(messages[0]?.say).toBe("reasoning");
+		expect(messages[0]?.text).toBe("chunked thought");
+	});
+
+	it("never marks a projected thinking row partial", () => {
+		// `partial` is what keeps the webview's row expanded and unclickable (`ChatRow.tsx`'s "reasoning" case),
+		// so the transcript's authoritative copy must clear it for the streamed copy it replaces. Adjacent
+		// thinking blocks join into the single paragraph that streamed, as `extractReasoningPart` joins them.
+		const { messages } = projectDisplayMessages(
+			[entry("assistant", [{ type: "thinking", thinking: "a" }, { type: "thinking", thinking: "b" }])],
+			opts,
+		);
+
+		expect(messages).toHaveLength(1);
+		expect(messages[0]?.text).toBe("ab");
+		expect(messages[0]?.partial).toBeUndefined();
+	});
+
+	it("keeps thinking either side of a tool call as two rows, in document order", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [
+					{ type: "thinking", thinking: "before" },
+					{ type: "tool_use", id: "c1", name: "run_commands", input: { commands: ["ls"] } },
+					{ type: "thinking", thinking: "after" },
+					textBlock("all done"),
+				]),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["reasoning", "command", "reasoning", "text"]);
+		expect(messages[0]?.text).toBe("before");
+		expect(messages[2]?.text).toBe("after");
+	});
+
+
 
 	it("renders tool calls in place instead of grouping them away", () => {
 		const { messages } = projectDisplayMessages(
