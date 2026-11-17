@@ -20,6 +20,7 @@ import type { RemoteToolExecutors } from "../exec/tool-executors";
 import type { AgentClient, AgentEvent } from "./agent-client";
 import type { AskCoordinator, HostToolApprovalRequest, HostToolApprovalResult } from "./approvals";
 import { createClineCoreAgent, type ClineCoreLike } from "./cline-core-adapter";
+import type { HostClineMessage } from "./display-mapping";
 import type { HostStateStore } from "../rpc/host-state";
 import type { TurnTracker } from "./turn-tracker";
 
@@ -166,6 +167,12 @@ export interface AndroidAgentDeps {
 		store: HostStateStore;
 		tracker: TurnTracker;
 		interactions: AskCoordinator;
+		/**
+		 * The webview's partial-message channel (`UiService/subscribeToPartialMessage`). Streaming rows go
+		 * here while a subscription is open, instead of re-serializing the whole transcript into a state
+		 * snapshot per update. Optional: without it the adapter patches snapshots, which still works.
+		 */
+		partialMessages?: { publish(rows: readonly HostClineMessage[]): number };
 		attachAgent(agent: AgentClient | null): void;
 	};
 	executors: RemoteToolExecutors;
@@ -219,6 +226,10 @@ export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<Androi
 		// A transcript refresh replaces the message list, so the adapter needs to know which rows
 		// the host appended (a pending approval, an answered question) and must keep.
 		interactions: deps.bridge.interactions,
+		// Streaming rows ride the webview's own partial channel while it has a subscriber. With nobody
+		// listening — a task that starts before the page mounts, or after it was recreated — this returns 0
+		// and the adapter patches them into state snapshots instead, so streaming never just stops.
+		publishPartial: (rows) => deps.bridge.partialMessages?.publish(rows) ?? 0,
 		...(deps.log ? { logger: { warn: (message: string) => deps.log?.(message) } } : {}),
 	});
 

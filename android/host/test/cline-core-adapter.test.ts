@@ -447,7 +447,13 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const nap = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const entry = (role: string, content: unknown): DisplayMessageLike => ({ message: { role, content } });
 
-function streamSetup(options: { transcript?: DisplayMessageLike[]; hostRows?: HostClineMessage[] } = {}) {
+function streamSetup(
+	options: {
+		transcript?: DisplayMessageLike[];
+		hostRows?: HostClineMessage[];
+		publishPartial?: (rows: readonly HostClineMessage[]) => number;
+	} = {},
+) {
 	const core = new FakeCore();
 	if (options.transcript) {
 		core.transcript = options.transcript;
@@ -461,6 +467,7 @@ function streamSetup(options: { transcript?: DisplayMessageLike[]; hostRows?: Ho
 		buildConfig: () => ({}),
 		streamCoalesceMs: 0,
 		interactions: { hostRows: () => options.hostRows ?? [] },
+		...(options.publishPartial ? { publishPartial: options.publishPartial } : {}),
 	});
 	return { core, store, tracker, agent };
 }
@@ -769,4 +776,47 @@ describe("the prompt goes up before the session does", () => {
 	});
 });
 
+describe("the partial-message channel", () => {
+	it("sends streamed rows down the channel instead of re-patching the snapshot", async () => {
+		const published: HostClineMessage[][] = [];
+		const { core, store, agent } = streamSetup({
+			publishPartial: (rows) => {
+				published.push([...rows]);
+				return 1;
+			},
+		});
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Hel" }));
+		await tick();
+		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Hello there" }));
+		await tick();
+
+		expect(published).toHaveLength(2);
+		const first = published[0]?.[0];
+		const latest = published[1]?.[0];
+		// Epoch rides along: an unstamped row reads as epoch 0 to the webview's reducer and is dropped as
+		// stale once a task has raised the fence. `seq` rises with each publish so the newer copy wins.
+		expect(latest).toMatchObject({ say: "text", text: "Hello there", partial: true, epoch: store.getTranscriptEpoch() });
+		expect(latest?.seq ?? 0).toBeGreaterThan(first?.seq ?? 0);
+
+		// The point of the channel: a delta no longer re-serializes the conversation. The snapshot still
+		// carries only the prompt; the paragraph arrives as one row on its own stream.
+		const rows = store.get().clineMessages as Array<{ text?: string }>;
+		expect(rows.some((row) => String(row.text).includes("Hello"))).toBe(false);
+	});
+
+	it("patches snapshots while nothing is subscribed", async () => {
+		// A task started before the webview mounts (or after it was recreated) has nowhere to stream to;
+		// publishing reports zero listeners and the old path keeps the screen fed.
+		const { core, store, agent } = streamSetup({ publishPartial: () => 0 });
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Streaming" }));
+		await tick();
+
+		const rows = store.get().clineMessages as Array<{ text?: string; partial?: boolean }>;
+		expect(rows.some((row) => row.text === "Streaming" && row.partial === true)).toBe(true);
+	});
+});
 

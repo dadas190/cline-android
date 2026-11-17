@@ -125,6 +125,13 @@ export interface ClineCoreAgentOptions {
 	 * settles, and a new task must never be held hostage by the conversation the user just left.
 	 */
 	stopPreviousSessionMs?: number;
+	/**
+	 * Ship streaming rows down a dedicated channel (`UiService/subscribeToPartialMessage`) instead of
+	 * patching them into the state snapshot. Returns how many subscribers took them: zero means nobody is
+	 * listening and the adapter keeps patching `clineMessages`, so streaming still works before the
+	 * webview has subscribed.
+	 */
+	publishPartial?: (rows: readonly HostClineMessage[]) => number;
 }
 
 export interface ClineCoreAgent extends AgentClient {
@@ -287,11 +294,31 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		return lastPartialTs;
 	};
 
+	/**
+	 * Ship the streaming rows down the dedicated partial channel.
+	 *
+	 * True means they reached the screen and no snapshot is needed — which is the point: a state patch
+	 * re-serializes every row of the conversation to deliver one paragraph of new text, and on a phone
+	 * that cost was paid once per provider flush (~every 20 tokens). Rows carry the current epoch because
+	 * the webview's reducer drops unstamped (epoch 0) traffic once a task has raised the fence, and a
+	 * `seq` from this adapter's own counter so each publish is fresher than the last for that row.
+	 */
+	const publishStreamingRows = (rows: readonly HostClineMessage[]): boolean => {
+		if (!options.publishPartial || rows.length === 0) {
+			return false;
+		}
+		const epoch = store.getTranscriptEpoch();
+		const stamped = rows.map((row) => ({ ...row, epoch, seq: (seq += 1) }));
+		return options.publishPartial(stamped) > 0;
+	};
+
 	const partial = new PartialStream({
 		nextTs,
 		onUpdate: () => {
 			rememberStreamed();
-			store.patch({ clineMessages: composeMessages(lastProjected) });
+			if (!publishStreamingRows(partial.current())) {
+				store.patch({ clineMessages: composeMessages(lastProjected) });
+			}
 		},
 		...(options.streamCoalesceMs !== undefined ? { coalesceMs: options.streamCoalesceMs } : {}),
 	});
@@ -335,20 +362,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	};
 
 	/**
-	 * Streamed rows to publish one last time, complete.
-	 *
-	 * `partial: true` is how a row tells the webview "still arriving": a thinking row renders expanded with
-	 * a shimmering title and its toggle disabled (`ChatRow.tsx`'s reasoning case), a command row spins. The
-	 * replica merges rows by `ts` within an epoch and never truncates one, so a streaming row nothing ever
-	 * supersedes — the user cancelled mid-block, the turn failed before `assistant-message` persisted it, or
-	 * the provider streamed thinking it never wrote down — would claim to be streaming for the rest of the
-	 * conversation: an expanded, un-clickable "Thinking…" that outlived its own turn.
-	 *
-	 * So once a row is no longer live and the transcript read still has not taken its id, it goes back out
-	 * with `partial` cleared — collapsed by default and toggleable, exactly what the desktop shows for a
-	 * finished thinking block. Each row is corrected once: the webview keeps it from there.
-	 */
-	/**
 	 * Stop the session the user is leaving without letting it hold up the one they are starting.
 	 *
 	 * Stopping an interactive session whose loop is parked on a host prompt (an approval or a question nobody
@@ -378,6 +391,22 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		}
 	};
 
+	/**
+	 * Streamed rows to publish one last time, complete.
+	 *
+	 * `partial: true` is how a row tells the webview "still arriving": a thinking row renders expanded with
+	 * a shimmering title and its toggle disabled (`ChatRow.tsx`'s reasoning case), a command row spins. The
+	 * replica merges rows by `ts` within an epoch and never truncates one, so a streaming row nothing ever
+	 * supersedes — the user cancelled mid-block, the turn failed before `assistant-message` persisted it, or
+	 * the provider streamed thinking it never wrote down — would claim to be streaming for the rest of the
+	 * conversation: an expanded, un-clickable "Thinking…" that outlived its own turn.
+	 *
+	 * So once a row is no longer live and the transcript read still has not taken its id, it goes back out
+	 * with `partial` cleared — collapsed by default and toggleable, exactly what the desktop shows for a
+	 * finished thinking block. Each row is corrected once: the webview keeps it from there. The `seq` is
+	 * stamped from the same counter the partial channel draws on, because the reducer keeps whichever copy
+	 * of a `ts` carries the higher one — an unstamped correction would lose to the streaming row it fixes.
+	 */
 	const collectStaleRows = (): HostClineMessage[] => {
 		const live = new Set(partial.current().map((row) => row.ts));
 		const closed: HostClineMessage[] = [];
@@ -386,7 +415,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				continue;
 			}
 			seen.retired = true;
-			closed.push({ ts: seen.ts, type: "say", say: seen.say, text: seen.text, partial: false });
+			closed.push({ ts: seen.ts, type: "say", say: seen.say, text: seen.text, partial: false, seq: (seq += 1) });
 		}
 		return closed;
 	};

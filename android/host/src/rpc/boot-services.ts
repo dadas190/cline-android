@@ -10,6 +10,7 @@
 
 import { TurnTracker } from "../agent/turn-tracker";
 import { AskCoordinator } from "../agent/approvals";
+import { PartialMessageBus } from "../agent/partial-bus";
 import { isToolAutoApproved } from "../agent/auto-approve";
 import type { AgentClient } from "../agent/agent-client";
 import {
@@ -79,6 +80,12 @@ export interface HostBridge {
 	 * `TaskService.askResponse` settles them.
 	 */
 	interactions: AskCoordinator;
+	/**
+	 * Streaming text/reasoning rows, one per delivery. The agent publishes here while
+	 * `UiService/subscribeToPartialMessage` has a subscriber; with none it keeps patching them into state
+	 * snapshots, which costs a full re-serialization of the conversation per update.
+	 */
+	partialMessages: PartialMessageBus;
 	/**
 	 * Installs the SDK-backed agent. Until then, task RPCs answer with a clear
 	 * "no agent client attached" error instead of pretending a task started.
@@ -220,15 +227,19 @@ export function registerBootServices(
 	// user looks for it. (Sessions persist on their own; this host keeps no second copy of the list.)
 	events.subscribe("historyButtonClicked", () => refreshHistory());
 
-	// Streaming text/reasoning rides on state snapshots (`PartialStream` patches `clineMessages`),
-	// so the separate partial-message channel the desktop host uses stays unused here.
-	parkStream(
-		router,
-		"UiService",
-		"subscribeToPartialMessage",
-		logger,
-		"streaming is delivered through state snapshots",
-	);
+	// Streaming text/reasoning rides its own channel, the way the desktop host sends it: one row per
+	// update instead of a re-serialized transcript inside every state snapshot (measured on device, that
+	// full-snapshot repaint was what made typing look choppy while VS Code streamed smoothly). The agent
+	// publishes here while this stream holds a subscriber and patches `clineMessages` until it does.
+	const partialMessages = new PartialMessageBus();
+	router.registerStream("UiService", "subscribeToPartialMessage", async (_message, emit, context) => {
+		const unsubscribePartial = partialMessages.subscribe((row) => emit(row));
+		try {
+			await untilAborted(context.signal);
+		} finally {
+			unsubscribePartial();
+		}
+	});
 	// The MCP runtime attaches a beat later — the core bundle loads asynchronously — and `registerMcpService` takes this
 	// stream over when it does (the webview's first subscription, parked here, is what receives the first real update). The
 	// message is only ever a log line for that window, so it says what is missing rather than claiming none exists.
@@ -437,6 +448,7 @@ export function registerBootServices(
 		tasks,
 		history,
 		interactions,
+		partialMessages,
 		attachAgent: (next) => {
 			agent = next;
 		},
