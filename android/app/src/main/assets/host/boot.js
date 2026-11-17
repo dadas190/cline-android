@@ -1316,6 +1316,11 @@
 					copyToClipboard: function (text) {
 						native.copyText(text);
 					},
+					// `openFile` is deliberately NOT passed. A tapped filename names a file on the execution target —
+					// Termux's private storage, which no Uri the app can mint resolves and which Chrome's `file://`
+					// guard refuses — so a Kotlin round trip could not open it either. The host answers both FileService
+					// open RPCs itself through `termux-open` (see android/host/src/exec/open-file.ts); overriding that
+					// would mean adding an option here, a Kotlin method, and nothing the host cannot already do.
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,

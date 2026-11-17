@@ -11,6 +11,7 @@
  * command row, and everything else carries a JSON `ClineSayTool`.
  */
 
+import { toDisplaySayTool } from "./display-path";
 import type { HostClineMessage } from "./display-mapping";
 
 /** A `ClineSayTool.tool` the webview has a renderer for (`ChatRow.tsx`'s switch). */
@@ -261,7 +262,14 @@ function patchText(input: unknown): string | undefined {
  * `write_to_file`, `fetch_web_content` and `apply_patch` had no case and fell through to the edit label, so a
  * search came up as "Cline wants to edit this file:" over a blank line.
  */
-export function toolRowPayload(toolName: string, input: unknown): ClineSayToolPayload {
+export function toolRowPayload(toolName: string, input: unknown, cwd?: string): ClineSayToolPayload {
+	// `cwd` is the workspace the row should be read against: paths inside it are shown relative to it, since a
+	// Termux absolute path puts 45 characters of prefix in front of the name on a screen that has no room for it.
+	// Without it (tests, or a host with no target yet) the payload keeps whatever the model wrote.
+	return toDisplaySayTool(rawToolRowPayload(toolName, input), cwd);
+}
+
+function rawToolRowPayload(toolName: string, input: unknown): ClineSayToolPayload {
 	switch (toolName) {
 		case "read_files":
 		case "read_file": {
@@ -349,8 +357,17 @@ export function toolRowPayload(toolName: string, input: unknown): ClineSayToolPa
 /**
  * Build the row for a tool invocation. `ask` awaits an approval decision; `say` reports a call
  * that already happened. The payload is identical either way so both render the same context.
+ *
+ * `cwd` is the workspace root the row is displayed against; see `toolRowPayload`. Command rows ignore it — their
+ * text is a shell line, not a path.
  */
-export function buildToolRow(toolName: string, input: unknown, ts: number, type: "ask" | "say"): HostClineMessage {
+export function buildToolRow(
+	toolName: string,
+	input: unknown,
+	ts: number,
+	type: "ask" | "say",
+	cwd?: string,
+): HostClineMessage {
 	const mcpInfo = parseMcpToolName(toolName);
 	if (mcpInfo) {
 		return kindedRow(ts, type, "use_mcp_server", JSON.stringify({
@@ -367,7 +384,7 @@ export function buildToolRow(toolName: string, input: unknown, ts: number, type:
 		return kindedRow(ts, type, "command", commandText(input) || describeUnknownInput(toolName, input));
 	}
 
-	return kindedRow(ts, type, "tool", JSON.stringify(toolRowPayload(toolName, input)));
+	return kindedRow(ts, type, "tool", JSON.stringify(toolRowPayload(toolName, input, cwd)));
 }
 
 /** Last-resort row text for a command tool whose arguments no shape above recognised. */

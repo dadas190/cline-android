@@ -216,15 +216,11 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	},
 	{
 		reason:
-			"Asks the IDE to reveal a document or show an OS file dialog. There is no editor on the phone and no " +
-			"storage-framework picker wired, so opening a path has nowhere to land.",
-		methods: [
-			"FileService.openFile",
-			"FileService.openFileRelativePath",
-			"FileService.openImage",
-			"FileService.openMention",
-			"FileService.selectFiles",
-		],
+			"`openImage` and `openMention` are IDE document reveals, and `selectFiles` wants a storage-framework " +
+			"picker; none has an Android counterpart. Opening a path by name does now — `FileService.openFile` and " +
+			"`openFileRelativePath` resolve against the workspace and hand the file to Termux " +
+			"(`src/rpc/services/file-service.ts`).",
+		methods: ["FileService.openImage", "FileService.openMention", "FileService.selectFiles"],
 	},
 	{
 		reason:

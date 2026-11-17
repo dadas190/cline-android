@@ -112,6 +112,11 @@ export interface ProjectOptions {
 	 * returning a `ts` means "this row is already out there under this id".
 	 */
 	adoptTs?: (say: string | undefined, text: string) => number | undefined;
+	/**
+	 * Workspace root used to shorten the paths a tool row shows. Omit it and rows carry whatever the model wrote —
+	 * on Termux that is an absolute path whose first 45 characters are the same prefix every row repeats.
+	 */
+	cwd?: string;
 }
 
 export interface ProjectedTranscript {
@@ -386,7 +391,10 @@ export function projectDisplayMessages(
 					if (block.id && toolName) {
 						toolNames.set(block.id, toolName);
 					}
-					emit((ts) => buildToolRow(toolName, block.input, ts, "say"), block.id ? `tool:${block.id}` : undefined);
+					emit(
+						(ts) => buildToolRow(toolName, block.input, ts, "say", options.cwd),
+						block.id ? `tool:${block.id}` : undefined,
+					);
 					break;
 				}
 

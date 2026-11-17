@@ -331,7 +331,14 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		remoteConfigSettings: {},
 		backgroundCommandRunning: false,
 		foregroundCommandRunning: false,
-		backgroundEditEnabled: false,
+		// Inline diffs on by default — the one place this flag is read is `ChatRow.tsx`, which swaps the plain code
+		// accordion for `DiffEditRow` on edit/create rows. Nothing here executes on it: no tool, no approval rule,
+		// no SDK path (`grep backgroundEditEnabled sdk/packages/*/src` is empty), so unlike the auto-approval
+		// defaults this is a rendering preference and the safe direction is the informative one. Reviewing a change
+		// as a diff rather than a blob of SEARCH/REPLACE text matters most on a phone, where the whole point of the
+		// approval card is deciding from what fits on screen. Users can still turn it off — it is in
+		// `PERSISTED_STATE_KEYS`, so the choice survives a restart.
+		backgroundEditEnabled: true,
 		showFeatureTips: false,
 		globalSkillsToggles: {},
 		localSkillsToggles: {},
@@ -342,6 +349,23 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		hooksEnabled: false,
 		...restored,
 	};
+}
+
+/**
+ * The workspace path rows and file RPCs should treat as home: the primary root, falling back to the only one.
+ *
+ * Both sides of that need to agree. A tool row shortens `/data/.../proj/src/a.ts` to `src/a.ts` against this path,
+ * and tapping it sends `src/a.ts` back to `FileService/openFileRelativePath`, which has to resolve it the same way —
+ * two different notions of "the workspace" would make every tap miss the file. Empty when no execution target was
+ * configured, in which case callers show absolute paths and refuse to open anything.
+ */
+export function primaryWorkspaceRoot(state: Pick<HostExtensionState, "workspaceRoots" | "primaryRootIndex">): string {
+	const roots = state.workspaceRoots ?? [];
+	if (roots.length === 0) {
+		return "";
+	}
+	const primary = roots[state.primaryRootIndex ?? 0];
+	return (primary ?? roots[0])?.path ?? "";
 }
 
 export type StateListener = (snapshotJson: string) => void;

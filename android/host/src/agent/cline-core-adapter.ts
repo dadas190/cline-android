@@ -15,7 +15,7 @@
  * a product decision, not something this adapter should hardcode.
  */
 
-import type { HostStateStore } from "../rpc/host-state";
+import { primaryWorkspaceRoot, type HostStateStore } from "../rpc/host-state";
 import { displayUserText, projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
 import type { HostSessionHistoryRecord } from "./history";
 import { PartialStream } from "./partial-stream";
@@ -418,6 +418,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			startSeq: seq,
 			identity: rowIdentity,
 			adoptTs,
+			// Rows speak the workspace's relative paths; see `ProjectOptions.cwd`.
+			cwd: primaryWorkspaceRoot(store.get()),
 		});
 		seq = projected.nextSeq;
 		// A turn that has not persisted anything yet reads back empty — display messages land at
@@ -641,6 +643,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				epoch: store.getTranscriptEpoch(),
 				startSeq: seq,
 				identity: new Map<string, number>(),
+				cwd: primaryWorkspaceRoot(store.get()),
 			}).messages;
 		},
 

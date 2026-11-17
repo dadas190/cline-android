@@ -32,6 +32,7 @@ import {
 	type HostSystemPromptContext,
 } from "./agent/provider-config";
 import { createRemoteToolExecutors } from "./exec/tool-executors";
+import { createFileOpener } from "./exec/open-file";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
 import { TermuxRunCommandBackend } from "./exec/termux";
@@ -231,6 +232,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		},
 	};
 
+	// Declared above the host because the RPC layer is wired first and reads both lazily: nothing can run a tool or
+	// tap a filename until boot returns, and by then the target exists — or this device has no shell, which the file
+	// opener reports rather than swallowing.
+	let backend: TermuxRunCommandBackend | null = null;
+	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
+	let workspaceRoot: string | null = null;
+
 	const host: AndroidHost = createAndroidHost({
 		transport,
 		seed: options.seed ?? {},
@@ -259,6 +267,12 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// The two things only the app can do, handed to the RPCs that ask for them.
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
+		// Opening a file is not something the app can do with a Uri of its own: the file lives on the execution
+		// target, under Termux's storage. The opener asks Termux (`termux-open`) when a tap actually happens.
+		openFile: createFileOpener({
+			backend: () => backend ?? undefined,
+			log: (message) => log("info", `[file] ${message}`),
+		}),
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 	});
@@ -272,9 +286,6 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.mcpSettingsPath ? { settingsPath: () => options.mcpSettingsPath as string } : {}),
 	});
 
-	let backend: TermuxRunCommandBackend | null = null;
-	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
-	let workspaceRoot: string | null = null;
 	if (options.shell && options.target) {
 		const profile = defaultProfile(options.target);
 		workspaceRoot = profile.workspaceRoot;

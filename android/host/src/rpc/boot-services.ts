@@ -23,7 +23,14 @@ import {
 } from "../agent/provider-config";
 import { registerModelsService, type HostProviderListing } from "./services/models-service";
 import { registerHistoryService, type HistoryService } from "./services/history-service";
-import { HostStateStore, type HostAutoApprovalSettings, type HostStateSeed, type HostUserSettings } from "./host-state";
+import { registerFileService } from "./services/file-service";
+import {
+	HostStateStore,
+	primaryWorkspaceRoot,
+	type HostAutoApprovalSettings,
+	type HostStateSeed,
+	type HostUserSettings,
+} from "./host-state";
 import { persistUserSettings, readMode, readTerminalExecutionMode } from "./settings-map";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
@@ -115,6 +122,11 @@ export interface BootServiceHooks {
 	/** Puts text on the device clipboard. Optional for the same reason as `openExternal`. */
 	copyToClipboard?: (text: string) => void;
 	/**
+	 * Shows a file that lives on the execution target — the tap on a filename in a diff header or a read card. Optional
+	 * for the same reason as the two above: a host with no target cannot open anything, and says so.
+	 */
+	openFile?: (absolutePath: string) => void | Promise<void>;
+	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what fills the settings
 	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
 	 */
@@ -134,6 +146,7 @@ export function registerBootServices(
 		persistSettings,
 		openExternal,
 		copyToClipboard,
+		openFile,
 		providerListings,
 	} = hooks;
 	const store = new HostStateStore(seed);
@@ -145,6 +158,9 @@ export function registerBootServices(
 		// Read from the live snapshot, not a captured copy: the AutoApproveBar writes into `store`, and a
 		// toggle flipped while the agent is working has to apply to the very next call.
 		shouldAutoApprove: (toolName) => isToolAutoApproved(toolName, store.get().autoApprovalSettings),
+		// The root approval cards shorten their paths against — read live for the same reason as the toggle above:
+		// it is the workspace of the target the call will actually run on.
+		getCwd: () => primaryWorkspaceRoot(store.get()),
 		log: (message) => logger.warn(`[approvals] ${message}`),
 	});
 	let agent: AgentClient | null = null;
@@ -378,6 +394,15 @@ export function registerBootServices(
 		}
 		copyToClipboard(text);
 		return {};
+	});
+
+	// ...and opening a file the transcript named, which lives on the execution target rather than in the app. Both
+	// spellings the reused webview uses are registered; see `services/file-service.ts` for why an unregistered one is
+	// worse than one that refuses.
+	registerFileService(router, {
+		...(openFile ? { openFile } : {}),
+		workspaceRoot: () => primaryWorkspaceRoot(store.get()),
+		log: (message) => logger.warn(`[file] ${message}`),
 	});
 
 	/** Shared by the two spellings of "open this link", so their error text cannot drift apart. */

@@ -441,6 +441,44 @@ projection is the only consumer of that API in the repo, so the choices below ar
 - **Failed results become `error` rows** carrying the tool name and output, because "it failed"
   without the reason is unactionable on a phone where you cannot easily open a log.
 
+## Reviewing an edit: inline diffs, readable paths, opening the file
+
+Three things decide whether an approval card can actually be decided on a phone. All three were missing at once, and
+none of them needed new webview code — the reused page already had the renderer, the field, and the tap handler.
+
+- **Inline diffs are on by default** (`backgroundEditEnabled: true`, `rpc/host-state.ts`). `ChatRow.tsx` renders
+  `DiffEditRow` when that flag plus `tool.path` plus `tool.diff || tool.content` hold; the host already sent the patch,
+  so the only thing between a SEARCH/REPLACE blob and a diff view was a seed value. Defaulting it on is safe because
+  nothing *executes* on it — no tool policy, no approval rule, no `@cline/core` path — unlike the auto-approval
+  defaults, which stay ask-first. `test/inline-diff-defaults.test.ts` pins that: it greps the SDK's tool layer for the
+  flag (if the SDK ever consumes it, this default becomes a permission and has to be re-argued), pins the webview's gate
+  expression, and asserts the rows we send satisfy the rest of that gate — a flag on and a row without `path`/`content`
+  still renders the plain accordion, which no amount of state assertions would catch. It remains in
+  `PERSISTED_STATE_KEYS`, so turning it off survives a restart.
+- **Paths are shown relative to the workspace** (`agent/display-path.ts`, the port of the desktop's `toDisplayPath`). A
+  Termux absolute path spends its first 45 characters on `/data/data/com.termux/files/home/` before any real name, and
+  repeats that prefix on every row. Two asymmetries are load-bearing: a file *outside* the workspace stays absolute (one
+  that is not in the project must not be shown as if it were), and a read row keeps an **absolute** `content` while its
+  displayed `path` shrinks — its card opens the file through `FileService/openFile` with `content`, never with `path`.
+  The mapping happens inside `toolRowPayload`, so approval cards and transcript rows get it from the same place (they
+  share `buildToolRow`); that is why `cwd` threads through `ProjectOptions` and `AskCoordinatorDeps` instead of being
+  applied at each call site.
+- **Tapping a filename opens it.** `FileService/openFile` and `openFileRelativePath` (`rpc/services/file-service.ts`)
+  resolve against `primaryWorkspaceRoot` — the same value the rows were shortened against, which is why both sides read
+  it out of `HostStateStore` rather than each holding a copy — and hand the absolute path to `exec/open-file.ts`, which
+  runs `termux-open`. The app cannot build a `content://` Uri for these files: they live in Termux's private storage, not
+  the app's, so Termux is the only thing that can ask Android for a viewer. That inherits Termux's three setup gates (see
+  *Termux* above), and all of them fail loudly here — an error frame naming the reason, never a tap that looks ignored. A
+  relative path that walks out of the workspace is refused: the row that displayed it claimed the file belonged to the
+  project, and on this host the opener runs with the app's own rights on the device, so "the transcript asked for it" is
+  not a permission. Absolute paths are taken as given, because a read card legitimately points at a home-directory
+  `AGENTS.md` and the desktop opens those from the same RPC.
+
+`test/tool-row-parity.test.ts` guards the mapping all of this rides on: it parses the desktop's `sdkToolToClineSayTool`
+and fails unless every tool it maps is mapped here too, to a kind that same branch can produce. The mapping cannot be
+shared — `@cline/*` is external in the host bundle — and when it drifted once, four tools fell through to the edit label
+and rendered an empty card on the screen the user was deciding from.
+
 ## SDK event envelopes
 
 `ClineCore.subscribe()` emits `{ type, payload }` envelopes with eight variants
@@ -887,6 +925,11 @@ that from adb needs the approval probes in the table earlier, since every tool a
   fallback. The reason it used to loop was not the filesystem bridge but a typo in the write script's `mkdir` guard
   (`… || { …; exit 0; fi }`), which dash — the backend runs scripts through `sh -c`, not bash — refused to parse, so
   *every* write failed and the model fell back to `printf`; see **two filesystems** for why no test caught it.
+  **Reading an edit is now possible, too**: approval and transcript rows carry workspace-relative paths (the Termux prefix no
+  longer eats the line before the filename), edits render as an inline `DiffEditRow` (`backgroundEditEnabled` defaults on —
+  rendering only, nothing executes on it), and tapping a filename opens it through `termux-open`, failing with a reason when
+  Termux's setup gates are closed rather than looking ignored. None of that needed new webview code; see
+  **Reviewing an edit** above. It is unit- and bundle-tested only — nobody has looked at the diff view on a screen yet.
 - **MCP host integration landed for remote servers** (see **MCP on a phone**): `McpService` is live over an
   `InMemoryMcpManager` whose transport is the bridged `fetch`, the server list is the same `cline_mcp_settings.json` every
   Cline client reads, and long-lived event streams now survive the HTTP bridge instead of timing out when a server goes
@@ -902,7 +945,9 @@ that from adb needs the approval probes in the table earlier, since every tool a
   catalog for the pickers that ask `resolveProviderModels` / `listProviders`, which still answer "nothing resolved" rather
   than pretending. Worth doing
   alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes
-  are now proven on device, the rest of that surface is not.
+  are now proven on device, the rest of that surface is not; and an on-device pass at the review surface above, where the
+  checks are two things a unit test cannot make: that a diff fits a phone screen once paths are relative, and that
+  `termux-open` actually raises a viewer for a workspace file.
 
 ## Constraints worth knowing
 

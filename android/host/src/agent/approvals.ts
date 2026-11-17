@@ -48,6 +48,12 @@ export interface AskCoordinatorDeps {
 	 * `agent/auto-approve.ts` for the settings-backed implementation.
 	 */
 	shouldAutoApprove?: (toolName: string) => boolean;
+	/**
+	 * The workspace root tool rows are displayed against, so a prompt about
+	 * `/data/data/com.termux/files/home/proj/src/a.ts` reads as `src/a.ts`. Read per prompt rather than captured at
+	 * construction: the profile can change between turns, and a stale root would shorten nothing.
+	 */
+	getCwd?: () => string | undefined;
 }
 
 type Pending =
@@ -69,8 +75,13 @@ type Pending =
 export { parseMcpToolName } from "./tool-row";
 
 /** The ask row for a pending tool approval, shaped the way the webview renders it. */
-export function buildToolApprovalAskMessage(toolName: string, input: unknown, ts: number): HostClineMessage {
-	return buildToolRow(toolName, input, ts, "ask");
+export function buildToolApprovalAskMessage(
+	toolName: string,
+	input: unknown,
+	ts: number,
+	cwd?: string,
+): HostClineMessage {
+	return buildToolRow(toolName, input, ts, "ask", cwd);
 }
 
 /**
@@ -117,7 +128,7 @@ export class AskCoordinator {
 			return Promise.resolve({ approved: true });
 		}
 
-		const message = buildToolApprovalAskMessage(request.toolName, request.input, this.nextTs());
+		const message = buildToolApprovalAskMessage(request.toolName, request.input, this.nextTs(), this.deps.getCwd?.());
 		return new Promise<HostToolApprovalResult>((resolve) => {
 			// Install the resolver BEFORE emitting: `store.patch` notifies subscribers
 			// synchronously, so an answer arriving while the row is still being posted would

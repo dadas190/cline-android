@@ -66,6 +66,13 @@ export function createAndroidHost(options: {
 	/** Puts text on the platform clipboard: the copy button on a response or a code block. */
 	copyToClipboard?: (text: string) => void;
 	/**
+	 * Shows a file the transcript named — a filename tapped in a diff header, or a read card's path. The path is
+	 * absolute on the execution target, where the file lives, so this is not something the app can do with a Uri of
+	 * its own; see `exec/open-file.ts` for what Android supplies. Omit it and both RPCs say this build cannot open
+	 * files, which beats a tap that fails inside the page.
+	 */
+	openFile?: (absolutePath: string) => void | Promise<void>;
+	/**
 	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
 	 */
@@ -81,6 +88,7 @@ export function createAndroidHost(options: {
 		...(options.persistSettings ? { persistSettings: options.persistSettings } : {}),
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
+		...(options.openFile ? { openFile: options.openFile } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 	});
 	if (options.agent) {
