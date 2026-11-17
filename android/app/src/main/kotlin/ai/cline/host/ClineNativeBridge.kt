@@ -11,7 +11,7 @@ import com.caoccao.javet.values.primitive.V8ValueString
  * The JS-visible half of the V8 &lt;-&gt; JVM boundary, bound onto `globalThis.ClineNative` by
  * [ClineHostEngine].
  *
- * Nine methods, all strings in; eight return Unit. [runCommandSync] is the exception and returns a string, because its
+ * Eleven methods, all strings in; ten return Unit. [runCommandSync] is the exception and returns a string, because its
  * caller is `node:fs`'s synchronous API and cannot await anything.
  * Nothing returns a Java object and nothing takes one:
  * Javet can marshal richer types, but every payload here is JSON text already, and keeping the
@@ -35,6 +35,14 @@ class ClineNativeBridge(
 	private val onCancelHttp: (id: String) -> Unit,
 	private val onPauseHttp: (id: String) -> Unit,
 	private val onResumeHttp: (id: String) -> Unit,
+	/**
+	 * Opens a link outside the app. The reused webview has a lot of these — onboarding's action cards, a file path in
+	 * a tool row, the account card's usage link — and the host runtime has no browser to open one with, so the ask
+	 * crosses here.
+	 */
+	private val onOpenUrl: (url: String) -> Unit,
+	/** Puts text on the device clipboard, for the copy button on a response or a code block. */
+	private val onCopyText: (text: String) -> Unit,
 	private val onRunCommandSync: (requestJson: String) -> String,
 	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
 	private val runtimeProvider: () -> V8Runtime?,
@@ -102,6 +110,20 @@ class ClineNativeBridge(
 				this,
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onResumeHttp(args.stringAt(0)) },
+			),
+			// The two things only the app can do: leave the app (a link) and talk to the system clipboard. Both are
+			// fire-and-forget — the RPC that asked has already answered, and there is no useful thing to report back.
+			JavetCallbackContext(
+				"openUrl",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onOpenUrl(args.stringAt(0)) },
+			),
+			JavetCallbackContext(
+				"copyText",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onCopyText(args.stringAt(0)) },
 			),
 			// The synchronous half of the command channel. `node:fs`'s sync API has nothing to await, so the SDK's
 			// workspace checks (`existsSync`, `readFileSync`, `readdirSync`) get their answer before this returns.

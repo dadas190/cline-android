@@ -12,7 +12,7 @@ import { isHostInbound, type HostInbound, type HostOutbound } from "./protocol";
 import { registerBootServices, type BridgeLogger, type HostBridge, type ProviderSettingsWriter } from "./rpc/boot-services";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import { RpcRouter } from "./rpc/router";
-import type { HostAutoApprovalSettings, HostStateSeed } from "./rpc/host-state";
+import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "./rpc/host-state";
 
 export interface HostTransport {
 	/** Deliver one frame to the webview. Receives a serializable object; JSON is Kotlin's job. */
@@ -51,6 +51,21 @@ export function createAndroidHost(options: {
 	 */
 	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void;
 	/**
+	 * Persists the preference slice behind the settings screens — every toggle, the Plan/Act choice, dismissed
+	 * banners, favorited models. This is what the desktop keeps in global state; without it those writes are
+	 * forgotten at app kill and the next launch shows defaults, which reads to a user as the settings screen
+	 * being ignored. Omit it and they live only in memory.
+	 */
+	persistSettings?: (settings: HostUserSettings) => void;
+	/**
+	 * Opens a URL in the platform's browser. The host runtime has no browser of its own, and the reused webview
+	 * asks for this from onboarding's action cards, a file path in a tool row, and the account card. Omit it and
+	 * those RPCs answer that this build cannot open links — which is what a host without one should say.
+	 */
+	openExternal?: (url: string) => void;
+	/** Puts text on the platform clipboard: the copy button on a response or a code block. */
+	copyToClipboard?: (text: string) => void;
+	/**
 	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
 	 */
@@ -63,6 +78,9 @@ export function createAndroidHost(options: {
 		...(options.persistAutoApprovalSettings
 			? { persistAutoApprovalSettings: options.persistAutoApprovalSettings }
 			: {}),
+		...(options.persistSettings ? { persistSettings: options.persistSettings } : {}),
+		...(options.openExternal ? { openExternal: options.openExternal } : {}),
+		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 	});
 	if (options.agent) {

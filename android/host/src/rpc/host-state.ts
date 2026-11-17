@@ -110,6 +110,70 @@ export interface HostExtensionState {
 }
 
 /**
+ * The state keys that are the user's preferences, and so survive a restart.
+ *
+ * Lives next to `HostExtensionState` rather than in the settings mapper because the type below derives from
+ * it: adding a setting means adding it here once, and both the file it persists to and the seed that reads
+ * it back follow. Excluded on purpose are the transcript/runtime fields (`clineMessages`, `turnState`,
+ * `backgroundCommandRunning`, …) and the availability flags the host computes for itself
+ * (`cloudSessionsAvailable`, `remoteConfigAvailable`) — a hand-editable file must not be able to fake those.
+ */
+export const PERSISTED_STATE_KEYS = [
+	"mode",
+	"preferredLanguage",
+	"telemetrySetting",
+	"planActSeparateModelsSetting",
+	"enableCheckpointsSetting",
+	"mcpResponsesCollapsed",
+	"mcpDisplayMode",
+	"shellIntegrationTimeout",
+	"terminalReuseEnabled",
+	"vscodeTerminalExecutionMode",
+	"defaultTerminalProfile",
+	"hooksEnabled",
+	"worktreesEnabled",
+	"cloudSessionsEnabled",
+	"subagentsEnabled",
+	"useAutoCondense",
+	"webSearchEnabled",
+	"compactionStrategy",
+	"browserSettings",
+	"backgroundEditEnabled",
+	"optOutOfRemoteConfig",
+	"showFeatureTips",
+	"multiRootSetting",
+	"favoritedModelIds",
+	"lastDismissedInfoBannerVersion",
+	"lastDismissedModelBannerVersion",
+	"lastDismissedCliBannerVersion",
+] as const;
+
+/** What `settings.json` holds: the preference slice of state, all of it optional. */
+export type HostUserSettings = Partial<Pick<HostExtensionState, (typeof PERSISTED_STATE_KEYS)[number]>>;
+
+/**
+ * Keep only the known preference keys off a restored file.
+ *
+ * The file is 0600 and app-owned, but it is still plain JSON someone can edit or an older build can leave
+ * behind, and spreading it wholesale into state would let it overwrite the transcript, `turnState`, or the
+ * availability flags the host computes for itself. Values are taken as they came — each consumer already
+ * validates its own kind in `settings-map.ts`.
+ */
+export function sanitizeUserSettings(restored: unknown): HostUserSettings {
+	const settings: Record<string, unknown> = {};
+	if (!restored || typeof restored !== "object") {
+		return settings;
+	}
+	for (const key of PERSISTED_STATE_KEYS) {
+		const value = (restored as Record<string, unknown>)[key];
+		if (value !== undefined) {
+			settings[key] = value;
+		}
+	}
+	return settings;
+}
+
+/**
  * What this host ships with — deliberately stricter than the desktop (see `AutoApprovalSettings.ts` in
  * `apps/vscode/src/shared`, where nearly everything is on). On a phone, nothing edits files or runs commands
  * until the user turns those capabilities on.
@@ -186,6 +250,14 @@ export interface HostStateSeed {
 		enableNotifications?: boolean;
 		actions?: Partial<HostAutoApprovalSettings["actions"]>;
 	};
+	/**
+	 * The user's other preferences, restored from `settings.json`.
+	 *
+	 * Same reasoning as `autoApprovalSettings`: the desktop keeps these in global state, and a phone that
+	 * forgets them every launch looks like it is ignoring the settings screen. Filtered through
+	 * `sanitizeUserSettings` so a stray key in the file cannot reach the transcript or the availability flags.
+	 */
+	settings?: HostUserSettings;
 }
 
 /** Restored settings over shipped defaults, field by field so a partial file cannot blank the rest. */
@@ -205,6 +277,9 @@ function mergeAutoApprovalSettings(
 }
 
 function buildSeed(seed: HostStateSeed): HostExtensionState {
+	// Shipped defaults first, then what the user last chose. Restored settings win over the `seed.mode`
+	// convenience too: the file is the newer statement of intent.
+	const restored = sanitizeUserSettings(seed.settings);
 	return {
 		version: seed.version ?? "",
 		clineMessages: [],
@@ -223,7 +298,7 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		distinctId: "",
 		planActSeparateModelsSetting: false,
 		enableCheckpointsSetting: false,
-		mcpDisplayMode: "collapsed",
+		mcpDisplayMode: "rich",
 		globalClineRulesToggles: {},
 		localClineRulesToggles: {},
 		localCursorRulesToggles: {},
@@ -265,6 +340,7 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		isMultiRootWorkspace: false,
 		multiRootSetting: { user: false, featureFlag: false },
 		hooksEnabled: false,
+		...restored,
 	};
 }
 

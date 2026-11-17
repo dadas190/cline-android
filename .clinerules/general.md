@@ -133,6 +133,24 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **Driving CDP from Windows with Python:** `websocket-client` needs `create_connection(url, suppress_origin=True)`, or
   Chrome answers the handshake with `403 Rejected an incoming WebSocket connection from http://127.0.0.1:9333` — the
   flag it suggests (`--remote-allow-origins`) is not reachable for a WebView.
+- **To drive RPCs from the page over CDP, match the real channel: a JSON *string* out, `__clineDeliverFrame` in.**
+  Outbound is `window.standalonePostMessage(JSON.stringify({type:"grpc_request",grpc_request:{service,method,message,
+  request_id,is_streaming}}))` — pass an object and nothing answers, which looks like every handler is broken. Inbound
+  frames are NOT window `"message"` events: Kotlin calls `window.__clineDeliverFrame(json)` (`MainActivity.kt`). Wrap it,
+  resolve on `grpc_response.request_id`, and **always call through to the original** or the app stops working mid-probe.
+  Do state-changing probes last and in a safe order — an `openUrl` probe launches Chrome, and a backgrounded renderer
+  answers nothing (`pidof` still lies; check `dumpsys window | grep mCurrentFocus`).
+- **`test/rpc-surface-parity.test.ts` is the guard for "the webview gained a feature Android silently lacks".** It parses
+  every method out of `apps/vscode/webview-ui/src/services/grpc-client.ts`, checks it against a real router built by
+  `registerBootServices` (plus `mcp/service.ts`, which registers late from `javet-entry`), and fails unless each method is
+  handled, listed in `UNAVAILABLE` with a reason, or in `DECLARED_ONLY` (generated but uncalled). Adding a handler means
+  deleting its line; the tier checks fail if a list goes stale. Write the handler *and* shrink the list together.
+- **Host state that must survive an app kill lives next to `provider.json`:** `welcome.json`, `approvals.json`, and
+  `settings.json` (the whole preference slice, rewritten on each change — not a diff, so the file stays readable). The
+  key list is `PERSISTED_STATE_KEYS` in `host-state.ts`; reads go through `sanitizeUserSettings` so an edited file can only
+  supply preferences, never `clineMessages`/`turnState`/availability flags.
+- **Long builds beat the 30s tool timeout only in the background:** `setsid nohup … > /tmp/x.log 2>&1 &` then poll the log
+  (a foreground `sleep 45; tail` dies at 30s). Applies to Gradle, `adb install` of the ~260 MB APK, and the esbuild bundles.
 - Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
   `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
 

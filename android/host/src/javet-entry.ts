@@ -19,7 +19,7 @@
  */
 
 import { createAndroidHost, type AndroidHost, type HostTransport } from "./host";
-import type { HostAutoApprovalSettings, HostStateSeed } from "./rpc/host-state";
+import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "./rpc/host-state";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
@@ -126,6 +126,20 @@ export interface HostStartOptions {
 	 * which looks to the user exactly like the toggle being ignored.
 	 */
 	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void;
+	/**
+	 * Called when a settings-screen write changes a preference (a toggle, the Plan/Act choice, a dismissed banner,
+	 * a favorited model) so it survives the app being killed. The other direction is `seed.settings`. Without this
+	 * the next launch shows the shipped defaults, which reads to a user as the settings screen being ignored.
+	 */
+	persistSettings?: (settings: HostUserSettings) => void;
+	/**
+	 * Opens a URL in the device's browser. The runtime has no browser, and the reused webview asks for this from
+	 * onboarding's action cards, a file path in a tool row, and the account card. Without it those RPCs answer that
+	 * this build cannot open links.
+	 */
+	openExternal?: (url: string) => void;
+	/** Puts text on the device clipboard — the copy button on a response or a code block. */
+	copyToClipboard?: (text: string) => void;
 	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what the settings screen's
 	 * provider picker lists; with none the list comes back empty and the device cannot be pointed at a provider.
@@ -240,6 +254,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.persistAutoApprovalSettings
 			? { persistAutoApprovalSettings: options.persistAutoApprovalSettings }
 			: {}),
+		// And the same round trip for every other preference: `seed.settings` in, this out.
+		...(options.persistSettings ? { persistSettings: options.persistSettings } : {}),
+		// The two things only the app can do, handed to the RPCs that ask for them.
+		...(options.openExternal ? { openExternal: options.openExternal } : {}),
+		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 	});

@@ -23,7 +23,8 @@ import {
 } from "../agent/provider-config";
 import { registerModelsService, type HostProviderListing } from "./services/models-service";
 import { registerHistoryService, type HistoryService } from "./services/history-service";
-import { HostStateStore, type HostAutoApprovalSettings, type HostStateSeed } from "./host-state";
+import { HostStateStore, type HostAutoApprovalSettings, type HostStateSeed, type HostUserSettings } from "./host-state";
+import { persistUserSettings, readMode, readTerminalExecutionMode } from "./settings-map";
 import { untilAborted, type RpcRouter } from "./router";
 import { registerStateService } from "./services/state-service";
 import { registerTaskService } from "./services/task-service";
@@ -103,6 +104,17 @@ export interface BootServiceHooks {
 	 */
 	persistAutoApprovalSettings?: (settings: HostAutoApprovalSettings) => void;
 	/**
+	 * Persists the preference slice — every toggle in the settings screens, the Plan/Act choice, dismissed
+	 * banners, favorited models. This is the host's stand-in for the desktop's global state; without it those
+	 * writes live until the app is killed, and the next launch shows defaults, which reads as the settings
+	 * screen being ignored. The other direction is `seed.settings`.
+	 */
+	persistSettings?: (settings: HostUserSettings) => void;
+	/** Opens a URL outside the app. Optional: without it the RPC says this build cannot open links. */
+	openExternal?: (url: string) => void;
+	/** Puts text on the device clipboard. Optional for the same reason as `openExternal`. */
+	copyToClipboard?: (text: string) => void;
+	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what fills the settings
 	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
 	 */
@@ -115,7 +127,15 @@ export function registerBootServices(
 	logger: BridgeLogger = consoleLogger,
 	hooks: BootServiceHooks = {},
 ): HostBridge {
-	const { providerSettings, persistWelcomeCompleted, persistAutoApprovalSettings, providerListings } = hooks;
+	const {
+		providerSettings,
+		persistWelcomeCompleted,
+		persistAutoApprovalSettings,
+		persistSettings,
+		openExternal,
+		copyToClipboard,
+		providerListings,
+	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
 	const tracker = new TurnTracker(store);
@@ -129,7 +149,17 @@ export function registerBootServices(
 	});
 	let agent: AgentClient | null = null;
 
-	registerStateService(router, store, persistWelcomeCompleted, persistAutoApprovalSettings);
+	registerStateService(router, {
+		store,
+		...(persistWelcomeCompleted ? { persistWelcomeCompleted } : {}),
+		...(persistAutoApprovalSettings ? { persistAutoApprovalSettings } : {}),
+		...(persistSettings ? { persistSettings } : {}),
+		// `saveApiConfiguration` is defined below with the provider plumbing. Wrapping it in a closure is what
+		// lets the settings service reach it without owning `provider.json`: the RPC runs after boot, so the
+		// binding is initialized by then.
+		saveApiConfiguration: (payload) => saveApiConfiguration(payload),
+		log: (message) => logger.warn(`[settings] ${message}`),
+	});
 	registerUiService(router, events);
 
 	// History follows the conversation, and the two need each other: `TaskService` reports which session is
@@ -298,6 +328,82 @@ export function registerBootServices(
 
 	// Onboarding analytics has nowhere to go; accepting the call keeps the welcome flow from erroring.
 	router.registerUnary("StateService", "captureOnboardingProgress", () => ({}));
+
+	// The Plan/Act switch in the composer, and the "switch to Act" links markdown renders. Nothing else on this
+	// host wrote `mode`, so the chip could not move: the page takes mode straight from the snapshot, and the RPC
+	// that would have changed it did not exist.
+	//
+	// When the tap carries composer content — the desktop does, and ChatTextArea clears the draft on the
+	// assumption it was sent — that content starts a task in the mode being switched *to*. Answering `value:
+	// false` there would leave the page re-typing the draft into the new mode, which is not what a tap means.
+	router.registerUnary(
+		"StateService",
+		"togglePlanActModeProto",
+		async (message: { mode?: unknown; chatContent?: { message?: string; images?: string[]; files?: string[] } }) => {
+			const mode = readMode(message?.mode);
+			if (!mode) {
+				throw new Error(`togglePlanActModeProto carried a mode this host cannot use: ${JSON.stringify(message?.mode)}`);
+			}
+			store.patch({ mode });
+			persistUserSettings(store, persistSettings, (text) => logger.warn(`[settings] ${text}`));
+
+			const text = message?.chatContent?.message?.trim();
+			if (!text) {
+				return { value: false };
+			}
+			await tasks.newTask({
+				text,
+				...(message?.chatContent?.images?.length ? { images: message.chatContent.images } : {}),
+				...(message?.chatContent?.files?.length ? { files: message.chatContent.files } : {}),
+			});
+			return { value: true };
+		},
+	);
+
+	// Three asks only the app can satisfy: open a link (twice — markdown and the paste preview use two different
+	// doors for the same thing), and put text on the clipboard. Each was unregistered, so every one of them rejected
+	// with "No handler for …" and the tap looked ignored. Scheme filtering lives on the Kotlin side, which is where
+	// an arbitrary scheme would actually be dangerous; here the only question is whether there is anything to open.
+	router.registerUnary("UiService", "openUrl", (message: { value?: string }) => openLink(message?.value, "openUrl"));
+	router.registerUnary("WebService", "openInBrowser", (message: { value?: string }) =>
+		openLink(message?.value, "openInBrowser"),
+	);
+	router.registerUnary("FileService", "copyToClipboard", (message: { value?: string }) => {
+		const text = message?.value;
+		if (text === undefined || text === "") {
+			throw new Error("copyToClipboard was given nothing to copy");
+		}
+		if (!copyToClipboard) {
+			throw new Error("This build cannot copy: the app did not supply a clipboard.");
+		}
+		copyToClipboard(text);
+		return {};
+	});
+
+	/** Shared by the two spellings of "open this link", so their error text cannot drift apart. */
+	function openLink(value: string | undefined, method: string): Record<string, never> {
+		const url = value?.trim();
+		if (!url) {
+			throw new Error(`${method} was given nothing to open`);
+		}
+		if (!openExternal) {
+			throw new Error("This build cannot open links: the app did not supply a browser.");
+		}
+		openExternal(url);
+		return {};
+	}
+
+	// The settings screen's "run commands in the background" switch. There is no VS Code terminal here — commands go
+	// through Termux — but the mode is real state the page reads back, and answering `KeyValuePair` is what the
+	// desktop returns, so the row cannot drift from what was stored.
+	router.registerUnary("UiService", "setTerminalExecutionMode", (message: { value?: boolean }) => {
+		const vscodeTerminalExecutionMode = readTerminalExecutionMode(
+			message?.value === false ? "vscodeTerminal" : "backgroundExec",
+		);
+		store.patch({ vscodeTerminalExecutionMode });
+		persistUserSettings(store, persistSettings, (text) => logger.warn(`[settings] ${text}`));
+		return { key: "terminalExecutionModeSet", value: vscodeTerminalExecutionMode };
+	});
 
 	return {
 		store,

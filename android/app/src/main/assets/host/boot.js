@@ -544,81 +544,86 @@
 	}
 
 	/**
-	 * Where "the user finished the welcome flow" is remembered: `welcome.json` next to `provider.json`, i.e.
-	 * `<filesDir>/host/`. Nothing but this file reads it, and it is written only by `writeWelcomeCompleted`.
+	 * A JSON file in the host's private state dir: `<filesDir>/host/`, next to `provider.json`.
+	 *
+	 * Three of them live there — `welcome.json`, `approvals.json`, `settings.json` — and all three want the same
+	 * behavior: mode 0600, a directory that may not exist yet on the first write, and "unreadable or half-written
+	 * counts as absent", so a stale file can never decide what permissions or preferences a fresh launch runs on.
 	 */
-	function welcomeFlagPath() {
+	function hostStateFile(name) {
 		if (!providerPath) {
 			return null;
 		}
 		const nodePath = require("node:path");
-		return nodePath.join(nodePath.dirname(providerPath), "welcome.json");
+		return nodePath.join(nodePath.dirname(providerPath), name);
 	}
 
-	function readWelcomeCompleted() {
-		const flagPath = welcomeFlagPath();
-		const fs = flagPath ? fileSystem() : null;
-		if (!fs || !flagPath) {
-			return false;
+	function readHostJson(name) {
+		const filePath = hostStateFile(name);
+		const fs = filePath ? fileSystem() : null;
+		if (!fs || !filePath) {
+			return undefined;
 		}
 		try {
-			const parsed = JSON.parse(fs.readFileSync(flagPath, "utf8").toString().replace(/^\uFEFF/, ""));
-			return Boolean(parsed && parsed.completed === true);
+			return JSON.parse(fs.readFileSync(filePath, "utf8").toString().replace(/^\uFEFF/, ""));
 		} catch (error) {
-			// Absent is the normal state of a device that has not finished onboarding, not a problem to report.
-			return false;
+			// Absent is the normal state of a device that has never written this file, not something to report.
+			return undefined;
 		}
+	}
+
+	function writeHostJson(name, value) {
+		const filePath = hostStateFile(name);
+		const fs = filePath ? fileSystem() : null;
+		if (!fs || !filePath) {
+			throw new Error("no host state directory: providerJson was never passed to boot.js");
+		}
+		fs.mkdirSync(require("node:path").dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, JSON.stringify(value, null, "\t"), { mode: 0o600 });
+	}
+
+	/** Where "the user finished the welcome flow" is remembered. Written only by `writeWelcomeCompleted`. */
+	function readWelcomeCompleted() {
+		const parsed = readHostJson("welcome.json");
+		return Boolean(parsed && parsed.completed === true);
 	}
 
 	function writeWelcomeCompleted(completed) {
-		const flagPath = welcomeFlagPath();
-		const fs = flagPath ? fileSystem() : null;
-		if (!fs || !flagPath) {
-			throw new Error("no host state directory: providerJson was never passed to boot.js");
-		}
-		fs.mkdirSync(require("node:path").dirname(flagPath), { recursive: true });
-		fs.writeFileSync(flagPath, JSON.stringify({ completed: Boolean(completed) }, null, "\t"), { mode: 0o600 });
+		writeHostJson("welcome.json", { completed: Boolean(completed) });
 	}
 
 	/**
-	 * Where auto-approval settings are remembered: `approvals.json` next to `provider.json`, i.e.
-	 * `<filesDir>/host/`. The desktop keeps these in global state; this file is the only thing standing in for it.
+	 * The auto-approval settings as the user left them, or undefined on a device that has never changed a toggle.
+	 *
+	 * Anything that is not the shape the host expects (a leftover file, a half-written one) is treated as absent so
+	 * the shipped defaults apply rather than a half-populated permission set.
 	 */
-	function autoApprovalPath() {
-		if (!providerPath) {
-			return null;
-		}
-		const nodePath = require("node:path");
-		return nodePath.join(nodePath.dirname(providerPath), "approvals.json");
-	}
-
-	/** The settings as the user left them, or undefined on a device that has never changed a toggle. */
 	function readAutoApprovalSettings() {
-		const approvalsPath = autoApprovalPath();
-		const fs = approvalsPath ? fileSystem() : null;
-		if (!fs || !approvalsPath) {
-			return undefined;
-		}
-		try {
-			const parsed = JSON.parse(fs.readFileSync(approvalsPath, "utf8").toString().replace(/^\uFEFF/, ""));
-			// Anything that is not the shape the host expects (a leftover file, a half-written one) is treated as
-			// absent so the shipped defaults apply rather than a half-populated permission set.
-			return parsed && typeof parsed === "object" && parsed.actions && typeof parsed.actions === "object"
-				? parsed
-				: undefined;
-		} catch (error) {
-			return undefined;
-		}
+		const parsed = readHostJson("approvals.json");
+		return parsed && typeof parsed === "object" && parsed.actions && typeof parsed.actions === "object"
+			? parsed
+			: undefined;
 	}
 
 	function writeAutoApprovalSettings(settings) {
-		const approvalsPath = autoApprovalPath();
-		const fs = approvalsPath ? fileSystem() : null;
-		if (!fs || !approvalsPath) {
-			throw new Error("no host state directory: providerJson was never passed to boot.js");
-		}
-		fs.mkdirSync(require("node:path").dirname(approvalsPath), { recursive: true });
-		fs.writeFileSync(approvalsPath, JSON.stringify(settings, null, "\t"), { mode: 0o600 });
+		writeHostJson("approvals.json", settings);
+	}
+
+	/**
+	 * Every other preference the settings screens own: mode, language, terminal behavior, feature toggles, banner
+	 * dismissals, favorited models. `settings.json` is the host's stand-in for the desktop's global state.
+	 *
+	 * The host hands back the whole slice on each write rather than a diff, so this file stays something you can
+	 * read and edit by hand; it filters unknown keys itself (`sanitizeUserSettings`), so an old or edited file can
+	 * only ever supply preferences — never the transcript or the availability flags the host computes for itself.
+	 */
+	function readStoredSettings() {
+		const parsed = readHostJson("settings.json");
+		return parsed && typeof parsed === "object" ? parsed : undefined;
+	}
+
+	function writeStoredSettings(settings) {
+		writeHostJson("settings.json", settings);
 	}
 
 	/**
@@ -641,6 +646,12 @@
 		const storedApprovals = readAutoApprovalSettings();
 		if (storedApprovals) {
 			seed.autoApprovalSettings = storedApprovals;
+		}
+		// And every other preference the settings screens write, same reasoning: a launch that forgets them reads
+		// as the settings screen being ignored.
+		const storedSettings = readStoredSettings();
+		if (storedSettings) {
+			seed.settings = storedSettings;
 		}
 		return seed;
 	}
@@ -1293,6 +1304,18 @@
 					// Same for the AutoApproveBar: a permission granted here has to be the permission the next launch
 					// starts with, or the bar resets to defaults and every tool asks again.
 					persistAutoApprovalSettings: writeAutoApprovalSettings,
+					// Everything else the settings screens change — toggles, Plan/Act, dismissed banners, favorited
+					// models — lands in `settings.json`, read back into the seed on the next launch.
+					persistSettings: writeStoredSettings,
+					// Two things only the app can do. The runtime has no browser and no clipboard, so `UiService/openUrl`,
+					// `WebService/openInBrowser` and `FileService/copyToClipboard` cross into Kotlin here; without them
+					// those RPCs answer "this build cannot", which is a limitation rather than a broken app.
+					openExternal: function (url) {
+						native.openUrl(url);
+					},
+					copyToClipboard: function (text) {
+						native.copyText(text);
+					},
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,

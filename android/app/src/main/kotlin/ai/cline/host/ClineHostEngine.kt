@@ -1,6 +1,10 @@
 package ai.cline.host
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -193,6 +197,8 @@ class ClineHostEngine(private val context: Context) {
 				onCancelHttp = { id -> cancelHttpRequest(id) },
 				onPauseHttp = { id -> pauseHttpRequest(id) },
 				onResumeHttp = { id -> resumeHttpRequest(id) },
+				onOpenUrl = { url -> openExternalUrl(url) },
+				onCopyText = { text -> copyToClipboard(text) },
 				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
 				runtimeProvider = { runtime },
 			)
@@ -940,6 +946,43 @@ class ClineHostEngine(private val context: Context) {
 
 	private fun readAsset(path: String): String =
 		context.assets.open(path).use { stream -> stream.readBytes().toString(Charsets.UTF_8) }
+
+	/**
+	 * Opens a link in the device's browser, on the main thread — `startActivity` is a UI-thread call and the host
+	 * runtime that asked for it runs on its own.
+	 *
+	 * http(s) only: this URL comes from model output and page content, and an arbitrary scheme (`file://`,
+	 * `content://`, a component intent) handed to `startActivity` is a way to reach things the app should not reach.
+	 * A link we will not open is logged rather than swallowed, because "nothing happened" is otherwise the whole
+	 * symptom a user gets.
+	 */
+	private fun openExternalUrl(url: String) {
+		if (!url.startsWith("http://") && !url.startsWith("https://")) {
+			Log.w(TAG, "refusing to open a non-http url: $url")
+			return
+		}
+		mainHandler.post {
+			try {
+				val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+					.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+				context.startActivity(intent)
+			} catch (error: Exception) {
+				Log.w(TAG, "nothing on this device can open $url: ${error.message}")
+			}
+		}
+	}
+
+	/** Puts text on the system clipboard. Also main-thread: it is a system-service call. */
+	private fun copyToClipboard(text: String) {
+		mainHandler.post {
+			val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+			if (clipboard == null) {
+				Log.w(TAG, "no clipboard service on this device")
+				return@post
+			}
+			clipboard.setPrimaryClip(ClipData.newPlainText("Cline", text))
+		}
+	}
 
 	private fun logToLogcat(level: String, message: String) {
 		when (level) {
