@@ -22,6 +22,7 @@ function read(relative: string): string {
 const bootSource = read("../../app/src/main/assets/host/boot.js");
 const entrySource = read("../src/javet-entry.ts");
 const coreSource = read("../src/core-entry.ts");
+const indexSource = read("../src/index.ts");
 
 /** Top-level keys of `export interface HostStartOptions`, which is what boot.js's options object must match. */
 function hostStartOptionKeys(source: string): string[] {
@@ -80,5 +81,21 @@ describe("boot.js -> startHost options", () => {
 		expect(bootSource).toMatch(/persistAutoApprovalSettings: writeAutoApprovalSettings,/);
 		// And the file has to be read back into the seed, or nothing restores it.
 		expect(bootSource).toMatch(/seed\.autoApprovalSettings = storedApprovals/);
+	});
+
+	it("builds its workspace transport from a bundle export that exists", () => {
+		// boot.js wraps the fs-shim's shell reads in the same transport the tool backend uses, and it can only reach it
+		// through the bundle's exports. A renamed export there is invisible to TypeScript — the reader would fall back to
+		// plain Termux and a distro's or remote host's rules would read as absent, exactly like the provider-picker bug.
+		expect(bootSource).toMatch(/hostModule\.createTargetTransport\(/);
+		expect(bootSource).toMatch(/runProjectCommand\(/);
+		expect(indexSource).toMatch(/export \* from "\.\/exec\/target-transport"/);
+	});
+
+	it("keeps the raw Termux channel for anything that must run on the phone", () => {
+		// `termux-open` raises an Android viewer, so it must never be wrapped — wrapping is what would make a distro
+		// or remote workspace's file unopenable while every other tool kept working.
+		expect(bootSource).toMatch(/function runCommand\(request\)/);
+		expect(bootSource).toMatch(/shell: \{ runCommand: runCommand \}/);
 	});
 });

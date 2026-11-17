@@ -11,6 +11,8 @@ export * from "./exec/types";
 export * from "./exec/shell";
 export * from "./exec/payload";
 export * from "./exec/channel";
+export * from "./exec/target-transport";
+
 export * from "./exec/termux";
 export * from "./exec/tool-executors";
 export * from "./rpc/router";

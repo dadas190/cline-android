@@ -40,13 +40,18 @@ export interface ExecutionTargetProfile {
 	workspaceRoot: string;
 	/** proot-distro name, e.g. "ubuntu". Only for kind === "termux-proot". */
 	prootDistro?: string;
+	/** Guest user to run as; empty means the distro's default (root). */
+	prootUser?: string;
+	/**
+	 * Only for kind === "ssh". The phone never holds a key of its own: commands go to the `ssh` binary inside Termux,
+	 * which authenticates with the keys and `~/.ssh/config` the user set up there. That is why there is no private-key
+	 * field here — nothing in this app can keep one, and copying a key into an app's storage would only widen its
+	 * exposure.
+	 */
 	ssh?: {
 		host: string;
 		port?: number;
 		user?: string;
-		/** PEM private key contents; never logged and never sent to the model. */
-		privateKeyPem?: string;
-		knownHostsEntry?: string;
 	};
 	createdAtMs: number;
 	updatedAtMs: number;

@@ -14,6 +14,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -60,6 +61,13 @@ class MainActivity : AppCompatActivity() {
 		private const val RUN_COMMAND_REQUEST = 4711
 
 		/**
+		 * The phrase `javet-entry.ts` logs when the stored workspace cannot be run (a proot workspace with no distro,
+		 * an SSH one with no host). Matching text across the JS/JVM boundary is fragile, but it is the only channel
+		 * the host has today, and a miss here costs nothing worse than not re-opening the picker.
+		 */
+		private const val WORKSPACE_UNUSABLE = "the selected workspace cannot be used"
+
+		/**
 		 * Runs before the webview's own scripts. `ClineAndroid` is installed by [installBridge] — a
 		 * script handler exposing exactly one method on WebViews that support it, and the reflective
 		 * interface only on pre-Chrome-93 fallbacks.
@@ -84,6 +92,18 @@ class MainActivity : AppCompatActivity() {
 
 	private var webView: WebView? = null
 	private var engine: ClineHostEngine? = null
+
+	/**
+	 * The workspace picker: it runs before the engine on a first launch (nothing can execute without a target) and
+	 * again whenever the host reports the stored one is unusable.
+	 */
+	private val workspacePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+		// The engine fixes its execution target at boot, so a new choice means rebuilding it; `recreate()` also gives
+		// the webview a fresh seed with the new workspaceRoot instead of a half-updated one.
+		if (result.resultCode == RESULT_OK) {
+			recreate()
+		}
+	}
 
 	/** True once the page has its `__clineDeliverFrame`; frames before that would be dropped. */
 	private var pageReady = false
@@ -162,7 +182,23 @@ class MainActivity : AppCompatActivity() {
 
 		val host = ClineHostEngine(applicationContext)
 		engine = host
-		host.start(seedJson(), targetJson()) { json -> deliverFrame(json) }
+		val workspace = WorkspaceStore(this).active()
+		if (workspace == null) {
+			// No workspace chosen yet means nothing can execute, and booting anyway would leave every tool call answered
+			// "no execution target" with nothing in the chat to fix it. Ask first; `recreate()` boots once there is an answer.
+			Log.i(TAG, "no workspace chosen yet; opening the picker before starting the host")
+			workspacePicker.launch(Intent(this, WorkspaceSelectorActivity::class.java))
+		} else {
+			// A stored workspace can be unrunnable — a distro that has since been removed, a host that no longer
+			// resolves. The host says so at boot; rather than leave the app where every command fails, ask for another.
+			host.onHostWarn = { message ->
+				if (message.contains(WORKSPACE_UNUSABLE)) {
+					Log.w(TAG, "the chosen workspace failed to start; asking for another one")
+					workspacePicker.launch(Intent(this, WorkspaceSelectorActivity::class.java))
+				}
+			}
+			host.start(seedJson(workspace), targetJson(workspace)) { json -> deliverFrame(json) }
+		}
 
 		view.loadUrl(ENTRY_URL)
 		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -209,20 +245,18 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	/** `HostStateSeed` in android/host: what the reused webview paints its first screen from. */
-	private fun seedJson(): String = JSONObject().apply {
+	private fun seedJson(workspace: WorkspaceProfile): String = JSONObject().apply {
 		put("version", versionName())
 		put("platform", "android")
 		put("hostName", android.os.Build.MODEL)
-		put("workspaceRoot", ClineHostEngine.DEFAULT_WORKSPACE_ROOT)
+		// The root the chat shows is the one *the target* sees, which for a distro or a remote host is not a path on
+		// this phone — showing a local path here would send people looking in the wrong place.
+		put("workspaceRoot", workspace.workspaceRoot)
 		put("mode", "act")
 	}.toString()
 
-	private fun targetJson(): String = JSONObject().apply {
-		put("id", "termux-default")
-		put("name", "Termux")
-		put("kind", "termux")
-		put("workspaceRoot", ClineHostEngine.DEFAULT_WORKSPACE_ROOT)
-	}.toString()
+	/** The `target` argument of the host's `startHost`; see `exec/target-transport.ts` for what each kind means. */
+	private fun targetJson(workspace: WorkspaceProfile): String = workspace.toJson().toString()
 
 	/** Version from the package manager rather than BuildConfig, so no generated class is needed. */
 	private fun versionName(): String = try {

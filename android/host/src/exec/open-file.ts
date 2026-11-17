@@ -12,19 +12,57 @@
  * with the reason on stderr. Both reach the page as an error frame instead of a tap that appears to do nothing.
  */
 
+import { prootRootfsPath } from "./target-transport";
 import { shq } from "./shell";
-import type { ExecutionBackend } from "./types";
+import type { ExecutionBackend, ExecutionTargetProfile } from "./types";
 
 /** A tap should feel instant; a chooser that has not appeared by then is not going to. */
 const OPEN_TIMEOUT_MS = 15_000;
 
 export interface FileOpenerDeps {
 	/**
-	 * The target to run on, read at call time rather than captured: boot wires the RPC layer before the execution
-	 * target exists, and a tap cannot happen until after it does. Undefined means this build has no shell at all.
+	 * The workspace target, for the profile (its kind and distro) — read at call time rather than captured: boot wires
+	 * the RPC layer before the execution target exists, and a tap cannot happen until after it does. Undefined means
+	 * this build has no shell at all.
 	 */
 	backend(): ExecutionBackend | undefined;
+	/**
+	 * Termux itself, where `termux-open` must run. Omit it and the workspace backend is used, which is correct exactly
+	 * when the workspace *is* Termux — for a distro or a remote host, running the open command through the transport
+	 * would ask the guest (or someone else's server) to raise an Android viewer.
+	 */
+	device?(): ExecutionBackend | undefined;
 	log?: (message: string) => void;
+}
+
+/**
+ * The command that shows this file on the phone, or why it cannot be shown.
+ *
+ * A proot workspace's paths are guest paths, and a guest path means nothing to an Android viewer — but the same bytes
+ * do exist under Termux's home, at the rootfs location, so the open command names that instead. An SSH workspace's
+ * file has no local existence at all, and inventing a path for it would only produce a confusing "no app can open
+ * this" where the truth is "the file is not on this device".
+ */
+export function openCommandFor(
+	profile: ExecutionTargetProfile,
+	absolutePath: string,
+): { command: string; shownAs?: string } | { error: string } {
+	if (profile.kind === "ssh") {
+		const where = profile.ssh?.host ? `on ${profile.ssh.host}` : "on the SSH server";
+		return {
+			error: `${absolutePath} lives ${where}, not on this phone, so there is nothing for Android to open. Fetch it with scp in Termux first.`,
+		};
+	}
+	if (profile.kind === "termux-proot") {
+		const hostPath = prootRootfsPath(profile.prootDistro, absolutePath);
+		if (!hostPath) {
+			return {
+				error: `Cannot open ${absolutePath}: this workspace's distro is not configured, so its guest path cannot be mapped to a file Termux can read.`,
+			};
+		}
+		return { command: `termux-open ${shq(hostPath)}`, shownAs: hostPath };
+	}
+	return { command: `termux-open ${shq(absolutePath)}` };
 }
 
 /** Hand a path to the device's registered viewer/editor. Throws with what went wrong when it cannot. */
@@ -37,9 +75,18 @@ export function createFileOpener(deps: FileOpenerDeps): (absolutePath: string) =
 			);
 		}
 
+		const plan = openCommandFor(backend.profile, absolutePath);
+		if ("error" in plan) {
+			deps.log?.(`refusing to open ${absolutePath}: ${plan.error}`);
+			throw new Error(plan.error);
+		}
+		// The phone runs it, not the workspace: for a distro or a remote host this is the one command that must leave
+		// the transport, because its whole job is to hand a file to Android.
+		const runner = deps.device?.() ?? backend;
+
 		let result;
 		try {
-			result = await backend.exec({ command: `termux-open ${shq(absolutePath)}`, timeoutMs: OPEN_TIMEOUT_MS });
+			result = await runner.exec({ command: plan.command, timeoutMs: OPEN_TIMEOUT_MS });
 		} catch (error) {
 			// Termux refusing the channel (its setup gates) lands here, and its own message is the useful one.
 			throw new Error(`Could not open ${absolutePath}: ${messageOf(error)}`);
@@ -50,7 +97,7 @@ export function createFileOpener(deps: FileOpenerDeps): (absolutePath: string) =
 			deps.log?.(`termux-open failed for ${absolutePath}: ${reason}`);
 			throw new Error(`Could not open ${absolutePath}: ${reason}`);
 		}
-		deps.log?.(`opened ${absolutePath}`);
+		deps.log?.(`opened ${plan.shownAs ?? absolutePath}`);
 	};
 }
 

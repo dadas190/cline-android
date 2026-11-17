@@ -25,6 +25,22 @@ This file is the secret sauce for working effectively in this codebase. It captu
 
 ## Android app (`android/`): building, emulator, WebView debugging
 
+- **A `*/` inside a KDoc comment breaks the Kotlin build with a cascade of unrelated errors.** A doc line reading
+  `` `filesDir/host/*.json` `` closes the comment early: `compileDebugKotlin` reports `Syntax error: Unclosed comment` at
+  EOF plus bogus downstream failures in *other* files (`Unresolved reference 'WorkspaceStore'`, "Cannot infer type for
+  this parameter" on an unrelated `by lazy`). Fix the comment first and ignore the rest of the list.
+- **Workspace selection (Termux / proot-distro / remote SSH) lives in three places at once.** `host/src/exec/target-
+  transport.ts` wraps the composed script (`proot-distro login … -- sh -c`, `ssh -o BatchMode=yes -T … 'sh -c …'`) and is
+  the only place that knows how; `boot.js` needs the same transport for the fs shim (rules/skills live where the project
+  does) but can only reach it through a bundle export, so `test/boot-host-options.test.ts` pins the
+  `hostModule.createTargetTransport` call; and Kotlin's `WorkspaceProfile.toJson()` must emit the field names that
+  `TargetDescriptor` reads. A rename in any one of the three is invisible to TypeScript and shows up as "rules missing"
+  or "no distro configured".
+- **`termux-open` must never go through the transport** — it raises an Android viewer, so it runs on the phone: a distro's
+  guest path is translated with `prootRootfsPath`, and an SSH workspace refuses with "the file is not on this device"
+  instead of inventing a path (`exec/open-file.ts`'s `openCommandFor`, which takes a separate `device()` backend for
+  exactly this reason). Same rule in `boot.js`: `runCommand` stays raw, `runProjectCommand` is wrapped.
+
 - **Gradle needs JDK 21, not the system JDK.** With a newer JDK on `PATH`, `./gradlew :app:assembleDebug` fails with the
   useless body `* What went wrong:` / `26.0.2`. Build with Android Studio's JBR:
   `JAVA_HOME="C:\Program Files\Android\Android Studio\jbr" ./gradlew :app:assembleDebug`. Only `boot.js`/webview assets

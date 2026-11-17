@@ -122,6 +122,14 @@ class ClineHostEngine(private val context: Context) {
 
 	private var runtime: V8Runtime? = null
 	private var termux: TermuxRunCommandClient? = null
+
+	/**
+	 * Host warnings, delivered on the main thread. The host has no other channel for "the user can act on this":
+	 * MainActivity uses it to re-open the workspace picker when the stored execution target turns out to be unrunnable.
+	 */
+	@Volatile
+	var onHostWarn: ((String) -> Unit)? = null
+
 	/** Provider HTTP runs here — see [beginHttpRequest]; the host thread must never block on a socket. */
 	private val httpExecutor = Executors.newCachedThreadPool { runnable ->
 		Thread(runnable, "cline-http").apply { isDaemon = true }
@@ -987,7 +995,15 @@ class ClineHostEngine(private val context: Context) {
 	private fun logToLogcat(level: String, message: String) {
 		when (level) {
 			"error" -> Log.e(TAG, message)
-			"warn" -> Log.w(TAG, message)
+			"warn" -> {
+				Log.w(TAG, message)
+				// The one channel the host has for "something the user can act on went wrong". MainActivity uses it to
+				// re-open the workspace picker when the stored target turns out to be unrunnable.
+				val callback = onHostWarn
+				if (callback != null) {
+					mainHandler.post { callback(message) }
+				}
+			}
 			else -> Log.i(TAG, message)
 		}
 	}

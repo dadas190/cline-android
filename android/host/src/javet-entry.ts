@@ -35,12 +35,18 @@ import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createFileOpener } from "./exec/open-file";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
+import {
+	createTargetChannel,
+	createTargetTransport,
+	type TargetDescriptor,
+	type TargetTransport,
+} from "./exec/target-transport";
 import { TermuxRunCommandBackend } from "./exec/termux";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import { registerMcpService } from "./mcp/service";
 import type { McpPort } from "./mcp/types";
 import type { HostProviderListing } from "./rpc/services/models-service";
-import type { ExecutionTargetKind, ExecutionTargetProfile } from "./exec/types";
+import type { ExecutionTargetProfile } from "./exec/types";
 
 // boot.js validates and reports the provider file through these, so the parsing rules stay in one
 // place (and under test) instead of being reimplemented in the asset script.
@@ -71,13 +77,12 @@ export interface HostStartOptions {
 	seed?: HostStateSeed;
 	/** Kotlin's Termux RUN_COMMAND bridge; omit for a host with no shell access. */
 	shell?: TermuxRunCommandBridge;
-	/** Where commands run. Only meaningful together with `shell`. */
-	target?: {
-		id?: string;
-		name?: string;
-		kind?: ExecutionTargetKind;
-		workspaceRoot: string;
-	};
+	/**
+	 * Where commands run: the workspace the user picked, and what kind of place it is. Only meaningful together with
+	 * `shell`, because all three kinds are reached through Termux — a proot distro lives inside it, and an SSH host is
+	 * reached with the `ssh` binary installed in it. See `exec/target-transport.ts`.
+	 */
+	target?: TargetDescriptor & { id?: string; name?: string };
 	/**
 	 * `ClineCore.create` from the SDK bundle Kotlin loads separately. Supplying it is what turns
 	 * task RPCs from a clear error into a real agent turn.
@@ -182,21 +187,33 @@ export interface HostEntryPoint {
 	dispose(): Promise<void>;
 }
 
-function defaultProfile(target: {
-	id?: string;
-	name?: string;
-	kind?: ExecutionTargetKind;
-	workspaceRoot: string;
-}): ExecutionTargetProfile {
+/** The workspace the app chose, as an execution profile. Names come from the picker; kinds drive the transport. */
+function defaultProfile(target: TargetDescriptor & { id?: string; name?: string }): ExecutionTargetProfile {
 	const now = Date.now();
-	return {
-		id: target.id ?? "termux-default",
-		name: target.name ?? "Termux",
-		kind: target.kind ?? "termux",
-		workspaceRoot: target.workspaceRoot,
+	const kind = target.kind ?? "termux";
+	const profile: ExecutionTargetProfile = {
+		id: target.id ?? `workspace-${kind}`,
+		name: target.name ?? (kind === "termux" ? "Termux" : `${kind} workspace`),
+		kind,
+		workspaceRoot: target.workspaceRoot ?? "",
 		createdAtMs: now,
 		updatedAtMs: now,
 	};
+	if (target.prootDistro) {
+		profile.prootDistro = target.prootDistro;
+	}
+	if (target.prootUser) {
+		profile.prootUser = target.prootUser;
+	}
+	const host = target.ssh?.host?.trim();
+	if (host) {
+		profile.ssh = {
+			host,
+			...(target.ssh?.port ? { port: target.ssh.port } : {}),
+			...(target.ssh?.user?.trim() ? { user: target.ssh.user.trim() } : {}),
+		};
+	}
+	return profile;
 }
 
 /**
@@ -236,6 +253,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	// tap a filename until boot returns, and by then the target exists — or this device has no shell, which the file
 	// opener reports rather than swallowing.
 	let backend: TermuxRunCommandBackend | null = null;
+	/**
+	 * Termux itself, with no transport in front of it. One thing needs this: `termux-open` hands a file to an Android
+	 * viewer, so it has to run on the phone even when the project lives inside a distro or on another machine.
+	 */
+	let deviceBackend: TermuxRunCommandBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
 
@@ -271,6 +293,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// target, under Termux's storage. The opener asks Termux (`termux-open`) when a tap actually happens.
 		openFile: createFileOpener({
 			backend: () => backend ?? undefined,
+			// Where `termux-open` runs. For a Termux workspace this is the same channel the tools use; for a distro or
+			// a remote host it is deliberately not — see `exec/open-file.ts`.
+			device: () => deviceBackend ?? backend ?? undefined,
 			log: (message) => log("info", `[file] ${message}`),
 		}),
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
@@ -286,13 +311,32 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.mcpSettingsPath ? { settingsPath: () => options.mcpSettingsPath as string } : {}),
 	});
 
+	// Resolve the transport before anything else about the target: a workspace that names a kind it cannot run (a proot
+	// workspace with no distro, an SSH one with no host) must not half-boot with a backend that fails on every call.
+	// Logging here and leaving the device with no execution target is what makes the next error say "no agent client
+	// attached" instead of something that reads like a broken tool.
+	let targetTransport: TargetTransport | undefined;
 	if (options.shell && options.target) {
+		try {
+			targetTransport = createTargetTransport(options.target);
+		} catch (error) {
+			log("warn", `[host] the selected workspace cannot be used: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	if (options.shell && options.target && targetTransport) {
 		const profile = defaultProfile(options.target);
+		const termuxChannel = createTermuxChannel(options.shell);
 		workspaceRoot = profile.workspaceRoot;
 		backend = new TermuxRunCommandBackend({
 			profile,
-			channel: createTermuxChannel(options.shell),
+			channel: createTargetChannel(termuxChannel, targetTransport),
 		});
+		// `termux-open` runs on the phone whatever kind of workspace this is, so a non-Termux target gets a second
+		// backend that skips the transport. For a Termux workspace they are the same object — one channel, one budget.
+		deviceBackend =
+			targetTransport.kind === "termux" ? backend : new TermuxRunCommandBackend({ profile, channel: termuxChannel });
+		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);
 		const executors = createRemoteToolExecutors(backend, {
 			// `fetch_web_content` needs the app's HTTP bridge; without it the tool is disabled by policy
 			// rather than falling through to the SDK's built-in, whose global fetch never settles here.
@@ -413,10 +457,15 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				log("warn", `[mcp] dispose failed: ${String(error)}`);
 			}
 			await host.dispose();
-			try {
-				await backend?.dispose();
-			} catch (error) {
-				log("warn", `[host] execution target dispose failed: ${String(error)}`);
+			for (const target of [backend, deviceBackend]) {
+				if (!target) {
+					continue;
+				}
+				try {
+					await target.dispose();
+				} catch (error) {
+					log("warn", `[host] execution target dispose failed: ${String(error)}`);
+				}
 			}
 		},
 	};

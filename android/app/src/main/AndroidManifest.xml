@@ -45,6 +45,19 @@
             </intent-filter>
         </activity>
 
+        <!--
+            The workspace picker (Termux / proot distro / remote SSH). Exported so it can also be opened
+            deliberately from a shell — `adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity` — because the
+            app is one full-screen WebView and there is no in-app affordance for it yet. Without that, switching
+            workspaces would mean clearing app data.
+        -->
+        <activity
+            android:name=".WorkspaceSelectorActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density|fontScale"
+            android:exported="true"
+            android:label="Choose workspace"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Termux sends each command result back to this receiver through a PendingIntent it was
              handed at launch time. Not exported: the PendingIntent is created by this app. -->
         <receiver

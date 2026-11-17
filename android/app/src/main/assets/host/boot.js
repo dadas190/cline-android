@@ -56,6 +56,44 @@
 		throw new Error("boot.js: " + paths.bundle + " does not export startHost(); rebuild android/host");
 	}
 
+	/* ---------------------------------------------------------------- workspace transport
+
+	 * The workspace the user picked may live inside a proot distro or on an SSH box, so "run this" and "run this where
+	 * the project is" are no longer the same thing. `exec/target-transport.ts` owns that decision once — the tool
+	 * backend gets it through `startHost`, and the workspace reader below needs it too because it talks to Termux
+	 * directly rather than through a backend.
+	 *
+	 * `runCommand` itself stays raw on purpose: `termux-open` has to reach the phone even when the project is a
+	 * distro or a remote host, so wrapping every command would break opening files. Anything that touches project
+	 * paths must go through `runProjectCommand`.
+	 */
+	function createWorkspaceTransport() {
+		const fallBack = function (detail) {
+			native.log("warn", "[boot] workspace transport unavailable; falling back to plain Termux: " + String(detail));
+			return hostModule.createTargetTransport(null);
+		};
+		let target = null;
+		try {
+			target = paths.targetJson ? JSON.parse(paths.targetJson) : null;
+		} catch (error) {
+			return fallBack(error);
+		}
+		try {
+			return hostModule.createTargetTransport(target);
+		} catch (error) {
+			// The same bad config makes the host refuse the target (and say so in its own log line); the reader still
+			// needs *something* to wrap with, and identity is the honest answer for "we are not inside anything".
+			return fallBack(error);
+		}
+	}
+
+	const workspaceTransport = createWorkspaceTransport();
+
+	/** Run a shell request where the project lives: Termux, its distro, or the configured SSH host. */
+	function runProjectCommand(request) {
+		return runCommand(workspaceTransport.wrap(request));
+	}
+
 	/* -------------------------------------------------------------------- timers
 
 	 * libuv never runs inside Javet's Node runtime on Android, so the built-in setTimeout/setInterval
@@ -969,7 +1007,8 @@
 	}
 
 	function fsCommand(script) {
-		return runCommand({ command: script, timeoutMs: 20000 });
+		// Wrapped, so a distro's or a remote host's rules are read where they live instead of being looked for in Termux.
+		return runProjectCommand({ command: script, timeoutMs: 20000 });
 	}
 
 	/**
@@ -989,9 +1028,12 @@
 		if (typeof native.runCommandSync !== "function") {
 			return null;
 		}
+		// The same wrapping as the async path: a distro's or a remote host's rules live where they live, and an unwrapped
+		// read of a guest path inside Termux answers "not there" rather than "wrong machine".
+		var wrapped = workspaceTransport.wrap({ command: script, timeoutMs: SYNC_FS_TIMEOUT_MS });
 		var answer;
 		try {
-			answer = JSON.parse(native.runCommandSync(JSON.stringify({ command: script, timeoutMs: SYNC_FS_TIMEOUT_MS })));
+			answer = JSON.parse(native.runCommandSync(JSON.stringify(wrapped)));
 		} catch (error) {
 			reportFsFailure("runCommandSync", script.slice(0, 60), error && error.message ? error.message : error);
 			return null;

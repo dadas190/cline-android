@@ -564,6 +564,60 @@ Two things measured on device, which constrain any further work here:
   not yet identified, and it is cosmetic: the new task answers correctly. Fixing it needs approval prompts to
   carry their session id, or the SDK to serialise stop-then-start.
 
+## Choosing where the work happens: Termux, a distro, or a remote host
+
+The user picks an execution workspace on first launch, and the choice is remembered. Three kinds are supported, all
+of them "one POSIX shell that may not be the one `com.termux.RUN_COMMAND` hands us":
+
+| Kind | Where commands run | How it is reached |
+| --- | --- | --- |
+| `termux` | Termux on the phone | the raw shell channel |
+| `termux-proot` | a proot-distro guest (Ubuntu, Debian, Arch…) | `proot-distro login <distro> [--user u] -- sh -c '<script>'` |
+| `ssh` | another machine | `ssh -o BatchMode=yes -T <host> 'sh -c "<script>"'`, run *inside Termux* |
+
+**The composition above the channel never changes.** `TermuxRunCommandBackend` builds POSIX scripts and parses their
+framed output; a transport only changes how that script is delivered, which is why reads, writes and search work in a
+distro or over SSH without touching the backend. `exec/target-transport.ts` owns the wrapping, and
+`createTargetChannel()` wraps a `ShellChannel`. A `termux` transport returns the channel untouched, so the common case
+keeps exactly the call path it had before this existed.
+
+Things that are deliberate, and easy to undo by accident:
+
+- **No credentials in app storage.** SSH authentication uses the keys, agent and `~/.ssh/config` already inside Termux;
+  `ExecutionTargetProfile.ssh` carries host/port/user only. The app cannot keep a private key safely, and handing one
+  to a shell on every command widens its exposure for no gain.
+- **Nothing installed on the far side.** A shell plus coreutils. No helper binary or daemon — see also the rejected
+  `RemoteEnvironmentService` route under "MCP on a phone".
+- **Everything the user typed is data.** Distro names, guest users and SSH hosts are matched against an allow-pattern
+  *and* quoted; a name that fails throws rather than reaching a command line. An SSH host is the field where
+  "unexpected characters" means someone else's shell.
+- **`cwd` and `env` are folded into the script** and removed from the request handed to Termux — otherwise the Termux
+  layer tries to enter a path that exists only in the guest or on the remote host, and refuses before anything runs.
+- **The far side always gets an explicit `sh -c`.** `ssh host cmd` would run through the user's login shell (fish, csh)
+  and a motd or a `.bashrc` that echoes corrupts a frame parsed byte for byte. Hence `-T` as well: no tty, no CRLF.
+- **Never prompt.** `BatchMode=yes` plus `ConnectTimeout`: a password or host-key question inside `RUN_COMMAND` has no
+  terminal to answer on, so the command would hang until Termux's watchdog killed it.
+- **`termux-open` is not wrapped.** Opening a file raises an Android viewer, so it runs on the phone: for a distro the
+  guest path is translated to its `installed-rootfs/<distro>/…` location, and for SSH the host says plainly that the
+  file is not on this device rather than inventing a path. See `exec/open-file.ts` (`openCommandFor`).
+- **The fs shim follows the workspace.** `boot.js` builds the same transport from `targetJson` and routes the shim's
+  reads through `runProjectCommand`, because `.clinerules` and skills live where the project does. `runCommand` itself
+  stays raw for the `termux-open` reason above — which is why both exist side by side, pinned by
+  `test/boot-host-options.test.ts`.
+
+Kotlin side: `WorkspaceProfile` (the descriptor and its validation), `WorkspaceStore` (SharedPreferences — readable
+before a runtime exists, unlike the host's own JSON state), and `WorkspaceSelectorActivity` (the picker; built in code,
+as the app has no layout XML or Material dependency). `MainActivity` boots the engine only once a workspace exists, and
+re-opens the picker when the host logs that the stored one cannot be used — a distro since removed, a host that no
+longer resolves. To switch deliberately:
+
+```bash
+adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity
+```
+
+An in-app affordance still needs shared-webview work (and a line in `test/rpc-surface-parity.test.ts`), so the picker is
+exported for now rather than unreachable.
+
 ## The Kotlin app shell (`app/`)
 
 Four rules keep the V8 &lt;-&gt; JVM boundary from becoming the bug tracker:
