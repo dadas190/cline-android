@@ -117,6 +117,22 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **Leading `(` lines are an ASI hazard in this no-semicolon style.** A statement starting with `(window as any).x = …`
   right after a line ending in `)` parses as a *call*, producing nonsense errors (`This expression is not callable`,
   `'decision' used before its declaration`). Prefix such lines with `;`.
+- **This machine has no bun or node on the Windows PATH — both host builds and tests run through WSL.** Bun 1.4 lives at
+  `~/.bun/bin/bun` inside WSL and the repo is `/mnt/c/Users/David/source/cline`:
+  `wsl.exe -e bash -lc 'cd /mnt/c/Users/David/source/cline/android/host && ~/.bun/bin/bun test test'`. Three follow-ons:
+  WSL's node is v12, so `bun run typecheck` (which spawns `tsc` through node) dies on a `??` token — run
+  `~/.bun/bin/bun ./node_modules/typescript/lib/tsc.js -p tsconfig.json --noEmit` instead. `node_modules` was installed
+  on Windows and carries only `@esbuild/win32-x64`, so `bun esbuild.mjs` fails under WSL until you point it at a Linux
+  binary: untar `@esbuild/linux-x64@<same version as node_modules/esbuild>` and run with
+  `ESBUILD_BINARY_PATH=$HOME/tools/package/bin/esbuild` — into `~/tools`, **not `/tmp`**, which WSL wipes between
+  sessions. Gradle still builds on Windows (`JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"`).
+- **Confirm the bundle on the device is the one you built.** The app copies `assets/host/{boot.js,cline-host.cjs}` into
+  `/data/data/ai.cline.host/files/host/` at launch; after an install + relaunch that file's mtime is what proves it
+  (`adb shell "run-as ai.cline.host ls -la /data/data/ai.cline.host/files/host/"`). Same directory holds `provider.json`,
+  `welcome.json` and `approvals.json`.
+- **Driving CDP from Windows with Python:** `websocket-client` needs `create_connection(url, suppress_origin=True)`, or
+  Chrome answers the handshake with `403 Rejected an incoming WebSocket connection from http://127.0.0.1:9333` — the
+  flag it suggests (`--remote-allow-origins`) is not reachable for a WebView.
 - Known-failing at HEAD on this machine (not caused by Android work): `useProviderUsageCostDisplay.test.ts` and
   `useUsageCostVisibility.test.ts` fail with `mockUseProviderListings.mockReturnValue is not a function`.
 
