@@ -67,7 +67,14 @@ describe("handleSystemBack", () => {
 })
 
 describe("resolveSystemBackAction", () => {
-	const base = { conversationOpen: false, canStartNewChat: true, lastBackAt: null as number | null }
+	// `canChooseWorkspace` is false here because these are the tests for a host with no workspace screen of its own; the
+	// Android chain gets its own cases below.
+	const base = {
+		conversationOpen: false,
+		canStartNewChat: true,
+		canChooseWorkspace: false,
+		lastBackAt: null as number | null,
+	}
 
 	it("prefers dismissing an open surface over leaving the conversation", () => {
 		const decision = resolveSystemBackAction(
@@ -84,6 +91,35 @@ describe("resolveSystemBackAction", () => {
 
 		expect(decision.action).toBe("new-chat")
 		expect(decision.lastBackAt).toBeNull()
+	})
+
+	// Android's chain is one level longer: a full-screen view, the chat, the base screen, then the host's workspace
+	// chooser, and only that screen ends the app. These pin the chooser in its place between the two.
+	it("hands the base screen to the host's workspace chooser", () => {
+		const decision = resolveSystemBackAction(nothingOpen, { ...base, canChooseWorkspace: true }, 10_000)
+
+		expect(decision.action).toBe("workspace")
+		expect(decision.lastBackAt).toBeNull()
+	})
+
+	it("leaves the conversation before it asks the host for its workspace screen", () => {
+		const decision = resolveSystemBackAction(
+			nothingOpen,
+			{ ...base, conversationOpen: true, canChooseWorkspace: true },
+			10_000,
+		)
+
+		expect(decision.action).toBe("new-chat")
+	})
+
+	it("dismisses an open view before it asks the host for its workspace screen", () => {
+		const decision = resolveSystemBackAction(
+			{ ...nothingOpen, showHistory: true },
+			{ ...base, canChooseWorkspace: true },
+			10_000,
+		)
+
+		expect(decision.action).toBe("dismiss")
 	})
 
 	it("warns on the first press at the base menu and exits only on the second", () => {

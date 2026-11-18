@@ -114,7 +114,8 @@ const AppContent = () => {
 				showHistoryView={navigateToHistory}
 			/>
 
-			{/* Back at the base menu warns before a second press exits; see useSystemBackNavigation. */}
+			{/* Shown when Back has nothing left to dismiss and the host has no workspace screen to open instead; see
+			    useSystemBackNavigation. On Android, Back from here goes to the workspace picker instead. */}
 			<SystemBackExitHint visible={exitHintVisible} />
 		</div>
 	)

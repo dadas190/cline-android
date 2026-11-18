@@ -48,14 +48,31 @@ declare global {
 		// the JetBrains side as well. !!
 		standalonePostMessage?: (message: string) => void
 		/**
-		 * The page's answer to a hardware/gesture Back press, asked by hosts that have no history to pop —
-		 * currently Android's `MainActivity`. Return true when a view was dismissed; false lets the host do
-		 * what Back normally means (leave the app). Registered in `hooks/useSystemBackNavigation.ts`.
+		 * Injected by Android's `MainActivity`: carries this page's gRPC frames to the host runtime. Its presence is also
+		 * how the page knows it runs under an Android host that owns screens of its own — see
+		 * `hooks/useSystemBackNavigation.ts`, which offers Back the workspace chooser only when this exists.
 		 */
-		__clineHandleSystemBack?: () => boolean
+		ClineAndroid?: { postMessage(message: string): void }
+		/**
+		 * The page's answer to a hardware/gesture Back press, asked by hosts that have no history to pop —
+		 * currently Android's `MainActivity`. See `SystemBackAnswer` for the three replies. Registered in
+		 * `hooks/useSystemBackNavigation.ts`.
+		 */
+		__clineHandleSystemBack?: () => SystemBackAnswer
 	}
 	function acquireVsCodeApi(): any
 }
+
+/**
+ * What one Back press did, reported to the host that asked.
+ *
+ *  - `"handled"`: the page closed something — a full-screen view, or a conversation returning to the base screen.
+ *  - `"workspace"`: the base screen was already up, so the next level out belongs to the host: show the workspace
+ *    chooser. Android's `MainActivity` answers by launching `WorkspaceSelectorActivity`.
+ *  - `"exit"`: nothing left for the page to dismiss and no host screen to ask for — do what Back means by default
+ *    (leave the app). Reached on hosts without a chooser, after the "press back again" warning.
+ */
+export type SystemBackAnswer = "handled" | "workspace" | "exit"
 
 // Initialize the vscode API if available
 const vsCodeApi = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null

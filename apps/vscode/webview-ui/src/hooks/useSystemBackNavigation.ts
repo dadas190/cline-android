@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { PLATFORM_CONFIG, PlatformType } from "@/config/platform.config"
+import { PLATFORM_CONFIG, PlatformType, type SystemBackAnswer } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 
 /** The full-screen surfaces that sit on top of the chat screen. */
@@ -15,7 +15,7 @@ export type SystemBackViews = {
 export type SystemBackTarget = "settings" | "history" | "marketplace" | "mcp" | "account" | "worktrees"
 
 /** What a single Back press resolves to, once every surface above the chat has been considered. */
-export type SystemBackAction = "dismiss" | "new-chat" | "warn" | "exit"
+export type SystemBackAction = "dismiss" | "new-chat" | "workspace" | "warn" | "exit"
 
 /** How long the second press has to follow the first for it to count as "yes, really exit". */
 export const EXIT_CONFIRM_WINDOW_MS = 2000
@@ -65,16 +65,27 @@ export function handleSystemBack(views: SystemBackViews, close: Record<SystemBac
 /**
  * Decide what Back means when nothing is layered over the chat.
  *
+ * The order is the screen stack, from the innermost level out: a conversation, then the base screen that lists recent
+ * tasks, then whatever host owns this page, then the app itself.
+ *
  * 1. A conversation is on screen → leave it and show a new chat. Back has never meant "close the app" from inside a
  *    task, and killing the process mid-task is the one outcome nobody intends.
- * 2. Already at the base menu → require a second press within `exitWindowMs`. The first only warns: a single stray tap
- *    otherwise discards the app and any task still running in it.
+ * 2. At the base screen on a host that owns a workspace chooser (Android) → hand the press to it. The workspace is the
+ *    level between "this conversation" and "the app", and without this step Back would close Cline from the screen you
+ *    land on straight after leaving one.
+ * 3. At the base screen with nowhere further to go → require a second press within `exitWindowMs`. The first only warns:
+ *    a single stray tap otherwise discards the app and any task still running in it.
  *
  * Pure and clock-injected so the double-press window is testable; `lastBackAt` is what the caller carries forward.
  */
 export function resolveSystemBackAction(
 	views: SystemBackViews,
-	state: { conversationOpen: boolean; canStartNewChat: boolean; lastBackAt: number | null },
+	state: {
+		conversationOpen: boolean
+		canStartNewChat: boolean
+		canChooseWorkspace: boolean
+		lastBackAt: number | null
+	},
 	now: number,
 	exitWindowMs: number = EXIT_CONFIRM_WINDOW_MS,
 ): { action: SystemBackAction; lastBackAt: number | null } {
@@ -83,6 +94,9 @@ export function resolveSystemBackAction(
 	}
 	if (state.conversationOpen && state.canStartNewChat) {
 		return { action: "new-chat", lastBackAt: null }
+	}
+	if (state.canChooseWorkspace) {
+		return { action: "workspace", lastBackAt: null }
 	}
 	const previous = state.lastBackAt
 	if (previous !== null && now - previous < exitWindowMs) {
@@ -109,8 +123,9 @@ export function setSystemBackNewChatHandler(handler: (() => void) | undefined): 
  *
  * The webview is a single page whose views are driven by state, so there is no history entry for WebView (or the
  * Activity) to pop: without this, Back fell straight through to "finish the activity" and closed the app. `MainActivity`
- * asks the page first — see `window.__clineHandleSystemBack` — and only exits when this returns false, which happens
- * solely on a second press at the base menu.
+ * asks the page first — see `window.__clineHandleSystemBack` — and does with the press what the page says it means:
+ * nothing when a view was dismissed, open the workspace chooser on `"workspace"`, or leave the app on `"exit"` (which
+ * only happens once the "press back again" warning has been honoured, and only on hosts with no chooser of their own).
  *
  * Registers on every state change (rather than reading a ref) so the handler the host calls always sees the current
  * flags. Returns whether to show the "press back again" hint, which `App` renders.
@@ -144,6 +159,10 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 	// (the transcript for a just-started task is still empty while the user's prompt shows optimistically).
 	const conversationOpen = clineMessages.length > 0 || (turnState !== undefined && turnState.phase !== "idle")
 
+	// Only an Android host owns a workspace screen of its own, and `ClineAndroid` is what it injects. Anywhere else the
+	// base screen is the last level of the stack, so Back keeps the double-press exit instead of asking for a chooser.
+	const canChooseWorkspace = typeof window !== "undefined" && window.ClineAndroid !== undefined
+
 	useEffect(() => {
 		if (PLATFORM_CONFIG.type !== PlatformType.STANDALONE) {
 			return
@@ -156,7 +175,7 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 			}
 		}
 
-		window.__clineHandleSystemBack = (): boolean => {
+		window.__clineHandleSystemBack = (): SystemBackAnswer => {
 			const views: SystemBackViews = {
 				showSettings,
 				showHistory,
@@ -167,7 +186,12 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 			}
 			const decision = resolveSystemBackAction(
 				views,
-				{ conversationOpen, canStartNewChat: newChatHandler !== undefined, lastBackAt: lastBackPress.current },
+				{
+					conversationOpen,
+					canStartNewChat: newChatHandler !== undefined,
+					canChooseWorkspace,
+					lastBackAt: lastBackPress.current,
+				},
 				Date.now(),
 			)
 			lastBackPress.current = decision.lastBackAt
@@ -184,13 +208,19 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 						account: hideAccount,
 						worktrees: hideWorktrees,
 					})
-					return true
+					return "handled"
 				case "new-chat":
 					stopHintTimer()
 					setExitHintVisible(false)
 					newChatHandler?.()
-					return true
-				// First press at the base menu: hint, and let a second press inside the window reach the Activity.
+					return "handled"
+				// The base screen, and the workspace is the next level out. `MainActivity` opens its picker; that screen
+				// ends the chain, so nothing here has to warn about anything.
+				case "workspace":
+					stopHintTimer()
+					setExitHintVisible(false)
+					return "workspace"
+				// First press at the last level of the stack: hint, and let a second press inside the window leave the app.
 				case "warn":
 					setExitHintVisible(true)
 					stopHintTimer()
@@ -198,11 +228,11 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 						hintTimer.current = undefined
 						setExitHintVisible(false)
 					}, EXIT_CONFIRM_WINDOW_MS)
-					return true
+					return "handled"
 				case "exit":
 					stopHintTimer()
 					setExitHintVisible(false)
-					return false
+					return "exit"
 			}
 		}
 
@@ -224,6 +254,7 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 		hideAccount,
 		hideWorktrees,
 		conversationOpen,
+		canChooseWorkspace,
 	])
 
 	return { exitHintVisible }
