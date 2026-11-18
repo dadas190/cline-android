@@ -20,9 +20,10 @@ import androidx.appcompat.app.AppCompatActivity
  *
  * Typing an absolute path is a poor fit for a phone — and worse when the path lives inside a proot distro or on a remote
  * machine, where nobody can remember it and one wrong segment turns into "cannot enter workspace" on every later tool
- * call. This screen lists what is actually there, through [TargetCommands], so the same transport the runtime will use:
- * Termux's shell directly, `proot-distro login … sh -c` inside a distro, and `ssh … '<script>'` for a remote box. Listing
- * with plain Android file APIs instead would show this app's own sandbox, which contains none of the user's projects.
+ * call. This screen lists what is actually there, through [TargetCommands] scripts delivered by [WorkspaceCommands], so
+ * it uses the same transport the runtime will: Termux's shell directly, `proot-distro login … sh -c` inside a distro,
+ * and this app's own SSH client for a saved connection. Listing with plain Android file APIs instead would show this
+ * app's own sandbox, which contains none of the user's projects.
  *
  * Directories only: this chooses where work happens, not which file to open. The listing is one round trip per directory
  * (Termux answers one command at a time — see [TermuxUiRunner]), so navigation shows a "Reading…" line rather than
@@ -33,7 +34,7 @@ class FolderPickerActivity : AppCompatActivity() {
 	private val sshStore by lazy { SshConnectionStore(this) }
 
 	/** Assigned in `onCreate` for the reason spelled out in [TermuxUiRunner]: no base context before Android attaches it. */
-	private lateinit var runner: TermuxUiRunner
+	private lateinit var commands: WorkspaceCommands
 
 	private var target: WorkspaceTarget? = null
 
@@ -51,11 +52,15 @@ class FolderPickerActivity : AppCompatActivity() {
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
-		runner = TermuxUiRunner(this)
-		RunCommandPermission.request(this)
+		commands = WorkspaceCommands(this)
 
 		val chosen = WorkspaceTarget.fromIntent(intent, sshStore)
 		target = chosen
+		// A remote box is reached directly, so asking for Termux's permission here would only be noise — and one more
+		// dialog between the user and the folder they came for.
+		if (chosen !is WorkspaceTarget.Connection) {
+			RunCommandPermission.request(this)
+		}
 		setContentView(buildView())
 		if (chosen == null) {
 			statusView.text = "The workspace this browser was opened for is no longer configured."
@@ -67,8 +72,8 @@ class FolderPickerActivity : AppCompatActivity() {
 	}
 
 	override fun onDestroy() {
-		if (::runner.isInitialized) {
-			runner.dispose()
+		if (::commands.isInitialized) {
+			commands.dispose()
 		}
 		super.onDestroy()
 	}
@@ -140,7 +145,7 @@ class FolderPickerActivity : AppCompatActivity() {
 		val workspace = target ?: return
 		currentPath = path
 		pathView.text = path
-		if (!runner.ready()) {
+		if (!commands.ready(workspace)) {
 			setStatus(TERMUX_MISSING, ScreenUi.ERROR)
 			renderListing(emptyList())
 			return
@@ -151,7 +156,7 @@ class FolderPickerActivity : AppCompatActivity() {
 		listContainer.addView(ScreenUi.body(this, "Reading $path…"))
 		setStatus("", ScreenUi.MUTED)
 
-		runner.run(TargetCommands.listDirectories(workspace, path, showHidden)) { output ->
+		commands.run(workspace, TargetCommands.listDirectories(workspace, path, showHidden)) { output ->
 			if (!alive()) {
 				return@run
 			}
@@ -246,7 +251,7 @@ class FolderPickerActivity : AppCompatActivity() {
 		loading = true
 		chooseButton.isEnabled = false
 		setStatus("Creating $created…", ScreenUi.MUTED)
-		runner.run(TargetCommands.createDirectory(workspace, currentPath, name)) { output ->
+		commands.run(workspace, TargetCommands.createDirectory(workspace, currentPath, name)) { output ->
 			if (!alive()) {
 				return@run
 			}

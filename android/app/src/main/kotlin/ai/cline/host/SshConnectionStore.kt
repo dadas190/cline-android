@@ -28,9 +28,10 @@ class SshConnectionStore(context: Context) {
 	/**
 	 * Forgets a connection and returns whether anything was removed.
 	 *
-	 * The device key in Termux is left alone: another saved connection could not share it (keys are named per id), but a
-	 * workspace already running against this host would lose its authentication mid-session. `ssh-keygen` output is
-	 * cheap, and the user can delete `~/.ssh/cline-<id>` from Termux if they want it gone.
+	 * The device key is deleted by the caller ([NativeSsh.forgetKey]), which also closes any session still open on it —
+	 * this class only owns the list, so a screen that wants the credential gone has to ask for both, and forgetting is
+	 * the one action no running workspace needs to survive: its next command fails with "that saved connection is gone",
+	 * which is the honest answer.
 	 */
 	fun remove(id: String): Boolean {
 		val remaining = all().filterNot { it.id == id }

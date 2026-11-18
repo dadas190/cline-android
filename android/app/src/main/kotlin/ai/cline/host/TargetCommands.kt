@@ -103,13 +103,19 @@ object TargetCommands {
 			is WorkspaceTarget.Connection -> WorkspaceKind.SSH
 		}
 
-	/** Hand [script] to a POSIX shell where [target]'s files live. */
+	/**
+	 * Hand [script] to a POSIX shell where [target]'s files live.
+	 *
+	 * An SSH target gets the bare `sh -c '<script>'` and nothing else: the connection is executed in-process by
+	 * [NativeSsh], which already knows host, user, port and key, so there is no `ssh` command line to build here. That
+	 * also means the far side runs `sh` rather than whatever the account's login shell is — the same rule the runtime
+	 * transport follows in `host/src/exec/target-transport.ts`.
+	 */
 	fun wrap(target: WorkspaceTarget, script: String): String =
 		when (target) {
 			is WorkspaceTarget.Termux -> script
 			is WorkspaceTarget.Distro -> "proot-distro login " + shq(target.name) + " -- sh -c " + shq(script)
-			is WorkspaceTarget.Connection ->
-				SshTarget.command(target.connection) + shq(SshTarget.target(target.connection)) + " " + shq(script)
+			is WorkspaceTarget.Connection -> "sh -c " + shq(script)
 		}
 
 	/** Ask the target for its home directory; `pwd` runs there because both ssh and `proot-distro login` start in it. */

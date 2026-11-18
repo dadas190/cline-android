@@ -40,9 +40,6 @@ object Requirements {
 	/** The environment probe is two `command -v` tests and a distro list; it answers in well under a second. */
 	const val PROBE_TIMEOUT_MS = 20_000L
 
-	/** Outlasts [SshTarget]'s short health-check `ConnectTimeout`, not a full 15-second handshake plus key generation. */
-	const val SSH_PROBE_TIMEOUT_MS = 25_000L
-
 	/**
 	 * The fix for the one blocker that cannot be automated: Termux will not run the command that opens it to external
 	 * callers, because refusing external callers is the policy being asked about.

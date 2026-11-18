@@ -6,10 +6,10 @@ import org.json.JSONObject
  * One saved SSH connection: a machine Cline can run on, remembered so the user does not retype it.
  *
  * No password field, deliberately. A password that has to survive an app restart would sit in this app's storage and be
- * handed to a shell on every single command. Instead [SshConnectionsActivity] uses the password once, at save time, to
- * authorize a device key in Termux (`~/.ssh/cline-<id>`), and every later connection authenticates with that key. The
- * secret then lives where SSH secrets belong — inside Termux, mode 600, next to the client that uses it — and removing
- * the connection here does not leave a password behind.
+ * replayed on every command. Instead [SshConnectionsActivity] uses the password once, at save time, to authorize a device
+ * key ([NativeSsh.authorizeKey]), and every later connection authenticates with that key. The private half lives in this
+ * app's own private storage (`files/ssh/`, mode 600, never readable by another app) and is deleted when the connection is
+ * forgotten, so nothing secret is left behind.
  *
  * [host], [port] and [user] are copied into the active [WorkspaceProfile] at pick time because the host's
  * `TargetDescriptor` (`android/host/src/exec/target-transport.ts`) reads those three; [id] is also carried so a deleted
@@ -22,7 +22,7 @@ data class SshConnection(
 	val port: Int = DEFAULT_SSH_PORT,
 	val user: String,
 ) {
-	/** The file name (relative to Termux's `$HOME/.ssh`) of this connection's device key. */
+	/** The file name (in this app's private key directory) of this connection's device key. */
 	val keyFileName: String get() = "cline-$id"
 
 	/** What the picker and the manager list show: `dev-box`, then how it is reached. */
@@ -32,7 +32,7 @@ data class SshConnection(
 	fun problem(): String? = when {
 		name.isBlank() -> "Give the connection a name so you can recognise it in the list."
 		!HOST.matches(host) ->
-			"The host must be an address like 192.168.1.20 or example.com, or a name from Termux's ~/.ssh/config."
+			"The host must be an address like 192.168.1.20 or example.com — something this phone can look up."
 		port !in 1..65535 -> "The port must be between 1 and 65535."
 		!USER.matches(user) -> "The SSH user may contain only letters, digits, dot, dash and underscore."
 		else -> null
