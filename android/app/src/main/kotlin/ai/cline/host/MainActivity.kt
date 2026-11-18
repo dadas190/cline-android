@@ -294,8 +294,42 @@ class MainActivity : AppCompatActivity() {
 		put("mode", "act")
 	}.toString()
 
-	/** The `target` argument of the host's `startHost`; see `exec/target-transport.ts` for what each kind means. */
-	private fun targetJson(workspace: WorkspaceProfile): String = workspace.toJson().toString()
+	/**
+	 * The `target` argument of the host's `startHost`; see `exec/target-transport.ts` for what each kind means.
+	 *
+	 * An SSH workspace is re-read from [SshConnectionStore] rather than trusting the copy [WorkspaceProfile] carries.
+	 * That copy is a snapshot taken when the workspace was picked: edit the connection's address or port afterwards and
+	 * every tool call keeps going to the old endpoint while the screens that read the store — the picker's test, the
+	 * folder browser — reach the new one, which reads as "the connection test works but the agent can do nothing".
+	 *
+	 * The identity file travels with it. `ssh` offers only its default identities (`~/.ssh/id_*`) unless told otherwise,
+	 * and this app's key is deliberately named per connection (`cline-<id>`) so that forgetting one cannot silently
+	 * orphan another; without `-i` the transport authenticates with nothing.
+	 */
+	private fun targetJson(workspace: WorkspaceProfile): String {
+		val json = workspace.toJson()
+		if (workspace.kind != WorkspaceKind.SSH) {
+			return json.toString()
+		}
+		val saved = workspace.sshConnectionId?.let { SshConnectionStore(this).get(it) } ?: return json.toString()
+		json.put(
+			"ssh",
+			JSONObject().apply {
+				put("host", saved.host)
+				if (saved.port in 1..65535) put("port", saved.port)
+				if (saved.user.isNotBlank()) put("user", saved.user)
+				put("identityFile", SshTarget.keyPath(saved))
+			},
+		)
+		if (saved.host != workspace.sshHost || saved.port != workspace.sshPort || saved.user != workspace.sshUser) {
+			Log.i(
+				TAG,
+				"workspace ${workspace.id} follows the saved connection ${SshTarget.target(saved)} " +
+					"(profile copy said ${workspace.sshUser}@${workspace.sshHost}:${workspace.sshPort})",
+			)
+		}
+		return json.toString()
+	}
 
 	/** Version from the package manager rather than BuildConfig, so no generated class is needed. */
 	private fun versionName(): String = try {

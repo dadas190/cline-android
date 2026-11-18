@@ -173,15 +173,10 @@ class SshConnectionsActivity : AppCompatActivity() {
 		beginWork("Signing in to ${connection.destination()} with this phone's key…")
 		probe(connection) { output ->
 			endWork()
-			if (output.stdout.contains(KEY_ACCEPTED)) {
+			if (output.stdout.contains(SshTarget.KEY_ACCEPTED)) {
 				setStatus("${connection.destination()} accepted the key.", ScreenUi.OK)
 			} else {
-				setStatus(
-					"${connection.destination()} did not accept this phone's key. " +
-						"Enter its password once to authorize the key, or add it yourself from Termux: " +
-						keyHint(connection),
-					ScreenUi.ERROR,
-				)
+				setStatus(probeFailure(connection, output), ScreenUi.ERROR)
 			}
 		}
 	}
@@ -206,8 +201,11 @@ class SshConnectionsActivity : AppCompatActivity() {
 			endWork()
 			val password = passwordInput.text.toString()
 			when {
-				output.stdout.contains(KEY_ACCEPTED) ->
+				output.stdout.contains(SshTarget.KEY_ACCEPTED) ->
 					finish(connection, "Saved — ${connection.destination()} already accepts this phone's key.")
+				// A server that drops the handshake cannot be fixed with a password either, so do not ask for one.
+				SshTarget.unreachableReason("${output.stdout}\n${output.detail()}") != null ->
+					setStatus(probeFailure(connection, output), ScreenUi.ERROR)
 				password.isEmpty() ->
 					setStatus(
 						"${connection.destination()} did not accept this phone's key and no password was entered. " +
@@ -222,7 +220,30 @@ class SshConnectionsActivity : AppCompatActivity() {
 
 	/** One ssh round trip: does the server take this phone's key? Generates the key on first use. */
 	private fun probe(connection: SshConnection, onAnswer: (TermuxUiRunner.Output) -> Unit) {
-		runner.run(probeScript(connection), PROBE_TIMEOUT_MS) { output -> onAnswer(output) }
+		runner.run(SshTarget.probeScript(connection), PROBE_TIMEOUT_MS) { output -> onAnswer(output) }
+	}
+
+	/**
+	 * What a failed probe means, phrased as the one thing the user can still do.
+	 *
+	 * Two failures wear the same face: a server that looked at this phone's key and refused it, and a server that closed
+	 * the connection during key exchange — a port that is not sshd, an address a firewall resets, sshd at its limit for
+	 * unauthenticated connections. The second needs the host, port or server itself looked at, and asking for a password
+	 * would only fail the same way again, so it must not be reported as the first.
+	 */
+	private fun probeFailure(connection: SshConnection, output: TermuxUiRunner.Output): String {
+		SshTarget.unreachableReason("${output.stdout}\n${output.detail()}")?.let { reason ->
+			return (
+				"Could not reach ${connection.destination()}: $reason. " +
+					"The connection closed before authentication, so this phone's key was never tried. Check the host and " +
+					"port and what sits between them, including whether the server caps new connections (sshd's MaxStartups) " +
+					"or blocks this address."
+			)
+		}
+		return (
+			"${connection.destination()} did not accept this phone's key. " +
+				"Enter its password once to authorize the key, or add it yourself from Termux: " + keyHint(connection)
+		)
 	}
 
 	private fun authorize(connection: SshConnection, password: String) {
@@ -240,7 +261,7 @@ class SshConnectionsActivity : AppCompatActivity() {
 			beginWork("Signing in to ${connection.destination()} with the new key…")
 			probe(connection) { check ->
 				endWork()
-				if (check.stdout.contains(KEY_ACCEPTED)) {
+				if (check.stdout.contains(SshTarget.KEY_ACCEPTED)) {
 					finish(connection, "Saved — Cline can reach ${connection.destination()} with its own key.")
 				} else {
 					setStatus(
@@ -280,27 +301,6 @@ class SshConnectionsActivity : AppCompatActivity() {
 		setStatus(message, ScreenUi.OK)
 	}
 
-
-	/**
-	 * Generate the device key if it does not exist, then ask the server to authenticate with it.
-	 *
-	 * `BatchMode=yes` is what makes this a question rather than a prompt: with it, ssh fails immediately instead of
-	 * waiting for a password on a terminal that nobody is looking at. The exit status is deliberately discarded — the
-	 * marker in stdout is the answer, and a rejected key is an expected branch here, not an error to report.
-	 */
-	private fun probeScript(connection: SshConnection): String {
-		val key = SshTarget.keyPath(connection)
-		val sshDir = "${SshTarget.TERMUX_HOME}/.ssh"
-		return buildString {
-			append("mkdir -p ").append(shq(sshDir)).append(" && chmod 700 ").append(shq(sshDir)).append(" || exit 1\n")
-			append("if [ ! -f ").append(shq(key)).append(" ]; then ssh-keygen -t ed25519 -f ").append(shq(key))
-				.append(" -N '' -C 'cline-android' >/dev/null || exit 1; fi\n")
-			append("if ").append(SshTarget.command(connection))
-				.append(shq(SshTarget.target(connection))).append(" 'echo ").append(KEY_ACCEPTED)
-				.append("' 2>/dev/null | grep -q ").append(KEY_ACCEPTED).append("; then echo ").append(KEY_ACCEPTED)
-				.append("; else echo ").append(KEY_REJECTED).append("; fi\n")
-		}
-	}
 
 	/**
 	 * Append this phone's public key to the server's `authorized_keys`, authenticating with the password through
@@ -370,10 +370,6 @@ class SshConnectionsActivity : AppCompatActivity() {
 	}
 
 	companion object {
-		/** Echoed by the remote shell when authentication worked; `grep` on it means a rejected key is a normal answer. */
-		private const val KEY_ACCEPTED = "CLINE_KEY_OK"
-		private const val KEY_REJECTED = "CLINE_KEY_NO"
-
 		/** A host that is not there fails at ConnectTimeout=15; this only has to outlast that plus Termux's own overhead. */
 		private const val PROBE_TIMEOUT_MS = 45_000L
 

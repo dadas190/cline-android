@@ -54,6 +54,11 @@ object SshTarget {
 	 * waiting for a password on a terminal nobody is looking at. The exit status is deliberately discarded — the marker in
 	 * stdout is the answer, and a rejected key is an expected branch here, not an error to report.
 	 *
+	 * What ssh said goes to stderr on the failure branch. Swallowing it (`2>/dev/null`) made every no look like the same
+	 * no: a server that reset the connection mid-handshake, a host name that does not resolve, and a server that really
+	 * refused the key all answered "key not accepted", and only one of those three is fixed by authorizing a key. The
+	 * marker stays on stdout so callers keep grepping for it.
+	 *
 	 * It lives here rather than in [SshConnectionsActivity] because two screens need the same question: the manager asks it
 	 * when saving or testing, and the workspace picker asks it of every saved connection to decide whether a row can be
 	 * selected at all. Duplicating it meant the picker's copy lacked `-i <device key>` and greyed out working connections.
@@ -65,12 +70,47 @@ object SshTarget {
 			append("mkdir -p ").append(shq(sshDir)).append(" && chmod 700 ").append(shq(sshDir)).append(" || exit 1\n")
 			append("if [ ! -f ").append(shq(key)).append(" ]; then ssh-keygen -t ed25519 -f ").append(shq(key))
 				.append(" -N '' -C 'cline-android' >/dev/null || exit 1; fi\n")
-			append("if ").append(command(connection, connectTimeoutSeconds = connectTimeoutSeconds))
-				.append(shq(target(connection))).append(" 'echo ").append(KEY_ACCEPTED)
-				.append("' 2>/dev/null | grep -q ").append(KEY_ACCEPTED).append("; then echo ").append(KEY_ACCEPTED)
-				.append("; else echo ").append(KEY_REJECTED).append("; fi\n")
+			// `2>&1` into a variable rather than into the void: the answer is the marker, the reason is for the user.
+			append("answer=$(").append(command(connection, connectTimeoutSeconds = connectTimeoutSeconds))
+				.append(shq(target(connection))).append(" 'echo ").append(KEY_ACCEPTED).append("' 2>&1)\n")
+			append("case \"\$answer\" in\n")
+			append("  *").append(KEY_ACCEPTED).append("*) echo ").append(KEY_ACCEPTED).append(" ;;\n")
+			append("  *) echo ").append(KEY_REJECTED)
+				.append("; printf '%s\\n' \"\$answer\" | head -5 >&2 ;;\n")
+			append("esac\n")
 		}
 	}
+
+	/**
+	 * Why a probe failed before the server ever looked at the key, or null when it got that far.
+	 *
+	 * "The server did not accept your key" and "the server dropped the connection during key exchange" need opposite
+	 * fixes — authorize a key versus find out what is limiting new connections — so a screen must not report the second as
+	 * the first. The markers mirror `TRANSIENT_SSH_FAILURES` in `android/host/src/exec/target-transport.ts`, which retries
+	 * the same class of failure for tool calls.
+	 */
+	fun unreachableReason(output: String): String? {
+		val line =
+			output.lines().firstOrNull { candidate ->
+				CONNECTION_FAILURES.any { marker -> candidate.contains(marker, ignoreCase = true) }
+			}
+		return line?.trim()?.ifBlank { null }
+	}
+
+	private val CONNECTION_FAILURES = listOf(
+		"kex_exchange_identification",
+		"error reading ssh protocol banner",
+		"connection reset by peer",
+		"connection closed by remote host",
+		"connection refused",
+		"connection timed out",
+		"operation timed out",
+		"is not responding",
+		"no route to host",
+		"network is unreachable",
+		"could not resolve hostname",
+		"name or service not known",
+	)
 
 	/** Echoed by the remote shell when authentication worked; grepping on it makes a rejected key a normal answer. */
 	const val KEY_ACCEPTED = "CLINE_KEY_OK"

@@ -18,7 +18,7 @@
  *     corrupt a framed stdout. Both transports therefore hand the script to an explicit `sh -c`.
  */
 
-import type { ShellChannel } from "./channel";
+import type { ShellChannel, ShellChannelRequest, ShellChannelResponse } from "./channel";
 import { shq } from "./shell";
 import { ExecutionTargetError, type ExecutionTargetKind } from "./types";
 
@@ -34,6 +34,16 @@ export interface TargetDescriptor {
 		host?: string;
 		port?: number;
 		user?: string;
+		/**
+		 * The private key to authenticate with, inside Termux — `<Termux home>/.ssh/cline-<connection id>` for a
+		 * connection saved in the app (`SshTarget.keyPath`).
+		 *
+		 * This has to travel with the workspace. ssh only offers its *default* identities (`~/.ssh/id_*`) unless told
+		 * otherwise, and the key this app generates is deliberately named per connection so forgetting one cannot
+		 * silently orphan another — which means a transport that leaves `-i` out authenticates with nothing and fails
+		 * every command, while the screens that build their own command line (`SshTarget.command`) keep working.
+		 */
+		identityFile?: string;
 	};
 }
 
@@ -68,10 +78,126 @@ const SSH_HOST = /^\[[0-9A-Fa-f:.]+\]$|^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 /** A remote or guest user name. */
 const USER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/**
+ * An identity file, as an absolute path with nothing a shell could re-interpret in it. `shq` still quotes it —
+ * this is the belt: a path that needs quoting beyond `'…'` (a newline, a `$`) is a misconfiguration, not something
+ * to pass through and hope over.
+ */
+const IDENTITY_FILE = /^\/[A-Za-z0-9._/-]{1,255}$/;
 
-/** Fail the connection rather than wait forever on an unreachable host or a dead network. */
+/** Fail fast on an unreachable host rather than waiting out TCP's own (minutes-long) timeout. */
 export const SSH_CONNECT_TIMEOUT_SECONDS = 10;
 export const SSH_KEEPALIVE_SECONDS = 15;
+
+/**
+ * ssh reports its *own* failures — could not connect, authentication failed, kex broken — with exit code 255, and
+ * leaves the reason on stderr. A command that ran and failed exits with whatever it exits with, so 255 plus a
+ * connection-shaped message is what distinguishes "the far side never saw this command" from "it ran and was wrong".
+ */
+export const SSH_CLIENT_EXIT = 255;
+
+/**
+ * What a server says when it took the TCP connection and then dropped it before authenticating anybody.
+ *
+ * `kex_exchange_identification: read: Connection reset by peer` is the one that shows up in the field: sshd accepted,
+ * and closed without sending its banner. Every entry here means the same thing for our purposes — **the remote command
+ * never executed**, so running it again cannot duplicate anything.
+ */
+const TRANSIENT_SSH_FAILURES: readonly RegExp[] = [
+	/kex_exchange_identification/i,
+	/error reading ssh protocol banner/i,
+	/connection reset by peer/i,
+	/connection closed by (remote host|[0-9a-f:.]+)/i,
+	/connection refused/i,
+	/(connection|operation) timed out/i,
+	/not responding/i,
+	/no route to host/i,
+	/network is unreachable/i,
+	/could not resolve hostname/i,
+	/name or service not known/i,
+	/broken pipe/i,
+];
+
+/**
+ * Failures that also arrive as 255 but a retry cannot fix: the server answered and said no. Re-asking wastes two
+ * round trips and buries the real message ("Permission denied (publickey)" is about a key, not about the network).
+ */
+const DEFINITIVE_SSH_FAILURES: readonly RegExp[] = [
+	/permission denied/i,
+	/too many authentication failures/i,
+	/no supported authentication methods/i,
+	/host key verification failed/i,
+	/remote host identification has changed/i,
+];
+
+/** Why a connection-level failure is retried this often, in milliseconds between attempts. */
+export const SSH_RETRY_DELAYS_MS: readonly number[] = [800, 2500];
+
+/**
+ * Whether an ssh result failed while *establishing* the session, so the same command can be sent again.
+ *
+ * Both halves matter: exit 255 alone is not enough (a remote command can exit 255 itself), and a marker in stderr
+ * alone would match a command that printed someone else's ssh error and then failed on its own.
+ */
+export function isTransientSshFailure(response: { exitCode: number; stderr?: string }): boolean {
+	if (response.exitCode !== SSH_CLIENT_EXIT) {
+		return false;
+	}
+	const text = response.stderr ?? "";
+	if (!text) {
+		return false;
+	}
+	if (DEFINITIVE_SSH_FAILURES.some((pattern) => pattern.test(text))) {
+		return false;
+	}
+	return TRANSIENT_SSH_FAILURES.some((pattern) => pattern.test(text));
+}
+
+/** The note a give-up adds to stderr: the agent's next move should depend on what the server is actually doing. */
+function connectionFailureNote(attempts: number): string {
+	return (
+		`cline: ssh could not open a session after ${attempts} attempt(s); the server closed the connection ` +
+		"before authentication, so none of the command ran. " +
+		"This is usually a limit on new connections — sshd's MaxStartups, fail2ban, or a tunnel that carries one " +
+		"handshake at a time — rather than this device's key. Wait a minute and retry; if it repeats, raise the " +
+		"server's connection limits or check what sits between it and the phone."
+	);
+}
+
+/** Timers work in this runtime (boot.js pumps a JS timer queue), so a backoff is safe to await. */
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The channel-level wrapper: retry a dropped handshake, and say so when the server keeps dropping it.
+ *
+ * Re-sending is safe precisely because of how `isTransientSshFailure` decides: those failures mean the far side never
+ * executed the command, so nothing here can double an `apply_patch` or a write.
+ *
+ * Without this, `kex_exchange_identification: read: Connection reset by peer` reaches the model as the raw ssh
+ * output with exit 255 and no hint that the command never ran — which reads as "the workspace is broken" and
+ * sends the agent retrying the same tool call forever. The note is appended rather than replacing stderr, so
+ * whatever the server said stays visible.
+ */
+async function runWithSshRetry(run: () => Promise<ShellChannelResponse>, timeoutMs: number): Promise<ShellChannelResponse> {
+	const startedAt = Date.now();
+	let attempts = 0;
+	for (;;) {
+		attempts++;
+		const result = await run();
+		if (!isTransientSshFailure(result)) {
+			return result;
+		}
+		const delay = SSH_RETRY_DELAYS_MS[attempts - 1];
+		// Never sit out a caller's timeout waiting for a handshake: a command given 10s gets one retry, not three.
+		if (delay === undefined || (timeoutMs > 0 && Date.now() - startedAt + delay >= timeoutMs)) {
+			const note = connectionFailureNote(attempts);
+			return { ...result, stderr: result.stderr ? `${result.stderr}\n${note}` : note };
+		}
+		await sleep(delay);
+	}
+}
 
 /**
  * The shell exit code used when the workspace directory itself cannot be entered. Distinct from 1 (the command
@@ -130,7 +256,12 @@ function prootTransport(distro: string, user: string | undefined, root: string |
 	};
 }
 
-function sshTransport(host: string, port: number | undefined, user: string | undefined): TargetTransport {
+function sshTransport(
+	host: string,
+	port: number | undefined,
+	user: string | undefined,
+	identityFile: string | undefined,
+): TargetTransport {
 	const options = [
 		// Never prompt: a password or host-key question inside RUN_COMMAND has no terminal to answer on, so the
 		// command would hang until Termux's watchdog killed it. Failing fast with "BatchMode" in the message is what
@@ -145,6 +276,13 @@ function sshTransport(host: string, port: number | undefined, user: string | und
 		// the backend parses byte for byte.
 		"-T",
 	];
+	if (identityFile) {
+		// The key this app generated for the connection is named per connection (`cline-<id>`), so it is not one of
+		// the identities ssh offers by itself. Without this flag an SSH workspace authenticates with nothing and every
+		// tool call fails — even minutes after the app's own connection test succeeded, because that test builds its
+		// own command line (`SshTarget.command`) and passes the key. See `TargetDescriptor.ssh`.
+		options.push("-i", shq(identityFile));
+	}
 	if (port !== undefined) {
 		options.push("-p", String(port));
 	}
@@ -217,7 +355,14 @@ export function createTargetTransport(target?: TargetDescriptor | null): TargetT
 	if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65_535)) {
 		throw new ExecutionTargetError("unsupported", `SSH port ${String(port)} is not in 1..65535.`);
 	}
-	return sshTransport(host, port, user || undefined);
+	const identity = (target?.ssh?.identityFile ?? "").trim();
+	if (identity && !IDENTITY_FILE.test(identity)) {
+		throw new ExecutionTargetError(
+			"unsupported",
+			`"${identity}" is not a usable SSH identity file: an absolute path of letters, digits, dot, dash, underscore and slash.`,
+		);
+	}
+	return sshTransport(host, port, user || undefined, identity || undefined);
 }
 
 /**
@@ -231,20 +376,49 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
 	if (transport.kind === "termux") {
 		return channel;
 	}
+
+	/**
+	 * One command in flight per target.
+	 *
+	 * Each call is a fresh `ssh` handshake, and callers do overlap: the fs shim reads rules and
+	 * `AGENTS.md` off the target while a tool call runs, and the SDK can issue tool calls concurrently. A
+	 * server that caps unauthenticated connections (`MaxStartups`, sshguard, a port forward through
+	 * consumer NAT) answers the second handshake by dropping it during key exchange —
+	 * `kex_exchange_identification: read: Connection reset by peer` — which reads like an authentication
+	 * problem and makes every agent command fail while a single hand-checked "Test" from the picker
+	 * succeeds. One at a time also keeps two framed outputs from interleaving in the Termux answer, which
+	 * `parseFrame` has no way to untangle.
+	 */
+	let queue: Promise<unknown> = Promise.resolve();
+
+	const send = (request: ShellChannelRequest): Promise<ShellChannelResponse> => {
+		const wrapped = transport.wrap({
+			command: request.command,
+			...(request.cwd ? { cwd: request.cwd } : {}),
+			...(request.env ? { env: request.env } : {}),
+		});
+		const runRequest: ShellChannelRequest = {
+			command: wrapped.command,
+			timeoutMs: request.timeoutMs,
+			...(wrapped.cwd ? { cwd: wrapped.cwd } : {}),
+			...(wrapped.env ? { env: wrapped.env } : {}),
+		};
+		if (transport.kind !== "ssh") {
+			return channel.run(runRequest);
+		}
+		return runWithSshRetry(() => channel.run(runRequest), request.timeoutMs ?? 0);
+	};
+
 	return {
 		name: `${channel.name}:${transport.kind}`,
-		async run(request) {
-			const wrapped = transport.wrap({
-				command: request.command,
-				...(request.cwd ? { cwd: request.cwd } : {}),
-				...(request.env ? { env: request.env } : {}),
-			});
-			return channel.run({
-				command: wrapped.command,
-				timeoutMs: request.timeoutMs,
-				...(wrapped.cwd ? { cwd: wrapped.cwd } : {}),
-				...(wrapped.env ? { env: wrapped.env } : {}),
-			});
+		run(request) {
+			const result = queue.then(() => send(request));
+			// A failed command must not poison the queue; it only has to keep its place in line.
+			queue = result.then(
+				() => undefined,
+				() => undefined,
+			);
+			return result;
 		},
 		dispose: () => channel.dispose?.(),
 	};

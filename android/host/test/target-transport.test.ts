@@ -9,7 +9,13 @@
 
 import { describe, expect, test } from "bun:test";
 import type { ShellChannel, ShellChannelRequest, ShellChannelResponse } from "../src/exec/channel";
-import { CWD_UNREACHABLE_EXIT, createTargetChannel, createTargetTransport, prootRootfsPath } from "../src/exec/target-transport";
+import {
+	CWD_UNREACHABLE_EXIT,
+	createTargetChannel,
+	createTargetTransport,
+	isTransientSshFailure,
+	prootRootfsPath,
+} from "../src/exec/target-transport";
 import { ExecutionTargetError } from "../src/exec/types";
 
 /** Split a command line the way `sh` would: whitespace apart, honouring single quotes with the `'\''` escape. */
@@ -257,6 +263,139 @@ describe("prootRootfsPath", () => {
 		expect(prootRootfsPath(undefined, "/root/app")).toBeUndefined();
 		expect(prootRootfsPath("bad distro", "/root/app")).toBeUndefined();
 		expect(prootRootfsPath("debian", "relative/path")).toBeUndefined();
+	});
+});
+
+describe("the identity file of a saved connection", () => {
+	/** The key the app generated for one saved connection, where Termux's `ssh` can read it. */
+	const connectionKey = "/data/data/com.termux/files/home/.ssh/cline-work-7";
+
+	test("is passed to ssh, which would never pick it up on its own", () => {
+		// One key per saved connection (`cline-<id>`) is not a name ssh offers by default — it tries `~/.ssh/id_*`
+		// and whatever an agent holds. Without `-i`, a key the picker's test just authorized stays invisible to work,
+		// which reads as "the test works but every command fails".
+		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "box", user: "root", identityFile: connectionKey } });
+		const args = shellArgs(transport.wrap({ command: "ls" }).command);
+
+		expect(args[args.indexOf("-i") + 1]).toBe(connectionKey);
+	});
+
+	test("is left out when the connection has none, so ssh uses its own defaults", () => {
+		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
+
+		expect(shellArgs(transport.wrap({ command: "ls" }).command)).not.toContain("-i");
+	});
+
+	test("refuses a path that could be someone else's shell", () => {
+		const build = (identityFile: string) => () =>
+			createTargetTransport({ kind: "ssh", ssh: { host: "box", identityFile } }).wrap({ command: "true" });
+
+		expect(build("/home/root key")).toThrow(ExecutionTargetError);
+		expect(build("/home/key; rm -rf /")).toThrow(ExecutionTargetError);
+	});
+});
+
+describe("a dropped ssh handshake", () => {
+	const kexReset = { stdout: "", exitCode: 255, stderr: "kex_exchange_identification: read: Connection reset by peer" };
+	const sshTarget = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
+
+	/** A channel that answers with canned results in order, recording every request it was sent. */
+	function scriptedChannel(results: ShellChannelResponse[]): { channel: ShellChannel; requests: ShellChannelRequest[] } {
+		const requests: ShellChannelRequest[] = [];
+		return {
+			requests,
+			channel: {
+				name: "fake",
+				async run(request) {
+					requests.push(request);
+					return results[Math.min(requests.length - 1, results.length - 1)] ?? { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+		};
+	}
+
+	test("is retryable; a refusal the server actually answered is not", () => {
+		expect(isTransientSshFailure(kexReset)).toBe(true);
+		expect(isTransientSshFailure({ exitCode: 255, stderr: "Connection timed out during banner exchange" })).toBe(true);
+		expect(isTransientSshFailure({ exitCode: 255, stderr: "ssh: connect to host box port 2227: Connection refused" })).toBe(
+			true,
+		);
+		// The server got as far as authentication and said no. Re-asking buries that message under retry noise.
+		expect(isTransientSshFailure({ exitCode: 255, stderr: "Permission denied (publickey)." })).toBe(false);
+		expect(isTransientSshFailure({ exitCode: 255, stderr: "Host key verification failed." })).toBe(false);
+		// A command that ran and exited 255 itself must never be re-sent: it could double a write.
+		expect(isTransientSshFailure({ exitCode: 255, stderr: "" })).toBe(false);
+		expect(isTransientSshFailure({ exitCode: 1, stderr: "kex_exchange_identification" })).toBe(false);
+	});
+
+	test("is re-sent, and the command's real result is what comes back", async () => {
+		const { channel, requests } = scriptedChannel([kexReset, { stdout: "notes.md\n", stderr: "", exitCode: 0 }]);
+		const wrapped = createTargetChannel(channel, sshTarget);
+
+		const result = await wrapped.run({ command: "ls", timeoutMs: 30_000 });
+
+		expect(requests).toHaveLength(2);
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout).toBe("notes.md\n");
+	});
+
+	test("is not retried after the server refused the key", async () => {
+		const { channel, requests } = scriptedChannel([{ stdout: "", exitCode: 255, stderr: "Permission denied (publickey)." }]);
+		const wrapped = createTargetChannel(channel, sshTarget);
+
+		const result = await wrapped.run({ command: "ls", timeoutMs: 30_000 });
+
+		expect(requests).toHaveLength(1);
+		expect(result.stderr).toBe("Permission denied (publickey).");
+	});
+
+	test("gives up inside the caller's timeout and says the command never ran", async () => {
+		const { channel, requests } = scriptedChannel([kexReset]);
+		const wrapped = createTargetChannel(channel, sshTarget);
+
+		const result = await wrapped.run({ command: "ls", timeoutMs: 1_500 });
+
+		// One retry fits in 1.5s (800ms); the next would not, and waiting it out would blow the caller's budget.
+		expect(requests).toHaveLength(2);
+		expect(result.exitCode).toBe(255);
+		expect(result.stderr).toContain("kex_exchange_identification");
+		expect(result.stderr).toContain("could not open a session after 2 attempt(s)");
+	});
+
+	test("never overlaps another command on the same target", async () => {
+		// Two handshakes at once is how a server with a cap on unauthenticated connections (sshd's MaxStartups,
+		// sshguard, consumer NAT) ends up answering every agent command with `kex_exchange_identification` while the
+		// picker's single test connection succeeds. Overlap is real: the fs shim reads rules mid-turn.
+		const gates: Array<() => void> = [];
+		let live = 0;
+		let peak = 0;
+		const channel: ShellChannel = {
+			name: "fake",
+			run: () =>
+				new Promise<ShellChannelResponse>((resolve) => {
+					live++;
+					peak = Math.max(peak, live);
+					gates.push(() => {
+						live--;
+						resolve({ stdout: "", stderr: "", exitCode: 0 });
+					});
+				}),
+		};
+		const wrapped = createTargetChannel(channel, sshTarget);
+
+		const first = wrapped.run({ command: "one", timeoutMs: 5_000 });
+		const second = wrapped.run({ command: "two", timeoutMs: 5_000 });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(gates).toHaveLength(1);
+
+		gates[0]?.();
+		await first;
+		// The queued command only starts once the queue has been handed it, on the task after this one settles.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		gates[1]?.();
+		await second;
+
+		expect(peak).toBe(1);
 	});
 });
 
