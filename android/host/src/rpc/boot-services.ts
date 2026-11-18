@@ -24,6 +24,7 @@ import {
 } from "../agent/provider-config";
 import {
 	registerModelsService,
+	CATALOG_MODEL_REFRESH_RPCS,
 	type HostClineRecommendedModels,
 	type HostProviderListing,
 	type HostProviderModels,
@@ -291,14 +292,17 @@ export function registerBootServices(
 			: "[host-bridge] Cline sign-in unavailable: no account bridge from the core bundle",
 	);
 
-	// The desktop model catalog refreshers fetch over the network. Empty answers are what the pickers
-	// expect for "nothing extra to add" (`OpenRouterCompatibleModelInfo` / `ProviderModelsResponse` /
-	// `ClineRecommendedModelsResponse`), so they fall back to their built-in lists instead of erroring
-	// every time settings or the model picker opens. `ok: false` on resolveProviderModels is the honest
-	// signal that no catalog was resolved, rather than a silently empty one.
-	for (const method of ["refreshOpenRouterModelsRpc", "refreshVercelAiGatewayModelsRpc"]) {
-		logger.warn(`[host-bridge] ModelsService/${method} answers empty: no model fetch on Android yet`);
-		router.registerUnary("ModelsService", method, () => ({ models: {} }));
+	/* Every refresher in `CATALOG_MODEL_REFRESH_RPCS` (OpenRouter, Vercel AI Gateway, Groq, Baseten, Requesty, Hicap,
+	 * Hugging Face) is answered from the SDK catalog through `registerModelsService`. What follows is only the fallback for
+	 * a build with no core bundle attached: an empty map, which those panels read as "nothing extra to add" and answer
+	 * from their own bundled list. Registered here rather than left unanswered so a missing catalog degrades to a shorter
+	 * dropdown instead of a rejected promise every time someone opens settings.
+	 */
+	if (!providerModels) {
+		for (const { method } of CATALOG_MODEL_REFRESH_RPCS) {
+			logger.warn(`[host-bridge] ModelsService/${method} answers empty: no provider catalog from the core bundle`);
+			router.registerUnary("ModelsService", method, () => ({ models: {} }));
+		}
 	}
 	if (!clineRecommendedModels) {
 		logger.warn("[host-bridge] ModelsService/refreshClineRecommendedModelsRpc answers empty: no core bundle feed");

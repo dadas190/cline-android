@@ -234,18 +234,15 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	},
 	{
 		reason:
-			"Per-vendor catalog fetchers. The provider picker is filled from the SDK registry (`listProviders`), and " +
-			"the generic refresh RPCs the pickers fall back to already answer empty — these are the desktop's " +
-			"vendor-specific extras, each with its own auth and endpoint.",
+			"The three catalog doors this host cannot open. VS Code's language-model API exists only inside an IDE; SAP AI " +
+			"Core needs its own client-credentials token exchange against a tenant URL and deployment list, which is a " +
+			"second auth stack rather than a fetch; and OCA serves models only behind an Oracle account session this build " +
+			"never establishes. Everything else the settings screen asks for — OpenRouter, Vercel AI Gateway, Groq, " +
+			"Baseten, Requesty, Hicap, Hugging Face through the SDK catalog, and AIhubmix through its public endpoint — is " +
+			"answered (`rpc/services/models-service.ts`, `rpc/services/aihubmix-models.ts`).",
 		methods: [
 			"ModelsService.getVsCodeLmModels",
 			"ModelsService.getSapAiCoreModels",
-			"ModelsService.getAihubmixModels",
-			"ModelsService.refreshHuggingFaceModels",
-			"ModelsService.refreshRequestyModels",
-			"ModelsService.refreshHicapModels",
-			"ModelsService.refreshGroqModelsRpc",
-			"ModelsService.refreshBasetenModelsRpc",
 			"ModelsService.refreshOcaModels",
 		],
 	},

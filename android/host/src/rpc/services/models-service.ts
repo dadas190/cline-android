@@ -18,6 +18,7 @@
 
 import { sameProvider } from "../../agent/provider-config";
 import type { HostFetch, HostProviderSelection } from "../../agent/provider-config";
+import { registerAihubmixModels } from "./aihubmix-models";
 import type { RpcRouter } from "../router";
 
 export interface ModelsServiceDeps {
@@ -368,6 +369,29 @@ async function listModels(
 	return ids;
 }
 
+/**
+ * The settings screen's per-provider "give me the whole list" RPCs, and the provider each one stands for.
+ *
+ * Each is a legacy door onto one piece of data. On the desktop they are one-line delegations to
+ * `resolveProviderModelsRecord(controller, <providerId>)` — the SDK catalog — which this host already reaches through
+ * `deps.providerModels`. The panels that call them (`OpenRouterModelPicker`, `VercelModelPicker`, `GroqModelPicker`,
+ * `RequestyModelPicker`, `HicapModelPicker`, `HuggingFaceModelPicker`, and Baseten through the extension-state context)
+ * build their dropdown out of this response alone, so an unanswered RPC there is not a degraded provider but one that
+ * cannot be configured at all: the list stays empty and no model can be chosen.
+ *
+ * A table rather than seven near-identical handlers, because the behavior differs only by the provider id. Adding a
+ * provider whose list comes from the catalog means one line here — never a new handler.
+ */
+export const CATALOG_MODEL_REFRESH_RPCS: ReadonlyArray<{ method: string; providerId: string }> = [
+	{ method: "refreshOpenRouterModelsRpc", providerId: "openrouter" },
+	{ method: "refreshVercelAiGatewayModelsRpc", providerId: "vercel-ai-gateway" },
+	{ method: "refreshGroqModelsRpc", providerId: "groq" },
+	{ method: "refreshBasetenModelsRpc", providerId: "baseten" },
+	{ method: "refreshRequestyModels", providerId: "requesty" },
+	{ method: "refreshHicapModels", providerId: "hicap" },
+	{ method: "refreshHuggingFaceModels", providerId: "huggingface" },
+];
+
 export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps): void {
 	/** Credentials this provider has outside `provider.json` — the Cline account token for `cline` / `cline-pass`. */
 	const storedAuth = (providerId: string): HostStoredAuth | undefined => deps.storedAuth?.(providerId);
@@ -452,29 +476,79 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 		}),
 	}));
 
-	// No catalog behind this yet, so answer `unknown`: the webview renders a neutral placeholder rather than
-	// inventing a context window that budget maths would then trust.
-	router.registerUnary("ModelsService", "resolveModelInfo", (message: { providerId?: string; modelId?: string }) => {
-		const providerId = message?.providerId?.trim() ?? "";
-		const requested = message?.modelId?.trim() ?? "";
-		const stored = deps.selection();
-		const known =
-			stored && sameProvider(stored.providerId, providerId) && (!requested || requested === stored.modelId)
-				? stored
-				: undefined;
-		if (!known) {
-			return { providerId, modelId: requested, source: "unknown" };
+	/* One model's metadata: the composer footer, the context-window ring and the cost line all read it through
+	 * `useNormalizedApiConfiguration`.
+	 *
+	 * Precedence follows the desktop handler, minus its cache-then-await split (the bridge caches inside the core bundle,
+	 * so one awaited call is the same thing): what this host has stored wins — those are the numbers the user typed into
+	 * the overrides fields — then the SDK catalog fills the rest, and only then `unknown`. The catalog is worth asking
+	 * because context window, output cap and prices are exactly what this host does *not* store, so without it a phone
+	 * shows no context size for an OpenRouter or Groq model and the cost line stays blank.
+	 *
+	 * Two rules keep it honest: a requested id the catalog does not list is never answered with a different model (every
+	 * provider you can point at a hand-typed id — openai-compatible, ollama, lm-studio — would otherwise report someone
+	 * else's context window, which budget maths then trusts), and nothing here throws: the page reads a rejection as
+	 * "still loading" and sits on a spinner, while `unknown` renders the neutral placeholder it was designed for.
+	 */
+	const catalogLookup = async (
+		providerId: string,
+		modelId: string,
+	): Promise<{ modelId: string; row: HostModelInfo } | undefined> => {
+		if (!deps.providerModels || !providerId) {
+			return undefined;
 		}
-		return {
-			providerId,
-			modelId: known.modelId,
-			source: "config",
-			modelInfo: {
-				...(known.contextWindow ? { contextWindow: known.contextWindow } : {}),
-				...(known.maxOutputTokens ? { maxTokens: known.maxOutputTokens } : {}),
-			},
-		};
-	});
+		try {
+			const catalog = await deps.providerModels(providerId);
+			const direct = modelId ? catalog?.models?.[modelId] : undefined;
+			if (direct) {
+				return { modelId, row: direct };
+			}
+			if (modelId) {
+				return undefined;
+			}
+			const fallbackId = catalog?.defaultModelId?.trim() ?? "";
+			const row = fallbackId ? catalog?.models?.[fallbackId] : undefined;
+			return row ? { modelId: fallbackId, row } : undefined;
+		} catch (error) {
+			deps.log(`[models] resolveModelInfo ${providerId}/${modelId || "?"}: no catalog (${String(error)})`);
+			return undefined;
+		}
+	};
+
+	router.registerUnary(
+		"ModelsService",
+		"resolveModelInfo",
+		async (message: { providerId?: string; modelId?: string }) => {
+			const providerId = message?.providerId?.trim() ?? "";
+			const requested = message?.modelId?.trim() ?? "";
+			const stored = deps.selection();
+			const known =
+				stored && sameProvider(stored.providerId, providerId) && (!requested || requested === stored.modelId)
+					? stored
+					: undefined;
+			if (known) {
+				const needsCatalog = !known.contextWindow || !known.maxOutputTokens;
+				const fromCatalog = needsCatalog ? await catalogLookup(providerId, known.modelId) : undefined;
+				return {
+					providerId,
+					modelId: known.modelId,
+					source: "config",
+					modelInfo: {
+						...(fromCatalog ? modelInfoRow(fromCatalog.row) : {}),
+						// Stored overrides go last: they are what the user asked for, catalog defaults are only what the
+						// provider would have picked.
+						...(known.contextWindow ? { contextWindow: known.contextWindow } : {}),
+						...(known.maxOutputTokens ? { maxTokens: known.maxOutputTokens } : {}),
+					},
+				};
+			}
+			const fromCatalog = await catalogLookup(providerId, requested);
+			if (fromCatalog) {
+				return { providerId, modelId: fromCatalog.modelId, source: "catalog", modelInfo: modelInfoRow(fromCatalog.row) };
+			}
+			return { providerId, modelId: requested, source: "unknown" };
+		},
+	);
 
 	// The provider picker's list. The webview sources its whole provider list from this RPC (`useProviderListings`), so
 	// without a handler the dropdown opens as an empty box and there is no way to name a provider on the device at all.
@@ -551,6 +625,34 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 			}
 		});
 	}
+
+	/* The per-provider list refreshers named by `CATALOG_MODEL_REFRESH_RPCS`: one catalog call each, shaped as
+	 * `OpenRouterCompatibleModelInfo`.
+	 *
+	 * A failure rejects rather than answering `{ models: {} }`, deliberately. Every caller seeds its dropdown from a
+	 * bundled default and layers this response over it, so an empty map *replaces* what the panel already had with
+	 * nothing, while a rejection is caught by the page and leaves that seed in place — which is also what the desktop does,
+	 * since `resolveProviderModelsRecord` throws on a catalog error. The reason goes to logcat, the only place a host-side
+	 * catalog failure can be seen at all.
+	 */
+	if (deps.providerModels) {
+		for (const { method, providerId } of CATALOG_MODEL_REFRESH_RPCS) {
+			router.registerUnary("ModelsService", method, async () => {
+				try {
+					const models = modelInfoRows(await deps.providerModels!(providerId));
+					deps.log(`[models] ${method}: ${Object.keys(models).length} model(s) for ${providerId}`);
+					return { models };
+				} catch (error) {
+					deps.log(`[models] ${method} (${providerId}) failed: ${String(error)}`);
+					throw error;
+				}
+			});
+		}
+	}
+
+	// AIhubmix is the one list here that the SDK catalog does not serve — it comes off AIhubmix's own public endpoint, so
+	// it goes straight out through the app's HTTP bridge (`aihubmix-models.ts`).
+	registerAihubmixModels(router, { ...(deps.fetch ? { fetch: deps.fetch } : {}), log: deps.log });
 }
 /** `ProviderModelsResponse` as this host answers it (field names match the proto's JSON spelling). */
 export interface ProviderModelsResponseShape {
@@ -564,31 +666,50 @@ export interface ProviderModelsResponseShape {
 	source?: string;
 }
 
+/**
+ * A catalog's rows in the field names `OpenRouterModelInfo` carries, dropping rows and values the page cannot use.
+ *
+ * Two doors are built from it: `ProviderModelsResponse` (what `useProviderModels` reads) and the per-provider
+ * `refreshXxxModelsRpc`s (`OpenRouterCompatibleModelInfo`), whose panels — OpenRouter, Vercel AI Gateway, Groq, Baseten,
+ * Requesty, Hicap, Hugging Face — build their entire dropdown out of that map. Sharing the row shape is the point: a
+ * model listed in one picker has to appear in the other with the same context window and prices, or the budget maths and
+ * the reasoning-effort control disagree depending on which screen the user happened to open.
+ */
+/** One catalog row in the wire spelling, dropping values the page could not use (`0`/`NaN` token counts etc.). */
+export function modelInfoRow(info: HostModelInfo): Record<string, unknown> {
+	return {
+		...(info.name ? { name: info.name } : {}),
+		...(info.description ? { description: info.description } : {}),
+		...(positiveNumber(info.contextWindow) !== undefined ? { contextWindow: info.contextWindow } : {}),
+		...(positiveNumber(info.maxTokens) !== undefined ? { maxTokens: info.maxTokens } : {}),
+		...(typeof info.supportsImages === "boolean" ? { supportsImages: info.supportsImages } : {}),
+		...(typeof info.supportsReasoning === "boolean" ? { supportsReasoning: info.supportsReasoning } : {}),
+		...(typeof info.supportsPromptCache === "boolean" ? { supportsPromptCache: info.supportsPromptCache } : {}),
+		...(nonNegative(info.inputPrice) !== undefined ? { inputPrice: info.inputPrice } : {}),
+		...(nonNegative(info.outputPrice) !== undefined ? { outputPrice: info.outputPrice } : {}),
+		...(nonNegative(info.cacheReadsPrice) !== undefined ? { cacheReadsPrice: info.cacheReadsPrice } : {}),
+		...(nonNegative(info.cacheWritesPrice) !== undefined ? { cacheWritesPrice: info.cacheWritesPrice } : {}),
+	};
+}
+
+export function modelInfoRows(catalog: HostProviderModels | undefined): Record<string, Record<string, unknown>> {
+	const models: Record<string, Record<string, unknown>> = {};
+	for (const [modelId, info] of Object.entries(catalog?.models ?? {})) {
+		if (!modelId || typeof info !== "object" || info === null) {
+			continue;
+		}
+		models[modelId] = modelInfoRow(info);
+	}
+	return models;
+}
+
 /** Shape a catalog for `ProviderModelsResponse`, dropping rows and values the page could not use. */
 export function providerModelsResponse(
 	providerId: string,
 	requestId: string,
 	catalog: HostProviderModels,
 ): ProviderModelsResponseShape {
-	const models: Record<string, Record<string, unknown>> = {};
-	for (const [modelId, info] of Object.entries(catalog?.models ?? {})) {
-		if (!modelId || typeof info !== "object" || info === null) {
-			continue;
-		}
-		models[modelId] = {
-			...(info.name ? { name: info.name } : {}),
-			...(info.description ? { description: info.description } : {}),
-			...(positiveNumber(info.contextWindow) !== undefined ? { contextWindow: info.contextWindow } : {}),
-			...(positiveNumber(info.maxTokens) !== undefined ? { maxTokens: info.maxTokens } : {}),
-			...(typeof info.supportsImages === "boolean" ? { supportsImages: info.supportsImages } : {}),
-			...(typeof info.supportsReasoning === "boolean" ? { supportsReasoning: info.supportsReasoning } : {}),
-			...(typeof info.supportsPromptCache === "boolean" ? { supportsPromptCache: info.supportsPromptCache } : {}),
-			...(nonNegative(info.inputPrice) !== undefined ? { inputPrice: info.inputPrice } : {}),
-			...(nonNegative(info.outputPrice) !== undefined ? { outputPrice: info.outputPrice } : {}),
-			...(nonNegative(info.cacheReadsPrice) !== undefined ? { cacheReadsPrice: info.cacheReadsPrice } : {}),
-			...(nonNegative(info.cacheWritesPrice) !== undefined ? { cacheWritesPrice: info.cacheWritesPrice } : {}),
-		};
-	}
+	const models = modelInfoRows(catalog);
 	const defaultModelId = catalog?.defaultModelId?.trim();
 	return {
 		providerId,

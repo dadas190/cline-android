@@ -11,6 +11,7 @@ import { describe, expect, it } from "bun:test";
 import { mergeProviderSelection, type HostProviderSelection } from "../src/agent/provider-config";
 import { registerBootServices } from "../src/rpc/boot-services";
 import {
+	CATALOG_MODEL_REFRESH_RPCS,
 	modelIdsFromOllamaTags,
 	modelIdsFromOpenAiPayload,
 	providerConfigResponse,
@@ -21,6 +22,7 @@ import {
 	type HostStoredAuth,
 	sameProvider,
 } from "../src/rpc/services/models-service";
+import { aihubmixModelRows } from "../src/rpc/services/aihubmix-models";
 import type { HostOutbound } from "../src/protocol";
 import { RpcRouter } from "../src/rpc/router";
 
@@ -29,6 +31,8 @@ interface Harness {
 	frames: HostOutbound[];
 	stored(): HostProviderSelection | undefined;
 	requests: string[];
+	/** The `init` each fetch was handed, so a test can prove a credential did not travel. */
+	inits: unknown[];
 }
 
 function setup(options: {
@@ -46,6 +50,7 @@ function setup(options: {
 	const router = new RpcRouter((frame) => frames.push(frame));
 	let current = options.selection;
 	const requests: string[] = [];
+	const inits: unknown[] = [];
 	registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
 		...(options.catalog ? { providerModels: options.catalog } : {}),
 		...(options.recommended ? { clineRecommendedModels: options.recommended } : {}),
@@ -63,8 +68,9 @@ function setup(options: {
 			...(options.withFetch === false
 				? {}
 				: {
-						fetch: async (url: unknown) => {
+						fetch: async (url: unknown, init?: unknown) => {
 							requests.push(String(url));
+							inits.push(init);
 							return {
 								ok: options.response?.ok ?? true,
 								status: options.response?.status ?? 200,
@@ -75,7 +81,7 @@ function setup(options: {
 					}),
 		},
 	});
-	return { router, frames, stored: () => current, requests };
+	return { router, frames, stored: () => current, requests, inits };
 }
 
 function call(router: RpcRouter, method: string, message: unknown = {}, requestId = "u-1"): Promise<void> {
@@ -403,6 +409,105 @@ describe("ModelsService.resolveModelInfo", () => {
  * The provider picker's whole list rides on `listProviders`: an empty answer shows "no providers", and no answer at all
  * (the "No handler" error frame this RPC used to produce) leaves the dropdown looking like a broken control.
  */
+/**
+ * `resolveModelInfo` with a catalog behind it — the composer footer, the context-window ring and the cost line.
+ *
+ * The host stores only what the user typed, so without the catalog a phone shows no context size for an OpenRouter or
+ * Groq model and never a price. What these tests pin is precedence (stored overrides over catalog rows), and the two ways
+ * this could lie: answering a hand-typed id with somebody else's row, or rejecting and leaving the page on a spinner.
+ */
+describe("ModelsService.resolveModelInfo from the catalog", () => {
+	it("fills budgets the config does not carry", async () => {
+		const { router, frames } = setup({
+			selection: { providerId: "openrouter", modelId: "anthropic/claude-sonnet-4.5", apiKey: "sk-or" },
+			catalog: async () => ({
+				models: {
+					"anthropic/claude-sonnet-4.5": {
+						contextWindow: 200_000,
+						maxTokens: 8192,
+						supportsReasoning: true,
+						inputPrice: 3,
+						outputPrice: 15,
+					},
+				},
+			}),
+		});
+
+		await call(router, "resolveModelInfo", { providerId: "openrouter", modelId: "anthropic/claude-sonnet-4.5" }, "ri-1");
+
+		const response = reply(frames, "ri-1");
+		expect(response.error).toBeUndefined();
+		expect(response.message.source).toBe("config");
+		expect(response.message.modelInfo.contextWindow).toBe(200_000);
+		expect(response.message.modelInfo.maxTokens).toBe(8192);
+		expect(response.message.modelInfo.supportsReasoning).toBe(true);
+		expect(response.message.modelInfo.inputPrice).toBe(3);
+	});
+
+	it("keeps the user's own context window over the catalog's", async () => {
+		const { router, frames } = setup({
+			selection: {
+				providerId: "openai-compatible",
+				modelId: "qwen3-32b",
+				baseUrl: "http://10.0.2.2:8000/v1",
+				contextWindow: 8192,
+			},
+			catalog: async () => ({ models: { "qwen3-32b": { contextWindow: 32768, maxTokens: 4096 } } }),
+		});
+
+		await call(router, "resolveModelInfo", { providerId: "openai", modelId: "qwen3-32b" }, "ri-2");
+
+		const info = reply(frames, "ri-2").message.modelInfo;
+		expect(info.contextWindow).toBe(8192);
+		expect(info.maxTokens).toBe(4096);
+	});
+
+	it("answers a model the config never mentioned from the catalog", async () => {
+		const { router, frames } = setup({
+			selection: configured,
+			catalog: async () => ({ models: { "llama-3.3-70b-versatile": { contextWindow: 128_000 } } }),
+		});
+
+		await call(router, "resolveModelInfo", { providerId: "groq", modelId: "llama-3.3-70b-versatile" }, "ri-3");
+
+		const response = reply(frames, "ri-3").message;
+		expect(response.source).toBe("catalog");
+		expect(response.modelId).toBe("llama-3.3-70b-versatile");
+		expect(response.modelInfo.contextWindow).toBe(128_000);
+	});
+
+	it("never answers a hand-typed model id with the catalog's default", async () => {
+		const { router, frames } = setup({
+			selection: configured,
+			catalog: async () => ({
+				models: { "someone-elses/model": { contextWindow: 999_000 } },
+				defaultModelId: "someone-elses/model",
+			}),
+		});
+
+		await call(router, "resolveModelInfo", { providerId: "openai-compatible", modelId: "my-local-model" }, "ri-4");
+
+		// Reporting another model's 999k window for a model the user typed would feed budget maths a lie.
+		expect(reply(frames, "ri-4").message.source).toBe("unknown");
+	});
+
+	it("still answers from the config when the catalog throws", async () => {
+		const { router, frames } = setup({
+			selection: { providerId: "openrouter", modelId: "deepseek/deepseek-chat", apiKey: "sk-or" },
+			catalog: async () => {
+				throw new Error("catalog unreachable");
+			},
+		});
+
+		await call(router, "resolveModelInfo", { providerId: "openrouter", modelId: "deepseek/deepseek-chat" }, "ri-5");
+
+		const response = reply(frames, "ri-5");
+		expect(response.error).toBeUndefined();
+		expect(response.message.source).toBe("config");
+		expect(response.message.modelInfo).toEqual({});
+	});
+});
+
 describe("ModelsService/listProviders", () => {
 	function setupListings(listProviders?: () => Promise<readonly HostProviderListing[]>): Harness {
 		const frames: HostOutbound[] = [];
@@ -410,7 +515,7 @@ describe("ModelsService/listProviders", () => {
 		registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
 			...(listProviders ? { providerListings: listProviders } : {}),
 		});
-		return { router, frames, stored: () => undefined, requests: [] };
+		return { router, frames, stored: () => undefined, requests: [], inits: [] };
 	}
 
 	it("lists the providers the registry reports", async () => {
@@ -555,6 +660,187 @@ describe("ModelsService.resolveProviderModels", () => {
 	});
 });
 
+
+/**
+ * The per-provider list refreshers the vendor panels call — `OpenRouterModelPicker`, `VercelModelPicker`,
+ * `GroqModelPicker`, `RequestyModelPicker`, `HicapModelPicker`, `HuggingFaceModelPicker`, and Baseten through the
+ * extension-state context. Each is one catalog call, so what these tests hold is the routing table: right provider per
+ * method, rows in the shape those panels read, and a failure that leaves the panel's seeded list standing.
+ */
+describe("ModelsService per-provider model refreshers", () => {
+	const catalog: HostProviderModels = {
+		models: {
+			"anthropic/claude-sonnet-4.5": {
+				name: "Claude Sonnet 4.5",
+				description: "Frontier coding model",
+				contextWindow: 200_000,
+				maxTokens: 8192,
+				supportsImages: true,
+				supportsReasoning: true,
+				inputPrice: 3,
+				outputPrice: 15,
+			},
+			"text-embedding-3": { name: "Embeddings" },
+		},
+		defaultModelId: "anthropic/claude-sonnet-4.5",
+		source: "catalog",
+	};
+
+	it("answers every refresher in the table, each with its own provider id", async () => {
+		const asked: string[] = [];
+		const { router, frames } = setup({
+			catalog: async (providerId) => {
+				asked.push(providerId);
+				return catalog;
+			},
+		});
+
+		for (const [index, entry] of CATALOG_MODEL_REFRESH_RPCS.entries()) {
+			await call(router, entry.method, {}, `ref-${index}`);
+			const response = reply(frames, `ref-${index}`);
+			expect(response.error).toBeUndefined();
+			expect(Object.keys(response.message.models)).toEqual([
+				"anthropic/claude-sonnet-4.5",
+				"text-embedding-3",
+			]);
+		}
+
+		// The table is the whole feature: a method wired to the wrong provider id shows another vendor's models.
+		expect(asked).toEqual(CATALOG_MODEL_REFRESH_RPCS.map((entry) => entry.providerId));
+	});
+
+	it("shapes rows in the field names the pickers read", async () => {
+		const { router, frames } = setup({ catalog: async () => catalog });
+
+		await call(router, "refreshOpenRouterModelsRpc", {}, "or-1");
+
+		expect(reply(frames, "or-1").message.models["anthropic/claude-sonnet-4.5"]).toEqual({
+			name: "Claude Sonnet 4.5",
+			description: "Frontier coding model",
+			contextWindow: 200_000,
+			maxTokens: 8192,
+			supportsImages: true,
+			supportsReasoning: true,
+			inputPrice: 3,
+			outputPrice: 15,
+		});
+	});
+
+	it("rejects when the catalog fails, so the panel keeps the list it already had", async () => {
+		const { router, frames } = setup({
+			catalog: async () => {
+				throw new Error("catalog endpoint returned 401");
+			},
+		});
+
+		await call(router, "refreshVercelAiGatewayModelsRpc", {}, "vf-1");
+
+		// An empty map here would overwrite the picker's seed with nothing; a rejection is what its `.catch` expects.
+		expect(reply(frames, "vf-1").error).toContain("401");
+	});
+
+	it("answers an empty map rather than \"No handler\" when no core bundle is attached", async () => {
+		const { router, frames } = setup({ selection: configured });
+
+		for (const [index, entry] of CATALOG_MODEL_REFRESH_RPCS.entries()) {
+			await call(router, entry.method, {}, `nb-${index}`);
+			const response = reply(frames, `nb-${index}`);
+			expect(response.error).toBeUndefined();
+			expect(response.message.models).toEqual({});
+		}
+	});
+});
+
+/**
+ * AIhubmix's list — the one the SDK catalog does not serve, so it goes to AIhubmix's public endpoint over the app's
+ * HTTP bridge. Its payload is an array under `{ success, data }`, keyed here.
+ */
+describe("ModelsService.getAihubmixModels", () => {
+	const payload = {
+		success: true,
+		data: [
+			{
+				model: "aihubmix/claude-sonnet",
+				max_output: 16384,
+				context_window: 200000,
+				modalities: ["text", "vision"],
+				features: ["thinking"],
+				cache_ratio: 0.1,
+				pricing: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
+				desc_en: "Best for coding",
+			},
+			{ model: "   ", desc: "a row with no id" },
+			null,
+			{ model: "aihubmix/small", pricing: {} },
+		],
+	};
+
+	it("keys the array by model id and keeps the desktop's defaults for a sparse row", async () => {
+		const { router, frames, requests } = setup({ selection: configured, response: { payload } });
+
+		await call(router, "getAihubmixModels", {}, "ah-1");
+
+		expect(requests[0]).toBe("https://aihubmix.com/call/mdl_info_platform?tag=coding");
+		const models = reply(frames, "ah-1").message.models;
+		expect(Object.keys(models)).toEqual(["aihubmix/claude-sonnet", "aihubmix/small"]);
+		expect(models["aihubmix/claude-sonnet"]).toEqual({
+			maxTokens: 16384,
+			contextWindow: 200000,
+			supportsImages: true,
+			supportsPromptCache: true,
+			supportsReasoning: true,
+			inputPrice: 3,
+			outputPrice: 15,
+			cacheWritesPrice: 3.75,
+			cacheReadsPrice: 0.3,
+			description: "Best for coding",
+		});
+		// A row with nothing on it still gets usable budgets and zero prices — blanks would reach the page's budget maths.
+		expect(models["aihubmix/small"]).toEqual({
+			maxTokens: 8192,
+			contextWindow: 128000,
+			supportsImages: false,
+			supportsPromptCache: false,
+			supportsReasoning: false,
+			inputPrice: 0,
+			outputPrice: 0,
+			cacheWritesPrice: 0,
+			cacheReadsPrice: 0,
+			description: "",
+		});
+	});
+
+	it("carries no credential of ours to an endpoint that did not ask for one", async () => {
+		const { router, frames, inits } = setup({ selection: configured, response: { payload } });
+
+		await call(router, "getAihubmixModels", {}, "ah-2");
+
+		expect(reply(frames, "ah-2").error).toBeUndefined();
+		expect(JSON.stringify(inits)).not.toContain("sk-secret-value");
+	});
+
+	it("reports an upstream failure instead of answering an empty list", async () => {
+		const { router, frames } = setup({ response: { ok: false, status: 503, payload: null } });
+
+		await call(router, "getAihubmixModels", {}, "ah-3");
+
+		expect(reply(frames, "ah-3").error).toContain("503");
+	});
+
+	it("says so when there is no HTTP bridge", async () => {
+		const { router, frames } = setup({ withFetch: false });
+
+		await call(router, "getAihubmixModels", {}, "ah-4");
+
+		expect(reply(frames, "ah-4").error).toContain("no HTTP bridge");
+	});
+
+	it("drops a payload the page could not select from", () => {
+		expect(aihubmixModelRows({ success: false, data: [{ model: "x" }] })).toEqual({});
+		expect(aihubmixModelRows(null)).toEqual({});
+		expect(aihubmixModelRows({ data: "not an array" })).toEqual({});
+	});
+});
 
 /** The curated lists behind the Cline / ClinePass featured cards. */
 describe("ModelsService.refreshClineRecommendedModelsRpc", () => {

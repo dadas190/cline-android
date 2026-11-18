@@ -135,14 +135,39 @@ This file is the secret sauce for working effectively in this codebase. It captu
   (`dropEchoedValues`) before merging onto the target's parked profile. Verify on device: push a clean `provider.json`, tap
   that chat card, then `run-as ai.cline.host cat /data/data/ai.cline.host/files/host/provider.json` — ClinePass must come out
   `{providerId, modelId: <its own registry default>}` with no key or endpoint, and switching back must restore the parked entry.
+- **Every vendor's "refresh my models" RPC is one catalog call, so they are a table, not handlers.** `CATALOG_MODEL_REFRESH_RPCS`
+  in `host/src/rpc/services/models-service.ts` maps `refreshOpenRouterModelsRpc` / `refreshVercelAiGatewayModelsRpc` /
+  `refreshGroqModelsRpc` / `refreshBasetenModelsRpc` / `refreshRequestyModels` / `refreshHicapModels` /
+  `refreshHuggingFaceModels` onto a provider id, and each calls the same bridged `providerModels()`. Those panels
+  (`OpenRouterModelPicker`, `VercelModelPicker`, …) build their dropdown out of that response *alone*, so an unanswered RPC is
+  a provider that cannot be configured — not a degraded one. **Failure must reject, never answer `{models:{}}`**: each caller
+  seeds its list from a bundled default and overwrites it with whatever comes back, so an empty map deletes the picker while
+  a rejection is caught and leaves the seed up (the desktop's `resolveProviderModelsRecord` throws too). AIhubmix is the one
+  exception — its own public endpoint, in `rpc/services/aihubmix-models.ts`, keyed from `{success,data:[…]}`. VS Code LM, SAP
+  AI Core and OCA stay unimplemented for real reasons (IDE API / second auth stack) — see `test/rpc-surface-parity.test.ts`.
+- **A short vendor list is catalog data, not an Android bug.** Groq answers 5 models because the SDK's chat filter
+  (`isChatCompatibleModel`, shared with the desktop's `filterChatModelMap`) drops the rest — VS Code shows the same 5. Fix a
+  missing model upstream in the catalog; loosening the filter in `core-entry.ts` only makes the phone disagree with every other host.
 - **Driving the settings screen over CDP beats coordinate math.** The WebView's CSS pixels are 1/3.75 of a screencap's, so
   taps measured off a PNG land somewhere else; `Runtime.evaluate` + `.click()` on an option `div` found by `textContent` works
-  for the React comboboxes and needs no scrolling or keyboard dance. `adb push` from git-bash needs a **Windows-style source
+  for the React comboboxes and needs no scrolling or keyboard dance. The **model** picker is different: it is a
+  `vscode-text-field` (`#model-search` on OpenRouter, no id on Vercel), and neither `.click()` nor focusing the shadow input
+  opens its list — dispatch `pointerdown, mousedown, pointerup, mouseup, click` on `el.shadowRoot.querySelector("input")`.
+  Options are virtualized (20 rendered of hundreds), so count `[role=option]` to answer "is the list populated" and read
+  `current-value` for the selection. `adb push` from git-bash needs a **Windows-style source
   path** *and* `MSYS_NO_PATHCONV=1` with `//data/local/tmp/x` as the destination — fixing only one still fails.
-- **Detached Gradle: run a `.cmd` that calls `gradlew.bat` by absolute path.** `set "JAVA_HOME=C:\Program Files\…jbr" && gradlew.bat …`
+- **`setsid` is WSL-only.** Detaching a probe loop with `setsid nohup … &` in git-bash just logs `setsid: command not found`,
+  and the file you then `cat` contains that error; use a plain `&`, or batch two RPC probes per command inside the 30 s tool
+  budget (one live catalog fetch is ~5-15 s). The app's HTTP bridge streams base64 chunks with **no response-size cap**, so a
+  1 MB OpenRouter list arrives whole — verified at 346 rows on device.
+- **Detached Gradle: one `.cmd` line, absolute `gradlew.bat`, explicit `-p`.** `set "JAVA_HOME=C:\Program Files\…jbr" && gradlew.bat …`
   handed to `cmd /c` through PowerShell dies with `'gradlew.bat' is not recognized` (the space in the JAVA_HOME value breaks the
-  parse, and this shell also exports `NoDefaultCurrentDirectoryInExePath`). A batch file like `android/tmp/build-apk.cmd` works;
-  confirm a build by APK mtime plus `app/build/generated/assets/host/*` sizes, never by a log tail.
+  parse, and this shell also exports `NoDefaultCurrentDirectoryInExePath`). A script that `cd`s first and then calls a *bare*
+  `gradlew.bat` fails the same way — the working shape is
+  `C:\…\android\gradlew.bat -p C:\…\android :app:assembleDebug > log 2>&1` (`android/tmp/build-providers.cmd`). Launch it with
+  `powershell -Command "Start-Process -FilePath '<that .cmd>' -WindowStyle Hidden"` and nothing after it — a trailing word is
+  parsed as another command. Confirm a build by APK mtime plus `app/build/generated/assets/host/*` sizes, never by a log tail;
+  an incremental assets-only rebuild finishes in ~1 s with 4 tasks executed, which looks too fast to be real but is.
 - **Never name an SDK-bridging parameter `fetch` in `core-entry.ts`.** Inside such a function `typeof fetch` means the
   *parameter's* type (`FetchLike`), so `fetchImpl: globalThis.fetch as unknown as typeof fetch` fails against the SDK's real
   `typeof fetch`; and `resolveProviderConfig`'s third argument requires `modelId: string`, so pass the registry default rather
