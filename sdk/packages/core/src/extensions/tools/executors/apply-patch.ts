@@ -39,11 +39,62 @@ interface NormalizedPatchInput {
 }
 
 /**
+ * The filesystem an apply_patch runs against.
+ *
+ * The engine itself is pure string work — parse the patch, locate hunks, rebuild each file's contents. Only these four
+ * operations touch a disk, and every host needs them to mean something different: a Node process reads its own volume,
+ * while a host whose workspace lives behind a bridge (another UID, a container, a remote machine) must route them there.
+ * Without this seam the engine's `node:fs` calls either fail against paths that exist perfectly well in the target, or —
+ * worse for a sandboxed host — succeed somewhere the user will never look.
+ *
+ * Paths are always absolute and already resolved against cwd by the engine (`restrictToCwd` still applies to relative
+ * inputs), so an implementation may treat them as opaque strings and only needs to honour its own containment rules.
+ */
+export interface PatchFileSystem {
+	/**
+	 * UTF-8 contents of `path`, or null when there is no readable file there.
+	 *
+	 * Null means "not there" — the engine turns that into `File not found` for an UPDATE/DELETE and treats it as the
+	 * expected case for an ADD. A read that failed for another reason (permission, transport) should throw: silently
+	 * reporting a file as missing would let an ADD overwrite one that exists.
+	 */
+	readFile(path: string): Promise<string | null>;
+	/** Create `path` and any missing parents. */
+	mkdirp(path: string): Promise<void>;
+	/** Write the full contents of `path`. Called only after `mkdirp` on its directory. */
+	writeFile(path: string, content: string): Promise<void>;
+	/** Delete `path`. A missing file is not an error (matches `fs.rm({ force: true })`). */
+	remove(path: string): Promise<void>;
+}
+
+/** The default `PatchFileSystem`: this process's own filesystem, which is what every Node host wants. */
+function createNodePatchFileSystem(encoding: BufferEncoding): PatchFileSystem {
+	return {
+		async readFile(filePath) {
+			try {
+				return await fs.readFile(filePath, encoding);
+			} catch {
+				return null;
+			}
+		},
+		async mkdirp(dir) {
+			await fs.mkdir(dir, { recursive: true });
+		},
+		async writeFile(filePath, content) {
+			await fs.writeFile(filePath, content, { encoding });
+		},
+		async remove(filePath) {
+			await fs.rm(filePath, { force: true });
+		},
+	};
+}
+
+/**
  * Options for the apply_patch executor
  */
 export interface ApplyPatchExecutorOptions {
 	/**
-	 * File encoding used for read/write operations
+	 * File encoding used for read/write operations, on the default filesystem only
 	 * @default "utf-8"
 	 */
 	encoding?: BufferEncoding;
@@ -54,6 +105,17 @@ export interface ApplyPatchExecutorOptions {
 	 * @default true
 	 */
 	restrictToCwd?: boolean;
+
+	/**
+	 * Where the patch reads and writes. Defaults to this process's own filesystem.
+	 *
+	 * Supply it when the files a patch targets are not on this volume — a workspace that lives inside another app's
+	 * private home, a container, or a machine reached over SSH. The engine keeps doing all of its own work (parsing,
+	 * hunk matching, fuzz, line-ending restoration) and only these four operations leave the process, so a host cannot
+	 * get patch semantics wrong by supplying its own transport. `encoding` applies to the default filesystem only:
+	 * a custom one exchanges UTF-8 strings.
+	 */
+	fs?: PatchFileSystem;
 }
 
 function resolveFilePath(
@@ -205,7 +267,7 @@ interface LoadedFiles {
 async function loadFiles(
 	lines: readonly string[],
 	cwd: string,
-	encoding: BufferEncoding,
+	patchFs: PatchFileSystem,
 	restrictToCwd: boolean,
 ): Promise<LoadedFiles> {
 	const filesToLoad = extractFilesForOperations(lines, [
@@ -217,10 +279,8 @@ async function loadFiles(
 
 	for (const filePath of filesToLoad) {
 		const absolutePath = resolveFilePath(cwd, filePath, restrictToCwd);
-		let fileContent: string;
-		try {
-			fileContent = await fs.readFile(absolutePath, encoding);
-		} catch {
+		const fileContent = await patchFs.readFile(absolutePath);
+		if (fileContent === null) {
 			throw new DiffError(`File not found: ${filePath}`);
 		}
 		files[filePath] = fileContent.replace(/\r\n/g, "\n");
@@ -234,10 +294,9 @@ async function loadFiles(
 		PATCH_MARKERS.ADD,
 	])) {
 		const absolutePath = resolveFilePath(cwd, filePath, restrictToCwd);
-		try {
-			files[filePath] = await fs.readFile(absolutePath, encoding);
-		} catch {
-			// Missing file is the expected case for ADD.
+		const existing = await patchFs.readFile(absolutePath);
+		if (existing !== null) {
+			files[filePath] = existing;
 		}
 	}
 
@@ -316,7 +375,7 @@ function formatSkippedHunkFailure(warnings: readonly PatchWarning[]): string {
 async function applyChanges(
 	changes: Record<string, PatchFileChange>,
 	cwd: string,
-	encoding: BufferEncoding,
+	patchFs: PatchFileSystem,
 	restrictToCwd: boolean,
 ): Promise<string[]> {
 	const touched: string[] = [];
@@ -325,15 +384,15 @@ async function applyChanges(
 		const sourceAbsPath = resolveFilePath(cwd, filePath, restrictToCwd);
 		switch (change.type) {
 			case PatchActionType.DELETE:
-				await fs.rm(sourceAbsPath, { force: true });
+				await patchFs.remove(sourceAbsPath);
 				touched.push(`${filePath}: [deleted]`);
 				break;
 			case PatchActionType.ADD:
 				if (change.newContent === undefined) {
 					throw new DiffError(`Cannot create ${filePath} with no content`);
 				}
-				await fs.mkdir(path.dirname(sourceAbsPath), { recursive: true });
-				await fs.writeFile(sourceAbsPath, change.newContent, { encoding });
+				await patchFs.mkdirp(path.dirname(sourceAbsPath));
+				await patchFs.writeFile(sourceAbsPath, change.newContent);
 				touched.push(filePath);
 				break;
 			case PatchActionType.UPDATE: {
@@ -349,12 +408,12 @@ async function applyChanges(
 						change.movePath,
 						restrictToCwd,
 					);
-					await fs.mkdir(path.dirname(moveAbsPath), { recursive: true });
-					await fs.writeFile(moveAbsPath, change.newContent, { encoding });
-					await fs.rm(sourceAbsPath, { force: true });
+					await patchFs.mkdirp(path.dirname(moveAbsPath));
+					await patchFs.writeFile(moveAbsPath, change.newContent);
+					await patchFs.remove(sourceAbsPath);
 					touched.push(`${filePath} -> ${change.movePath}`);
 				} else {
-					await fs.writeFile(sourceAbsPath, change.newContent, { encoding });
+					await patchFs.writeFile(sourceAbsPath, change.newContent);
 					touched.push(filePath);
 				}
 				break;
@@ -376,12 +435,12 @@ export async function computePatchChanges(
 	cwd: string,
 	options: ApplyPatchExecutorOptions = {},
 ): Promise<{ changes: Record<string, PatchFileChange>; fuzz: number }> {
-	const { encoding = "utf-8", restrictToCwd = true } = options;
+	const { restrictToCwd = true } = options;
 	const normalizedInput = normalizePatchInput(patchText);
 	const loaded = await loadFiles(
 		normalizedInput.lines,
 		cwd,
-		encoding,
+		options.fs ?? createNodePatchFileSystem(options.encoding ?? "utf-8"),
 		restrictToCwd,
 	);
 	const parser = new PatchParser(normalizedInput.lines, loaded.files);
@@ -400,6 +459,9 @@ export function createApplyPatchExecutor(
 	options: ApplyPatchExecutorOptions = {},
 ): ApplyPatchExecutor {
 	const { encoding = "utf-8", restrictToCwd = true } = options;
+	// Built once, not per call: a host-supplied filesystem may hold state (an open connection to the target), and the
+	// default one is cheap to keep.
+	const patchFs = options.fs ?? createNodePatchFileSystem(encoding);
 
 	return async (
 		input: ApplyPatchInput,
@@ -409,8 +471,9 @@ export function createApplyPatchExecutor(
 		const { changes, fuzz } = await computePatchChanges(input.input, cwd, {
 			encoding,
 			restrictToCwd,
+			fs: patchFs,
 		});
-		const touched = await applyChanges(changes, cwd, encoding, restrictToCwd);
+		const touched = await applyChanges(changes, cwd, patchFs, restrictToCwd);
 
 		const responseLines = [
 			"Successfully applied patch to the following files:",

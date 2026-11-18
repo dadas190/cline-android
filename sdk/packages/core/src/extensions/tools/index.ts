@@ -47,6 +47,7 @@ export {
 	PATCH_MARKERS,
 	PatchActionType,
 	type PatchFileChange,
+	type PatchFileSystem,
 	RunCommandExecutionController,
 	type RunningCommandRegistration,
 	type SearchExecutorOptions,

@@ -29,6 +29,7 @@ export {
 	computePatchChanges,
 	createApplyPatchExecutor,
 	type PatchFileChange,
+	type PatchFileSystem,
 } from "./apply-patch";
 export { PATCH_MARKERS, PatchActionType } from "./apply-patch-parser";
 export {

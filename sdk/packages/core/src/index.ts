@@ -1046,6 +1046,7 @@ export {
 	PATCH_MARKERS,
 	PatchActionType,
 	type PatchFileChange,
+	type PatchFileSystem,
 	resolveCoreSelectedToolIds,
 	resolveToolClientType,
 	type ShellExecutor,
