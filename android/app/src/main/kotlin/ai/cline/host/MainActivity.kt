@@ -61,6 +61,13 @@ class MainActivity : AppCompatActivity() {
 		private const val RUN_COMMAND_REQUEST = 4711
 
 		/**
+		 * Close Cline entirely. `finishAndRemoveTask` only takes a task down when the Activity calling it is that task's
+		 * root, so [WorkspaceSelectorActivity] — which always sits on top of this one — asks here rather than trying to
+		 * end the app from a screen that is not the root.
+		 */
+		const val EXTRA_CLOSE = "ai.cline.host.extra.CLOSE"
+
+		/**
 		 * The phrase `javet-entry.ts` logs when the stored workspace cannot be run (a proot workspace with no distro,
 		 * an SSH one with no host). Matching text across the JS/JVM boundary is fragile, but it is the only channel
 		 * the host has today, and a miss here costs nothing worse than not re-opening the picker.
@@ -182,19 +189,19 @@ class MainActivity : AppCompatActivity() {
 
 		val host = ClineHostEngine(applicationContext)
 		engine = host
-		val workspace = WorkspaceStore(this).active()
+		val workspace = WorkspaceStore(this).active()?.takeIf { stillConfigured(it) }
 		if (workspace == null) {
 			// No workspace chosen yet means nothing can execute, and booting anyway would leave every tool call answered
 			// "no execution target" with nothing in the chat to fix it. Ask first; `recreate()` boots once there is an answer.
 			Log.i(TAG, "no workspace chosen yet; opening the picker before starting the host")
-			workspacePicker.launch(Intent(this, WorkspaceSelectorActivity::class.java))
+			openWorkspacePicker()
 		} else {
 			// A stored workspace can be unrunnable — a distro that has since been removed, a host that no longer
 			// resolves. The host says so at boot; rather than leave the app where every command fails, ask for another.
 			host.onHostWarn = { message ->
 				if (message.contains(WORKSPACE_UNUSABLE)) {
 					Log.w(TAG, "the chosen workspace failed to start; asking for another one")
-					workspacePicker.launch(Intent(this, WorkspaceSelectorActivity::class.java))
+					openWorkspacePicker()
 				}
 			}
 			host.start(seedJson(workspace), targetJson(workspace)) { json -> deliverFrame(json) }
@@ -210,13 +217,21 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * Make System Back dismiss the view on screen instead of leaving the app.
+	 * Make System Back step out one level of the screen stack instead of leaving the app.
 	 *
 	 * The reused webview is one page whose views are React state, so there is no history entry for
 	 * `WebView.goBack()` to pop: with no handler installed, Back from Settings fell straight through to finishing
 	 * the activity, which reads as the app closing. So the page answers instead — see
-	 * `webview-ui/src/hooks/useSystemBackNavigation.ts` — and only when it reports nothing to dismiss does the
-	 * press do what it would have done anyway.
+	 * `webview-ui/src/hooks/useSystemBackNavigation.ts` — and this acts on what it says it did:
+	 *
+	 *  - `"handled"`: a full-screen view (Settings, History, MCP, …) closed, or a conversation returned to the base
+	 *    screen that lists recent tasks. Nothing for the Activity to do.
+	 *  - `"workspace"`: the base screen was already up, so the next level out is the workspace this app runs in. Show the
+	 *    picker — which is also the only way into it once a workspace has been chosen.
+	 *  - anything else (`"exit"`, or no handler because the bundle has not run yet): do what Back means by default.
+	 *
+	 * The picker ends the chain: Back there closes the task, so leaving the app takes a deliberate press on each level
+	 * rather than one stray tap from inside a running task.
 	 *
 	 * Registered disabled and enabled from `onPageFinished`: before the bundle has run there is no
 	 * `__clineHandleSystemBack`, and a Back during a slow cold start should leave the app rather than appear to do
@@ -226,10 +241,14 @@ class MainActivity : AppCompatActivity() {
 		val view = webView ?: return
 		val callback = object : OnBackPressedCallback(false) {
 			override fun handleOnBackPressed() {
-				view.evaluateJavascript("window.__clineHandleSystemBack ? !!window.__clineHandleSystemBack() : false") { result ->
-					// `evaluateJavascript` hands back a JSON literal, so a handled press arrives as "true".
-					if (result == "true") {
-						return@evaluateJavascript
+				view.evaluateJavascript("window.__clineHandleSystemBack ? window.__clineHandleSystemBack() : 'exit'") { result ->
+					// `evaluateJavascript` hands back JSON, so the page's answer arrives quoted.
+					when (result?.trim('"')) {
+						"handled" -> return@evaluateJavascript
+						"workspace" -> {
+							openWorkspacePicker()
+							return@evaluateJavascript
+						}
 					}
 					// Pass the same press on with this callback out of the way: that lands on no handler at all, so
 					// the system does what Back means by default. Reaching for `finish()` directly here would skip
@@ -243,6 +262,25 @@ class MainActivity : AppCompatActivity() {
 		backCallback = callback
 		onBackPressedDispatcher.addCallback(this, callback)
 	}
+
+	/** Ask which workspace to run in; [workspacePicker] rebuilds the engine when an answer arrives. */
+	private fun openWorkspacePicker() {
+		workspacePicker.launch(Intent(this, WorkspaceSelectorActivity::class.java))
+	}
+
+	/**
+	 * Whether a stored workspace can still be run as written.
+	 *
+	 * A workspace outlives the settings it was built from: the SSH connection behind it can be forgotten in
+	 * [SshConnectionsActivity] while the profile keeps its host, port and user. Booting that anyway gives a session where
+	 * every command dies on authentication, and nothing on screen says why — so treat it as no workspace at all and let
+	 * the picker ask again. A profile with no connection id (an older build, or one hand-written) is left alone: its
+	 * credentials are Termux's own `~/.ssh`, which this app cannot inspect.
+	 */
+	private fun stillConfigured(profile: WorkspaceProfile): Boolean =
+		profile.kind != WorkspaceKind.SSH ||
+			profile.sshConnectionId.isNullOrBlank() ||
+			SshConnectionStore(this).get(profile.sshConnectionId) != null
 
 	/** `HostStateSeed` in android/host: what the reused webview paints its first screen from. */
 	private fun seedJson(workspace: WorkspaceProfile): String = JSONObject().apply {
@@ -364,6 +402,14 @@ class MainActivity : AppCompatActivity() {
 
 	override fun onNewIntent(intent: Intent) {
 		super.onNewIntent(intent)
+		// A Back press in the workspace picker closes Cline through here, because this Activity is the root of the task
+		// and only the root's `finishAndRemoveTask` takes the whole task with it. Checked before `setIntent` so a close
+		// request can never be re-read as a probe on some later delivery.
+		if (intent.getBooleanExtra(EXTRA_CLOSE, false)) {
+			Log.i(TAG, "close request from the workspace picker: finishing the task")
+			finishAndRemoveTask()
+			return
+		}
 		// `singleTask` means a second `am start` lands here with the activity (and its Javet runtime, and the
 		// in-flight session) intact. Set the intent so the probe extras are readable, then run whatever probe
 		// this delivery carries — that is how a headless turn gets its `approve` while it is waiting on one.
