@@ -581,11 +581,113 @@ distro or over SSH without touching the backend. `exec/target-transport.ts` owns
 `createTargetChannel()` wraps a `ShellChannel`. A `termux` transport returns the channel untouched, so the common case
 keeps exactly the call path it had before this existed.
 
+### The picker lists what actually exists
+
+`WorkspaceSelectorActivity` ("Where do you want to work?") offers three groups: **On this phone** (Termux, always),
+**Linux distro inside Termux** and **Remote machine over SSH**. The latter two are not free-text forms — they list what
+is really there, read at `onResume` through Termux (`proot-distro list -q`) or from `SshConnectionStore`, so a name that
+cannot work is not selectable. Each group has a **Manage …** button that opens the screen which changes it:
+`DistroManagerActivity` and `SshConnectionsActivity`. Both are `exported="false"` (they install packages and rewrite
+saved connections); the picker stays exported because starting it from a shell is the documented way to recover a device
+whose stored workspace has gone bad.
+
+A screen-side command runs through `TermuxUiRunner`, not the engine: these screens exist *before* a host does, and one
+of them may be the thing that has to fix a host that will not start. Termux answers every `RUN_COMMAND` with a single
+`BroadcastReceiver`, so `TermuxRunCommandClient` keeps a static set of "screen clients" and fans each reply out to all of
+them; the engine routes its own results first and a screen client only sees what it asked for (matched by request id).
+Register in `onCreate`, unregister in `onDestroy` — a screen that is gone must not answer commands, and building the
+runner as a field initializer crashes because `applicationContext` is null before `onCreate`.
+
+### Getting back out: an arrow on every screen the picker opens
+
+`DistroManagerActivity`, `SshConnectionsActivity` and `FolderPickerActivity` each lead with `ScreenUi.backButton` — a 24dp
+arrow (`res/drawable/ic_arrow_back.xml`) inside a 48dp outlined box, tinted link-blue and sharing `ScreenUi.boxedSurface`
+with the picker's Browse button so the two read as one family. There is deliberately no label beside it: the heading
+underneath already names the screen, so `contentDescription = "Back to workspace picker"` carries the words for TalkBack and
+for anything driving the app from outside, and the padding (not the glyph) is the tap target.
+
+It always calls `finish()` — never disabled, never conditioned on a command being in flight, because system Back has always
+been able to leave mid-command and the picker only accepts a path on `RESULT_OK`, so leaving cannot lose a choice. In the
+folder browser the arrow *leaves*; `↑ Parent folder` inside the list is what walks up the tree.
+
+### Picking the folder: browse the target, do not type into it
+
+The project folder is a boxed **Browse** button — outlined, lifted off the surface and rippled to its own corners, because a
+path with a chevron on the end read as more body text and nobody tapped it. Tapping it opens `FolderPickerActivity`, which
+lists the **target's** directories, makes a missing folder on the spot ("New folder"), and returns the chosen path with
+`RESULT_OK`. There is no free-text path field: retyping `/data/data/com.termux/files/home/…` on a phone is not a thing anyone
+does, and a folder that does not exist yet is reached by browsing to its parent and creating it there.
+
+Android's own storage UI cannot do this job. The app's UID cannot read Termux's private home, let alone a proot guest or a
+remote disk — a native picker would offer an empty sandbox and hand back a path nothing can enter. So the browser lists
+with a POSIX script sent through `TargetCommands`, which composes exactly what `host/src/exec/target-transport.ts` uses at
+runtime: raw shell for Termux, `proot-distro login <distro> -- sh -c '<script>'` for a guest, and
+`ssh … '<user@host>' '<script>'` for a remote box. **Keep the two in step**: if the browser's wrapping drifted from the
+runtime's, browsing would list one filesystem and hand back a path that fails every tool call with "cannot enter
+workspace".
+
+What one listing does:
+
+- Lists directories only (`[ -d "$f" ]`, so a symlinked project is offered like any other), one name per line. Termux
+  answers one command at a time (see `TermuxUiRunner`), so navigation shows `Reading <path>…` rather than an empty list.
+- Walks *up* to the nearest existing ancestor and reports it on a `CLINE_DIR <path>` line. The picker's suggestion is
+  `<home>/cline-workspace`, which by definition does not exist until **Use this workspace** creates it; without the walk
+  the browser would open on an error exactly when the user wants to start a new project.
+- Hides dot-directories behind a "Show hidden folders" checkbox (they sort last when shown), offers `↑ Parent folder`, and
+  "New folder" runs `mkdir` on the target — refusing a name that already exists rather than reporting a silent no-op —
+  then moves into what it made.
+
+Verified on a device against `ls -p`: Termux (`/data/data/com.termux/files/home` → `cline-workspace/`, `debs/`, `.ssh/`,
+`.termux/`) and SSH to a WSL box (`/` → `bin/ … usr/`, `/home` → the real users), with a created folder appearing on each
+target and the picker showing whatever "Choose this folder" returned.
+
+A chosen path belongs to the target it was browsed on, so switching rows clears it and lets the new target suggest its own
+— a Termux path is not a distro path, and neither of them is a path on someone else's machine. The stored workspace's own
+folder survives this: opening the picker again shows what the active workspace actually uses.
+
+### Saving an SSH connection
+
+`SshConnectionsActivity` takes name / host / port / user, then authenticates before it saves:
+
+1. Probe with the posture of `SshTarget` — `BatchMode=yes -i ~/.ssh/cline-<id>`, `ConnectTimeout=15`,
+   `StrictHostKeyChecking=accept-new`. The probe script first makes sure that key exists (`ssh-keygen -t ed25519` inside
+   Termux when it does not), so a first-time connection is generated and tried in one round trip. If the server accepts
+   it, the connection is saved as written.
+2. Otherwise ask for the password **once** and authorize that key: append its public half to the far side's
+   `authorized_keys` over one password-authenticated ssh, then re-probe with the key. Nothing secret is left behind in
+   this app either way.
+
+The password never reaches storage: it is spent on that one command, through an `SSH_ASKPASS` helper (`umask 077`, a 0600
+file plus a two-line script that prints it, both removed on every path out of the script, `SSH_ASKPASS_REQUIRE=force`
+because there is no tty here). What is stored is id / name / host / port / user (`SshConnection` has no secret field by
+construction), and the private key lives where SSH secrets belong — inside Termux, mode 600, next to the client that uses
+it. The one-time exposure worth naming: the password travels inside the command string handed to Termux's `RUN_COMMAND`,
+where Termux's own process (the same UID as the shell consuming it) can see it; it is never written to this app's files and
+never logged. **Test** re-runs the BatchMode probe; **Forget** removes the record and leaves the key file alone (deleting
+files in someone's `~/.ssh` is not ours to do silently).
+
+Every ssh invocation in the app — both probes here, the picker's remote-home check and project-folder creation, and the
+host's own transport — goes through `SshTarget.command()`. That centralization exists because when each screen assembled
+its own option string, the picker's copy left out `-i <device key>` and every SSH workspace failed with
+`Permission denied (publickey,…)` while the screen that had the flag had connected fine minutes earlier.
+
+### Installing a distro
+
+`DistroManagerActivity` lists `proot-distro list -q`, installs from an image reference (`proot-distro install
+[-n name] <image>` — Docker Hub by default, any registry or rootfs URL otherwise, with four common images as one-tap
+suggestions), and removes one (`proot-distro remove <distro>`). proot-distro 5.x asks no confirmation for `remove`, so the
+*screen* confirms instead and says what is about to be lost. Installs run under a long timeout (`TermuxUiRunner.INSTALL_TIMEOUT_MS`)
+because downloading and unpacking a full image takes minutes, and both operations are one-at-a-time: two overlapping
+installs would fight over the same download cache. Everything here is the CLI a user could run by hand, so nothing about
+the screen is a private contract that can drift from it — failures surface as proot-distro's own output (a TLS failure on
+an emulator, for instance, reads exactly like `proot-distro` says).
+
 Things that are deliberate, and easy to undo by accident:
 
-- **No credentials in app storage.** SSH authentication uses the keys, agent and `~/.ssh/config` already inside Termux;
-  `ExecutionTargetProfile.ssh` carries host/port/user only. The app cannot keep a private key safely, and handing one
-  to a shell on every command widens its exposure for no gain.
+- **No credentials in app storage.** `ExecutionTargetProfile.ssh` carries host/port/user only, and `SshConnection` has no
+  password field. Authentication uses the keys inside Termux — the ones already there, plus the per-connection device key
+  the save flow authorizes (see "Saving an SSH connection"). The app cannot keep a private key safely, and handing a
+  password to a shell on every command widens its exposure for no gain.
 - **Nothing installed on the far side.** A shell plus coreutils. No helper binary or daemon — see also the rejected
   `RemoteEnvironmentService` route under "MCP on a phone".
 - **Everything the user typed is data.** Distro names, guest users and SSH hosts are matched against an allow-pattern
@@ -606,10 +708,18 @@ Things that are deliberate, and easy to undo by accident:
   `test/boot-host-options.test.ts`.
 
 Kotlin side: `WorkspaceProfile` (the descriptor and its validation), `WorkspaceStore` (SharedPreferences — readable
-before a runtime exists, unlike the host's own JSON state), and `WorkspaceSelectorActivity` (the picker; built in code,
-as the app has no layout XML or Material dependency). `MainActivity` boots the engine only once a workspace exists, and
-re-opens the picker when the host logs that the stored one cannot be used — a distro since removed, a host that no
-longer resolves. To switch deliberately:
+before a runtime exists, unlike the host's own JSON state), `SshConnection` + `SshConnectionStore` (saved hosts, no secret
+field), `SshTarget` (the one ssh command builder), `TargetCommands` (the one place a screen's shell script is composed for
+a target — `wrap`, `homeProbe`, `ensureFolder`, `listDirectories`, `createDirectory`), `ScreenUi` (the plain-`android.widget`
+pieces these screens share — the app has no layout XML or Material dependency), `TermuxUiRunner` (one command for a
+screen), and four activities: `WorkspaceSelectorActivity`, `FolderPickerActivity`, `DistroManagerActivity`,
+`SshConnectionsActivity`.
+
+Two guards keep a stored workspace from pointing at something that is gone. `MainActivity.stillConfigured()` drops an SSH
+workspace whose `sshConnectionId` no longer resolves in the store — cheap, checkable before any runtime exists, so the app
+goes to the picker instead of booting and failing every command. The other cases (a distro removed since the choice was
+made, a host that stopped resolving) can only be seen by trying, so the host reports them at boot and `onHostWarn` matches
+`WORKSPACE_UNUSABLE` to reopen the picker. To switch deliberately:
 
 ```bash
 adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity
@@ -617,6 +727,48 @@ adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity
 
 An in-app affordance still needs shared-webview work (and a line in `test/rpc-surface-parity.test.ts`), so the picker is
 exported for now rather than unreachable.
+
+### Do the tools work on all three targets?
+
+Yes — because none of them touches a filesystem directly. Every world-touching tool goes through `ExecutionBackend`, whose
+operations are POSIX scripts handed to the target transport, so a distro or a remote box is a delivery difference rather
+than a missing feature. What varies with the target is only what is installed at the far end.
+
+| Tool / capability | How it reaches the world | Same on Termux, distro and SSH? |
+| --- | --- | --- |
+| `read_files` | size via `wc -c`, paged bytes via `dd … \| base64`, framed reply | yes |
+| `editor` (create / replace / insert) | read, edit in JS, write base64 to a temp file then `base64 -d` + move | yes |
+| `apply_patch` (add / update / move / delete) | SDK's patch engine in memory over `exec/patch-fs.ts`: bytes in via `readBytes`, bytes out via the chunked `writeBytes` transfer | yes |
+| `run_commands` | the script itself, with cwd and exit code reported back | yes |
+| `search_codebase` | `rg` when the target has it, otherwise `grep -rIn --exclude-dir=…` (probed once) | yes; better where `rg` exists |
+| rules / skills / workflow discovery | boot.js's project-command reader, wrapped like everything else | yes — a guest's or a remote repo's `.clinerules` are read where they live |
+| `fetch_web_content` | the app's HTTP bridge (`ClineNative.requestHttp`) | target-independent: it uses the phone's network, never the far side's |
+| `ask_question`, approval cards | a row in the webview | target-independent |
+| MCP tools | HTTP / SSE through the same bridge; stdio servers are refused outright | target-independent |
+
+Gaps, none of which depends on the target:
+
+- **`apply_patch` runs on the SDK's 30-second budget.** It works on every target now (`exec/patch-fs.ts`, and see "Every
+  tool must be implemented or disabled" further down), but each file costs a read plus a chunked write, so a patch over many
+  large files can hit `applyPatchTimeoutMs` part-way through with the earlier files already written. Patches are not atomic
+  across files on any host; on a phone transport, keep them small.
+- **No shared shell state.** Each call composes a fresh script, so `cd` and `export` do not survive to the next command on
+  *any* target, and a process left in the background dies with the shell that started it. That is Termux's `RUN_COMMAND`
+  contract; the transports cannot make it otherwise.
+- **Only `open_file` is target-shaped.** It raises Android's viewer, so it runs on the phone: a guest path is translated
+  with `prootRootfsPath`, and an SSH workspace refuses instead of inventing a local path (`exec/open-file.ts`).
+- **The far side needs a shell plus coreutils** (`wc`, `dd`, `base64`, `stat`, `find`, `mkdir`) — no helper binary is ever
+  installed. A host without GNU `stat -c` loses mtimes in listings; nothing else degrades.
+
+Device-verified for this change: browsing, folder creation and "choose" on Termux **and** over SSH. The distro row uses the
+same composition with `proot-distro login`; installing a guest on an emulator currently fails on Docker Hub TLS, so a fresh
+guest is "same code path", not "just re-run".
+
+`apply_patch` was verified on a device the same way: an `*** Add File:` patch created a file under the Termux workspace and a
+follow-up `*** Update File:` changed one line in it, with `[tools] apply_patch wrote … (n bytes)` in Logcat and the bytes read
+back through `run-as com.termux`. To get a device to route to `apply_patch` rather than `editor`, point it at a provider id of
+`openai-native` (or a model id containing `gpt`/`codex`) — see the rules in `model-tool-routing.ts`; the workspace can stay an
+OpenAI-compatible endpoint, only the routing key matters.
 
 ## The Kotlin app shell (`app/`)
 
@@ -833,8 +985,14 @@ those mattered here:
   disables the tool when no bridge exists — an absent tool beats a fake one.
 - `apply_patch` → the built-in reads and writes `node:fs/promises`, which runs as the **app's** UID while the
   workspace lives in Termux's private home, so a patch would land where neither the user nor their shell can see
-  it. It is disabled (`UNSUPPORTED_TOOLS`) until it has a Termux-backed implementation; `editor` covers the same
-  need through the execution target.
+  it. It is implemented now: the engine accepts an injectable filesystem (`PatchFileSystem` in
+  `sdk/packages/core/src/extensions/tools/executors/apply-patch.ts`, its only four disk-touching operations), and
+  `src/exec/patch-fs.ts` backs those with `ExecutionBackend` — copy the file off the target, rebuild it in memory with the
+  same parser every other Cline host uses, write it back over the chunked base64 transfer with its atomic rename. No local
+  scratch file: this app's own storage would just be another place workspace bytes sit. Every operation re-checks containment
+  under `workspaceRoot`, because `exec()` takes a script and checks no paths — that is the one place the host deletes files.
+  Leaving the tool off was not a safe default either: `model-tool-routing.ts` turns `editor` **off** for GPT/Codex and every
+  `openai-native` model in favour of `apply_patch`, so a host with neither offers those sessions no writer at all.
 **Two filesystems, and only one of them is the workspace.** The JS runtime and the execution target do not share
 a view of storage: `node:fs` (including the sync shim) runs as `ai.cline.host`, while the default workspace root
 is Termux's home, `/data/data/com.termux/files/home/cline-workspace`, which belongs to `com.termux`:
