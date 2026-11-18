@@ -45,6 +45,14 @@ data class WorkspaceProfile(
 	val sshHost: String? = null,
 	val sshPort: Int? = null,
 	val sshUser: String? = null,
+	/**
+	 * The [SshConnection] in [SshConnectionStore] this profile was built from.
+	 *
+	 * Kept alongside the copied host/port/user because those three are what the host's transport needs, while this is
+	 * what tells [MainActivity] the connection has since been forgotten — a workspace pointing at a deleted connection
+	 * should go back to the picker rather than boot and fail every command.
+	 */
+	val sshConnectionId: String? = null,
 ) {
 	/** Why this profile cannot be used yet, or null when it is ready to save. */
 	fun problem(): String? {
@@ -85,6 +93,8 @@ data class WorkspaceProfile(
 					if (!sshUser.isNullOrBlank()) put("user", sshUser)
 				})
 			}
+			// Outside the `ssh` block on purpose: that one is the shape `TargetDescriptor` parses, and this is ours.
+			if (!sshConnectionId.isNullOrBlank()) put("sshConnectionId", sshConnectionId)
 		}
 
 	/** The one-line summary the app shows after the choice is made. */
@@ -118,6 +128,7 @@ data class WorkspaceProfile(
 				sshHost = ssh?.optString("host")?.ifBlank { null },
 				sshPort = ssh?.optInt("port", 0)?.takeIf { it > 0 },
 				sshUser = ssh?.optString("user")?.ifBlank { null },
+				sshConnectionId = json.optString("sshConnectionId").ifBlank { null },
 			)
 		}
 	}
