@@ -6,6 +6,11 @@
  * shell that is not the one `com.termux.RUN_COMMAND` gives us — and both are solved without installing anything on
  * the far side: prefix the composed script with the launcher that gets us into that shell.
  *
+ * An SSH workspace has two delivery paths and only one of them needs Termux. `sshTransport` prefixes the script with an
+ * `ssh` command run inside Termux; `nativeSshTransport` hands it to the app's own SSH client (JSch, in
+ * `app/src/main/kotlin/ai/cline/host/NativeSsh.kt`), which is what lets a phone with no Termux at all work on a remote
+ * project. Which one runs is the caller's decision, recorded on `TargetDescriptor.ssh.delivery`.
+ *
  * Three rules shape this file:
  *
  *  1. **Nothing runs on the far side but a shell plus coreutils.** No helper binary, no daemon, no agent. Every
@@ -35,15 +40,31 @@ export interface TargetDescriptor {
 		port?: number;
 		user?: string;
 		/**
-		 * The private key to authenticate with, inside Termux — `<Termux home>/.ssh/cline-<connection id>` for a
-		 * connection saved in the app (`SshTarget.keyPath`).
+		 * The private key to authenticate with, **as a path Termux can read** —
+		 * `<Termux home>/.ssh/cline-<connection id>` for a connection saved in the app. Only meaningful when `delivery`
+		 * is `"termux"`: the native client keeps its own keys in app-private storage and needs no path.
 		 *
-		 * This has to travel with the workspace. ssh only offers its *default* identities (`~/.ssh/id_*`) unless told
+		 * It has to travel with the workspace. ssh only offers its *default* identities (`~/.ssh/id_*`) unless told
 		 * otherwise, and the key this app generates is deliberately named per connection so forgetting one cannot
 		 * silently orphan another — which means a transport that leaves `-i` out authenticates with nothing and fails
-		 * every command, while the screens that build their own command line (`SshTarget.command`) keep working.
+		 * every command, while the screens keep working.
 		 */
 		identityFile?: string;
+		/**
+		 * How the composed script reaches the far side.
+		 *
+		 * `"termux"` (the default) builds an `ssh …` command line for Termux to run, using [identityFile] — or the
+		 * account's own `~/.ssh` when that is absent. `"native"` emits a bare `sh -c '<script>'` with **no host on it**
+		 * and relies on the app to deliver it over its own SSH client (JSch, `NativeSsh`), which needs [connectionId] to
+		 * know which key: the Kotlin side only takes that path when both are present, so a half-filled descriptor can
+		 * never run a remote script on the phone.
+		 */
+		delivery?: "native" | "termux";
+		/**
+		 * The id of the connection saved in the app (`SshConnection.id`) whose device key authenticates this workspace.
+		 * Only read by the Kotlin side, and only when [delivery] is `"native"`.
+		 */
+		connectionId?: string;
 	};
 }
 
@@ -256,6 +277,23 @@ function prootTransport(distro: string, user: string | undefined, root: string |
 	};
 }
 
+/**
+ * The SSH transport that needs nothing installed: hand the composed script to the app's own client.
+ *
+ * There is no command line to build — host, user, port and key are arguments of a function call (`NativeSsh.run` in
+ * `app/src/main/kotlin/ai/cline/host/NativeSsh.kt`), so quoting cannot go wrong on the way to them and the only thing
+ * this layer still owns is rule 3: the script goes to an explicit `sh -c`, with `cd <workspaceRoot>` folded in ahead of
+ * it by `farSideScript`. The Kotlin side runs the resulting string verbatim on an exec channel.
+ */
+function nativeSshTransport(host: string, port: number | undefined, user: string | undefined): TargetTransport {
+	const destination = `${user ? `${user}@` : ""}${host}${port !== undefined ? `:${port}` : ""}`;
+	return {
+		kind: "ssh",
+		wrap: (request) => ({ command: `sh -c ${shq(farSideScript(request))}` }),
+		describe: () => `ssh ${destination} (in-app client)`,
+	};
+}
+
 function sshTransport(
 	host: string,
 	port: number | undefined,
@@ -354,6 +392,16 @@ export function createTargetTransport(target?: TargetDescriptor | null): TargetT
 	const port = target?.ssh?.port;
 	if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65_535)) {
 		throw new ExecutionTargetError("unsupported", `SSH port ${String(port)} is not in 1..65535.`);
+	}
+	const delivery = (target?.ssh?.delivery ?? "termux").trim().toLowerCase();
+	if (delivery !== "native" && delivery !== "termux") {
+		throw new ExecutionTargetError(
+			"unsupported",
+			`SSH delivery must be "native" or "termux"; "${delivery}" is neither.`,
+		);
+	}
+	if (delivery === "native") {
+		return nativeSshTransport(host, port, user || undefined);
 	}
 	const identity = (target?.ssh?.identityFile ?? "").trim();
 	if (identity && !IDENTITY_FILE.test(identity)) {

@@ -145,6 +145,42 @@ describe("createTargetTransport", () => {
 		expect(transport.describe()).toBe("ssh dev@10.0.0.8:2222");
 	});
 
+	test("hands the script to the app's own client when the connection is delivered natively", () => {
+		const transport = createTargetTransport({
+			kind: "ssh",
+			workspaceRoot: "/srv/app",
+			ssh: { host: "10.0.0.8", port: 2222, user: "dev", delivery: "native", connectionId: "box-1" },
+		});
+		const wrapped = transport.wrap({ command: "pwd", cwd: "/srv/app" }).command;
+
+		// No `ssh`, no destination, no options: host, port and key are arguments of a Kotlin call (`NativeSsh.run`), so
+		// there is no command line for them to be misquoted on. What this layer still owes the far side is rule 3 — an
+		// explicit `sh -c` holding the workspace `cd`.
+		const args = shellArgs(wrapped);
+		expect(args.slice(0, 2)).toEqual(["sh", "-c"]);
+		expect(args).not.toContain("ssh");
+		expect(wrapped).not.toContain("10.0.0.8");
+		expect(deliveredScript(wrapped)).toStartWith("cd '/srv/app' ||");
+		expect(transport.describe()).toBe("ssh dev@10.0.0.8:2222 (in-app client)");
+	});
+
+	test("leaves an ssh target with no delivery on Termux's ssh binary", () => {
+		// Every SSH workspace saved before the in-app client existed carries no `delivery`, and its key is the one in
+		// Termux's `~/.ssh`. Defaulting those to the app's own (not yet authorized) client would switch them all off.
+		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
+
+		expect(shellArgs(transport.wrap({ command: "pwd" }).command)[0]).toBe("ssh");
+	});
+
+	test("refuses an ssh delivery that is neither of the two names", () => {
+		// A typo here would otherwise send a remote script to the phone, or a local one to a socket. Read from JSON
+		// rather than written as a literal: this is what a hand-edited target file can hold, and TypeScript cannot be
+		// allowed to pretend the value is impossible just because its own type says so.
+		const mislabeled = JSON.parse('{"kind":"ssh","ssh":{"host":"box","delivery":"natve"}}');
+
+		expect(() => createTargetTransport(mislabeled)).toThrow(ExecutionTargetError);
+	});
+
 	test("refuses a distro name that is not a name, rather than passing it to a shell", () => {
 		for (const prootDistro of ["debian; rm -rf /", "$(id)", "deb'ian", "-x"]) {
 			expect(() => createTargetTransport({ kind: "termux-proot", prootDistro })).toThrow(ExecutionTargetError);
