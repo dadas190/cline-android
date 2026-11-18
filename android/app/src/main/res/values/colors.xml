@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+	<!-- The ink behind the launcher mark: the source artwork's own #1C1C24 (see cline_logo.xml). -->
+	<color name="cline_ink">#FF1C1C24</color>
+</resources>
