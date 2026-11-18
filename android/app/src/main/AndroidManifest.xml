@@ -58,6 +58,36 @@
             android:label="Choose workspace"
             android:windowSoftInputMode="adjustResize" />
 
+        <!--
+            The two screens the picker's "Manage …" actions open. Not exported: they install packages and rewrite saved
+            SSH connections, so only this app should be able to drive them — unlike the picker, which is exported on
+            purpose because switching workspaces from a shell is a supported way to recover a device.
+        -->
+        <activity
+            android:name=".DistroManagerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="Linux distros"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".SshConnectionsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="SSH connections"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!--
+            The folder browser the workspace picker opens. Not exported: it walks a filesystem — including a remote one
+            over SSH — through Termux, and has nothing a launcher should ever offer.
+        -->
+        <activity
+            android:name=".FolderPickerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="Choose folder"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Termux sends each command result back to this receiver through a PendingIntent it was
              handed at launch time. Not exported: the PendingIntent is created by this app. -->
         <receiver
