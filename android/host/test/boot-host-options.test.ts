@@ -54,6 +54,24 @@ describe("boot.js -> startHost options", () => {
 		expect(coreSource).toMatch(/export async function listProviderListings\(/);
 	});
 
+	it("wires Cline sign-in under the option key and to the exports that back it", () => {
+		// Sign-in is the one feature whose four halves all cross this seam. Any name wrong on either side answers the
+		// onboarding card with "this build cannot sign in", with nothing failing to build or typecheck.
+		expect(hostStartOptionKeys(entrySource)).toContain("clineAccount");
+		expect(bootSource).toMatch(/^\s*clineAccount:\s*\{/m);
+		for (const name of [
+			"startClineDeviceLogin",
+			"completeClineDeviceLogin",
+			"readClineAccount",
+			"clearClineAccount",
+		]) {
+			expect(bootSource, `boot.js no longer calls core.${name}`).toContain(`core.${name}`);
+			expect(coreSource, `core-entry.ts no longer exports ${name}`).toMatch(
+				new RegExp(`export (async )?function ${name}\\(`),
+			);
+		}
+	});
+
 	it("declares every option the app depends on", () => {
 		const declared = new Set(hostStartOptionKeys(entrySource));
 		for (const key of [

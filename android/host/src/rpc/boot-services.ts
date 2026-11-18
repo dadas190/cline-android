@@ -25,6 +25,7 @@ import {
 import { registerModelsService, type HostProviderListing } from "./services/models-service";
 import { registerHistoryService, type HistoryService } from "./services/history-service";
 import { registerFileService } from "./services/file-service";
+import { AccountService, registerAccountService, type ClineAccountBridge } from "./services/account-service";
 import {
 	HostStateStore,
 	primaryWorkspaceRoot,
@@ -138,6 +139,13 @@ export interface BootServiceHooks {
 	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
 	 */
 	providerListings?: () => Promise<readonly HostProviderListing[]>;
+	/**
+	 * Cline account sign-in: the WorkOS device-code halves plus the credential store, all from the core bundle
+	 * (`startClineDeviceLogin` / `completeClineDeviceLogin` / `readClineAccount` / `clearClineAccount`). Without
+	 * it the onboarding card still appears but answers that this build cannot sign in — which is what every
+	 * Android build did before this hook existed.
+	 */
+	clineAccount?: ClineAccountBridge;
 }
 
 export function registerBootServices(
@@ -155,6 +163,7 @@ export function registerBootServices(
 		copyToClipboard,
 		openFile,
 		providerListings,
+		clineAccount,
 	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
@@ -244,9 +253,20 @@ export function registerBootServices(
 	// stream over when it does (the webview's first subscription, parked here, is what receives the first real update). The
 	// message is only ever a log line for that window, so it says what is missing rather than claiming none exists.
 	parkStream(router, "McpService", "subscribeToMcpServers", logger, "MCP runtime not attached yet");
-	// No Cline account sign-in on Android: parking keeps the webview's signed-out defaults instead of
-	// handing it an error frame that its auth context logs as a failed subscription.
-	parkStream(router, "AccountService", "subscribeToAuthStatusUpdate", logger, "no account integration on Android yet");
+	// Cline account sign-in. The bridge comes from the core bundle (WorkOS device flow + the credential file);
+	// with none — no bundle in the APK, or an older one — `accountLoginClicked` answers with a sentence and the
+	// auth stream stays signed out, which is what every earlier Android build did for every user.
+	const accountService = new AccountService({
+		...(clineAccount ? { bridge: clineAccount } : {}),
+		...(openExternal ? { openExternal } : {}),
+		log: (_level, message) => logger.warn(message),
+	});
+	registerAccountService(router, accountService);
+	logger.warn(
+		clineAccount
+			? `[host-bridge] Cline sign-in via the WorkOS device flow${accountService.user ? ` (already signed in as ${accountService.user.email || accountService.user.uid})` : ""}`
+			: "[host-bridge] Cline sign-in unavailable: no account bridge from the core bundle",
+	);
 
 	// The desktop model catalog refreshers fetch over the network. Empty answers are what the pickers
 	// expect for "nothing extra to add" (`OpenRouterCompatibleModelInfo` / `ProviderModelsResponse` /

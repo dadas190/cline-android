@@ -1,0 +1,291 @@
+/**
+ * `AccountService` — signing in to a Cline account from the phone.
+ *
+ * The webview's onboarding card and its Account view both begin with `accountLoginClicked` and then wait for
+ * the signed-in user to turn up on the `subscribeToAuthStatusUpdate` stream
+ * (`apps/vscode/webview-ui/src/context/ClineAuthContext.tsx`). Neither half behaves like a normal
+ * request/response, because the browser holds the user's side of the flow: the click only has to hand over a
+ * code and open a link, and the account arrives seconds-to-minutes later on whatever stream is still open. So:
+ *
+ * - one device-code request per tap, reused when the user taps again while one is outstanding (a second
+ *   WorkOS request would orphan the first code, and the browser would then be showing a code nothing polls);
+ * - the completion poll runs in the background and publishes when it lands — the RPC that started it answered
+ *   long before;
+ * - the account is read back from the SDK's provider settings at boot. The token lives where Cline's provider
+ *   credentials live (`~/.cline/data/settings/providers.json`), so a turn finds it with no extra plumbing and
+ *   a sign-in survives an app kill even though an unfinished poll does not.
+ */
+
+import { untilAborted, type RpcRouter } from "../router";
+
+/** The signed-in user, in the shape `AuthState.user` (`UserInfo` on the wire) carries to the webview. */
+export interface HostAuthUser {
+	uid: string;
+	displayName?: string;
+	email?: string;
+	photoUrl?: string;
+	/** The Cline web app origin; the Account view builds its links from it. See `core-entry.ts`. */
+	appBaseUrl?: string;
+}
+
+/** What WorkOS returns for a device-code request; `verificationUriComplete` pre-fills the code. */
+export interface HostDeviceAuth {
+	deviceCode: string;
+	userCode: string;
+	verificationUri: string;
+	verificationUriComplete?: string;
+	expiresInSeconds: number;
+	pollIntervalSeconds: number;
+}
+
+/**
+ * The sign-in halves only the core bundle can do (it holds the WorkOS client and the credential store). Plain
+ * functions so a test can fake all four. `complete` resolves when the user finishes in the browser.
+ */
+export interface ClineAccountBridge {
+	/** Request a device code. Rejects if WorkOS is unreachable. */
+	start(): Promise<HostDeviceAuth>;
+	/** Poll until the user approves, then persist the token and return who signed in. */
+	complete(device: HostDeviceAuth): Promise<HostAuthUser | null>;
+	/** The stored account, synchronously, with no network. Null when signed out. */
+	read(): HostAuthUser | null;
+	/** Drop the stored token. Returns whether anything was there to drop. */
+	clear(): boolean;
+}
+
+export interface AccountServiceOptions {
+	/** Omit it and signing in answers that this build cannot, exactly as before this service existed. */
+	bridge?: ClineAccountBridge;
+	/** Opens the verification link in the device's browser (Kotlin's `openExternal`). */
+	openExternal?: (url: string) => void | Promise<void>;
+	log?: (level: "info" | "warn", message: string) => void;
+	/**
+	 * How many times to re-enter the completion poll before giving up on a code, and how long to wait between tries.
+	 * A phone drops a socket mid-flow as a matter of course — DNS blip, cell handover, screen off — while the device
+	 * code the user is being asked to approve stays valid, so one failed attempt must not end a sign-in halfway
+	 * through. Tests shorten the wait; the defaults are what a real network needs.
+	 */
+	pollAttempts?: number;
+	pollRetryDelayMs?: number;
+}
+
+const DEFAULT_POLL_ATTEMPTS = 4;
+const DEFAULT_POLL_RETRY_DELAY_MS = 2_000;
+
+/** The account state published to `subscribeToAuthStatusUpdate`: `{}` means signed out. */
+export type HostAuthState = { user?: HostAuthUser };
+
+const NO_BRIDGE_MESSAGE = "Sign-in needs the agent bundle, which is not loaded. Sign in on another device for now.";
+
+export class AccountService {
+	private account: HostAuthUser | null;
+	/** The device flow waiting on the browser, so a second tap reopens the link instead of starting over. */
+	private pending: HostDeviceAuth | null = null;
+	private readonly listeners = new Set<(state: HostAuthState) => void>();
+
+	constructor(private readonly options: AccountServiceOptions = {}) {
+		this.account = readStored(options);
+	}
+
+	get user(): HostAuthUser | null {
+		return this.account;
+	}
+
+	/** `AccountService/accountLoginClicked`: start (or resume) the browser sign-in and say what to do. */
+	async loginClicked(): Promise<{ value: string }> {
+		const bridge = this.options.bridge;
+		if (!bridge) {
+			this.options.log?.("warn", "[auth] accountLoginClicked with no account bridge");
+			return { value: NO_BRIDGE_MESSAGE };
+		}
+		if (this.account) {
+			// Nothing to do. Say who is signed in rather than starting a second flow the page did not ask for.
+			return { value: `Already signed in as ${describe(this.account)}.` };
+		}
+		if (this.pending) {
+			// The user may have closed the tab before approving; reopening the same code beats minting a new one.
+			await this.openBrowser(this.pending);
+			return { value: describeDevice(this.pending) };
+		}
+		try {
+			const device = await bridge.start();
+			this.pending = device;
+			await this.openBrowser(device);
+			void this.waitForCompletion(device);
+			return { value: describeDevice(device) };
+		} catch (error) {
+			this.pending = null;
+			const reason = errorMessage(error);
+			this.options.log?.("warn", `[auth] device-code request failed: ${reason}`);
+			return { value: `Sign-in failed: ${reason}. Tap again to retry.` };
+		}
+	}
+
+	/** `AccountService/accountLogoutClicked`: forget the token and tell every open stream. */
+	logoutClicked(): Record<string, never> {
+		const bridge = this.options.bridge;
+		let removed = false;
+		if (bridge) {
+			try {
+				removed = bridge.clear();
+			} catch (error) {
+				this.options.log?.("warn", `[auth] clearing credentials failed: ${errorMessage(error)}`);
+			}
+		}
+		// Re-read rather than assume: the state the page is told has to match what the next turn finds in the file.
+		this.account = bridge ? readStored(this.options) : null;
+		this.pending = null;
+		this.options.log?.("info", `[auth] signed out${removed ? "" : " (no stored token)"}`);
+		this.publish();
+		return {};
+	}
+
+	/** `AccountService/subscribeToAuthStatusUpdate`: the current state at once, then every change. */
+	async subscribe(emit: (state: HostAuthState) => void, signal: AbortSignal): Promise<void> {
+		const listener = (state: HostAuthState): void => emit(state);
+		this.listeners.add(listener);
+		try {
+			emit(this.stateOf());
+			await untilAborted(signal);
+		} finally {
+			this.listeners.delete(listener);
+		}
+	}
+
+	/**
+	 * Wait for the browser side of the flow, then publish. Re-entry is the point: a dropped socket mid-poll says
+	 * nothing about whether the user approved, and the code they are being shown is still good, so a transient
+	 * failure waits a beat and asks again. The answers RFC 8628 §3.5 defines as final (`access_denied`,
+	 * `expired_token`, `invalid_grant`) are the exception — polling cannot undo those, so stop at once and let the
+	 * next tap get a fresh code rather than sit on a dead one.
+	 */
+	private async waitForCompletion(device: HostDeviceAuth): Promise<void> {
+		const bridge = this.options.bridge;
+		if (!bridge) return;
+		const attempts = this.options.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
+		const retryDelayMs = this.options.pollRetryDelayMs ?? DEFAULT_POLL_RETRY_DELAY_MS;
+
+		for (let attempt = 1; ; attempt++) {
+			try {
+				const user = await bridge.complete(device);
+				if (!user) throw new Error("the sign-in returned no account");
+				// A second tap can replace `pending` once a code expires; only the flow that produced this account
+				// clears it, so a late completion cannot cancel one still waiting in the browser.
+				if (this.pending === device) this.pending = null;
+				this.account = user;
+				this.options.log?.("info", `[auth] signed in as ${describe(user)}`);
+				this.publish();
+				return;
+			} catch (error) {
+				const reason = errorMessage(error);
+				// Someone moved on while we were polling — a logout, or a fresh code from a later tap — so this
+				// flow is over, and touching `pending` would cancel the one that replaced it.
+				if (this.pending !== device) {
+					this.options.log?.("warn", `[auth] sign-in attempt was superseded: ${reason}`);
+					return;
+				}
+				if (attempt >= attempts || isTerminalDeviceError(error)) {
+					// Release the code so the next tap asks for a new one instead of reopening a dead link.
+					this.pending = null;
+					this.options.log?.("warn", `[auth] sign-in did not complete: ${reason}`);
+					return;
+				}
+				this.options.log?.(
+					"warn",
+					`[auth] poll attempt ${attempt} failed (${reason}); trying again in ${retryDelayMs}ms`,
+				);
+				await delay(retryDelayMs);
+			}
+		}
+	}
+
+	private async openBrowser(device: HostDeviceAuth): Promise<void> {
+		const url = device.verificationUriComplete || device.verificationUri;
+		if (!this.options.openExternal) {
+			this.options.log?.("warn", `[auth] no browser to open; enter the code ${device.userCode} manually`);
+			return;
+		}
+		try {
+			await this.options.openExternal(url);
+		} catch (error) {
+			// Not fatal: the code still works if the user reaches the page another way.
+			this.options.log?.("warn", `[auth] opening ${url} failed: ${errorMessage(error)}`);
+		}
+	}
+
+	private stateOf(): HostAuthState {
+		return this.account ? { user: this.account } : {};
+	}
+
+	private publish(): void {
+		const state = this.stateOf();
+		for (const listener of [...this.listeners]) {
+			listener(state);
+		}
+	}
+}
+
+/** Register every `AccountService` method the phone serves. */
+export function registerAccountService(router: RpcRouter, service: AccountService): void {
+	router.registerUnary("AccountService", "accountLoginClicked", () => service.loginClicked());
+	router.registerUnary("AccountService", "accountLogoutClicked", () => service.logoutClicked());
+	router.registerStream(
+		"AccountService",
+		"subscribeToAuthStatusUpdate",
+		async (_message, emit, context) => {
+			await service.subscribe(emit, context.signal);
+		},
+	);
+}
+
+function readStored(options: AccountServiceOptions): HostAuthUser | null {
+	if (!options.bridge) return null;
+	try {
+		return options.bridge.read();
+	} catch (error) {
+		options.log?.("warn", `[auth] reading the stored account failed: ${errorMessage(error)}`);
+		return null;
+	}
+}
+
+function describe(user: HostAuthUser): string {
+	return user.email || user.displayName || user.uid;
+}
+
+function describeDevice(device: HostDeviceAuth): string {
+	const minutes = Math.max(1, Math.round(device.expiresInSeconds / 60));
+	return `Enter code ${device.userCode} in the browser to finish signing in (the code expires in about ${minutes} minutes).`;
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error && error.message ? error.message : String(error);
+}
+
+/**
+ * Whether WorkOS answered with one of the errors RFC 8628 §3.5 defines as final. The SDK's `ClineOAuthTokenError`
+ * carries the code; it is read by field rather than by `instanceof` because the class lives in another bundle and
+ * bundling does not promise the prototype chain survives the crossing.
+ */
+function isTerminalDeviceError(error: unknown): boolean {
+	const code = errorCodeOf(error);
+	return code === "access_denied" || code === "expired_token" || code === "invalid_grant";
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+	if (!isRecord(error)) {
+		return undefined;
+	}
+	const code = error["errorCode"];
+	return typeof code === "string" ? code : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+/** Waits on the timer boot.js installs (the JS queue Kotlin ticks), which is the only clock this runtime has. */
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+

@@ -115,11 +115,10 @@ function calledMethods(): Set<string> {
 const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }> = [
 	{
 		reason:
-			"No Cline account on Android: sign-in is a browser handoff plus a token exchange with the app backend, " +
-			"and neither exists here yet. `subscribeToAuthStatusUpdate` is parked for the same reason.",
+			"Signed-in extras only the app backend serves. Cline sign-in itself works (the WorkOS device flow — see " +
+			"`rpc/services/account-service.ts`), but credits, organizations and the third-party provider sign-ins are " +
+			"backend calls the phone does not make.",
 		methods: [
-			"AccountService.accountLoginClicked",
-			"AccountService.accountLogoutClicked",
 			"AccountService.getUserCredits",
 			"AccountService.getOrganizationCredits",
 			"AccountService.getUserOrganizations",

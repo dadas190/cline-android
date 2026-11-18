@@ -130,6 +130,21 @@ const fsPromisesShim = {
 };
 
 /**
+ * `node:timers/promises` cannot work here either, for the sibling reason to the fs shim above: its `setTimeout` is
+ * libuv's, and libuv never runs — while boot.js's replacement of `globalThis.setTimeout` (the JS queue Kotlin ticks)
+ * is exactly the door this builtin does not go through. Every promise it returns stays pending, which is how sign-in
+ * came to open the browser and then wait on `authorization_pending` forever. See `src/shims/timers-promises.ts`.
+ */
+const timerPromiseShim = {
+	name: "timer-promise-shim",
+	setup(build) {
+		build.onResolve({ filter: /^(node:)?timers\/promises$/ }, () => ({
+			path: path.resolve(__dirname, "src/shims/timers-promises.ts"),
+		}));
+	},
+};
+
+/**
  * The optional core bundle. Built only when `@cline/core` is resolvable from this package — it is not a
  * declared dependency (this package must keep building and testing without the SDK), so the link is set up
  * once, by hand:
@@ -151,7 +166,7 @@ if (fs.existsSync(coreEntry) && fs.existsSync(coreLink)) {
 		platform: "node",
 		format: "cjs",
 		target: "node20",
-		plugins: [unicodePropertyRegex, fsPromisesShim],
+		plugins: [unicodePropertyRegex, fsPromisesShim, timerPromiseShim],
 		// No source map: it would be several times the bundle, and device debugging of SDK internals is
 		// done against the SDK's own dist, not a bundled copy of it.
 		sourcemap: false,

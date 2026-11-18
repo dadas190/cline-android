@@ -74,6 +74,25 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `apply_patch failed: e.split is not a function` while `bun run typecheck` stayed green and `bun test` passed (the old test
   built the executor straight from `@cline/core`, skipping the wrapper). Return the SDK executor unchanged, keep the test routed
   through `core-entry`, and run the conformance project when touching that file.
+- **Any Node builtin promise that reaches libuv directly hangs here — including `node:timers/promises`.** boot.js replaces
+  `globalThis.setTimeout` with a JS queue that Kotlin ticks (`ClineHostEngine.timerTick`), but the builtin's `setTimeout`
+  never goes through that door, so its promise stays pending forever. Symptom: a flow starts, makes one network call, then
+  says nothing at all — no error, no log line, no retry. That is how sign-in shipped broken: WorkOS answered the first poll with
+  `authorization_pending`, the SDK awaited `sleep()`, and the code was never polled again. Fix: `src/shims/timers-promises.ts`
+  behind the `timerPromiseShim` plugin in `esbuild.mjs`; verify with `grep -c "timers/promises" dist/cline-core.cjs` = 0 (the
+  fs shim has the same shape, for the thread-pool half of the same problem). Grep any new SDK dependency for
+  `node:timers/promises`, `node:fs/promises` and `AbortSignal.timeout` before trusting a device run.
+- **The auth-status payload is `AuthState.user` = `UserInfo`, and the field names are the webview's.** `UserInfo.fromJSON` reads
+  `displayName` / `photoUrl` / `appBaseUrl` — publishing `{ name }` drops the name silently, and `AccountView` plus the
+  entitlement error build their links from `appBaseUrl`, so omit it and those buttons go nowhere. Publish it from
+  `getClineEnvironmentConfig().appBaseUrl`; never hardcode the host. The four sign-in halves cross boot.js as `core.*` (they live
+  in `cline-core.cjs`, not the host bundle), and `test/boot-host-options.test.ts` pins all four names plus the option key.
+- **Sign-in polling must survive a dropped socket, because on a phone it will.** The emulator threw
+  `UnknownHostException: api.workos.com` ten seconds into the first real device flow while the code was still live.
+  `AccountService.waitForCompletion` therefore re-enters the poll (4 attempts, 2 s apart) and stops early only on the answers
+  RFC 8628 §3.5 makes final (`access_denied`, `expired_token`, `invalid_grant`) — read from `error.errorCode` by field, since
+  `ClineOAuthTokenError` crosses a bundle boundary and `instanceof` does not survive it.
+
 - **Never read a patch's bytes through the fs shim.** The remote fallback reader boot.js installs is one `cat` / `base64`
   capped at the channel budget: base64 reads return null when truncated, and text reads log it and hand back the truncated
   content anyway. Acceptable for `.clinerules`; a file being patched must arrive whole, so `exec/patch-fs.ts` goes through

@@ -18,11 +18,16 @@
 
 import {
 	ClineCore,
+	completeClineDeviceAuth,
 	createApplyPatchExecutor,
 	getClineDefaultSystemPrompt,
+	ProviderSettingsManager,
+	saveLocalProviderOAuthCredentials,
+	startClineDeviceAuth,
 	type AgentToolContext,
 } from "@cline/core";
 import { getProvider, getProviderIds, resolveProviderUsageCostDisplay } from "@cline/llms";
+import { getClineEnvironmentConfig } from "@cline/shared";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
@@ -272,3 +277,176 @@ export async function listProviderListings(): Promise<HostProviderListing[]> {
 	);
 	return listings.filter((entry): entry is HostProviderListing => entry !== undefined);
 }
+
+/* ---------------------------------------------------------------------------
+ * Cline account sign-in (WorkOS device flow)
+ *
+ * The phone has no loopback callback to catch a browser redirect, so signing in uses the same flow the CLI
+ * uses: ask WorkOS for a short code, open the verification page in the device's browser, and poll until the
+ * user approves. `startClineDeviceLogin` answers the tap; `completeClineDeviceLogin` runs in the background
+ * and writes the token where every other Cline host keeps it — `~/.cline/data/settings/providers.json`, under
+ * the `cline` provider — so the next turn finds a credential with no extra plumbing (`applyInitialOAuthCredentials`).
+ *
+ * The two halves are separate functions rather than one promise because the host must answer the RPC in
+ * milliseconds and the user may take a minute: see `rpc/services/account-service.ts`.
+ * ------------------------------------------------------------------------- */
+
+/** The signed-in user, in the shape the host publishes on the auth-status stream (`UserInfo` on the wire). */
+export interface HostClineAccount {
+	uid: string;
+	displayName?: string;
+	email?: string;
+	/**
+	 * The Cline web app origin. The Account view builds its links (and the "buy credits" URL behind an entitlement
+	 * error) from this, so it comes from the environment this bundle was built for — never a hardcoded host.
+	 */
+	appBaseUrl?: string;
+}
+
+/** What WorkOS hands back for a device-code request; `verificationUriComplete` pre-fills the code. */
+export interface HostClineDeviceAuth {
+	deviceCode: string;
+	userCode: string;
+	verificationUri: string;
+	verificationUriComplete?: string;
+	expiresInSeconds: number;
+	pollIntervalSeconds: number;
+}
+
+type FetchLike = (input: string, init?: unknown) => Promise<unknown>;
+
+/** One manager per process: it registers custom providers and migrates legacy files in its constructor. */
+let providerSettings: ProviderSettingsManager | undefined;
+
+function settingsManager(): ProviderSettingsManager {
+	providerSettings ??= new ProviderSettingsManager();
+	return providerSettings;
+}
+
+/**
+ * Run `run` with `fetchImpl` installed as the global fetch, then restore it.
+ *
+ * Needed because this runtime's own `globalThis.fetch` never settles (Javet opens no sockets — see
+ * `android/README.md`), while the SDK's WorkOS client calls bare `fetch`. The override is scoped to the auth
+ * call: a provider turn passes its fetch explicitly through `providerConfig.fetch`, so nothing else changes
+ * route, and anything else that reaches for the global during the window gets a working implementation
+ * instead of a promise that hangs.
+ */
+async function withBridgedFetch<T>(fetchImpl: FetchLike | undefined, run: () => Promise<T>): Promise<T> {
+	if (typeof fetchImpl !== "function") {
+		return await run();
+	}
+	const previous = globalThis.fetch as unknown;
+	globalThis.fetch = fetchImpl as unknown as typeof globalThis.fetch;
+	try {
+		return await run();
+	} finally {
+		globalThis.fetch = previous as unknown as typeof globalThis.fetch;
+	}
+}
+
+/** Request a device code. The caller opens `verificationUriComplete` and shows `userCode` if it has to. */
+export async function startClineDeviceLogin(fetch?: FetchLike): Promise<HostClineDeviceAuth> {
+	const device = await withBridgedFetch(fetch, () => startClineDeviceAuth());
+	return {
+		deviceCode: device.deviceCode,
+		userCode: device.userCode,
+		verificationUri: device.verificationUri,
+		...(device.verificationUriComplete ? { verificationUriComplete: device.verificationUriComplete } : {}),
+		expiresInSeconds: device.expiresInSeconds,
+		pollIntervalSeconds: device.pollIntervalSeconds,
+	};
+}
+
+/**
+ * Poll until the user approves in the browser, then store the token as Cline provider credentials. Rejects when
+ * the code expires or WorkOS refuses it — the host logs that, and the next tap starts a fresh code.
+ */
+export async function completeClineDeviceLogin(input: {
+	deviceCode: string;
+	expiresInSeconds: number;
+	pollIntervalSeconds: number;
+	fetch?: FetchLike;
+}): Promise<HostClineAccount> {
+	const credentials = await withBridgedFetch(input.fetch, () =>
+		completeClineDeviceAuth({
+			deviceCode: input.deviceCode,
+			expiresInSeconds: input.expiresInSeconds,
+			pollIntervalSeconds: input.pollIntervalSeconds,
+			apiBaseUrl: getClineEnvironmentConfig().apiBaseUrl,
+		}),
+	);
+	const manager = settingsManager();
+	const saved = saveLocalProviderOAuthCredentials(
+		manager,
+		"cline",
+		manager.getProviderSettings("cline"),
+		credentials,
+		// Signing in to an account is not the same as choosing it as the turn's provider; leave `lastUsed` to
+		// the model picker, which is where that choice is actually made.
+		{ setLastUsed: false },
+	);
+	const account =
+		accountFromAuth(saved.auth) ?? {
+			uid: credentials.accountId ?? credentials.email ?? "",
+			...(credentials.email ? { email: credentials.email } : {}),
+		};
+	return withAppBaseUrl(account);
+}
+
+/**
+ * The stored account, with no network — null when signed out. Boot reads this so a returning user is not asked
+ * to sign in again, and logout reads it back to confirm the token really went away.
+ */
+export function readClineAccount(): HostClineAccount | null {
+	const auth = settingsManager().getProviderSettings("cline")?.auth;
+	// An access token is the only thing that means "signed in": `userInfo` can outlive a logout that dropped it.
+	if (!auth?.accessToken) {
+		return null;
+	}
+	const account = accountFromAuth(auth);
+	return account ? withAppBaseUrl(account) : null;
+}
+
+/**
+ * Forget the stored token. Everything else the user set for the Cline provider (a base url, model choices)
+ * stays put — signing out is not a factory reset of that provider.
+ */
+export function clearClineAccount(): boolean {
+	const manager = settingsManager();
+	const existing = manager.getProviderSettings("cline");
+	if (!existing?.auth?.accessToken && !existing?.apiKey) {
+		return false;
+	}
+	manager.saveProviderSettings(
+		{ ...existing, provider: "cline", auth: undefined, apiKey: undefined },
+		{ setLastUsed: false },
+	);
+	return true;
+}
+
+/** The account fields from wherever the SDK left them — `metadata.userInfo`, else the credential's own hints. */
+function accountFromAuth(
+	auth: { accountId?: string; email?: string; metadata?: Record<string, unknown> } | undefined,
+): HostClineAccount | null {
+	const info = auth?.metadata?.userInfo as
+		| { subject?: unknown; email?: unknown; name?: unknown; clineUserId?: unknown }
+		| undefined;
+	const uid = text(info?.clineUserId) ?? text(info?.subject) ?? text(auth?.accountId) ?? "";
+	const email = text(info?.email) ?? text(auth?.email);
+	const displayName = text(info?.name);
+	if (!uid && !email) {
+		return null;
+	}
+	return { uid, ...(displayName ? { displayName } : {}), ...(email ? { email } : {}) };
+}
+
+/** Attach the web app origin the page expects on `UserInfo.appBaseUrl`. */
+function withAppBaseUrl(account: HostClineAccount): HostClineAccount {
+	return { ...account, appBaseUrl: getClineEnvironmentConfig().appBaseUrl };
+}
+
+function text(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+

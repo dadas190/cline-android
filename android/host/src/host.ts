@@ -11,6 +11,7 @@ import type { AgentClient } from "./agent/agent-client";
 import { isHostInbound, type HostInbound, type HostOutbound } from "./protocol";
 import { registerBootServices, type BridgeLogger, type HostBridge, type ProviderSettingsWriter } from "./rpc/boot-services";
 import type { HostProviderListing } from "./rpc/services/models-service";
+import type { ClineAccountBridge } from "./rpc/services/account-service";
 import { RpcRouter } from "./rpc/router";
 import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "./rpc/host-state";
 
@@ -77,6 +78,12 @@ export function createAndroidHost(options: {
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
 	 */
 	providerListings?: () => Promise<readonly HostProviderListing[]>;
+	/**
+	 * Cline account sign-in: the WorkOS device-code halves plus the credential store, which live in the core bundle.
+	 * `AccountService/accountLoginClicked` and the auth-status stream run on this; omit it and signing in answers
+	 * that this build cannot, leaving the webview signed out (see `rpc/services/account-service.ts`).
+	 */
+	clineAccount?: ClineAccountBridge;
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
 	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger, {
@@ -90,6 +97,7 @@ export function createAndroidHost(options: {
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
 		...(options.openFile ? { openFile: options.openFile } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
+		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
 	});
 	if (options.agent) {
 		bridge.attachAgent(options.agent);

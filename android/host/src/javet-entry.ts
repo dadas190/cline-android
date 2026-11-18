@@ -20,6 +20,7 @@
 
 import { createAndroidHost, type AndroidHost, type HostTransport } from "./host";
 import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "./rpc/host-state";
+import type { ClineAccountBridge } from "./rpc/services/account-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
@@ -160,6 +161,12 @@ export interface HostStartOptions {
 	 * provider picker lists; with none the list comes back empty and the device cannot be pointed at a provider.
 	 */
 	providerListings?: () => Promise<readonly HostProviderListing[]>;
+	/**
+	 * Cline account sign-in, from the core bundle: request a WorkOS device code, wait for the user to approve it in
+	 * the browser, and read or drop the stored credential. `accountLoginClicked` and the auth-status stream run on
+	 * this; with none, signing in answers that this build cannot and the webview stays signed out.
+	 */
+	clineAccount?: ClineAccountBridge;
 	/**
 	 * The core bundle's `createApplyPatchExecutor`, so a patch is parsed by the same engine every other Cline host uses
 	 * while its reads and writes land on this workspace's execution target (`exec/patch-fs.ts`).
@@ -319,6 +326,8 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		}),
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
+		// Cline sign-in, same arrangement: only the core bundle has the WorkOS client and the credential file.
+		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
 	});
 
 	// The MCP panel is registered whether or not a runtime came with this build: reads answer an empty list, and edits

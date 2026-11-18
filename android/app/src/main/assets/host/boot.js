@@ -1397,6 +1397,37 @@
 								},
 							}
 						: {}),
+					/* Cline account sign-in: the WorkOS device flow. The bundle asks for a code and polls for the
+					 * token; the app supplies the two things this runtime has no way to do itself — open a browser
+					 * (`openExternal`, below) and make a socket call (`clineFetch`, because the runtime's own fetch
+					 * never settles). Keyed to `HostStartOptions.clineAccount` in javet-entry.ts: an unknown key is
+					 * dropped without a word, and onboarding quietly goes back to "this build cannot sign in".
+					 */
+					...(core && typeof core.startClineDeviceLogin === "function" && typeof core.completeClineDeviceLogin === "function"
+						? {
+								clineAccount: {
+									start: function () {
+										return core.startClineDeviceLogin(clineFetch);
+									},
+									complete: function (device) {
+										return core.completeClineDeviceLogin({
+											deviceCode: device.deviceCode,
+											expiresInSeconds: device.expiresInSeconds,
+											pollIntervalSeconds: device.pollIntervalSeconds,
+											fetch: clineFetch,
+										});
+									},
+									// Both of these read `providers.json` through the SDK's own manager; a bundle older
+									// than this feature answers "signed out" rather than throwing at boot.
+									read: function () {
+										return typeof core.readClineAccount === "function" ? core.readClineAccount() : null;
+									},
+									clear: function () {
+										return typeof core.clearClineAccount === "function" ? core.clearClineAccount() : false;
+									},
+								},
+							}
+						: {}),
 					// The MCP runtime only exists when the core bundle does, since that is where its client lives. Without it
 					// the host still serves the MCP panel — an empty list, and a sentence for each edit.
 					...(mcp ? { mcp: mcp } : {}),
