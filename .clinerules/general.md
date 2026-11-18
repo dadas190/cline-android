@@ -375,6 +375,14 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **A rejected RPC is invisible.** The webview swallows `askResponse` rejections (unhandled promise rejection in the page,
   draft restored, nothing said), so any host-side failure path must also move the turn phase (`tracker.turnFailed()`) —
   that is the only thing the user can see. Grep logcat for `Uncaught (in promise)` before concluding "the tap did nothing".
+- **JSch hands back nothing once an exec channel has closed — collect remote output by push, not by pull.** In
+  `NativeSsh.exec` the sinks must be attached with `channel.setOutputStream(sink)` / `channel.setErrStream(sink)` *before*
+  `connect()`; readers started after `connect()` lose every byte for a short command (`pwd`, `test -d …`), because the
+  channel closes inside `connect()` and a closed JSch channel's `getInputStream()` yields no buffered data. The symptom is
+  `exit 0` with empty stdout **and no log line anywhere** — JSch only logs connection failures — so it reads exactly like
+  "the server ran it and printed nothing". It hid for as long as it did because browsing (bigger, slower output) kept
+  winning the race while the folder suggestion never did. Make both transports answerable from logcat: a line per command
+  with exit code + stdout length (`ClineWorkspaceCmds`, `ClineSshCommands`).
 - **Termux's `RUN_COMMAND` cannot stream, so nothing slow or mutating runs in-app.** Background mode buffers stdout/stderr
   and delivers them through one `PendingIntent` **when the process exits** (read `TermuxService`/`AppShell` in termux-app —
   there is no incremental path, and while a command is running a second one cannot ask how far the first got). So
