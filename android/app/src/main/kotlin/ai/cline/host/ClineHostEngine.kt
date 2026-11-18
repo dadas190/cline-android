@@ -113,6 +113,9 @@ class ClineHostEngine(private val context: Context) {
 		/** Entry point for [TermuxResultReceiver], which runs on the main thread. */
 		fun routeTermuxResult(requestId: String, bundle: Bundle?) {
 			active?.routeResult(requestId, bundle)
+			// Screens run their own commands before an engine exists (the workspace picker has to, or nothing can boot),
+			// so a reply that is not the engine's still has to reach whoever asked for it.
+			TermuxRunCommandClient.routeToScreenClients(requestId, bundle)
 		}
 	}
 

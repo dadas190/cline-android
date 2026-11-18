@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -122,8 +123,31 @@ class TermuxRunCommandClient(
 		/** The host already wraps commands in `timeout`; this only catches a missing reply. */
 		const val WATCHDOG_SLACK_MS = 15_000L
 
-		/** Single-quotes a string for POSIX shells: `it's` becomes `'it'\''s'`. */
+		/** Quote a string for POSIX shells: `it's` becomes `'it'\''s'`. */
 		fun shq(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+		/**
+		 * Clients created by a screen instead of by the host engine, and the fan-out that reaches them.
+		 *
+		 * Termux answers exactly one BroadcastReceiver ([TermuxResultReceiver]), which has no way to know whether the
+		 * engine or — say — the workspace picker asked for the output, and the picker runs before any engine exists at
+		 * all. Broadcasting to every live client is safe because each one owns its own command ids: the issuer removes
+		 * the id from `pendingIds` and settles it, everyone else sees an unknown id and returns without touching it.
+		 */
+		private val screenClients = CopyOnWriteArraySet<TermuxRunCommandClient>()
+
+		fun registerScreenClient(client: TermuxRunCommandClient) {
+			screenClients.add(client)
+		}
+
+		fun unregisterScreenClient(client: TermuxRunCommandClient) {
+			screenClients.remove(client)
+		}
+
+		/** Deliver a reply to the screen client that issued it; called for every result, next to the engine's routing. */
+		fun routeToScreenClients(requestId: String, bundle: Bundle?) {
+			screenClients.forEach { it.onResult(requestId, bundle) }
+		}
 	}
 
 	private val requestCode = AtomicInteger(1)
