@@ -127,6 +127,19 @@ class ClineHostEngine(private val context: Context) {
 	private var termux: TermuxRunCommandClient? = null
 
 	/**
+	 * What commands actually go through: Termux, or this app's own SSH client for the workspace that was picked.
+	 *
+	 * Decided once, in [start], from the target the Activity was launched with — a workspace either runs on the phone or
+	 * on one saved connection, and nothing changes mid-session. Kept separate from [termux] because Termux's client is
+	 * also the thing the result receiver routes replies to; with an SSH workspace there is no such reply and that field
+	 * stays null.
+	 */
+	private var commands: CommandClient? = null
+
+	/** The connection [commands] runs on, so [dispose] can close exactly that session and leave any other alone. */
+	private var sshConnectionId: String? = null
+
+	/**
 	 * Host warnings, delivered on the main thread. The host has no other channel for "the user can act on this":
 	 * MainActivity uses it to re-open the workspace picker when the stored execution target turns out to be unrunnable.
 	 */
@@ -170,12 +183,54 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	fun start(seedJson: String, targetJson: String?, onFrame: (String) -> Unit) {
 		frameSink = onFrame
-		termux = TermuxRunCommandClient(
-			context = context,
-			postToHostThread = { task -> hostHandler.post(task) },
-			onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
-		)
+		val connection = nativeSshTarget(targetJson)
+		if (connection == null) {
+			termux = TermuxRunCommandClient(
+				context = context,
+				postToHostThread = { task -> hostHandler.post(task) },
+				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
+			)
+			commands = termux
+		} else {
+			sshConnectionId = connection.id
+			commands = NativeSshCommandClient(context, connection) { id, resultJson, error -> settleCommand(id, resultJson, error) }
+			Log.i(TAG, "commands run on ${NativeSsh.describe(connection)} through the in-app ssh client (no Termux)")
+		}
 		hostHandler.post { bootstrap(seedJson, targetJson) }
+	}
+
+	/**
+	 * The saved connection this workspace must run on through the app's own SSH client, or null when commands belong
+	 * with Termux.
+	 *
+	 * Two conditions, both written by `MainActivity.targetJson`: the JS transport says the composed script is meant for a
+	 * socket (`ssh.delivery == "native"`) and it names the connection whose key to use. The pairing matters — the JS side
+	 * builds a bare `sh -c '<script>'` with no host on it precisely because this side knows where to send it, so trusting
+	 * one half without the other would run a remote script on the phone. A profile with no connection id (hand-written,
+	 * or from before keys were managed here) keeps Termux's own `~/.ssh`, which is what `delivery` says by default.
+	 */
+	private fun nativeSshTarget(targetJson: String?): SshConnection? {
+		val json = targetJson?.takeIf { it.isNotBlank() }?.let { candidate ->
+			try {
+				JSONObject(candidate)
+			} catch (error: Exception) {
+				Log.w(TAG, "target json could not be parsed for a command client: ${error.message}")
+				null
+			}
+		} ?: return null
+		if (json.optString("kind") != "ssh") {
+			return null
+		}
+		val ssh = json.optJSONObject("ssh") ?: return null
+		if (ssh.optString("delivery") != "native") {
+			return null
+		}
+		val connectionId = ssh.optString("connectionId").takeIf { it.isNotBlank() } ?: return null
+		val connection = SshConnectionStore(context).get(connectionId)
+		if (connection == null) {
+			Log.w(TAG, "target asks for native ssh on connection $connectionId, which is no longer saved")
+		}
+		return connection
 	}
 
 	private fun bootstrap(seedJson: String, targetJson: String?) {
@@ -196,7 +251,7 @@ class ClineHostEngine(private val context: Context) {
 				onFrame = { json -> frameSink?.let { sink -> mainHandler.post { sink(json) } } },
 				onLog = { level, message -> logToLogcat(level, message) },
 				onBeginCommand = { id, requestJson ->
-					val client = termux
+					val client = commands
 					if (client == null) {
 						settleCommand(id, null, "no execution target is configured")
 					} else {
@@ -529,12 +584,12 @@ class ClineHostEngine(private val context: Context) {
 	 * missing Termux degrades to "this path is not readable" rather than a JS throw inside a sync fs call.
 	 */
 	private fun runCommandSync(requestJson: String): String {
-		val client = termux ?: return JSONObject().put("error", "no execution target is configured").toString()
+		val client = commands ?: return JSONObject().put("error", "no execution target is configured").toString()
 		val startedAt = SystemClock.elapsedRealtime()
 		val (resultJson, error) = client.runSync(requestJson, SYNC_COMMAND_WAIT_MS)
 		val tookMs = SystemClock.elapsedRealtime() - startedAt
 		if (tookMs >= SYNC_COMMAND_SLOW_MS) {
-			Log.w(TAG, "synchronous Termux command took ${tookMs}ms with the host thread parked")
+			Log.w(TAG, "synchronous command took ${tookMs}ms with the host thread parked")
 		}
 		if (error != null) {
 			return JSONObject().put("error", error).toString()
@@ -892,6 +947,13 @@ class ClineHostEngine(private val context: Context) {
 
 	/** Stop the host and release the runtime. Safe to call more than once. */
 	fun dispose() {
+		// Release the command channel before the runtime goes away. A worker still holding an exec channel would outlive
+		// the session it belongs to, and a pooled ssh session left open across a workspace switch keeps talking to the
+		// machine the user just walked away from.
+		commands?.dispose()
+		commands = null
+		sshConnectionId?.let { NativeSsh.close(it) }
+		sshConnectionId = null
 		hostHandler.post {
 			hostHandler.removeCallbacks(timerTick)
 			try {

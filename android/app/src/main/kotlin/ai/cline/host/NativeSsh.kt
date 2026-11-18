@@ -1,0 +1,630 @@
+package ai.cline.host
+
+import android.content.Context
+import android.util.Log
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.KeyPair
+import com.jcraft.jsch.Session
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.security.Security
+import java.util.concurrent.ConcurrentHashMap
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.json.JSONObject
+
+/**
+ * The answer from one command that ran on a remote machine.
+ *
+ * Shaped like what Termux hands back — stdout, stderr, an exit code, and whether output was cut — because the host
+ * parses a single `ShellChannelResponse` no matter where the command went (`android/host/src/exec/channel.ts`). Keeping
+ * the shape identical is what lets a remote workspace reuse every tool above the transport unchanged.
+ */
+data class SshCommandResult(
+	val stdout: String,
+	val stderr: String,
+	val exitCode: Int,
+	val truncated: Boolean = false,
+) {
+	val ok: Boolean get() = exitCode == 0
+
+	/** The most useful thing to show a human about a failed command. */
+	fun detail(): String =
+		listOf(stderr, stdout).firstOrNull { it.isNotBlank() }
+			?.lines()
+			?.filter { it.isNotBlank() }
+			?.takeLast(MAX_DETAIL_LINES)
+			?.joinToString("\n")
+			.orEmpty()
+
+	/** The frame the host expects on `__clineSettleCommand`. */
+	fun toJson(): String =
+		JSONObject().apply {
+			put("stdout", stdout)
+			put("stderr", stderr)
+			put("exitCode", exitCode)
+			if (truncated) put("truncated", true)
+		}.toString()
+
+	private companion object {
+		private const val MAX_DETAIL_LINES = 12
+	}
+}
+
+/**
+ * Cline's own SSH client: what makes a remote workspace need nothing installed on this phone.
+ *
+ * **Why it exists.** Every SSH command used to be the `ssh` binary running *inside Termux*, so the one use case that is
+ * purely remote still demanded a terminal emulator, its `RUN_COMMAND` permission, and its `allow-external-apps` policy —
+ * three gates that have nothing to do with reaching a machine over the network. This object speaks SSH directly (JSch,
+ * the maintained fork), so an SSH workspace boots on a phone with no Termux installed at all.
+ *
+ * **What it owns.** Keys and host keys live here, in this app's private storage under `filesDir/ssh`, rather than in
+ * Termux's `~/.ssh`. The credential belongs to whichever program connects, and an app cannot read another app's home
+ * directory anyway. The consequence — surfaced in [SshConnectionsActivity] — is that a connection saved by an older
+ * build authorizes this device's new key once before it works again.
+ *
+ * **Host keys are trusted on first use, then pinned.** OpenSSH's `accept-new` is exactly that posture and JSch does not
+ * implement it, so [newSession] gets the effect from our own `known_hosts`: a host not in the file connects with
+ * checking off (which records it), and every later connection verifies and fails closed if the key changed. Prompting is
+ * not an option — there is no terminal here to prompt in, and a question nobody can answer hangs until the watchdog.
+ *
+ * **Failures keep ssh's vocabulary on purpose.** The host decides whether a dropped connection may be re-sent by looking
+ * for exit 255 plus a connection-shaped message (`isTransientSshFailure` in `exec/target-transport.ts`) and only retries
+ * when the far side provably never ran the command. So [failure] answers 255 with JSch's own words for "could not
+ * connect" and a definitive `Permission denied` line for an authentication refusal, while giving up on a command that
+ * was already running gets its own code ([TIMEOUT_EXIT]), which nothing replays.
+ */
+object NativeSsh {
+
+	private const val TAG = "ClineNativeSsh"
+
+	/** ssh's own code for "the client failed before the command ran"; the host's retry rule keys off it. */
+	const val UNREACHABLE_EXIT = 255
+
+	/**
+	 * This side gave up on a running command and closed its channel.
+	 *
+	 * Deliberately not [UNREACHABLE_EXIT]: exit 255 with "timed out" in the text sits on the host's list of failures
+	 * that are safe to re-send, and a command cut after two minutes may have written half its work. 124 is the
+	 * conventional shell timeout code and nothing retries it.
+	 */
+	const val TIMEOUT_EXIT = 124
+
+	/** Long enough for a slow but living host; [HEALTH_CONNECT_TIMEOUT_MS] shortens it for list checks. */
+	const val CONNECT_TIMEOUT_MS = 15_000
+
+	/** Health checks walk every saved connection in turn, so a box that is switched off must not hold up the list. */
+	const val HEALTH_CONNECT_TIMEOUT_MS = 8_000
+
+	/** Keepalive on a session held open between tool calls; a phone's NAT drops idle connections fast. */
+	private const val KEEPALIVE_MS = 15_000
+
+	/**
+	 * How far past the caller's budget to wait before cutting the channel. The backend wraps its own scripts in
+	 * `timeout`, so this is a backstop — and it must sit above the caller's number, or this side gives up on a command
+	 * that was about to answer.
+	 */
+	private const val SLACK_MS = 5_000L
+
+	/** Per-stream ceiling: a `cat` of a big file must not exhaust the heap the way it would through Termux's Binder. */
+	private const val MAX_OUTPUT_CHARS = 1_000_000
+
+	/** RSA fallback for a device that cannot produce an ed25519 key. */
+	private const val RSA_BITS = 3072
+
+	/** One cached session per connection, each with its own lock so two screens cannot open the same box twice. */
+	private class Slot {
+		val lock = Any()
+		var session: Session? = null
+	}
+
+	private val slots = ConcurrentHashMap<String, Slot>()
+
+	@Volatile
+	private var providerInstalled = false
+
+	/* ------------------------------------------------------------------- keys */
+
+	/** Where this app keeps its SSH material: private storage, so never readable by another app. */
+	fun keyDirectory(context: Context): File = File(context.filesDir, "ssh").apply { if (!exists()) mkdirs() }
+
+	fun knownHostsFile(context: Context): File = File(keyDirectory(context), "known_hosts")
+
+	fun privateKeyFile(context: Context, connection: SshConnection): File =
+		File(keyDirectory(context), connection.keyFileName)
+
+	fun publicKeyFile(context: Context, connection: SshConnection): File =
+		File(keyDirectory(context), "${connection.keyFileName}.pub")
+
+	fun hasKey(context: Context, connection: SshConnection): Boolean = privateKeyFile(context, connection).isFile
+
+	/** The public half as one `authorized_keys` line, or null when this device has no key for it yet. */
+	fun publicKey(context: Context, connection: SshConnection): String? =
+		publicKeyFile(context, connection).takeIf { it.isFile }?.readText()?.trim()?.ifBlank { null }
+
+	/**
+	 * Create this device's key pair for [connection] unless it already has one. See [generate] for the algorithm
+	 * choice and the on-disk format.
+	 *
+	 * @return the private key file, or null when generation failed — callers say so on screen; nothing throws into a UI.
+	 */
+	fun ensureKey(context: Context, connection: SshConnection): File? {
+		val privateFile = privateKeyFile(context, connection)
+		if (privateFile.isFile) {
+			// Re-apply the mode on every path: a key written by an older build can carry whatever permissions its
+			// writer happened to leave, and JSch reads this file as itself—0200 made every connect fail with EACCES.
+			restrict(privateFile)
+			return privateFile
+		}
+		installProvider()
+		return try {
+			val pair = generate(context, privateFile) ?: return null
+			publicKeyFile(context, connection).outputStream().use {
+				pair.writePublicKey(it, "cline-android:${connection.id}")
+			}
+			restrict(privateFile)
+			Log.i(TAG, "generated a device key for ${describe(connection)}")
+			privateFile
+		} catch (error: Exception) {
+			Log.e(TAG, "could not generate a key for ${describe(connection)}", error)
+			privateFile.delete()
+			null
+		}
+	}
+
+	/**
+	 * Make a key file owner-read-and-write only (0600), the way ssh refuses to use anything looser.
+	 *
+	 * Both bits have to be set explicitly: `setReadable(false)` followed by only `setWritable(true)` leaves 0200, and
+	 * JSch then fails to open its own key with `EACCES` (found on device — the connection died in `addIdentity`).
+	 * The app's storage is already private; this is belt and braces for a credential, never a reason to lock the app
+	 * out of it.
+	 */
+	private fun restrict(file: File) {
+		try {
+			file.setReadable(false, false)
+			file.setWritable(false, false)
+			file.setReadable(true, false)
+			file.setWritable(true, false)
+		} catch (ignored: Exception) {
+		}
+	}
+
+	/**
+	 * Make a key pair and put its private half at [privateFile]: ed25519 first, because every current sshd prefers it
+	 * and BouncyCastle makes it available on a Java 8 runtime; RSA 3072 behind it, so a device that cannot produce one
+	 * still gets a working connection instead of an error at setup. The algorithm only decides what sits in this app's
+	 * storage, never whether the server can be reached.
+	 *
+	 * The writer is `writeOpenSSHv1PrivateKey`, not `writePrivateKey`: JSch serialises an EdDSA key only in the OpenSSH
+	 * v1 format, and `writePrivateKey` goes through `KeyPairEdDSA.getPrivateKey()`, which throws
+	 * `UnsupportedOperationException` — found on device, where it made every save fail with "could not make a key".
+	 * sshd reads the OpenSSH format natively, and JSch reads the file back from it. A failed attempt deletes its output
+	 * rather than leaving a truncated key that every later run would fail to parse.
+	 */
+	private fun generate(context: Context, privateFile: File): KeyPair? {
+		val jsch = JSch()
+		for (type in intArrayOf(KeyPair.ED25519, KeyPair.RSA)) {
+			val label = if (type == KeyPair.RSA) "RSA $RSA_BITS" else "ed25519"
+			try {
+				val pair =
+					if (type == KeyPair.RSA) KeyPair.genKeyPair(jsch, type, RSA_BITS) else KeyPair.genKeyPair(jsch, type)
+				privateFile.delete()
+				pair.writeOpenSSHv1PrivateKey(privateFile.absolutePath, null, "cline-android")
+				Log.i(TAG, "created a $label key")
+				return pair
+			} catch (error: Exception) {
+				Log.i(TAG, "no $label key (${error.message})")
+				privateFile.delete()
+			}
+		}
+		return null
+	}
+
+	/** Delete this device's key when its connection is forgotten. The server's `authorized_keys` line is left alone. */
+	fun forgetKey(context: Context, connection: SshConnection) {
+		close(connection.id)
+		privateKeyFile(context, connection).delete()
+		publicKeyFile(context, connection).delete()
+	}
+
+	/* --------------------------------------------------------------- sessions */
+
+	/** Drop a cached session — after the connection is edited or forgotten, or when the engine shuts down. */
+	fun close(connectionId: String) {
+		slots.remove(connectionId)?.let { slot -> synchronized(slot.lock) { slot.session?.disconnect() } }
+	}
+
+	fun closeAll() = slots.keys.toList().forEach { close(it) }
+
+	/** `user@host:port`, for status lines and Logcat. */
+	fun describe(connection: SshConnection): String = "${connection.user}@${connection.host}:${connection.port}"
+
+	private fun installProvider() {
+		if (providerInstalled) {
+			return
+		}
+		synchronized(this) {
+			if (!providerInstalled) {
+				if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+					Security.addProvider(BouncyCastleProvider())
+				}
+				providerInstalled = true
+			}
+		}
+	}
+
+	/** Whether this host already has a pinned key, which decides between verifying it and recording it. */
+	private fun hostIsKnown(context: Context, connection: SshConnection): Boolean {
+		val file = knownHostsFile(context)
+		if (!file.isFile) {
+			return false
+		}
+		val needle = patternFor(connection)
+		return try {
+			file.readLines().any { line ->
+				val entry = line.trimStart()
+				entry.startsWith("$needle ") || entry.startsWith("[$needle]") || entry.startsWith("$needle,")
+			}
+		} catch (error: Exception) {
+			Log.w(TAG, "known_hosts could not be read: ${error.message}")
+			false
+		}
+	}
+
+	/** The token a known_hosts line starts with for this connection — `[host]:port` when it is not port 22. */
+	private fun patternFor(connection: SshConnection): String =
+		if (connection.port == SshConnection.DEFAULT_SSH_PORT) {
+			connection.host
+		} else {
+			"[${connection.host}]:${connection.port}"
+		}
+
+	/**
+	 * Open a session and authenticate.
+	 *
+	 * [password] is for [authorizeKey] alone; every other path uses the device key, so no password is ever kept and the
+	 * standing `PreferredAuthentications` is `publickey` by itself.
+	 *
+	 * The host-key posture is read from our own file rather than asked of a person: not known yet means checking is off
+	 * for this one connection so JSch records the key, and known means strict — a changed key fails here instead of
+	 * silently continuing onto a machine that is no longer the one that was approved.
+	 */
+	private fun newSession(context: Context, connection: SshConnection, password: String?, connectTimeoutMs: Int): Session {
+		installProvider()
+		val jsch = JSch()
+		val knownHosts = knownHostsFile(context)
+		if (knownHosts.isFile) {
+			jsch.setKnownHosts(knownHosts.absolutePath)
+		}
+		val session = jsch.getSession(connection.user, connection.host, connection.port)
+		session.setConfig("StrictHostKeyChecking", if (hostIsKnown(context, connection)) "yes" else "no")
+		session.setConfig(
+			"PreferredAuthentications",
+			if (password != null) "password,keyboard-interactive" else "publickey",
+		)
+		session.setConfig("ConnectTimeout", connectTimeoutMs.toString())
+		// Nothing may stop and wait for a human: without this JSch blocks on a UserInfo that does not exist.
+		session.setConfig("NumberOfPasswordPrompts", "1")
+		if (password != null) {
+			session.setPassword(password)
+		} else {
+			val key = privateKeyFile(context, connection)
+			if (!key.isFile) {
+				throw IllegalStateException("this device has no key for ${describe(connection)} yet")
+			}
+			jsch.addIdentity(key.absolutePath)
+		}
+		session.connect(connectTimeoutMs)
+		session.setServerAliveInterval(KEEPALIVE_MS)
+		return session
+	}
+
+	/* -------------------------------------------------------------- execution */
+
+	/**
+	 * Run one already-composed shell command line on the far side and wait for it.
+	 *
+	 * Blocking, and correct from any worker thread: screens call it off the UI thread (see [WorkspaceCommands]) and the
+	 * engine calls it from its own pool. The cached session is reused; a session that turns out to be dead is reopened
+	 * once, because a phone that slept past a keepalive interval always looks like that on the first command after.
+	 *
+	 * @param commandLine what to exec verbatim. For a workspace this is `sh -c '<script>'` as composed by
+	 *   `nativeSshTransport` in `android/host/src/exec/target-transport.ts`, which already folded the workspace path and
+	 *   environment into the script. There is no cwd argument here on purpose: the far side's login shell would otherwise
+	 *   start somewhere the backend never asked for.
+	 */
+	fun run(context: Context, connection: SshConnection, commandLine: String, timeoutMs: Long): SshCommandResult {
+		if (!hasKey(context, connection) && ensureKey(context, connection) == null) {
+			return failure("this device could not create a key for ${describe(connection)}")
+		}
+		val slot = slots.getOrPut(connection.id) { Slot() }
+		synchronized(slot.lock) {
+			var attempt = 0
+			while (true) {
+				attempt++
+				if (slot.session?.isConnected != true) {
+					val (opened, reason) = openOrReason(context, connection, slot, quick = false)
+					if (opened == null) {
+						return failure(reason ?: "could not reach ${describe(connection)}")
+					}
+				}
+				val session = slot.session ?: return failure("could not reach ${describe(connection)}")
+				val outcome = exec(session, commandLine, timeoutMs)
+				if (outcome.reopenable && attempt == 1) {
+					Log.w(TAG, "session to ${describe(connection)} died mid-command; reconnecting once")
+					session.disconnect()
+					slot.session = null
+					continue
+				}
+				return outcome.response
+			}
+		}
+	}
+
+	/**
+	 * Connect with a password and put this device's public key in the server's `authorized_keys`.
+	 *
+	 * The password is spent inside this call: it goes to JSch's own authentication and nowhere else — not into a shell
+	 * command line, not into a file, not into a log. That is strictly better than what it replaces, which wrote it to a
+	 * file in Termux's home and pointed `SSH_ASKPASS` at it, leaving another process able to read both the password and
+	 * the command that consumed it.
+	 *
+	 * The key travels over the already-authenticated channel as the stdin of a four-line POSIX script, so nothing has to
+	 * exist on the far side but a shell. Re-running is safe: an existing line is left alone rather than duplicated.
+	 */
+	fun authorizeKey(
+		context: Context,
+		connection: SshConnection,
+		password: String,
+		timeoutMs: Long = 60_000L,
+	): SshCommandResult {
+		val publicKeyText = publicKey(context, connection)
+			?: return failure("this device has no key for ${describe(connection)} yet")
+		if (password.isBlank()) {
+			return failure("a password is needed once, to authorize this device's key on the server")
+		}
+		var session: Session? = null
+		return try {
+			session = newSession(context, connection, password, CONNECT_TIMEOUT_MS)
+			val script =
+				"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && " +
+					"chmod 600 ~/.ssh/authorized_keys && key=" + shellQuote(publicKeyText) + " && " +
+					"grep -qxF \"\$key\" ~/.ssh/authorized_keys || printf '%s\\n' \"\$key\" >> ~/.ssh/authorized_keys"
+			exec(session, "sh -c " + shellQuote(script), timeoutMs).response
+		} catch (error: Exception) {
+			failure("authorizing the key failed: ${messageOf(error)}")
+		} finally {
+			// Whatever happened, a session authenticated by password must not stay in the pool.
+			close(connection.id)
+			session?.disconnect()
+		}
+	}
+
+	/**
+	 * Whether this saved connection works as it stands: reachable, and holding this app's key.
+	 *
+	 * Runs `pwd` rather than a bespoke ping so the answer covers what an agent actually needs — authentication worked
+	 * *and* a shell started. [quick] shortens the connect timeout, because the picker checks every saved connection in
+	 * turn and one box that is switched off must not hold up the list.
+	 */
+	fun probe(context: Context, connection: SshConnection, quick: Boolean = true): SshCommandResult {
+		// Make the key before asking whether it works: a device that has never connected still has to show its public
+		// half so it can be authorized, and "no key yet" must reach the caller as the same answer the server gives —
+		// `Permission denied (publickey)` — rather than as a special case only this screen understands.
+		if (!hasKey(context, connection) && ensureKey(context, connection) == null) {
+			return failure("this device could not create a key for ${describe(connection)}")
+		}
+		val slot = slots.getOrPut(connection.id) { Slot() }
+		synchronized(slot.lock) {
+			if (slot.session?.isConnected != true) {
+				val (opened, reason) = openOrReason(context, connection, slot, quick)
+				if (opened == null) {
+					return failure(reason ?: "could not reach ${describe(connection)}")
+				}
+			}
+			val session = slot.session ?: return failure("could not reach ${describe(connection)}")
+			return exec(session, "pwd", if (quick) HEALTH_CONNECT_TIMEOUT_MS.toLong() else 60_000L).response
+		}
+	}
+
+	/**
+	 * Open a session and cache it, or hand back the reason it could not be opened.
+	 *
+	 * The reason matters because "connection refused", "Permission denied (publickey)" and "unknown host" have three
+	 * different fixes, and a caller that only learns "no session" cannot pick between them.
+	 */
+	private fun openOrReason(context: Context, connection: SshConnection, slot: Slot, quick: Boolean): Pair<Session?, String?> =
+		try {
+			newSession(context, connection, null, if (quick) HEALTH_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS)
+				.also { slot.session = it } to null
+		} catch (error: Exception) {
+			Log.w(TAG, "ssh to ${describe(connection)} failed: ${messageOf(error)}")
+			null to messageOf(error)
+		}
+
+	/** What one exec attempt produced, plus whether the session behind it is now worthless. */
+	private class ExecOutcome(val response: SshCommandResult, val reopenable: Boolean)
+
+	/**
+	 * Open an exec channel, send [commandLine], and gather both streams until the far side closes them or the budget
+	 * runs out.
+	 *
+	 * Output arrives by push, not by pull: JSch writes it into [BoundedSink]s on its own thread the moment packets
+	 * land, so a command that finishes in the time it takes to open the channel is still reported whole.
+	 */
+	private fun exec(session: Session, commandLine: String, timeoutMs: Long): ExecOutcome {
+		var channel: ChannelExec? = null
+		return try {
+			channel = session.openChannel("exec") as ChannelExec
+			channel.setCommand(commandLine)
+			// JSch pushes both streams into these sinks on its own thread as data arrives, so nothing can slip through
+			// the gap between the command finishing and this side getting around to read. Reading the channel's
+			// InputStreams instead loses every buffered byte if the command is short — `pwd`, `test -d …` finish and close
+			// the channel inside connect(), and a closed JSch channel hands back nothing on read. That looked exactly like
+			// a server that ran the command and printed nothing, and it hit the folder suggestion while browsing (bigger,
+			// slower output) kept winning the race.
+			val stdout = BoundedSink()
+			val stderr = BoundedSink()
+			channel.setOutputStream(stdout)
+			channel.setErrStream(stderr)
+			channel.connect(CONNECT_TIMEOUT_MS)
+			val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(1_000L) + SLACK_MS
+			while (!channel.isClosed && System.currentTimeMillis() < deadline) {
+				try {
+					Thread.sleep(25)
+				} catch (error: InterruptedException) {
+					Thread.currentThread().interrupt()
+					break
+				}
+			}
+			val timedOut = !channel.isClosed
+			if (timedOut) {
+				channel.disconnect()
+			}
+			when {
+				timedOut ->
+					ExecOutcome(
+						SshCommandResult(
+							stdout = stdout.text(),
+							stderr = stderr.text() +
+								"\ncline: the command exceeded its ${timeoutMs}ms budget and Cline closed its channel. " +
+								"Part of it may have run.",
+							exitCode = TIMEOUT_EXIT,
+							truncated = stdout.truncated || stderr.truncated,
+						),
+						reopenable = false,
+					)
+				else ->
+					ExecOutcome(
+						SshCommandResult(
+							stdout = stdout.text(),
+							stderr = stderr.text(),
+							// A server that closes a channel without sending exit-status says nothing; 0 is the only
+							// honest reading of "it ran and did not complain".
+							exitCode = channel.exitStatus.takeIf { it != -1 } ?: 0,
+							truncated = stdout.truncated || stderr.truncated,
+						),
+						reopenable = false,
+					)
+			}
+		} catch (error: Exception) {
+			val text = messageOf(error)
+			// A channel that cannot be opened means the session is gone or the server refused it: the cached session must
+			// not be reused, and connection-shaped wording keeps the host's re-send rule working.
+			ExecOutcome(failure(text), reopenable = error is java.io.IOException || text.contains("connection", true))
+		} finally {
+			try {
+				channel?.disconnect()
+			} catch (error: Exception) {
+				Log.d(TAG, "channel cleanup: ${error.message}")
+			}
+		}
+	}
+
+	/** A command that never reached the far side, in ssh's vocabulary so the host can classify it. */
+	private fun failure(message: String): SshCommandResult =
+		SshCommandResult(stdout = "", stderr = message.ifBlank { "unknown ssh error" }, exitCode = UNREACHABLE_EXIT)
+
+	/**
+	 * JSch's exception text, with two deliberate rewrites.
+	 *
+	 * "Auth fail" is JSch's wording for a refused key; OpenSSH's `Permission denied (publickey)` is both what a user
+	 * recognises and what the host's definitive-failure list looks for, so an un-authorized key never gets retried as if
+	 * it were a network problem. An empty message degrades to the exception's class name rather than to nothing.
+	 */
+	private fun messageOf(error: Throwable): String {
+		val text = error.message?.trim().orEmpty()
+		return when {
+			text.isBlank() -> error.javaClass.simpleName
+			text.contains("Auth fail", ignoreCase = true) -> "Permission denied (publickey): $text"
+			else -> text
+		}
+	}
+
+	private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+	/**
+	 * Where JSch puts a channel's output while the command runs: memory, capped at [MAX_OUTPUT_CHARS], with anything past
+	 * the cap counted rather than silently dropped so the caller can say the output was cut instead of hand over half a
+	 * listing as the truth.
+	 *
+	 * It is an [java.io.OutputStream] because JSch writes into it from its own reader thread. That push is the point: a
+	 * command that prints and closes its channel in the same breath has nothing left to pull from afterwards, which is
+	 * how `pwd` came back empty (see [exec]).
+	 */
+	private class BoundedSink : java.io.OutputStream() {
+		private val bytes = ByteArrayOutputStream()
+
+		@Volatile
+		var truncated: Boolean = false
+			private set
+
+		override fun write(value: Int) {
+			synchronized(bytes) {
+				if (bytes.size() < MAX_OUTPUT_CHARS) bytes.write(value) else truncated = true
+			}
+		}
+
+		override fun write(buffer: ByteArray, offset: Int, length: Int) {
+			if (length <= 0) {
+				return
+			}
+			synchronized(bytes) {
+				val room = MAX_OUTPUT_CHARS - bytes.size()
+				when {
+					room <= 0 -> truncated = true
+					length > room -> {
+						bytes.write(buffer, offset, room)
+						truncated = true
+					}
+					else -> bytes.write(buffer, offset, length)
+				}
+			}
+		}
+
+		fun text(): String = synchronized(bytes) { String(bytes.toByteArray(), Charsets.UTF_8) }
+	}
+
+	/**
+	 * Why a connection failed before the far side ever looked at the key, or null when it got that far.
+	 *
+	 * "The server did not accept your key" and "the server dropped the connection during key exchange" need opposite
+	 * fixes — authorize this device's key versus find out what is limiting new connections — so a screen must not report
+	 * the second as the first. The markers mirror `TRANSIENT_SSH_FAILURES` in
+	 * `android/host/src/exec/target-transport.ts`, which retries the same class of failure for tool calls.
+	 */
+	fun unreachableReason(output: String): String? =
+		output.lines().firstOrNull { candidate ->
+			CONNECTION_FAILURES.any { marker -> candidate.contains(marker, ignoreCase = true) }
+		}?.trim()?.ifBlank { null }
+
+	private val CONNECTION_FAILURES = listOf(
+		"kex_exchange_identification",
+		"error reading ssh protocol banner",
+		"connection reset by peer",
+		"connection closed by remote host",
+		"connection refused",
+		"connection timed out",
+		"operation timed out",
+		"is not responding",
+		"no route to host",
+		"network is unreachable",
+		"could not resolve hostname",
+		"name or service not known",
+		"unknownhostexception",
+		"socket is not connected",
+		// JSch's own words for a TCP connect that never completed: "timeout: socket is not established". Without this,
+		// a machine that was merely slow to wake (WSL cold start, Wi-Fi asleep) got reported as a bad key, which sends
+		// the user off to fix the one thing that was not wrong.
+		"socket is not established",
+		"connect timed out",
+		"connectexception",
+		"connection is closed",
+	)
+
+
+
+
+}

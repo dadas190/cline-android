@@ -38,7 +38,7 @@ class TermuxRunCommandClient(
 	private val context: Context,
 	private val postToHostThread: (Runnable) -> Unit,
 	private val onSettle: (id: String, resultJson: String?, error: String?) -> Unit,
-) {
+) : CommandClient {
 	companion object {
 		const val TERMUX_PACKAGE = "com.termux"
 		const val RUN_COMMAND_SERVICE = "com.termux.app.RunCommandService"
@@ -175,7 +175,7 @@ class TermuxRunCommandClient(
 	 *
 	 * @return `resultJson` on success, or `null` with the reason. Never throws.
 	 */
-	fun runSync(requestJson: String, waitMs: Long): Pair<String?, String?> {
+	override fun runSync(requestJson: String, waitMs: Long): Pair<String?, String?> {
 		val id = "sync-" + syncSeq.getAndIncrement()
 		val waiter = SyncWaiter()
 		syncWaiters[id] = waiter
@@ -208,7 +208,7 @@ class TermuxRunCommandClient(
 	/**
 	 * @param requestJson a host `ShellChannelRequest`: `{ command, cwd?, env?, timeoutMs }`.
 	 */
-	fun beginCommand(id: String, requestJson: String) {
+	override fun beginCommand(id: String, requestJson: String) {
 		if (!hasPermission()) {
 			settle(id, null, "Termux RUN_COMMAND permission has not been granted")
 			return
@@ -335,6 +335,22 @@ class TermuxRunCommandClient(
 	private fun wasClipped(value: String, originalLength: String?): Boolean {
 		val declared = originalLength?.toIntOrNull() ?: return false
 		return declared > value.length
+	}
+
+	/**
+	 * Forget commands still outstanding.
+	 *
+	 * There is no service connection to close — results arrive at the app's single [TermuxResultReceiver], which finds
+	 * this client through the ids it still owns. Dropping those ids is enough: a late result then matches nothing and is
+	 * discarded, and anything parked on [runSync] is released with a reason instead of waiting out its ceiling.
+	 */
+	override fun dispose() {
+		pendingIds.clear()
+		syncWaiters.values.forEach { waiter ->
+			waiter.error = "the command client was disposed before Termux answered"
+			waiter.latch.countDown()
+		}
+		syncWaiters.clear()
 	}
 
 	private fun settle(id: String, resultJson: String?, error: String?) {

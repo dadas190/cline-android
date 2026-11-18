@@ -110,6 +110,15 @@ android {
 	}
 
 	packaging {
+		resources {
+			/**
+			 * jsch and BouncyCastle both ship `META-INF/versions/9/OSGI-INF/MANIFEST.MF`, and AGP fails the merge
+			 * rather than pick one. Dropping the whole `META-INF` tree is also what BouncyCastle wants on Android: its
+			 * jar signatures (`*.SF`, `*.RSA`) do not survive being repackaged into an APK, and nothing here resolves
+			 * a provider through `META-INF/services` — [NativeSsh] installs it with `Security.addProvider`.
+			 */
+			excludes += setOf("META-INF/**", "META-INF/*", "LICENSE*", "license*")
+		}
 		jniLibs {
 			// Javet's single ~120 MB libjavet-node-android.v.<ver>.so stays compressed in the APK and
 			// is loaded from it; Android 15+ 16 KB page sizes require uncompressed libs, so legacy
@@ -131,4 +140,19 @@ dependencies {
 	// WebViewAssetLoader (serve the webview over https:// so ES modules load) and
 	// addDocumentStartJavaScript / addWebMessageHandler for the injected bridge.
 	implementation("androidx.webkit:webkit:1.12.1")
+
+	/**
+	 * The built-in SSH client, so a remote workspace needs nothing installed on this phone.
+	 *
+	 * `com.github.mwiede:jsch` is the maintained JSch fork: it speaks rsa-sha2-256/512, which OpenSSH 8.8+
+	 * requires now that plain `ssh-rsa` is off by default — the original `com.jcraft:jsch` cannot connect to a
+	 * current sshd at all. It carries no dependencies of its own.
+	 *
+	 * BouncyCastle is not optional here. JSch is a multi-release jar, and Android runs the Java 8 base classes,
+	 * so without BC there is no `curve25519-sha256` key exchange and no `ssh-ed25519` host key — which fails on
+	 * any server that ships only an ed25519 host key (common on minimal images). BC is what makes the first
+	 * connection to a modern box work instead of a confusing "rejecting unknown key type".
+	 */
+	implementation("com.github.mwiede:jsch:2.28.8")
+	implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 }

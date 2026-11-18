@@ -318,13 +318,18 @@ class MainActivity : AppCompatActivity() {
 				put("host", saved.host)
 				if (saved.port in 1..65535) put("port", saved.port)
 				if (saved.user.isNotBlank()) put("user", saved.user)
-				put("identityFile", SshTarget.keyPath(saved))
+				// The app delivers this workspace itself, over its own SSH client: no Termux, no `openssh` package, and no
+				// key file path to hand across — the key lives in this app's private storage and never leaves it.
+				// `connectionId` is what lets [ClineHostEngine] find that key; both fields are required for the native
+				// path, and without them the transport builds an `ssh` command line for Termux instead.
+				put("delivery", "native")
+				put("connectionId", saved.id)
 			},
 		)
 		if (saved.host != workspace.sshHost || saved.port != workspace.sshPort || saved.user != workspace.sshUser) {
 			Log.i(
 				TAG,
-				"workspace ${workspace.id} follows the saved connection ${SshTarget.target(saved)} " +
+				"workspace ${workspace.id} follows the saved connection ${saved.destination()} " +
 					"(profile copy said ${workspace.sshUser}@${workspace.sshHost}:${workspace.sshPort})",
 			)
 		}
