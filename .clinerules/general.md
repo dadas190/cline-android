@@ -45,17 +45,60 @@ This file is the secret sauce for working effectively in this codebase. It captu
   useless body `* What went wrong:` / `26.0.2`. Build with Android Studio's JBR:
   `JAVA_HOME="C:\Program Files\Android\Android Studio\jbr" ./gradlew :app:assembleDebug`. Only `boot.js`/webview assets
   changed? Gradle packages `app/src/main/assets` directly, so no `build-assets.sh` rerun is needed.
-- **`boot.js` ↔ `javet-entry.ts` is an untyped seam.** `android/app/src/main/assets/host/boot.js` is plain JS, so a key in
-  the object it hands to `hostModule.startHost({ … })` that `HostStartOptions` does not declare is dropped without a word;
-  the service behind it keeps answering "not attached". An empty provider picker plus a host log of
-  `[models] listProviders: no provider registry` was exactly this — boot.js passed the core bundle's export name
-  (`listProviders`) instead of the declared option (`providerListings`). `android/host/test/boot-host-options.test.ts`
-  pins both sides; extend it when wiring a new option.
+- **`boot.js` ↔ `javet-entry.ts` is an untyped seam — both option keys *and* function exports.**
+  `android/app/src/main/assets/host/boot.js` is plain JS, so a key in the object it hands to
+  `hostModule.startHost({ … })` that `HostStartOptions` does not declare is dropped without a word; the service behind it
+  keeps answering "not attached". An empty provider picker plus a host log of `[models] listProviders: no provider
+  registry` was exactly this — boot.js passed the core bundle's export name (`listProviders`) instead of the declared
+  option (`providerListings`). The mirror case is worse: a function boot.js calls that the entry point does not export is
+  a `TypeError` inside bootstrap, so **no workspace of any kind starts** (`createTargetTransport` was imported into
+  `javet-entry.ts` and used internally but never re-exported — the app died with "hostModule.createTargetTransport is not
+  a function" while the APK built clean and the suite passed). Pinning it against the wrong module is how it survived:
+  `src/index.ts` re-exports `./exec/target-transport`, but esbuild builds `dist/cline-host.cjs` from `javet-entry.ts` (see
+  `entryPoints`), so only that file's exports exist at runtime. `android/host/test/boot-host-options.test.ts` now walks
+  every `hostModule.<name>(` call in boot.js and requires it in `javet-entry.ts`; extend it when wiring a new option or
+  export, and keep the startup guards in boot.js (which fail with "rebuild android/host") pointed at the same names.
+- **`apply_patch` spans three bundles and nothing typechecks the middle.** The engine is `@cline/core`'s (it takes an
+  injectable `PatchFileSystem` — the four operations that touch a disk); `android/host/src/core-entry.ts` exports
+  `createApplyPatchExecutorForTarget`; boot.js hands it to `startHost({ applyPatch })`; `javet-entry.ts` calls it back with a
+  filesystem over `ExecutionBackend` (`exec/patch-fs.ts`). Any name wrong → no error, the tool just stays disabled by policy —
+  and for a GPT/Codex model that means **no file-writing tool at all**, since routing turns `editor` off in its favour
+  (`model-tool-routing.ts`). `test/boot-host-options.test.ts` pins the names; `test/apply-patch-engine.test.ts` runs the real
+  engine against the fake target but **skips itself when `@cline/core` does not resolve**, so watch the skip count. And because
+  `esbuild.mjs` bundles `cline-core.cjs` against `sdk/packages/core/**dist**`, an SDK *source* change does nothing on device or
+  in that test until `bun run build:sdk`.
+- **`core-entry.ts` is outside `bun run typecheck` — do not hand-write a call through it.** It imports `@cline/core`, so it (and
+  `mcp/core-runtime.ts`) are excluded from the default project and checked only by `bun run check:sdk-conformance` /
+  `tsc -p tsconfig.sdk-conformance.json`. A first version of `createApplyPatchExecutorForTarget` wrapped the SDK executor as
+  `(input, cwd) => executor({ input }, …)`; the payload already *is* `{ input: "<patch>" }`, so every call died on a phone with
+  `apply_patch failed: e.split is not a function` while `bun run typecheck` stayed green and `bun test` passed (the old test
+  built the executor straight from `@cline/core`, skipping the wrapper). Return the SDK executor unchanged, keep the test routed
+  through `core-entry`, and run the conformance project when touching that file.
+- **Never read a patch's bytes through the fs shim.** The remote fallback reader boot.js installs is one `cat` / `base64`
+  capped at the channel budget: base64 reads return null when truncated, and text reads log it and hand back the truncated
+  content anyway. Acceptable for `.clinerules`; a file being patched must arrive whole, so `exec/patch-fs.ts` goes through
+  `backend.readBytes` (chunked, byte-exact) and `writeBytes` (chunked, atomic rename). It also re-checks `workspaceRoot`
+  itself — `backend.exec()` takes a script and checks no paths, and this is the only place the host deletes files.
 - **Playwright cannot attach to this WebView.** `chromium.connectOverCDP` dies with `Browser.setDownloadBehavior: Browser
   context management is not supported` (Chrome 124 WebView). Drive DevTools over the page's own websocket instead: `GET
   http://127.0.0.1:9333/json/list`, then `Runtime.evaluate` against `webSocketDebuggerUrl`.
 - **`adb forward` does not survive between shell invocations here.** Recreate it in the same command that uses it:
   `adb forward tcp:9333 "localabstract:webview_devtools_remote_$(adb shell pidof ai.cline.host)"`.
+- **A directory the app just created can read as missing.** `adb shell "run-as com.termux ls -d <new dir>"` — and the WSL
+  equivalent over an SSH test server — answered `No such file or directory` right after the app's `mkdir`, then listed the
+  same path normally seconds later. Two separate "the write never happened" misdiagnoses came from that. Confirm a
+  device-side write by listing the *parent*, or re-check after a few seconds.
+- **uiautomator dumps only visible nodes**, so a status `TextView` scrolled off-screen is simply absent and the screen looks
+  silent; use `adb exec-out screencap -p > shot.png` (then read the PNG) to see what is actually on screen. The soft
+  keyboard also swallows taps aimed at buttons beneath it — hide it with `input keyevent 111`, never `KEYCODE_BACK`, which
+  pops the Activity and throws away a half-filled form.
+- **git-bash rewrites device paths handed to adb**: `/data/local/tmp/x` becomes `C:/Program Files/Git/data/local/tmp/x` and
+  `adb push` dies with `remote secure_mkdirs() failed`. Use `MSYS_NO_PATHCONV=1 adb push …` or write `//data/local/tmp/x`.
+- **To re-create an SSH target for testing**, start sshd in WSL (`wsl.exe -u root -e bash -c 'mkdir -p /run/sshd; nohup
+  /usr/sbin/sshd -p 2223 …'`, reachable from the emulator as `10.0.2.2:2223`) and seed
+  `shared_prefs/ssh_connections.xml` through `run-as ai.cline.host` with an id whose key already exists in Termux's
+  `~/.ssh` (`cline-<id>`). Going through the Save form is worse: every attempt mints a *new* id and key, so the public half
+  you authorize is never the one the next attempt uses.
 - **The settings screen writes provider config in two shapes over two RPCs — read both.** Choosing a provider sends
   `ModelsService/updateApiConfigurationProto` with a **flat** `ApiConfiguration` (`{apiConfiguration:{planModeApiProvider,
   actModeApiProvider}}` — secrets inline, unset fields omitted), *not* `{ options, secrets }`; the credential then goes
@@ -139,6 +182,32 @@ This file is the secret sauce for working effectively in this codebase. It captu
   (`input keyevent KEYCODE_BACK KEYCODE_BACK`) to land inside a 2 s window; **`pidof` is not proof the app is still open**
   (the process lingers) — check `dumpsys window | grep mCurrentFocus`; and CDP `Runtime.evaluate` hangs once the activity is
   backgrounded, because the renderer is suspended.
+- **Back has four levels, and the outermost one cannot be closed from the screen that shows it.** Full-screen webview view
+  (Settings/History/MCP…) → conversation → base screen (recent tasks) → workspace picker → exit. The webview decides which
+  (`useSystemBackNavigation` returns a `SystemBackAnswer`: `"handled"` / `"workspace"` / `"exit"`; the `"workspace"` answer
+  exists only when `window.ClineAndroid` is present), and `MainActivity` acts on it. **`finishAndRemoveTask()` removes the
+  task only when the Activity calling it is that task's root** — from `WorkspaceSelectorActivity`, which always sits on top
+  of `singleTask` `MainActivity`, it merely finishes the picker and drops back onto the chat. So Back there starts
+  `MainActivity` with `CLEAR_TOP|SINGLE_TOP` + `MainActivity.EXTRA_CLOSE`, and `onNewIntent` (checked before `setIntent`, so
+  a close can never be re-read as a probe) calls `finishAndRemoveTask()`. The picker keeps the direct
+  `finishAndRemoveTask()` for its own `isTaskRoot` case — being launched straight from a shell is supported.
+- **Measuring a Back sequence on device has three traps, each of which looks like "the handler did not run".** (1) During a
+  cold start `mCurrentFocus` flickers between the launcher and `MainActivity`; loop until it reads `MainActivity` before
+  pressing anything. (2) After a webview view closes, the chat input keeps focus and Android floats a text-action toolbar
+  (backspace / enter / emoji / menu) over the page — **it eats the next Back press**; tap an empty area to dismiss it first.
+  (3) `adb shell input keyevent` itself costs ~1–2 s, so grepping logcat immediately after the call can precede the app's own
+  log lines; wait a beat after the command returns. Tap coordinates must be measured in the screencap's own pixel space
+  (1080×2400 here) — `uiautomator dump` does not produce a file on this emulator, so there is no text-based locator fallback.
+- **The requirements checker is testable without breaking anything: `adb shell pm revoke ai.cline.host
+  com.termux.permission.RUN_COMMAND`.** The picker then renders the "Termux is not ready" card (with *Grant permission* /
+  *Open Termux* / *Check again*), greys the Termux row with its reason, and degrades the distro/SSH groups to
+  "Install proot-distro / OpenSSH client". `adb shell pm grant …` + *Check again* restores it — `permissionGranted` is a live
+  `checkSelfPermission`, so no restart is needed. Deny the system dialog once and the permission becomes `USER_FIXED`: later
+  in-app requests return denied with no dialog, so only adb can restore it.
+- **A plain webview build silently ships the wrong platform to the APK.** The app needs `PLATFORM=standalone`
+  (`android/build-assets.sh` sets it); `bun run build:webview` or a bare `vite build` produces a `vscode` bundle in the same
+  output directory, and everything gated on `PlatformType.STANDALONE` — including the Back handler — then does nothing at all
+  with no error anywhere. Check the build log prints `Building webview for standalone`.
 - **Leading `(` lines are an ASI hazard in this no-semicolon style.** A statement starting with `(window as any).x = …`
   right after a line ending in `)` parses as a *call*, producing nonsense errors (`This expression is not callable`,
   `'decision' used before its declaration`). Prefix such lines with `;`.
@@ -151,6 +220,14 @@ This file is the secret sauce for working effectively in this codebase. It captu
   binary: untar `@esbuild/linux-x64@<same version as node_modules/esbuild>` and run with
   `ESBUILD_BINARY_PATH=$HOME/tools/package/bin/esbuild` — into `~/tools`, **not `/tmp`**, which WSL wipes between
   sessions. Gradle still builds on Windows (`JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"`).
+- **Webview changes build and test on Windows, without bun.** `/c/Users/David/tools/node/node.exe` (v22) runs the reused
+  webview natively: `cd apps/vscode/webview-ui && /c/Users/David/tools/node/node.exe node_modules/vitest/vitest.mjs run
+  src/hooks/x.test.ts`, and `node_modules/typescript/bin/tsc -b && node_modules/vite/bin/vite.js build` for the bundle the
+  APK stages (`:app:stageWebview`). Both cold-start in ~20 s, so start them detached into a log file and poll it — run in
+  the foreground they die at the tool's 30 s timeout. Under WSL instead, put `~/.nvm/versions/node/v26.7.0/bin` on PATH
+  (the distro's own node is v12) and set `ESBUILD_BINARY_PATH` to a binary whose version matches `node_modules/esbuild`:
+  vite aborts with `Host version "0.27.7" does not match binary version "0.28.2"` if you reuse
+  `~/tools/package/bin/esbuild`, so unpack the matching one (`@esbuild/linux-x64@0.27.7`) first.
 - **Confirm the bundle on the device is the one you built.** The app copies `assets/host/{boot.js,cline-host.cjs}` into
   `/data/data/ai.cline.host/files/host/` at launch; after an install + relaunch that file's mtime is what proves it
   (`adb shell "run-as ai.cline.host ls -la /data/data/ai.cline.host/files/host/"`). Same directory holds `provider.json`,
