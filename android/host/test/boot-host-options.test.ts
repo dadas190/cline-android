@@ -22,7 +22,6 @@ function read(relative: string): string {
 const bootSource = read("../../app/src/main/assets/host/boot.js");
 const entrySource = read("../src/javet-entry.ts");
 const coreSource = read("../src/core-entry.ts");
-const indexSource = read("../src/index.ts");
 
 /** Top-level keys of `export interface HostStartOptions`, which is what boot.js's options object must match. */
 function hostStartOptionKeys(source: string): string[] {
@@ -69,6 +68,7 @@ describe("boot.js -> startHost options", () => {
 			"mcp",
 			"mcpSettingsPath",
 			"providerListings",
+			"applyPatch",
 		]) {
 			expect(declared.has(key), `HostStartOptions no longer declares "${key}"`).toBe(true);
 		}
@@ -89,7 +89,33 @@ describe("boot.js -> startHost options", () => {
 		// plain Termux and a distro's or remote host's rules would read as absent, exactly like the provider-picker bug.
 		expect(bootSource).toMatch(/hostModule\.createTargetTransport\(/);
 		expect(bootSource).toMatch(/runProjectCommand\(/);
-		expect(indexSource).toMatch(/export \* from "\.\/exec\/target-transport"/);
+	});
+
+	it("calls only functions the bundle it loads actually exports", () => {
+		// The seam that shipped broken: boot.js is loaded with dist/cline-host.cjs, which esbuild builds from
+		// javet-entry.ts (see `entryPoints`), so an export present anywhere else — index.ts re-exports half the host —
+		// proves nothing. A missing one is a runtime TypeError at boot, after the APK built clean and the suite passed:
+		// `hostModule.createTargetTransport is not a function` left every workspace kind unable to start.
+		const called = [...bootSource.matchAll(/hostModule\.([A-Za-z_$][\w$]*)\s*\(/g)].map((match) => match[1]);
+		expect(called.length, "boot.js no longer calls anything on hostModule — update this test").toBeGreaterThan(0);
+		for (const name of new Set(called)) {
+			const exported =
+				new RegExp(`^export \\{[^}]*\\b${name}\\b`, "m").test(entrySource) ||
+				new RegExp(`^export (async )?function ${name}\\b`, "m").test(entrySource) ||
+				/^export \*/m.test(entrySource);
+			expect(exported, `boot.js calls hostModule.${name}(), which javet-entry.ts does not export`).toBe(true);
+		}
+	});
+
+	it("pairs the core bundle's patch engine with the host's target filesystem", () => {
+		// `apply_patch` needs both halves at once: the patch engine lives in cline-core.cjs, and the filesystem that moves
+		// bytes to Termux / an SSH host lives in the host bundle. boot.js is the only code that can see both, so it hands
+		// the factory up under `HostStartOptions.applyPatch`. Get either name wrong and nothing fails loudly — the tool
+		// just stays disabled by policy, which for a GPT/Codex model (routing turns `editor` off in its favour) means the
+		// session has no file-writing tool at all.
+		expect(bootSource).toContain("core.createApplyPatchExecutorForTarget");
+		expect(bootSource).toMatch(/applyPatch: function \(fs\) \{/);
+		expect(coreSource).toMatch(/export function createApplyPatchExecutorForTarget\(/);
 	});
 
 	it("keeps the raw Termux channel for anything that must run on the phone", () => {

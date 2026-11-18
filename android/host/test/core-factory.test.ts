@@ -75,13 +75,16 @@ describe("buildAndroidToolPolicies", () => {
 		expect(buildAndroidToolPolicies({ webFetch: false }).fetch_web_content?.enabled).toBe(false);
 	});
 
-	it("keeps apply_patch off even with everything else enabled", () => {
-		// Its built-in writes through node:fs as the app's UID, not Termux's, so a patch would land outside
-		// the workspace the user can see. `editor` covers the same need over the execution target.
+	it("disables apply_patch unless a patch engine was supplied", () => {
+		// With no engine the SDK's built-in runs, and its `node:fs` writes land in the app's own private dir instead of
+		// the workspace. This is not merely cosmetic either: routing turns `editor` off for GPT/Codex/OpenAI models in
+		// favour of apply_patch (`model-tool-routing.ts`), so a host offering neither leaves those models with no way to
+		// write a file — which is why `exec/patch-fs.ts` exists and the policy only applies when it is not wired up.
 		expect(buildAndroidToolPolicies({ webFetch: true }).apply_patch).toEqual({
 			enabled: false,
 			autoApprove: false,
 		});
+		expect(buildAndroidToolPolicies({ applyPatch: true }).apply_patch).toBeUndefined();
 	});
 });
 
@@ -103,6 +106,16 @@ describe("buildCoreCreateOptions", () => {
 		// which then honors the Web Fetch toggle rather than a decision baked in at session start.
 		const bridged: RemoteToolExecutors = { ...executors, webFetch: async () => "fetched" };
 		expect(buildCoreCreateOptions({ executors: bridged, interactions }).toolPolicies.fetch_web_content).toBeUndefined();
+	});
+
+	it("derives the patch policy from whether an apply_patch executor is wired up", () => {
+		const { interactions, executors } = setup();
+		expect(buildCoreCreateOptions({ executors, interactions }).toolPolicies.apply_patch?.enabled).toBe(false);
+
+		// The engine comes from the core bundle over a target-backed filesystem; once it is here, no policy entry means
+		// the wildcard asks this host — so the Edit toggle decides, as it does for `editor`.
+		const patched: RemoteToolExecutors = { ...executors, applyPatch: async () => "Successfully applied patch" };
+		expect(buildCoreCreateOptions({ executors: patched, interactions }).toolPolicies.apply_patch).toBeUndefined();
 	});
 
 

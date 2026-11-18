@@ -16,12 +16,18 @@
  * has been run), with the SDK aliased to that path so this package needs no dependency of its own.
  */
 
-import { ClineCore, getClineDefaultSystemPrompt } from "@cline/core";
+import {
+	ClineCore,
+	createApplyPatchExecutor,
+	getClineDefaultSystemPrompt,
+	type AgentToolContext,
+} from "@cline/core";
 import { getProvider, getProviderIds, resolveProviderUsageCostDisplay } from "@cline/llms";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
 import type { HostSystemPromptContext } from "./agent/provider-config";
+import type { TargetPatchFileSystem } from "./exec/patch-fs";
 import { promises as shimmedFs, remoteSyncCallCount, setRemoteFsReader, type RemoteFsReader } from "./shims/fs-promises-impl";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "./shims/fs";
 
@@ -58,6 +64,27 @@ export function buildSystemPrompt(context: HostSystemPromptContext): string {
 		// No switch_to_act_mode tool is registered here, so plan mode must ask rather than call it.
 		planModeSwitchTool: false,
 	});
+}
+
+/**
+ * `apply_patch` for a workspace this process cannot open.
+ *
+ * The patch engine lives in `@cline/core`, which the host bundle deliberately does not depend on, and the execution
+ * backend lives in the host bundle, which this one cannot reach. So boot.js hands this function to
+ * `startHost({ applyPatch })` (`app/src/main/assets/host/boot.js`) and the host calls it back with a filesystem built from
+ * its live backend (`host/src/exec/patch-fs.ts`). Patch semantics therefore stay single-sourced — parsing, hunk matching,
+ * fuzz, line-ending restoration and the cwd restriction are the SDK's; only the four operations that move bytes are the
+ * phone's.
+ */
+export function createApplyPatchExecutorForTarget(
+	fs: TargetPatchFileSystem,
+): (input: { input: string }, cwd: string, context: AgentToolContext) => Promise<string> {
+	// Returned as-is on purpose. Wrapping it — `(input, cwd) => executor({ input }, cwd)` — looks harmless and is not: the
+	// payload arrives already shaped `{ input: "<patch>" }`, so re-wrapping hands the engine an object where it expects patch
+	// text, and every call dies with `input.split is not a function`. That survived to a device because this file imports
+	// `@cline/core` and is therefore excluded from `bun run typecheck`; `bun run check:sdk-conformance` is what sees it, and
+	// `test/apply-patch-engine.test.ts` runs the real call through here.
+	return createApplyPatchExecutor({ fs });
 }
 
 /**

@@ -48,22 +48,21 @@ export interface HostToolPolicy {
  * Tools the SDK registers but this host cannot honour, whatever executor it spreads in.
  *
  * The SDK builds executors as `{ ...createDefaultExecutors(), ...(host overrides ?? {}) }`
- * (`sdk/packages/core/src/extensions/tools/index.ts:217`), so **any tool the host does not implement gets the
- * desktop implementation rather than nothing**. `apply_patch` is the dangerous one of those: it reads and writes
- * through `node:fs/promises`, which in this runtime runs as the *app's* UID, while the workspace lives in
- * Termux's private home (`/data/data/com.termux/files/home`) — so a patch would land somewhere the user cannot
- * see and their shell cannot reach, behind an approval that promised a real edit. `editor`, which does go
- * through Termux, covers the same need; `apply_patch` stays off until it has a Termux-backed implementation.
- *
- * Decision, after device verification: it stays off for good rather than awaiting a port. `editor` handles the cases a
- * patch would have — an edit to an existing file, several files in one turn, a new nested directory, a multi-hundred-line
- * body — all confirmed landing in Termux. A policy of `enabled: false` is not merely a refusal at call time: the SDK filters
+ * (`sdk/packages/core/src/extensions/tools/index.ts:217`), so **any tool the host does not implement gets the desktop
+ * implementation rather than nothing** — which is how a tool left out by omission becomes dangerous instead of absent.
+ * This list is the place to put one, because `enabled: false` is not merely a refusal at call time: the SDK filters
  * disabled tools out of the list handed to the model (`filterToolsByPolicies` in
- * `sdk/packages/core/src/runtime/orchestration/runtime-builder.ts`), so the model is never told the tool exists and cannot
- * reach for it. And should some path reach it anyway, `shims/fs.ts` now refuses workspace writes outright, so the failure is
- * loud instead of an edit nobody can see.
+ * `sdk/packages/core/src/runtime/orchestration/runtime-builder.ts`), so the model never reaches for something this host
+ * would only fake.
+ *
+ * It is empty now that `apply_patch` has a target-backed implementation (`exec/patch-fs.ts`): the engine takes an
+ * injectable filesystem — `PatchFileSystem` in `sdk/packages/core/src/extensions/tools/executors/apply-patch.ts` — so a
+ * patch is parsed by the same code every other Cline host uses while its bytes move through Termux or SSH. Leaving it off
+ * was never neutral: model routing disables `editor` for GPT/Codex/OpenAI models in favour of this very tool
+ * (`model-tool-routing.ts`), so a host without it has no file-writing tool at all for those models. A tool whose executor
+ * depends on an optional port is disabled from `buildAndroidToolPolicies`, where "was the port supplied?" is known.
  */
-export const UNSUPPORTED_TOOLS: readonly string[] = ["apply_patch"];
+export const UNSUPPORTED_TOOLS: readonly string[] = [];
 
 /**
  * Android tool policies. The wildcard comes first on purpose: `autoApprove` defaults to true in the
@@ -71,13 +70,19 @@ export const UNSUPPORTED_TOOLS: readonly string[] = ["apply_patch"];
  * wildcard the SDK's own callers use (see `sdk/packages/core/src/cloud/controller.ts`).
  */
 export function buildAndroidToolPolicies(
-	options: { webFetch?: boolean } = {},
+	options: { webFetch?: boolean; applyPatch?: boolean } = {},
 ): Record<string, HostToolPolicy> {
 	const policies: Record<string, HostToolPolicy> = { "*": { autoApprove: false } };
 	// Without a bridged executor the SDK's own `fetch_web_content` would run, and its global fetch never
 	// settles here — a 30 s stall and then a failure, every time. Better an absent tool than a fake one.
 	if (!options.webFetch) {
 		policies.fetch_web_content = { enabled: false, autoApprove: false };
+	}
+	// The same rule for `apply_patch` when the core bundle supplied no patch engine: its built-in reads and writes
+	// through `node:fs/promises`, which here runs as the *app's* UID — so a patch would land where neither the user nor
+	// their shell can see it, behind an approval that promised a real edit.
+	if (!options.applyPatch) {
+		policies.apply_patch = { enabled: false, autoApprove: false };
 	}
 	for (const tool of UNSUPPORTED_TOOLS) {
 		policies[tool] = { enabled: false, autoApprove: false };
@@ -143,7 +148,10 @@ export function buildCoreCreateOptions(deps: {
 		backendMode: "local",
 		...(logger ? { logger } : {}),
 		toolPolicies: {
-			...buildAndroidToolPolicies({ webFetch: Boolean(deps.executors.webFetch) }),
+			...buildAndroidToolPolicies({
+				webFetch: Boolean(deps.executors.webFetch),
+				applyPatch: Boolean(deps.executors.applyPatch),
+			}),
 			...(deps.toolPolicies ?? {}),
 		},
 		capabilities: {

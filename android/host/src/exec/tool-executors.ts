@@ -11,6 +11,7 @@
  */
 
 import { shqAll } from "./shell";
+import type { ApplyPatchCallContext } from "./patch-fs";
 import type { HostWebFetchExecutor } from "./web-fetch";
 import { ExecutionTargetError, type ExecutionBackend } from "./types";
 
@@ -60,6 +61,17 @@ export interface RemoteToolExecutors {
 		context: ToolExecutorContext,
 	) => Promise<string>;
 	editor: (input: EditFileInput, cwd: string, context: ToolExecutorContext) => Promise<string>;
+	/**
+	 * `apply_patch`, built from the core bundle's patch engine over a filesystem that reads and writes on the target
+	 * (`src/exec/patch-fs.ts`). Optional for the same reason `webFetch` is: leaving it out does not remove the tool, it
+	 * hands the SDK's own `node:fs` implementation to a workspace this process cannot write to. So the policy builder
+	 * disables the tool when no executor is here (`buildAndroidToolPolicies({ applyPatch: false })`) rather than letting
+	 * the built-in answer with an edit that lands in the app's private dir.
+	 *
+	 * The third parameter mirrors the SDK's `AgentToolContext` structurally; the patch engine ignores it, and the SDK is
+	 * what supplies it at call time.
+	 */
+	applyPatch?: (input: { input: string }, cwd: string, context: ApplyPatchCallContext) => Promise<string>;
 	/**
 	 * Optional because it needs the network bridge rather than the execution target — see
 	 * `src/exec/web-fetch.ts`. Omitting it does not remove the tool: the SDK spreads its own defaults over

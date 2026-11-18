@@ -55,6 +55,12 @@
 	if (typeof hostModule.startHost !== "function") {
 		throw new Error("boot.js: " + paths.bundle + " does not export startHost(); rebuild android/host");
 	}
+	if (typeof hostModule.createTargetTransport !== "function") {
+		// Checked here rather than left to the call site below because its absence is not a condition that can be worked
+		// around: the fallback path needs it too, so without this the failure surfaces as
+		// "createTargetTransport is not a function" from inside bootstrap and no workspace of any kind starts.
+		throw new Error("boot.js: " + paths.bundle + " does not export createTargetTransport(); rebuild android/host");
+	}
 
 	/* ---------------------------------------------------------------- workspace transport
 
@@ -1376,6 +1382,18 @@
 								// bundle's own export name is dropped silently, and the picker renders empty.
 								providerListings: function () {
 									return core.listProviderListings();
+								},
+							}
+						: {}),
+					// `apply_patch` needs both halves at once: the patch engine, which lives inside the core bundle, and a
+					// filesystem on this side that moves bytes to Termux / the SSH host. The host builds the second and hands
+					// it back through this factory (android/host/src/exec/patch-fs.ts). Keyed to `HostStartOptions.applyPatch`
+					// rather than the bundle's export name — an unknown key is dropped without a word, and the tool would
+					// quietly stay disabled (which for a GPT/Codex model means no file-writing tool at all).
+					...(core && typeof core.createApplyPatchExecutorForTarget === "function"
+						? {
+								applyPatch: function (fs) {
+									return core.createApplyPatchExecutorForTarget(fs);
 								},
 							}
 						: {}),

@@ -33,9 +33,11 @@ export const READ_TOOLS: readonly string[] = [
 ];
 
 /**
- * `apply_patch` is in the family for parity with the extension even though this host disables that tool:
- * a policy of `enabled: false` never reaches an approval, and if the tool is ever ported to Termux it must
- * land under the Edit toggle rather than silently falling through to "always ask".
+ * Every write the model can make is in this family, so the AutoApproveBar's Edit toggle gates them as one action rather
+ * than making the user reason about which verb the model chose. That includes `apply_patch`, which since
+ * `exec/patch-fs.ts` runs against the execution target like `editor` does — and for GPT/Codex/OpenAI models it is the
+ * *only* writer they are offered, so a toggle that missed it would leave those turns ungated in one direction or frozen
+ * in the other.
  */
 export const EDIT_TOOLS: readonly string[] = [
 	"editor",

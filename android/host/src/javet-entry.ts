@@ -32,6 +32,7 @@ import {
 	type HostSystemPromptContext,
 } from "./agent/provider-config";
 import { createRemoteToolExecutors } from "./exec/tool-executors";
+import { createTargetPatchFileSystem, type ApplyPatchExecutorFactory } from "./exec/patch-fs";
 import { createFileOpener } from "./exec/open-file";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
@@ -62,6 +63,14 @@ export type { HostProviderSelection, HostSystemPromptContext } from "./agent/pro
 // `src/net/http-bridge.ts` so its queueing, cancellation and body handling are testable.
 export { createHttpBridge } from "./net/http-bridge";
 export type { HttpBridge, HttpBridgeNative, HttpBridgeOptions } from "./net/http-bridge";
+
+// boot.js builds the fs shim's workspace transport from this: the shim reads `.clinerules` and skills through Termux
+// directly rather than through a tool backend, so it needs the same wrapping `startHost` gives the backend. It can only
+// reach it as an export of *this* module — `src/index.ts` re-exports target-transport too, which is why checking there
+// proves nothing: the bundle Javet loads is built from this file (see `entryPoints` in esbuild.mjs). Without it boot.js
+// died with "hostModule.createTargetTransport is not a function" and no workspace could boot at all.
+export { createTargetTransport } from "./exec/target-transport";
+export type { TargetDescriptor, TargetTransport } from "./exec/target-transport";
 
 /** What Kotlin provides: a way to reach the WebView and Logcat. */
 export interface NativeBridge {
@@ -151,6 +160,16 @@ export interface HostStartOptions {
 	 * provider picker lists; with none the list comes back empty and the device cannot be pointed at a provider.
 	 */
 	providerListings?: () => Promise<readonly HostProviderListing[]>;
+	/**
+	 * The core bundle's `createApplyPatchExecutor`, so a patch is parsed by the same engine every other Cline host uses
+	 * while its reads and writes land on this workspace's execution target (`exec/patch-fs.ts`).
+	 *
+	 * Without it `apply_patch` is disabled by policy rather than falling through to the SDK's `node:fs` implementation —
+	 * which on Android would either fail against paths it cannot open or, worse for a Termux workspace, write somewhere
+	 * the user will never look. It also matters for model routing: GPT/Codex/OpenAI sessions disable `editor` in favour
+	 * of `apply_patch`, so a host with neither has no file-writing tool at all.
+	 */
+	applyPatch?: ApplyPatchExecutorFactory;
 }
 
 export interface HostEntryPoint {
@@ -337,21 +356,40 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		deviceBackend =
 			targetTransport.kind === "termux" ? backend : new TermuxRunCommandBackend({ profile, channel: termuxChannel });
 		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);
-		const executors = createRemoteToolExecutors(backend, {
-			// `fetch_web_content` needs the app's HTTP bridge; without it the tool is disabled by policy
-			// rather than falling through to the SDK's built-in, whose global fetch never settles here.
-			...(options.provider?.fetch
+		const executors = {
+			...createRemoteToolExecutors(backend, {
+				// `fetch_web_content` needs the app's HTTP bridge; without it the tool is disabled by policy
+				// rather than falling through to the SDK's built-in, whose global fetch never settles here.
+				...(options.provider?.fetch
+					? {
+							webFetch: createHostWebFetchExecutor({
+								fetch: options.provider.fetch,
+							}),
+						}
+					: {}),
+				// What the model was told when a tool did not work. These results are returned as text rather than thrown,
+				// so before this a turn could hit a failing tool, work around it, and leave no trace in Logcat — "why did
+				// `editor` fail on this workspace?" was only answerable by asking the model, which had already moved on.
+				log: (message) => log(message.includes(" failed:") ? "warn" : "info", `[tools] ${message}`),
+			}),
+			// The patch engine lives in the core bundle (`@cline/core` is external here); the filesystem it patches lives
+			// here. Handing one to the other is what makes `apply_patch` real on a device whose workspace this process
+			// cannot open — and it is the only writer a GPT/Codex session gets, since routing turns `editor` off for them.
+			...(options.applyPatch
 				? {
-						webFetch: createHostWebFetchExecutor({
-							fetch: options.provider.fetch,
-						}),
+						applyPatch: options.applyPatch(
+							createTargetPatchFileSystem(backend, {
+								log: (message) => log("info", `[tools] ${message}`),
+							}),
+						),
 					}
 				: {}),
-			// What the model was told when a tool did not work. These results are returned as text rather than thrown,
-			// so before this a turn could hit a failing tool, work around it, and leave no trace in Logcat — "why did
-			// `editor` fail on this workspace?" was only answerable by asking the model, which had already moved on.
-			log: (message) => log(message.includes(" failed:") ? "warn" : "info", `[tools] ${message}`),
-		});
+		};
+		// Worth a line in Logcat: with no engine from the core bundle the tool is disabled by policy, and a GPT/Codex
+		// session — whose routing turns `editor` off in favour of this one — then has no way to write a file at all.
+		if (!options.applyPatch) {
+			log("warn", "[tools] no apply_patch engine from the core bundle; apply_patch stays disabled by policy");
+		}
 
 		if (options.newCore) {
 			// Provider config is resolved per turn, but log it now: an unconfigured device otherwise
