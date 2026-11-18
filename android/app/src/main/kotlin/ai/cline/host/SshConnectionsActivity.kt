@@ -56,7 +56,7 @@ class SshConnectionsActivity : AppCompatActivity() {
 		super.onCreate(savedInstanceState)
 		runner = TermuxUiRunner(this)
 		setContentView(buildView())
-		TermuxUiRunner.ensurePermission(this)
+		RunCommandPermission.request(this)
 	}
 
 	override fun onResume() {

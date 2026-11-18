@@ -1,6 +1,5 @@
 package ai.cline.host
 
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -115,7 +114,10 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		runner = TermuxUiRunner(this)
 		setContentView(buildView())
 		installBackNavigation()
-		TermuxUiRunner.ensurePermission(this)
+		// Ask on open, not only from the card's button: on a fresh install this is the screen that decides whether
+		// anything can run, and answering one dialog is cheaper than reading a card about it. [MainActivity] holds its
+		// own request back while this screen is up so the two do not answer each other with no dialog at all.
+		RunCommandPermission.request(this)
 		// Open on what was used last so switching back to a distro or a remote box is one tap — and show the folder that
 		// workspace actually uses rather than suggesting a new one over it.
 		store.active()?.let { active ->
@@ -423,9 +425,20 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 * command still owns Termux's one-at-a-time runner.
 	 */
 	private fun checkRequirements(afterProbe: () -> Unit = {}) {
-		val local = Requirements.localBlocker(runner.termuxInstalled, runner.permissionGranted)
+		val declaration = RunCommandPermission.declaration(this)
+		val local = Requirements.localBlocker(
+			runner.termuxInstalled,
+			runner.permissionGranted,
+			// Without this the screen calls "no dialog can appear" a grant that has not been given yet, and offers a
+			// Grant button forever. See [RunCommandPermission.declaration].
+			declaration.askable,
+		)
 		if (local != null) {
-			settleRequirements(local, "", onDone = afterProbe)
+			settleRequirements(
+				local,
+				if (local == TermuxBlocker.PERMISSION_UNAVAILABLE) declaration.problem().orEmpty() else "",
+				onDone = afterProbe,
+			)
 			return
 		}
 		checking = true
@@ -491,7 +504,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 					title = "${pkg.label} is not installed",
 					message = Requirements.missingPackageMessage(pkg),
 					color = ScreenUi.MUTED,
-					fixes = listOf(Fix.INSTALL_PACKAGE, Fix.RECHECK),
+					fixes = listOf(Fix.COPY_COMMAND, Fix.RECHECK),
 					pkg = pkg,
 				)
 			}
@@ -534,14 +547,16 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		card.addView(ScreenUi.body(context, message).apply { setPadding(0, ScreenUi.dp(context, 4), 0, 0) })
 		if (fixes.isNotEmpty()) {
 			val actions = LinearLayout(context).apply {
-				orientation = LinearLayout.HORIZONTAL
+				// Stacked, not in a row: a permission card carries four of these, and "Copy the command and open Termux"
+				// already overflowed at two. A full-width button is also the thing to tap when it is the only way forward.
+				orientation = LinearLayout.VERTICAL
 				gravity = Gravity.START
 				setPadding(0, ScreenUi.dp(context, 4), 0, 0)
 			}
 			for (fix in fixes) {
 				actions.addView(
 					Button(context).apply {
-						text = if (fix == Fix.INSTALL_PACKAGE && pkg != null) "Install ${pkg.command}" else fix.label
+						text = fix.label
 						isAllCaps = false
 						background = null
 						setTextColor(ScreenUi.LINK)
@@ -559,53 +574,28 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		when (fix) {
 			Fix.INSTALL_TERMUX -> RequirementFixes.openUrl(this, Requirements.TERMUX_FDROID)
 			Fix.INSTALL_TERMUX_GITHUB -> RequirementFixes.openUrl(this, Requirements.TERMUX_GITHUB)
-			Fix.GRANT_PERMISSION -> TermuxUiRunner.ensurePermission(this)
+			// A request that did not go out has to say so: Android refuses to ask twice inside a breath, and once it has
+			// remembered a refusal it answers without any dialog — either way the tap would otherwise look dead. Already
+			// granted is its own case, or a stale card would be answered with a refusal message.
+			Fix.GRANT_PERMISSION -> when {
+				RunCommandPermission.isGranted(this) -> checkRequirements()
+				!RunCommandPermission.request(this) -> permissionStalled()
+			}
+			Fix.OPEN_PERMISSION_SETTINGS -> RequirementFixes.openPermissionSettings(this)
 			Fix.OPEN_TERMUX -> RequirementFixes.openTermux(this)
-			Fix.ENABLE_EXTERNAL_APPS -> RequirementFixes.copyAndOpenTermux(this, Requirements.EXTERNAL_APPS_COMMAND)
+			// Every command that changes something is handed over rather than run: Termux only reports a `RUN_COMMAND`
+			// when the process exits, so a Cline-driven install is a silent screen for minutes, and the same line pasted
+			// into Termux shows its download. A card with a package on it copies that package's `pkg install`; without one
+			// this is the `allow-external-apps` blocker, whose command is the fix.
+			Fix.COPY_COMMAND -> {
+				RequirementFixes.copyAndOpenTermux(this, pkg?.installCommand ?: Requirements.EXTERNAL_APPS_COMMAND)
+				setStatus("Copied. Run it in Termux — this card clears itself when you come back.", ScreenUi.MUTED)
+			}
 			Fix.OPEN_SSH_MANAGER -> startActivity(Intent(this, SshConnectionsActivity::class.java))
-			// A card only offers INSTALL_PACKAGE alongside the package it describes; without one there is nothing to
-			// install, and re-checking is the honest fallback.
-			Fix.INSTALL_PACKAGE -> if (pkg != null) confirmInstall(pkg) else checkRequirements()
 			Fix.RECHECK -> {
 				sshHealth = emptyMap()
 				checkRequirements()
 			}
-		}
-	}
-
-	/**
-	 * Install a package inside Termux, after showing exactly what will run.
-	 *
-	 * `pkg install` reaches the network and writes into Termux's own prefix, so the dialog quotes the command instead of
-	 * describing it: it is the same line the user could type by hand, and being able to read it is what makes this a
-	 * favour rather than a surprise.
-	 */
-	private fun confirmInstall(pkg: TermuxPackage) {
-		AlertDialog.Builder(this)
-			.setTitle("Install ${pkg.command}?")
-			.setMessage(
-				"This runs one command in Termux:\n\n${pkg.installCommand}\n\nIt downloads the package from the Termux " +
-					"repositories. This screen checks itself again when it finishes.",
-			)
-			.setNegativeButton("Cancel", null)
-			.setPositiveButton("Install") { _, _ -> install(pkg) }
-			.show()
-	}
-
-	private fun install(pkg: TermuxPackage) {
-		beginWork("Installing ${pkg.command} in Termux…")
-		runner.run(pkg.installCommand, Requirements.PACKAGE_TIMEOUT_MS) { output ->
-			endWork()
-			if (!output.ok) {
-				setStatus(
-					"Could not install ${pkg.command}: " +
-						output.detail().ifBlank { "the command exited with ${output.exitCode}" },
-					ScreenUi.ERROR,
-				)
-				return@run
-			}
-			setStatus("${pkg.command} installed.", ScreenUi.OK)
-			checkRequirements()
 		}
 	}
 
@@ -909,7 +899,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 * Re-check after the permission dialog closes, whichever way it went.
 	 *
 	 * The grant is what the card's button asked for, and Termux can also revoke it while this screen is open; waiting for
-	 * a resume instead would leave the options grey on a device that is now ready. A refusal simply repaints the same card.
+	 * a resume instead would leave the options grey on a device that is now ready. A refusal simply repaints the same
+	 * card — unless Android answered without showing a dialog at all, which is the one case where repainting is not an
+	 * answer and the user needs to be told where else to go.
 	 */
 	override fun onRequestPermissionsResult(
 		requestCode: Int,
@@ -917,7 +909,27 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		grantResults: IntArray,
 	) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+		val outcome = RunCommandPermission.resolve(this, requestCode, grantResults)
 		checkRequirements()
+		when (outcome) {
+			RunCommandPermission.Outcome.DENIED_WITHOUT_DIALOG -> permissionStalled()
+			RunCommandPermission.Outcome.GRANTED -> setStatus("Termux can run commands now.", ScreenUi.OK)
+			else -> Unit
+		}
+	}
+
+	/**
+	 * Explain a grant that could not be asked for, rather than repainting the card and waiting for another tap.
+	 *
+	 * Android answers a `RUN_COMMAND` request with no dialog once it has remembered a refusal, or when no installed app
+	 * declares the permission as a runtime one. From here both look like a dead button; they have different fixes — the
+	 * permission page for one, a current Termux build for the other — so [RequirementFixes.permissionStallMessage] picks
+	 * from the declaration instead of guessing.
+	 */
+	private fun permissionStalled() {
+		val message = RequirementFixes.permissionStallMessage(RunCommandPermission.declaration(this))
+		Log.w(TAG, "RUN_COMMAND could not be requested: $message")
+		setStatus(message, ScreenUi.ERROR)
 	}
 
 	/**

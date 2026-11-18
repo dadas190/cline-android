@@ -671,16 +671,30 @@ host's own transport — goes through `SshTarget.command()`. That centralization
 its own option string, the picker's copy left out `-i <device key>` and every SSH workspace failed with
 `Permission denied (publickey,…)` while the screen that had the flag had connected fine minutes earlier.
 
-### Installing a distro
+### Installing things: the command is copied, never run
 
-`DistroManagerActivity` lists `proot-distro list -q`, installs from an image reference (`proot-distro install
-[-n name] <image>` — Docker Hub by default, any registry or rootfs URL otherwise, with four common images as one-tap
-suggestions), and removes one (`proot-distro remove <distro>`). proot-distro 5.x asks no confirmation for `remove`, so the
-*screen* confirms instead and says what is about to be lost. Installs run under a long timeout (`TermuxUiRunner.INSTALL_TIMEOUT_MS`)
-because downloading and unpacking a full image takes minutes, and both operations are one-at-a-time: two overlapping
-installs would fight over the same download cache. Everything here is the CLI a user could run by hand, so nothing about
-the screen is a private contract that can drift from it — failures surface as proot-distro's own output (a TLS failure on
-an emulator, for instance, reads exactly like `proot-distro` says).
+Nothing that changes the device runs from inside Cline. `pkg install -y proot-distro`, `pkg install -y openssh`,
+`proot-distro install [-n name] <image>` and `proot-distro remove <distro>` are all offered as **Copy the command and open
+Termux** (`Fix.COPY_COMMAND`, `RequirementFixes.copyAndOpenTermux`): the line goes on the clipboard, Termux comes to the
+front, and the user pastes it. The same rule covers the `allow-external-apps` setup line, which always worked this way.
+
+The reason is a hard limit in Termux's `RUN_COMMAND` service, read from its source rather than guessed: a background
+command's stdout and stderr are buffered and delivered through one `PendingIntent` **when the process exits** — there is no
+streaming path, and while a command runs the app cannot ask a second one what the first has downloaded. So an install driven
+from here was a screen that said nothing for one to twenty minutes (`proot-distro install` pulls an image: Alpine tens of MB,
+Ubuntu hundreds), which reads as a hang. Pasted into Termux the same command shows its download bar, and answers anything it
+wants confirmed. Removal keeps a confirmation dialog *before* the copy, because proot-distro 5.x asks no confirmation of its
+own and that command deletes the distro's data.
+
+Only read-only commands still run through Cline (`proot-distro list -q`, the environment probe, SSH probes), so nothing here
+waits on a download and `TermuxUiRunner` needs no timeout beyond its default 30 seconds. Each screen re-reads the truth when
+it is next resumed — `WorkspaceSelectorActivity.onResume` re-runs the probe, `DistroManagerActivity.onResume` re-lists — so a
+card that was offering an install disappears on its own once the command has finished in Termux.
+
+Everything here is still the CLI a user could run by hand, so nothing about the screens is a private contract that can drift
+from it — failures surface as proot-distro's own output (a TLS failure on an emulator, for instance, reads exactly like
+`proot-distro` says). Image references and container names are validated before anything is copied: a bad name should fail on
+this screen where it can be corrected, not three minutes later in a Termux scrollback.
 
 Things that are deliberate, and easy to undo by accident:
 
@@ -819,6 +833,30 @@ a silent-failure candidate:
 
 A started command cannot be cancelled, so a watchdog (request timeout + 15 s slack) settles anything
 Termux never answers. Without it, a killed task would leave the agent awaiting forever.
+
+### When "Grant permission" does nothing
+
+`com.termux.permission.RUN_COMMAND` is declared `dangerous` by Termux, so asking for it is an ordinary
+`ActivityCompat.requestPermissions` — but **that call does not always show a dialog**, and every silent path looks the
+same on screen: the callback arrives denied, the card repaints, and the button reads as broken. Three ways in:
+
+| Cause | What Android does | The fix on screen |
+| --- | --- | --- |
+| The user refused once and it was remembered (`Don't allow`) | answers denied immediately, no dialog | `Open permission settings` → `Settings → Apps → Cline → Permissions`; uninstall + reinstall also resets the answer |
+| No installed app declares the permission (the stale Google Play Termux) | answered denied — there is nothing to ask about | the card becomes `PERMISSION_UNAVAILABLE` and points at F-Droid / GitHub releases |
+| Two requests race: `MainActivity` asks on create while opening the picker, which asks too | one pending request per app; the loser gets no dialog | `RunCommandPermission.request` debounces, and `MainActivity` stays quiet whenever the picker is opening anyway |
+
+`RunCommandPermission` owns all of it. `declaration()` reads who defines the permission and at what protection level
+(`protectionLevel`, not the API 29 `getProtection()` — the floor here is 26); `resolve()` splits a denial into *refused
+in a dialog* versus *answered with no dialog*, because Android reports neither, using elapsed time plus
+`shouldShowRequestPermissionRationale`; and the picker turns the second case into
+`RequirementFixes.permissionStallMessage` next to an `Open permission settings` button. That page is
+`android.intent.action.MANAGE_APP_PERMISSIONS`, which is **not** a public constant at `compileSdk = 34` (checked with
+`javap` against `android.jar`), so its action string and extra are spelled out, with `ACTION_APPLICATION_DETAILS_SETTINGS`
+as the fallback. Neither is probed with `resolveActivity`: Android 11+ package visibility can hide Settings from a query
+while still letting the intent launch.
+
+The grant is only the first of Termux's gates — `allow-external-apps` and "opened once" follow, each with its own card.
 
 **Verified on device (API 35 x86_64 emulator, Termux v0.118.3 installed):** Kotlin compiles and links
 against `javet-node-android:6.0.3`; `libjavet-node-android.v.6.0.3.so` loads straight out of the APK;

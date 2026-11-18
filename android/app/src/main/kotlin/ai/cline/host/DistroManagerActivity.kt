@@ -16,10 +16,15 @@ import androidx.appcompat.app.AppCompatActivity
 /**
  * Install and remove the Linux distros that appear in [WorkspaceSelectorActivity].
  *
- * Everything here is `proot-distro`, run inside Termux — the same tool a user would run by hand, so nothing about this
- * screen is a private contract that can drift from the CLI. proot-distro 5.x works from OCI images: `list -q` prints one
- * installed container per line, `install <image>[:tag] [-n name]` pulls and unpacks one, and `remove <name>` deletes it
- * without asking (hence the confirmation dialog below — that destroys the distro's data, not just its download).
+ * Everything here is `proot-distro`, the same tool a user would run by hand, so nothing about this screen is a private
+ * contract that can drift from the CLI. proot-distro 5.x works from OCI images: `list -q` prints one installed container
+ * per line, `install <image>[:tag] [-n name]` pulls and unpacks one, and `remove <name>` deletes it without asking.
+ *
+ * Only the read-only listing runs through Cline. Installing and removing are handed to Termux as a copied command —
+ * [Fix.COPY_COMMAND] explains why: `RUN_COMMAND` returns output only when the process exits, so a download driven from
+ * here is a silent screen for minutes, while the same line pasted into Termux shows its progress and answers anything it
+ * wants confirmed. Removal additionally destroys the distro's data, so it keeps a confirmation dialog before the command
+ * is even copied.
  */
 class DistroManagerActivity : AppCompatActivity() {
 
@@ -31,6 +36,14 @@ class DistroManagerActivity : AppCompatActivity() {
 
 	/** Set while a command is in flight so [onResume] does not start a second one behind it. */
 	private var working = false
+
+	/**
+	 * What to show after the next resume, when the reason for leaving was a copied command.
+	 *
+	 * The refresh that runs on resume otherwise clears the status line, which leaves someone who just ran
+	 * `proot-distro install` in Termux back at "No distros installed yet." with no explanation of what they are looking at.
+	 */
+	private var returnNote: String? = null
 
 	private lateinit var statusView: TextView
 	private lateinit var installedList: LinearLayout
@@ -44,14 +57,18 @@ class DistroManagerActivity : AppCompatActivity() {
 		super.onCreate(savedInstanceState)
 		runner = TermuxUiRunner(this)
 		setContentView(buildView())
-		TermuxUiRunner.ensurePermission(this)
+		RunCommandPermission.request(this)
 	}
 
 	/** Re-read after coming back to this screen; a stale list here would offer to remove a distro that is already gone. */
 	override fun onResume() {
 		super.onResume()
 		if (!working) {
-			loadInstalled()
+			// Coming back from Termux is the moment a copied install or removal has finished. The refresh says nothing
+			// about why the user was sent away, and this screen cannot see the command end — so repeat the reason once.
+			val note = returnNote
+			returnNote = null
+			loadInstalled(statusAfter = note)
 		}
 	}
 
@@ -84,8 +101,9 @@ class DistroManagerActivity : AppCompatActivity() {
 		column.addView(
 			ScreenUi.body(
 				context,
-				"This downloads a Linux image through Termux — from Docker Hub unless you name another registry or give " +
-					"a URL. It can take several minutes; keep this screen open while it runs.",
+				"Cline copies the command and opens Termux; you press Enter there. A download shows its progress in " +
+					"Termux, which is more than this screen could tell you. Size depends on the image — Alpine is tens of " +
+					"megabytes, a full Ubuntu image is hundreds — so check your connection first.",
 			).apply { setPadding(0, 0, 0, ScreenUi.dp(context, 10)) },
 		)
 
@@ -99,7 +117,7 @@ class DistroManagerActivity : AppCompatActivity() {
 				setOnClickListener {
 					imageInput.setText(image)
 					nameInput.setText("")
-					setStatus("Ready to install $image. Press Install when you mean it.", ScreenUi.MUTED)
+					setStatus("Ready to install $image. Press “$COPY_INSTALL_LABEL” and run it in Termux.", ScreenUi.MUTED)
 				}
 			}
 			actionViews.add(button)
@@ -112,8 +130,8 @@ class DistroManagerActivity : AppCompatActivity() {
 		column.addView(nameInput)
 
 		val installButton = Button(context).apply {
-			text = "Install"
-			setOnClickListener { confirmInstall() }
+			text = COPY_INSTALL_LABEL
+			setOnClickListener { copyInstall() }
 		}
 		actionViews.add(installButton)
 		column.addView(installButton)
@@ -128,7 +146,7 @@ class DistroManagerActivity : AppCompatActivity() {
 		}
 	}
 
-	private fun loadInstalled(keepStatus: Boolean = false) {
+	private fun loadInstalled(statusAfter: String? = null) {
 		if (!runner.ready()) {
 			installed = emptyList()
 			renderInstalled(unavailableMessage())
@@ -144,15 +162,17 @@ class DistroManagerActivity : AppCompatActivity() {
 			}
 			installed = parseInstalled(output.stdout)
 			renderInstalled(if (installed.isEmpty()) NO_DISTROS else "")
-			// The refresh clears its own progress line, except when it follows an install or a removal — that message is
-			// the thing the user needs to see, and it would otherwise vanish a second later.
-			if (!keepStatus) {
-				setStatus("", ScreenUi.MUTED)
-			}
+			setStatus(statusAfter.orEmpty(), if (statusAfter == null) ScreenUi.MUTED else ScreenUi.OK)
 		}
 	}
 
-	private fun confirmInstall() {
+	/**
+	 * Validate the image and name, then put `proot-distro install …` on the clipboard and open Termux.
+	 *
+	 * Validation still happens here, before anything is copied: a bad image reference should fail on this screen where it
+	 * can be corrected, not three minutes later in a Termux scrollback the user has to read.
+	 */
+	private fun copyInstall() {
 		val image = imageInput.text.toString().trim()
 		val name = nameInput.text.toString().trim()
 		when {
@@ -173,36 +193,16 @@ class DistroManagerActivity : AppCompatActivity() {
 				return
 			}
 		}
-		AlertDialog.Builder(this)
-			.setTitle("Install $image?")
-			.setMessage(
-				"Download size depends on the image: Alpine is tens of megabytes, a full Ubuntu image is hundreds. " +
-					"On a metered connection, install only what you came for.",
-			)
-			.setPositiveButton("Install") { _, _ -> install(image, name) }
-			.setNegativeButton("Cancel", null)
-			.show()
+		handOver(installCommand(image, name), "Copied. Run it in Termux — the download shows there, not here.")
 	}
 
-	private fun install(image: String, name: String) {
-		val script = buildString {
-			append("proot-distro install ")
-			if (name.isNotEmpty()) {
-				append("-n ").append(TermuxRunCommandClient.shq(name)).append(' ')
-			}
-			append(TermuxRunCommandClient.shq(image))
+	/** The line proot-distro needs for one image, quoted the way [TermuxRunCommandClient] would run it. */
+	private fun installCommand(image: String, name: String): String = buildString {
+		append("proot-distro install ")
+		if (name.isNotEmpty()) {
+			append("-n ").append(TermuxRunCommandClient.shq(name)).append(' ')
 		}
-		beginWork("Installing $image — downloading and unpacking can take several minutes.")
-		runner.run(script, TermuxUiRunner.INSTALL_TIMEOUT_MS) { output ->
-			endWork()
-			if (!output.ok) {
-				setStatus("Install failed: " + output.detail(), ScreenUi.ERROR)
-				return@run
-			}
-			loadInstalled(keepStatus = true)
-			val created = name.ifEmpty { image.substringBefore('@').substringBefore(':').substringAfterLast('/') }
-			setStatus("Installed $created. Go back to choose it as your workspace.", ScreenUi.OK)
-		}
+		append(TermuxRunCommandClient.shq(image))
 	}
 
 	private fun confirmRemove(distro: String) {
@@ -210,26 +210,32 @@ class DistroManagerActivity : AppCompatActivity() {
 			.setTitle("Remove $distro?")
 			.setMessage(
 				"This deletes the container and everything inside it — installed packages, its home directory, your " +
-					"project if you kept it in there. Files under Termux's own home are not touched.",
+					"project if you kept it in there. Files under Termux's own home are not touched.\n\n" +
+					"Cline copies the command and opens Termux; nothing is deleted until you run it there.",
 			)
-			.setPositiveButton("Remove") { _, _ -> remove(distro) }
+			.setPositiveButton("Copy the command") { _, _ ->
+				handOver(
+					"proot-distro remove " + TermuxRunCommandClient.shq(distro),
+					"Copied. Run it in Termux to delete $distro, then come back — this list refreshes itself.",
+				)
+			}
 			.setNegativeButton("Keep it", null)
 			.show()
 	}
 
-	private fun remove(distro: String) {
-		beginWork("Removing $distro…")
-		runner.run("proot-distro remove " + TermuxRunCommandClient.shq(distro)) { output ->
-			endWork()
-			if (!output.ok) {
-				setStatus("Could not remove $distro: " + output.detail(), ScreenUi.ERROR)
-				return@run
-			}
-			loadInstalled(keepStatus = true)
-			setStatus("Removed $distro.", ScreenUi.OK)
+	/**
+	 * Copy [command], open Termux, and say what happens next.
+	 *
+	 * The status line names the round trip — run it there, come back here — because the screen cannot see the command
+	 * finish, and a user who does not know that presses nothing further and concludes the install did nothing.
+	 */
+	private fun handOver(command: String, message: String) {
+		if (!RequirementFixes.copyAndOpenTermux(this, command)) {
+			return
 		}
+		returnNote = "If that finished in Termux, the list above is up to date — install another or go back to work."
+		setStatus(message, ScreenUi.OK)
 	}
-
 
 	private fun renderInstalled(note: String) {
 		val context = this
@@ -311,6 +317,9 @@ class DistroManagerActivity : AppCompatActivity() {
 		)
 
 		private const val NO_DISTROS = "No distros installed yet."
+
+		/** The install button's label: nothing here runs on its own, so the label says where the command goes. */
+		private const val COPY_INSTALL_LABEL = "Copy the install command and open Termux"
 
 		/** proot-distro's own rule for container names, enforced here so a bad name fails before a download starts. */
 		private val CONTAINER_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")

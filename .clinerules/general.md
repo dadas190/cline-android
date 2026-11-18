@@ -309,6 +309,23 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **A rejected RPC is invisible.** The webview swallows `askResponse` rejections (unhandled promise rejection in the page,
   draft restored, nothing said), so any host-side failure path must also move the turn phase (`tracker.turnFailed()`) —
   that is the only thing the user can see. Grep logcat for `Uncaught (in promise)` before concluding "the tap did nothing".
+- **Termux's `RUN_COMMAND` cannot stream, so nothing slow or mutating runs in-app.** Background mode buffers stdout/stderr
+  and delivers them through one `PendingIntent` **when the process exits** (read `TermuxService`/`AppShell` in termux-app —
+  there is no incremental path, and while a command is running a second one cannot ask how far the first got). So
+  `proot-distro install` driven from Cline was a screen that said nothing for 1–20 minutes, which reads as a hang. Every
+  command that changes something — `pkg install -y proot-distro`, `pkg install -y openssh`, `proot-distro install/remove`,
+  the `allow-external-apps` line — is offered as **Copy the command and open Termux** (`Fix.COPY_COMMAND`,
+  `RequirementFixes.copyAndOpenTermux`, which returns false when Termux cannot be opened so the caller does not claim
+  "copied"). Only read-only probes run automatically, which is why `TermuxUiRunner` needs no timeout above its 30s default —
+  do not reintroduce an install-in-app "because it's more convenient". Cards/rows must therefore say the round trip
+  ("run it there, come back here"), and each screen re-probes in `onResume` so a satisfied requirement clears itself.
+- **Force a missing-package card without uninstalling anything:**
+  `adb shell "run-as com.termux mv files/usr/bin/proot-distro files/usr/bin/proot-distro.hidden"`, reopen the picker, restore
+  with the reverse `mv`. These native screens *are* visible to `uiautomator` (unlike the WebView cases):
+  `adb exec-out uiautomator dump /dev/tty | tr '>' '\n' | grep -o 'text="[^"]*"'`, and the same pipe gives `bounds=` for taps.
+  Two traps while driving them: tapping a copy button brings Termux forward, and Termux's own `POST_NOTIFICATIONS` dialog can
+  then steal focus and eat the next tap; `adb shell input text` intermittently dies with `cmd: Failure calling service input`
+  on this AVD, so don't build a check that depends on typing into the terminal.
 - **Termux has three gates, and the Android permission is not one of them.** (1) `com.termux.permission.RUN_COMMAND`
   granted (`dumpsys package ai.cline.host | grep RUN_COMMAND`); (2) Termux's own `allow-external-apps=true` in
   `~/.termux/termux.properties` — default false, no per-app UI switch; (3) **Termux must have been opened once**, or
@@ -317,6 +334,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `adb shell "run-as com.termux ls /data/data/com.termux/files/usr/bin/bash"`; fix 2 and 3 from adb / by launching Termux
   (`monkey -p com.termux -c android.intent.category.LAUNCHER 1`). Every workspace file read goes through Termux too, so
   when it is blocked the agent loses `AGENTS.md`/rules silently.
+- **`requestPermissions` for Termux's `RUN_COMMAND` can answer without ever showing a dialog** — which is what "I tap
+  Grant permission and nothing happens" means. Three ways in: Android remembers a refusal (`Don't allow`) and answers the
+  next request instantly with no UI; no installed app declares the permission (the stale Google Play Termux), so there is
+  nothing to ask about; or two Activities race — `MainActivity` asked on create while opening the picker, which asks too,
+  and only one request per app can be pending. `android/app/src/main/kotlin/ai/cline/host/RunCommandPermission.kt` owns
+  all three: `declaration()` reads who defines the permission and at what protection level (use the deprecated
+  `protectionLevel` field — `getProtection()` is API 29 and the floor here is 26), `resolve()` splits a denial into
+  refused-in-a-dialog vs answered-silently from elapsed time plus `shouldShowRequestPermissionRationale`, because Android
+  reports neither, and every permission card carries **Open permission settings** beside Grant. That page's action
+  `android.intent.action.MANAGE_APP_PERMISSIONS` is *not* a public constant at `compileSdk = 34` (`javap` against
+  `android.jar`), so it is a literal string with an `ACTION_APPLICATION_DETAILS_SETTINGS` fallback, launched without
+  `resolveActivity` — package visibility can hide Settings from the query while still letting the intent launch. With no
+  adb, the only other way back from a remembered refusal is uninstall + reinstall, which resets the answer.
 - **Host→webview state frames carry their payload as a JSON *string***: `{type:"grpc_response",grpc_response:{message:
   {stateJson:"…"}}}`, and outbound is `{type:"grpc_request",grpc_request:{service:"cline.TaskService",method,text,…}}`.
   A CDP hook that walks the frame for `clineMessages` finds nothing and reports "no rows" — parse `stateJson` first. Same

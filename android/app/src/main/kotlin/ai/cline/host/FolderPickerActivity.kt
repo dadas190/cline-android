@@ -52,7 +52,7 @@ class FolderPickerActivity : AppCompatActivity() {
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
 		runner = TermuxUiRunner(this)
-		TermuxUiRunner.ensurePermission(this)
+		RunCommandPermission.request(this)
 
 		val chosen = WorkspaceTarget.fromIntent(intent, sshStore)
 		target = chosen

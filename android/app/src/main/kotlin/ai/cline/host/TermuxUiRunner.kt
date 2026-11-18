@@ -1,12 +1,8 @@
 package ai.cline.host
 
-import android.app.Activity
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
@@ -114,31 +110,12 @@ class TermuxUiRunner(context: Context) {
 	companion object {
 		const val DEFAULT_TIMEOUT_MS = 30_000L
 
-		/** `proot-distro install` pulls an image over the network; nothing else here needs more than the default. */
-		const val INSTALL_TIMEOUT_MS = 20L * 60L * 1000L
-
 		/** Enough of a command's tail to diagnose a failure without filling the screen with a download log. */
 		private const val MAX_DETAIL_LINES = 12
 
-		private const val PERMISSION_REQUEST = 4711
-
-		/**
-		 * Ask for Termux's RUN_COMMAND permission when we do not have it yet.
-		 *
-		 * [MainActivity] requests it too, but the picker can be the app's first screen — before any engine exists — and
-		 * these screens are reachable from there. Without the grant every command settles immediately with "permission
-		 * has not been granted", which reads like a broken feature rather than something the user can fix.
-		 */
-		fun ensurePermission(activity: Activity) {
-			if (ContextCompat.checkSelfPermission(activity, TermuxRunCommandClient.PERMISSION_RUN_COMMAND) !=
-				PackageManager.PERMISSION_GRANTED
-			) {
-				ActivityCompat.requestPermissions(
-					activity,
-					arrayOf(TermuxRunCommandClient.PERMISSION_RUN_COMMAND),
-					PERMISSION_REQUEST,
-				)
-			}
-		}
+		// Nothing here installs anything: [Fix.COPY_COMMAND] hands `pkg install` and `proot-distro install` to the user
+		// to run in Termux, so no screen waits on a multi-minute download and no long timeout is needed. Asking Android
+		// for the grant lives in [RunCommandPermission], which both this app's Activities share: the request can be
+		// answered without any dialog, and two screens asking each other is one of the ways that happens.
 	}
 }

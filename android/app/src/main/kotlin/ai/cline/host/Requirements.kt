@@ -1,11 +1,12 @@
 package ai.cline.host
 
-import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 
 /**
@@ -41,9 +42,6 @@ object Requirements {
 
 	/** Outlasts [SshTarget]'s short health-check `ConnectTimeout`, not a full 15-second handshake plus key generation. */
 	const val SSH_PROBE_TIMEOUT_MS = 25_000L
-
-	/** `pkg install` downloads from the Termux repositories; slower than a probe, far faster than an image pull. */
-	const val PACKAGE_TIMEOUT_MS = 5L * 60L * 1000L
 
 	/**
 	 * The fix for the one blocker that cannot be automated: Termux will not run the command that opens it to external
@@ -171,9 +169,17 @@ object Requirements {
 	 * The local half of [diagnose]: what is already wrong before a command has been tried.
 	 *
 	 * Null means "worth probing" — not "ready": the probe still decides whether Termux will actually take orders.
+	 *
+	 * [permissionAskable] comes from [RunCommandPermission.declaration] and separates a grant that is waiting to be
+	 * given from one Android cannot ask for at all, because no installed app declares the permission as a runtime one.
 	 */
-	fun localBlocker(termuxInstalled: Boolean, permissionGranted: Boolean): TermuxBlocker? = when {
+	fun localBlocker(
+		termuxInstalled: Boolean,
+		permissionGranted: Boolean,
+		permissionAskable: Boolean = true,
+	): TermuxBlocker? = when {
 		!termuxInstalled -> TermuxBlocker.NOT_INSTALLED
+		!permissionGranted && !permissionAskable -> TermuxBlocker.PERMISSION_UNAVAILABLE
 		!permissionGranted -> TermuxBlocker.PERMISSION
 		else -> null
 	}
@@ -187,7 +193,13 @@ object Requirements {
 					"until it is there — and it has to be opened once afterwards to finish setting itself up."
 			TermuxBlocker.PERMISSION ->
 				"Cline does not have Termux's Run Command permission. Allow it in the dialog; Termux may then ask you to " +
-					"approve this app in its own notification, too."
+					"approve this app in its own notification, too.\n\n" +
+					"If tapping “Grant permission” shows no dialog, Android has already been told not to ask: open " +
+					"Cline's permission settings below and switch the Termux entry on by hand."
+			TermuxBlocker.PERMISSION_UNAVAILABLE ->
+				"Cline cannot even ask for Termux's Run Command permission: nothing installed here declares it as a " +
+					"runtime permission, so Android would have no dialog to show. The Termux build on this phone is the " +
+					"cause — install it from F-Droid or its GitHub releases, then check again."
 			TermuxBlocker.NEVER_OPENED ->
 				"Termux is installed but has never been opened, so its shell does not exist yet. Open Termux once, let it " +
 					"finish setting up, then come back."
@@ -211,32 +223,61 @@ object Requirements {
 		TermuxBlocker.NONE -> "Not available yet."
 		TermuxBlocker.NOT_INSTALLED -> "Install Termux to use this."
 		TermuxBlocker.PERMISSION -> "Grant Cline Termux's Run Command permission to use this."
+		TermuxBlocker.PERMISSION_UNAVAILABLE -> "This Termux does not offer Cline the Run Command permission."
 		TermuxBlocker.NEVER_OPENED -> "Open Termux once to finish setting it up."
 		TermuxBlocker.EXTERNAL_APPS -> "Allow commands from other apps in Termux to use this."
 		TermuxBlocker.UNRESPONSIVE -> "Termux is not answering."
 		TermuxBlocker.UNKNOWN -> "Termux could not run a command."
 	}
 
-	/** What the user can do about this blocker, quickest fix first. */
+	/**
+	 * What the user can do about this blocker, quickest fix first.
+	 *
+	 * Both permission blockers offer [Fix.OPEN_PERMISSION_SETTINGS] rather than only the dialog: once Android has been
+	 * told not to ask, `requestPermissions` returns denied without any UI, and a card whose only button is "Grant
+	 * permission" then looks broken with no second route on screen.
+	 */
 	fun fixes(blocker: TermuxBlocker): List<Fix> = when (blocker) {
 		TermuxBlocker.NOT_INSTALLED -> listOf(Fix.INSTALL_TERMUX, Fix.INSTALL_TERMUX_GITHUB, Fix.RECHECK)
-		TermuxBlocker.PERMISSION -> listOf(Fix.GRANT_PERMISSION, Fix.OPEN_TERMUX, Fix.RECHECK)
+		TermuxBlocker.PERMISSION ->
+			listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX, Fix.RECHECK)
+		TermuxBlocker.PERMISSION_UNAVAILABLE ->
+			listOf(Fix.INSTALL_TERMUX, Fix.INSTALL_TERMUX_GITHUB, Fix.OPEN_PERMISSION_SETTINGS, Fix.RECHECK)
 		TermuxBlocker.NEVER_OPENED -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.ENABLE_EXTERNAL_APPS, Fix.RECHECK)
+		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.COPY_COMMAND, Fix.RECHECK)
 		TermuxBlocker.UNRESPONSIVE -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
 		TermuxBlocker.UNKNOWN -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
 		TermuxBlocker.NONE -> emptyList()
 	}
 
-	/** The sentence for an optional package that one option group needs. */
-	fun missingPackageMessage(pkg: TermuxPackage): String = when (pkg) {
-		TermuxPackage.PROOT_DISTRO ->
-			"proot-distro is not installed in Termux, so no Linux distro can be listed or entered. Install it and this " +
-				"screen offers the distros you can work in."
-		TermuxPackage.OPENSSH ->
-			"The OpenSSH client is not installed in Termux, so Cline cannot reach a remote machine. Install it and the " +
-				"saved connections become available."
+	/**
+	 * The sentence for an optional package that one option group needs.
+	 *
+	 * The command is printed and offered for copying rather than run here. `pkg install` sits on the network for a minute
+	 * or two, and Termux's `RUN_COMMAND` service reports back only once the process has exited — so a Cline-driven
+	 * install looks frozen at exactly the moment a user decides whether to wait, while the same line pasted into Termux
+	 * shows its download. Quoting it also means what lands on the clipboard can be read before anything is tapped.
+	 */
+	fun missingPackageMessage(pkg: TermuxPackage): String {
+		val why = when (pkg) {
+			TermuxPackage.PROOT_DISTRO ->
+				"proot-distro is not installed in Termux, so no Linux distro can be listed or entered."
+			TermuxPackage.OPENSSH ->
+				"The OpenSSH client is not installed in Termux, so Cline cannot reach a remote machine."
+		}
+		return "$why\n\n$PASTE_INSTRUCTIONS\n\n${pkg.installCommand}"
 	}
+
+	/**
+	 * How a copied command gets run, in the words the card uses.
+	 *
+	 * Spelled once because the same three steps apply to every command this app hands over — `pkg install`,
+	 * `allow-external-apps`, `proot-distro install` — and a card that explains only half of the round trip is how someone
+	 * ends up tapping "Check again" while the download is still running.
+	 */
+	private const val PASTE_INSTRUCTIONS =
+		"Tap “Copy the command and open Termux”, paste it there with a long press and press Enter. You will see it " +
+			"download as it goes. Come back here once Termux shows its prompt again and tap “Check again”."
 
 	/** What this app's own client writes when the grant is missing — matched before ever asking Termux. */
 	private const val PERMISSION_REFUSAL = "RUN_COMMAND permission has not been granted"
@@ -249,8 +290,21 @@ object Requirements {
 /**
  * Why nothing can run at all, as opposed to one option being unavailable. [NONE] means commands work; anything else
  * greys out the whole screen, because a workspace that cannot execute a command is not a choice worth making.
+ *
+ * [PERMISSION] and [PERMISSION_UNAVAILABLE] are split because their fixes are unrelated: one is a dialog to answer (or
+ * a Settings toggle left on "Don't allow"), the other means Android has nothing to ask about, so no dialog can appear
+ * however many times the button is tapped. Collapsing them is what makes "Grant permission does nothing" unexplainable.
  */
-enum class TermuxBlocker { NONE, NOT_INSTALLED, PERMISSION, NEVER_OPENED, EXTERNAL_APPS, UNRESPONSIVE, UNKNOWN }
+enum class TermuxBlocker {
+	NONE,
+	NOT_INSTALLED,
+	PERMISSION,
+	PERMISSION_UNAVAILABLE,
+	NEVER_OPENED,
+	EXTERNAL_APPS,
+	UNRESPONSIVE,
+	UNKNOWN
+}
 
 /** A package inside Termux that one option group needs: optional for the app, required for that group. */
 enum class TermuxPackage(val command: String, val label: String, val installCommand: String) {
@@ -270,13 +324,27 @@ enum class ConnectionHealth { UNKNOWN, CHECKING, WORKING, BROKEN }
 enum class Fix(val label: String) {
 	INSTALL_TERMUX("Install Termux"),
 	INSTALL_TERMUX_GITHUB("More download options"),
-
-	/** Runs `pkg install` for the package the card is about — the label is filled in by the caller with the name. */
-	INSTALL_PACKAGE("Install"),
 	GRANT_PERMISSION("Grant permission"),
+
+	/**
+	 * The system page where this app's permissions are switched by hand. The way out when Android will not show a
+	 * dialog — a refusal it remembered, or a permission no installed app declares.
+	 */
+	OPEN_PERMISSION_SETTINGS("Open permission settings"),
 	OPEN_TERMUX("Open Termux"),
 	OPEN_SSH_MANAGER("Manage SSH connections"),
-	ENABLE_EXTERNAL_APPS("Copy the command and open Termux"),
+
+	/**
+	 * Put the card's command on the clipboard and open Termux, so the user runs it there.
+	 *
+	 * This is how every command that changes something gets offered — `pkg install`, `proot-distro install`,
+	 * `proot-distro remove`, the `allow-external-apps` line. Termux's `RUN_COMMAND` service hands back stdout only when
+	 * the process has exited, so an install driven from here is a screen that says nothing for minutes while a download
+	 * runs; pasted into Termux the same command shows its progress, and the user can answer anything it asks. The
+	 * command itself is printed in the card, so what is about to be pasted is visible before the button is tapped.
+	 */
+	COPY_COMMAND("Copy the command and open Termux"),
+
 	RECHECK("Check again"),
 }
 
@@ -289,6 +357,10 @@ enum class Fix(val label: String) {
  * the only version of these actions that survives Termux changing its defaults.
  */
 object RequirementFixes {
+
+	/** The log tag for the routes that leave the app; each failure is one the user has to be told about. */
+	private const val TAG = "ClineRequirementFixes"
+
 	/** Open a URL in whatever the user uses for links. A phone with no browser gets told, not left staring at nothing. */
 	fun openUrl(context: Context, url: String) {
 		val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
@@ -315,24 +387,70 @@ object RequirementFixes {
 	/**
 	 * Put [command] on the clipboard and open Termux so it can be pasted.
 	 *
-	 * This is as far as the app can go with `allow-external-apps`: running the command would need the permission that
-	 * setting withholds. The toast says what to do with what is now on the clipboard, because a silent copy is invisible.
+	 * This is how every command that changes something gets offered, not just `allow-external-apps`: Termux reports a
+	 * `RUN_COMMAND` only when the process exits, so anything slow has to run where its output is visible — in Termux. The
+	 * toast says what to do with what is now on the clipboard, because a silent copy is invisible.
+	 *
+	 * @return false when Termux has no launcher activity to start, i.e. it is not installed; callers keep their own
+	 *   message off the screen in that case, since "copied" would be a promise they cannot keep.
 	 */
-	fun copyAndOpenTermux(context: Context, command: String) {
+	fun copyAndOpenTermux(context: Context, command: String): Boolean {
 		val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 		if (clipboard == null) {
 			toast(context, "Copy this in Termux:\n$command")
-			return
+			return false
 		}
 		clipboard.setPrimaryClip(ClipData.newPlainText("Termux setup command", command))
 		if (!openTermux(context)) {
-			return
+			return false
 		}
 		toast(context, "Copied. Paste it into Termux and run it.")
+		return true
 	}
 
-	/** Ask for Termux's `RUN_COMMAND` permission; the caller re-checks from `onRequestPermissionsResult`. */
-	fun grantPermission(activity: Activity) = TermuxUiRunner.ensurePermission(activity)
+	/**
+	 * Open the system page where this app's permissions are switched by hand.
+	 *
+	 * This is the only route left once Android has stopped showing the dialog — it remembers a refusal, and for a
+	 * permission declared `dangerous` by another app there is no other way back short of reinstalling. The per-app
+	 * permissions page is not in the public SDK at this compileSdk (`Settings.ACTION_MANAGE_APP_PERMISSIONS` does not
+	 * exist in android-34), so its action string and extra are spelled out, with the app's own details page as the
+	 * fallback that always exists.
+	 *
+	 * @return false when neither page could be opened; the toast then says where to go by hand, because a button that
+	 * silently opens nothing is the bug this whole path exists to avoid.
+	 */
+	fun openPermissionSettings(context: Context): Boolean {
+		val perAppPermissions = Intent("android.intent.action.MANAGE_APP_PERMISSIONS")
+			.putExtra(Intent.EXTRA_PACKAGE_NAME, context.packageName)
+		val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+
+		for (intent in listOf(perAppPermissions, appDetails)) {
+			try {
+				context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+				return true
+			} catch (error: Exception) {
+				// Resolved by hand rather than with `resolveActivity`: package visibility on Android 11+ can hide the
+				// Settings app from a query while still letting the intent launch, so a null answer here would skip a
+				// page that works.
+				Log.w(TAG, "permission settings page did not open: ${error.message}")
+			}
+		}
+		toast(context, "Open Settings → Apps → Cline → Permissions and allow the Termux entry by hand.")
+		return false
+	}
+
+	/**
+	 * What to show after a request came back denied with no dialog: why it happened, and the one action that still can.
+	 *
+	 * [declaration] is quoted rather than paraphrased because its two failure halves need different sentences — an old
+	 * Termux build cannot be fixed from the permission page, and a remembered refusal cannot be fixed by reinstalling.
+	 */
+	fun permissionStallMessage(declaration: RunCommandPermission.Declaration): String =
+		declaration.problem()
+			?: "Android refused without asking you, which means this app is already set to “Don't allow” for Termux's " +
+				"Run Command permission. Open its permission settings and switch it on — or uninstall and reinstall " +
+				"Cline, which resets the answer and brings the dialog back."
 
 	private fun toast(context: Context, message: String) {
 		Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()

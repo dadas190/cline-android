@@ -13,11 +13,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
@@ -58,7 +57,6 @@ class MainActivity : AppCompatActivity() {
 		 */
 		private const val HOST_ORIGIN = "https://appassets.androidplatform.net"
 		private const val ENTRY_URL = "$HOST_ORIGIN/assets/webview/index.html"
-		private const val RUN_COMMAND_REQUEST = 4711
 
 		/**
 		 * Close Cline entirely. `finishAndRemoveTask` only takes a task down when the Activity calling it is that task's
@@ -185,17 +183,20 @@ class MainActivity : AppCompatActivity() {
 			setOf(HOST_ORIGIN),
 		)
 
-		requestRunCommandPermissionIfNeeded()
-
 		val host = ClineHostEngine(applicationContext)
 		engine = host
 		val workspace = WorkspaceStore(this).active()?.takeIf { stillConfigured(it) }
 		if (workspace == null) {
 			// No workspace chosen yet means nothing can execute, and booting anyway would leave every tool call answered
 			// "no execution target" with nothing in the chat to fix it. Ask first; `recreate()` boots once there is an answer.
+			//
+			// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
+			// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
+			// first-run "Grant permission" button ends up looking like it does nothing.
 			Log.i(TAG, "no workspace chosen yet; opening the picker before starting the host")
 			openWorkspacePicker()
 		} else {
+			requestRunCommandPermissionIfNeeded()
 			// A stored workspace can be unrunnable — a distro that has since been removed, a host that no longer
 			// resolves. The host says so at boot; rather than leave the app where every command fails, ask for another.
 			host.onHostWarn = { message ->
@@ -324,18 +325,12 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	private fun requestRunCommandPermissionIfNeeded() {
-		if (ContextCompat.checkSelfPermission(this, TermuxRunCommandClient.PERMISSION_RUN_COMMAND) ==
-			PackageManager.PERMISSION_GRANTED
-		) {
+		if (RunCommandPermission.isGranted(this)) {
 			return
 		}
 		// Termux owns this permission: the system dialog appears, and Termux then asks the user to
 		// allow this package in its own settings. Commands fail with a clear message until then.
-		ActivityCompat.requestPermissions(
-			this,
-			arrayOf(TermuxRunCommandClient.PERMISSION_RUN_COMMAND),
-			RUN_COMMAND_REQUEST,
-		)
+		RunCommandPermission.request(this)
 	}
 
 	override fun onRequestPermissionsResult(
@@ -344,8 +339,17 @@ class MainActivity : AppCompatActivity() {
 		grantResults: IntArray,
 	) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-		if (requestCode == RUN_COMMAND_REQUEST && grantResults.none { it == PackageManager.PERMISSION_GRANTED }) {
-			Log.w(TAG, "RUN_COMMAND not granted; tool calls will report a permission error")
+		if (RunCommandPermission.resolve(this, requestCode, grantResults) ==
+			RunCommandPermission.Outcome.DENIED_WITHOUT_DIALOG
+		) {
+			// The chat has no room for a requirement card, and this screen cannot open the right settings page without
+			// pulling the user out of a conversation mid-thought. Say what is wrong in one line and let the workspace
+			// screen — Back, or the picker — carry the buttons that actually fix it.
+			val message =
+				"Cline can't run commands: Android refused Termux's Run Command permission without asking again. " +
+					"Allow it under Settings → Apps → Cline → Permissions."
+			Log.w(TAG, message)
+			Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 		}
 	}
 
