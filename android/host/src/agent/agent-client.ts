@@ -88,6 +88,19 @@ export interface AgentClient {
 	listHistory?(options?: { limit?: number; offset?: number }): Promise<readonly HostSessionHistoryRecord[]>;
 	/** A stored session's transcript, projected into webview rows, for opening a task from history. */
 	readSessionTranscript?(sessionId: string): Promise<readonly HostClineMessage[]>;
+	/**
+	 * Continue a stored conversation that is on screen but no longer resident in the runtime.
+	 *
+	 * Opening a task from history only reads its transcript — the session itself was stopped when its turn ended.
+	 * The runtime takes a start that names an existing session id and carries that conversation's messages back, so
+	 * a follow-up typed into a saved chat lands in the same conversation instead of being refused. Returns the id
+	 * the conversation continues under (the same one, when the runtime accepts it).
+	 */
+	continueStoredSession?(
+		sessionId: string,
+		text: string,
+		options?: { images?: string[]; files?: string[] },
+	): Promise<string>;
 	/** Permanently deletes a stored session along with its transcript. */
 	deleteSession?(sessionId: string): Promise<boolean>;
 	/**

@@ -47,7 +47,12 @@ import { TermuxRunCommandBackend } from "./exec/termux";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import { registerMcpService } from "./mcp/service";
 import type { McpPort } from "./mcp/types";
-import type { HostProviderListing } from "./rpc/services/models-service";
+import type {
+	HostClineRecommendedModels,
+	HostProviderListing,
+	HostProviderModels,
+	HostStoredAuth,
+} from "./rpc/services/models-service";
 import type { ExecutionTargetProfile } from "./exec/types";
 
 // boot.js validates and reports the provider file through these, so the parsing rules stay in one
@@ -55,10 +60,20 @@ import type { ExecutionTargetProfile } from "./exec/types";
 export { parseProviderSelection, providerStatus } from "./agent/provider-config";
 export {
 	apiConfigurationForWebview,
+	applyProviderPatch,
 	mergeProviderSelection,
+	parseProviderFile,
+	providerConfigKey,
+	sameProvider,
 	selectionFromApiConfigurationPatch,
+	serializeProviderFile,
 } from "./agent/provider-config";
-export type { HostProviderSelection, HostSystemPromptContext } from "./agent/provider-config";
+export type {
+	HostProviderFile,
+	HostProviderProfile,
+	HostProviderSelection,
+	HostSystemPromptContext,
+} from "./agent/provider-config";
 
 // boot.js wires the HTTP bridge onto `globalThis.__clineHttp*`; the implementation lives in
 // `src/net/http-bridge.ts` so its queueing, cancellation and body handling are testable.
@@ -167,6 +182,16 @@ export interface HostStartOptions {
 	 * this; with none, signing in answers that this build cannot and the webview stays signed out.
 	 */
 	clineAccount?: ClineAccountBridge;
+	/**
+	 * A provider's model catalog, from the core bundle (`resolveProviderModelCatalog`). Every picker on the reused page
+	 * reads it through `ModelsService/resolveProviderModels`; with none that RPC answers "no catalog", which leaves
+	 * ClinePass — a card grid with no manual entry — with nothing to choose.
+	 */
+	providerModels?: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<HostProviderModels>;
+	/** Cline's curated recommended / free / ClinePass lists (`clineRecommendedModels`), for the featured cards. */
+	clineRecommendedModels?: () => Promise<HostClineRecommendedModels>;
+	/** Whether the SDK holds credentials for a provider (`storedProviderAuth`) — `hasAccessToken` on the config panel. */
+	storedProviderAuth?: (providerId: string) => HostStoredAuth;
 	/**
 	 * The core bundle's `createApplyPatchExecutor`, so a patch is parsed by the same engine every other Cline host uses
 	 * while its reads and writes land on this workspace's execution target (`exec/patch-fs.ts`).
@@ -328,6 +353,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		// Cline sign-in, same arrangement: only the core bundle has the WorkOS client and the credential file.
 		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
+		// The model catalogs and the stored-credential probe also come from the core bundle; without them the pickers
+		// answer "no catalog" and `readProviderConfig` can only ever report "not signed in".
+		...(options.providerModels ? { providerModels: options.providerModels } : {}),
+		...(options.clineRecommendedModels ? { clineRecommendedModels: options.clineRecommendedModels } : {}),
+		...(options.storedProviderAuth ? { storedProviderAuth: options.storedProviderAuth } : {}),
 	});
 
 	// The MCP panel is registered whether or not a runtime came with this build: reads answer an empty list, and edits

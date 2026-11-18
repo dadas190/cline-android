@@ -9,7 +9,13 @@
 
 import type { AgentClient } from "./agent/agent-client";
 import { isHostInbound, type HostInbound, type HostOutbound } from "./protocol";
-import { registerBootServices, type BridgeLogger, type HostBridge, type ProviderSettingsWriter } from "./rpc/boot-services";
+import {
+	registerBootServices,
+	type BootServiceHooks,
+	type BridgeLogger,
+	type HostBridge,
+	type ProviderSettingsWriter,
+} from "./rpc/boot-services";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import type { ClineAccountBridge } from "./rpc/services/account-service";
 import { RpcRouter } from "./rpc/router";
@@ -84,6 +90,16 @@ export function createAndroidHost(options: {
 	 * that this build cannot, leaving the webview signed out (see `rpc/services/account-service.ts`).
 	 */
 	clineAccount?: ClineAccountBridge;
+	/**
+	 * A provider's model list, from the SDK catalog in the core bundle. This is what every picker on the reused page
+	 * reads; omit it and `resolveProviderModels` answers "no catalog", which a dropdown tolerates and ClinePass's card
+	 * grid does not (see `rpc/services/models-service.ts`).
+	 */
+	providerModels?: BootServiceHooks["providerModels"];
+	/** Cline's curated recommended / free / ClinePass lists, for the featured cards on those panels. */
+	clineRecommendedModels?: BootServiceHooks["clineRecommendedModels"];
+	/** Stored credentials the SDK holds for a provider — the Cline account token behind `cline` / `cline-pass`. */
+	storedProviderAuth?: BootServiceHooks["storedProviderAuth"];
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
 	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger, {
@@ -98,6 +114,9 @@ export function createAndroidHost(options: {
 		...(options.openFile ? { openFile: options.openFile } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
+		...(options.providerModels ? { providerModels: options.providerModels } : {}),
+		...(options.clineRecommendedModels ? { clineRecommendedModels: options.clineRecommendedModels } : {}),
+		...(options.storedProviderAuth ? { storedProviderAuth: options.storedProviderAuth } : {}),
 	});
 	if (options.agent) {
 		bridge.attachAgent(options.agent);

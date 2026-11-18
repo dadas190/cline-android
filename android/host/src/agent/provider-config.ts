@@ -158,23 +158,117 @@ export function parseProviderSelection(raw: unknown): HostProviderSelection | un
  * picked, which is what these tables are for. Anything not listed falls back to the generic model id and
  * `openAiBaseUrl` — the same slot Cline's own "OpenAI Compatible" provider writes to.
  */
+/**
+ * Ids that name the same endpoint family, so one provider's stored config answers for another's.
+ *
+ * `openai-compatible` is this host's spelling of the SDK registry's `openai`, and LM Studio speaks the Ollama
+ * key/endpoint conventions. Without folding these together, a device configured as `openai-compatible` would lose its
+ * key and base URL the moment the settings screen saved itself under `openai` — the page normalises that spelling
+ * (`useNormalizedApiConfiguration`), so both spellings arrive.
+ *
+ * `cline` and `cline-pass` are deliberately **not** folded together even though they share an account: their model
+ * ids come from different catalogs (`reflection/beam-free` vs `cline-pass/kimi-k3.1-pro`), and a shared entry would
+ * hand one provider the other's model id. The credential they share never lives here — it is the OAuth token in the
+ * SDK's `providers.json`, resolved by the runtime at turn time.
+ */
+const PROVIDER_FAMILY: Record<string, string> = {
+	openai: "openai",
+	"openai-compatible": "openai",
+	ollama: "ollama",
+	"lm-studio": "ollama",
+	lmstudio: "ollama",
+};
+
+/**
+ * The key a provider's config is stored under: one entry per family, otherwise the id as the registry spells it.
+ *
+ * Case is preserved for ids outside a family because `nousResearch` — a real registry id — is not lower-case, and the
+ * profile map is written back out to `provider.json` where a renamed key would look like a different provider.
+ */
+export function providerConfigKey(providerId: string): string {
+	const trimmed = providerId.trim();
+	return PROVIDER_FAMILY[trimmed.toLowerCase()] ?? trimmed;
+}
+
+/** True when both ids name the same provider, so config for one answers a question about the other. */
+export function sameProvider(stored: string | undefined, requested: string | undefined): boolean {
+	if (!stored || !requested) {
+		return false;
+	}
+	return providerConfigKey(stored) === providerConfigKey(requested);
+}
+
+/**
+ * Ids used elsewhere for a provider the SDK registry names differently.
+ *
+ * The registry has `openai-compatible`, not `openai` — but `ApiProvider` in the reused webview spells OpenAI Compatible
+ * `openai` in its own enum, and normalization folds the two together, so a save can arrive with an id this SDK does not
+ * know. Storing it verbatim means the next turn asks the gateway for a provider that does not exist. Same story for
+ * `lm-studio` (older files pushed over adb) versus the registry's `lmstudio`.
+ */
+const PROVIDER_STORAGE_IDS: Record<string, string> = {
+	openai: "openai-compatible",
+	"lm-studio": "lmstudio",
+};
+
+/** The id to store and hand to the SDK for a provider the caller named some other way. */
+export function providerStorageId(providerId: string): string {
+	const trimmed = providerId.trim();
+	return PROVIDER_STORAGE_IDS[trimmed.toLowerCase()] ?? trimmed;
+}
+
 const BASE_URL_KEYS_BY_PROVIDER: Record<string, readonly string[]> = {
 	openai: ["openAiBaseUrl"],
 	"openai-compatible": ["openAiBaseUrl"],
 	ollama: ["ollamaBaseUrl", "openAiBaseUrl"],
 	"lm-studio": ["lmStudioBaseUrl", "openAiBaseUrl"],
+	lmstudio: ["lmStudioBaseUrl", "openAiBaseUrl"],
 	anthropic: ["anthropicBaseUrl"],
+	gemini: ["geminiBaseUrl"],
+	litellm: ["liteLlmBaseUrl", "openAiBaseUrl"],
+	requesty: ["requestyBaseUrl", "openAiBaseUrl"],
+	sapaicore: ["sapAiCoreBaseUrl"],
 };
 
 /**
  * Model-id fields per provider, **capitalised and without the mode prefix** (they get `actMode`/`planMode` glued on,
  * so `OpenAiModelId` becomes `actModeOpenAiModelId`). The generic `ApiModelId` is always tried last.
+ *
+ * Every entry exists because the reused webview keeps a model id per provider instead of one shared field:
+ * `getModeSpecificFields` / `syncModeConfigurations` in
+ * `apps/vscode/webview-ui/src/components/settings/utils/providerUtils.ts` read and write exactly these names for the
+ * selected provider. A provider missing from this table round-trips through nothing, which is how ClinePass looked
+ * broken twice over: the phone stored its model in the generic slot while the settings field and the chat footer read
+ * `actModeClinePassModelId` (so both showed a stale value), and a model chosen in that panel arrived in a field this
+ * host never read, so the save silently kept the old one. `test/provider-field-parity.test.ts` parses the webview's
+ * switch and fails when the two lists drift.
+ *
+ * Ids are the SDK registry's spellings (`lmstudio`, `huggingface`, `nousResearch`, `huawei-cloud-maas`); the older
+ * `lm-studio` alias stays because files pushed over adb used it. Providers with no model of their own (`dify`) or
+ * with a structured selector rather than a string (`vscode-lm`) are absent on purpose.
  */
 const MODEL_ID_KEYS_BY_PROVIDER: Record<string, readonly string[]> = {
+	openrouter: ["OpenRouterModelId"],
+	cline: ["ClineModelId"],
+	"cline-pass": ["ClinePassModelId"],
+	requesty: ["RequestyModelId"],
 	openai: ["OpenAiModelId"],
 	"openai-compatible": ["OpenAiModelId"],
 	ollama: ["OllamaModelId"],
+	lmstudio: ["LmStudioModelId"],
 	"lm-studio": ["LmStudioModelId"],
+	litellm: ["LiteLlmModelId"],
+	groq: ["GroqModelId"],
+	baseten: ["BasetenModelId"],
+	huggingface: ["HuggingFaceModelId"],
+	together: ["TogetherModelId"],
+	fireworks: ["FireworksModelId"],
+	"huawei-cloud-maas": ["HuaweiCloudMaasModelId"],
+	oca: ["OcaModelId"],
+	hicap: ["HicapModelId"],
+	aihubmix: ["AihubmixModelId"],
+	nousResearch: ["NousResearchModelId"],
+	"vercel-ai-gateway": ["VercelAiGatewayModelId"],
 };
 
 /** Secret slots per provider; `apiKey` is the shared one and always tried last. */
@@ -183,8 +277,58 @@ const API_KEY_KEYS_BY_PROVIDER: Record<string, readonly string[]> = {
 	"openai-compatible": ["openAiApiKey"],
 	ollama: ["ollamaApiKey"],
 	"lm-studio": ["ollamaApiKey"],
+	lmstudio: ["ollamaApiKey"],
 	anthropic: ["apiKey", "anthropicApiKey"],
+	openrouter: ["openRouterApiKey"],
+	cline: ["clineApiKey"],
+	"cline-pass": ["clineApiKey"],
+	requesty: ["requestyApiKey"],
+	litellm: ["liteLlmApiKey"],
+	groq: ["groqApiKey"],
+	baseten: ["basetenApiKey"],
+	huggingface: ["huggingFaceApiKey"],
+	together: ["togetherApiKey"],
+	fireworks: ["fireworksApiKey"],
+	"huawei-cloud-maas": ["huaweiCloudMaasApiKey"],
+	deepseek: ["deepSeekApiKey"],
+	gemini: ["geminiApiKey"],
+	xai: ["xaiApiKey"],
+	zai: ["zaiApiKey"],
+	qwen: ["qwenApiKey"],
+	moonshot: ["moonshotApiKey"],
+	doubao: ["doubaoApiKey"],
+	mistral: ["mistralApiKey"],
+	cerebras: ["cerebrasApiKey"],
+	sambanova: ["sambanovaApiKey"],
+	nebius: ["nebiusApiKey"],
+	asksage: ["asksageApiKey"],
+	"openai-native": ["openAiNativeApiKey"],
+	bedrock: ["awsBedrockApiKey"],
 };
+
+/**
+ * A provider's own field names in one of the tables above, tolerating how the id was spelled.
+ *
+ * The page, the SDK registry and files pushed over adb disagree on case (`LMStudio`) and spelling
+ * (`openai-compatible` vs `openai`), and a missed lookup is silent: the value simply goes to the generic slot, which
+ * is exactly the bug class these tables exist to prevent. So try exact id, lower-case id, and the family key.
+ */
+function providerSlotKeys(
+	table: Record<string, readonly string[]>,
+	providerId: string | undefined,
+): readonly string[] {
+	if (!providerId) {
+		return [];
+	}
+	const trimmed = providerId.trim();
+	for (const candidate of [trimmed, trimmed.toLowerCase(), providerConfigKey(trimmed)]) {
+		const keys = table[candidate];
+		if (keys && keys.length > 0) {
+			return keys;
+		}
+	}
+	return [];
+}
 
 /**
  * A settings save as it arrives over the bridge. Two shapes are seen and neither can be assumed:
@@ -233,6 +377,12 @@ export function apiConfigurationFields(patch: ProtoApiConfigurationShape | undef
 export function selectionFromApiConfigurationPatch(
 	patch: ProtoApiConfigurationShape | undefined,
 	mode: "plan" | "act" = "act",
+	/**
+	 * The provider currently on disk. Used only when the patch names no provider: with one slot per provider, a page
+	 * that saves its whole config carries several model ids, and the stored provider's own slot is the one that means
+	 * "the model in use". Without it a stale `actModeOpenRouterModelId` from an earlier provider could win.
+	 */
+	preferredProviderId?: string,
 ): Partial<HostProviderSelection> {
 	const options = apiConfigurationFields(patch);
 	if (!options) {
@@ -247,8 +397,13 @@ export function selectionFromApiConfigurationPatch(
 	// every known provider slot before falling back to the generic one: requiring the provider id in the
 	// same request is what silently discarded a model id typed into OpenAI Compatible.
 	const modelKeys = providerId
-		? (MODEL_ID_KEYS_BY_PROVIDER[providerId] ?? [])
-		: [...new Set(Object.values(MODEL_ID_KEYS_BY_PROVIDER).flat())];
+		? providerSlotKeys(MODEL_ID_KEYS_BY_PROVIDER, providerId)
+		: preferredProviderId
+			? [
+					...providerSlotKeys(MODEL_ID_KEYS_BY_PROVIDER, preferredProviderId),
+					...[...new Set(Object.values(MODEL_ID_KEYS_BY_PROVIDER).flat())],
+				]
+			: [...new Set(Object.values(MODEL_ID_KEYS_BY_PROVIDER).flat())];
 	// Provider-specific slot first, generic `…ApiModelId` last: a provider that fills both keeps them in sync, and
 	// the specific one is what that provider's own screen writes. The unprefixed spellings come after those, since
 	// they are what this host publishes back (so they can only ever be the value it already has).
@@ -266,7 +421,7 @@ export function selectionFromApiConfigurationPatch(
 		}
 	}
 
-	const baseUrlKeys = providerId ? BASE_URL_KEYS_BY_PROVIDER[providerId] : undefined;
+	const baseUrlKeys = providerId ? providerSlotKeys(BASE_URL_KEYS_BY_PROVIDER, providerId) : undefined;
 	let baseUrl: string | undefined;
 	for (const key of baseUrlKeys ?? ["openAiBaseUrl"]) {
 		baseUrl = text(options?.[key]);
@@ -275,7 +430,7 @@ export function selectionFromApiConfigurationPatch(
 		}
 	}
 
-	const apiKeyKeys = providerId ? (API_KEY_KEYS_BY_PROVIDER[providerId] ?? []) : [];
+	const apiKeyKeys = providerId ? providerSlotKeys(API_KEY_KEYS_BY_PROVIDER, providerId) : [];
 	let apiKey: string | undefined;
 	for (const key of [...apiKeyKeys, "apiKey"]) {
 		apiKey = text(options[key]);
@@ -314,6 +469,203 @@ export function mergeProviderSelection(
 }
 
 /**
+ * One provider's settings without its id — the map key in `HostProviderFile.profiles` is the id.
+ *
+ * Every field is optional, including `modelId`: a provider that has been given an API key but never a model still has
+ * a profile worth keeping, and dropping it would throw away the credential someone typed.
+ */
+export type HostProviderProfile = Partial<Omit<HostProviderSelection, "providerId">>;
+
+/**
+ * Everything `provider.json` holds: the provider a turn will use, plus what every other provider was configured with.
+ *
+ * The top-level fields are the active selection, exactly as they were before profiles existed, so a file written by an
+ * older build (or pushed over adb) reads unchanged and any reader outside the host keeps working. `profiles` appears
+ * only when some provider other than the active one has settings to remember.
+ */
+export interface HostProviderFile {
+	active?: HostProviderSelection;
+	profiles: Record<string, HostProviderProfile>;
+}
+
+/** A stored profile: same tolerance as `parseProviderSelection`, except a profile may legitimately have no model yet. */
+function parseProviderProfile(raw: unknown): HostProviderProfile | undefined {
+	if (typeof raw !== "object" || raw === null) {
+		return undefined;
+	}
+	const record = raw as Record<string, unknown>;
+	const settings = (typeof record.settings === "object" && record.settings !== null
+		? record.settings
+		: {}) as Record<string, unknown>;
+	const modelId = text(record.modelId);
+	const apiKey = text(record.apiKey) ?? text(settings.apiKey);
+	const baseUrl = text(record.baseUrl) ?? text(settings.baseUrl);
+	const headers = headerMap(record.headers ?? settings.headers);
+	const contextWindow = positiveInt(record.contextWindow ?? record.maxContextTokens ?? settings.contextWindow);
+	const maxInputTokens = positiveInt(record.maxInputTokens ?? settings.maxInputTokens);
+	const maxOutputTokens = positiveInt(record.maxOutputTokens ?? record.maxTokensPerTurn ?? settings.maxOutputTokens);
+	const temperature = finiteNumber(record.temperature ?? settings.temperature);
+	const reasoning = reasoningEffort(record.reasoningEffort ?? settings.reasoningEffort);
+	if (!modelId && !apiKey && !baseUrl) {
+		return undefined;
+	}
+	return {
+		...(modelId ? { modelId } : {}),
+		...(apiKey ? { apiKey } : {}),
+		...(baseUrl ? { baseUrl } : {}),
+		...(headers ? { headers } : {}),
+		...(contextWindow ? { contextWindow } : {}),
+		...(maxInputTokens ? { maxInputTokens } : {}),
+		...(maxOutputTokens ? { maxOutputTokens } : {}),
+		...(temperature !== undefined ? { temperature } : {}),
+		...(typeof record.thinking === "boolean" ? { thinking: record.thinking } : {}),
+		...(reasoning ? { reasoningEffort: reasoning } : {}),
+	};
+}
+
+/** Read `provider.json`. Never throws: an unreadable file means "nothing configured", not a host that will not boot. */
+export function parseProviderFile(raw: unknown): HostProviderFile {
+	const profiles: Record<string, HostProviderProfile> = {};
+	if (typeof raw === "object" && raw !== null) {
+		const stored = (raw as Record<string, unknown>).profiles;
+		if (typeof stored === "object" && stored !== null) {
+			for (const [providerId, value] of Object.entries(stored as Record<string, unknown>)) {
+				const profile = parseProviderProfile(value);
+				if (profile && text(providerId)) {
+					profiles[providerConfigKey(providerId)] = profile;
+				}
+			}
+		}
+	}
+	return { active: parseProviderSelection(raw), profiles };
+}
+
+/** The object to write. The active provider's fields stay at the top level so older readers still find them. */
+export function serializeProviderFile(file: HostProviderFile): Record<string, unknown> {
+	if (!file.active) {
+		return Object.keys(file.profiles).length > 0 ? { profiles: file.profiles } : {};
+	}
+	const { providerId: activeId, ...rest } = file.active;
+	return {
+		...rest,
+		providerId: activeId,
+		...(Object.keys(file.profiles).length > 0 ? { profiles: file.profiles } : {}),
+	};
+}
+
+/** The active selection as a storable profile (everything but the provider id). */
+function profileOf(selection: HostProviderSelection): HostProviderProfile | undefined {
+	const { providerId: _providerId, ...rest } = selection;
+	return Object.keys(rest).length > 0 ? rest : undefined;
+}
+/** Equal after trimming; headers and other objects compare by content. What a field echoed back from the page looks like. */
+function sameValue(held: unknown, incoming: unknown): boolean {
+	if (held === undefined || incoming === undefined) {
+		return false;
+	}
+	if (typeof held === "string" && typeof incoming === "string") {
+		return held.trim() === incoming.trim();
+	}
+	try {
+		return JSON.stringify(held) === JSON.stringify(incoming);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Strip the parts of a save that are really the provider being left behind speaking.
+ *
+ * The reused settings screen saves the **whole** `ApiConfiguration` on every change, not just what the user touched, and
+ * several fields have no owner: `apiKey` / `actModeApiModelId` hold whichever provider was last active, because the page
+ * publishes them generically (`apiConfigurationForWebview`) and reads them back through the same generic slot. So a save
+ * that names a new provider arrives carrying the old provider's credential and model in fields that look like they belong
+ * to whoever is being saved. Verified on device 2026-11-18: with OpenAI Compatible holding `mock/model-1`, tapping
+ * **ClinePass** stored `modelId: mock/model-1` — and a ClinePass turn then asked the gateway for a model that provider's
+ * catalog does not have.
+ *
+ * A value identical to what the provider being left holds therefore cannot be a new setting for the target: it is an echo,
+ * and dropping it lets the target's own parked profile (or the registry default) win. Anything genuinely different still
+ * applies, so typing a key or endpoint for the newly selected provider works in that same save.
+ */
+function dropEchoedValues(
+	previous: HostProviderSelection,
+	patch: Partial<HostProviderSelection>,
+): Partial<HostProviderSelection> {
+	const kept: Record<string, unknown> = {};
+	for (const [field, value] of Object.entries(patch)) {
+		if (field === "providerId" || !sameValue(previous[field as keyof HostProviderSelection], value)) {
+			kept[field] = value;
+		}
+	}
+	return kept as Partial<HostProviderSelection>;
+}
+
+/**
+ * Apply a settings save to the whole file, keeping every provider's config its own.
+ *
+ * The rule this exists for: **switching providers never carries a credential, an endpoint, or a model across.**
+ * Selecting ClinePass used to keep whatever key and base URL the previous provider had — verified on device, choosing
+ * ClinePass stored `baseUrl: https://ai.kokot.wtf/v1` with that provider's key, so every "ClinePass" request went back
+ * out to the user's own llama server. Worse, a typed key short-circuits the runtime's own credential lookup
+ * (`local-runtime-host.applyInitialOAuthCredentials` returns as soon as `config.apiKey` is set), so the signed-in
+ * account's token was never even tried: an account-backed provider cannot work while a stale key sits in the file.
+ *
+ * The provider being left behind is parked in `profiles`, so switching back restores it — what the desktop's
+ * per-provider store does, and what a Settings screen implies. A provider with nothing stored yet starts empty apart
+ * from its id; `defaultModelIdFor` is then the caller's chance to fill in the registry default (the model the desktop
+ * panel would have selected). With no default either, the save is refused rather than written half-configured, because a
+ * selection with no model cannot produce a turn.
+ *
+ * The second half of the rule lives in `dropEchoedValues`: the settings screen echoes the provider it was showing, so a
+ * switch arrives with the outgoing provider's key / endpoint / model still sitting in the un-owned fields. Those are
+ * dropped before merging, or "start from the target's own profile" would be undone by the page on every switch.
+ */
+export function applyProviderPatch(
+	file: HostProviderFile,
+	patch: Partial<HostProviderSelection>,
+	options: { defaultModelIdFor?(providerId: string): string | undefined } = {},
+): HostProviderFile | undefined {
+	const named = text(patch.providerId) ?? file.active?.providerId;
+	const target = named ? providerStorageId(named) : "";
+	if (!target) {
+		return undefined;
+	}
+	const key = providerConfigKey(target);
+	const profiles = { ...file.profiles };
+	const previous = file.active;
+	const switching = !!previous && !sameProvider(previous.providerId, target);
+	const incoming = switching && previous ? dropEchoedValues(previous, patch) : patch;
+
+	let base: Partial<HostProviderSelection>;
+	if (previous && sameProvider(previous.providerId, target)) {
+		base = { ...previous };
+	} else {
+		if (previous) {
+			const parked = profileOf(previous);
+			if (parked) {
+				profiles[providerConfigKey(previous.providerId)] = parked;
+			}
+		}
+		const stored = profiles[key];
+		base = stored ? { ...stored } : {};
+	}
+
+	const build = (modelId?: string): HostProviderSelection | undefined =>
+		parseProviderSelection({ ...base, ...incoming, providerId: target, ...(modelId ? { modelId } : {}) });
+
+	const merged = build() ?? (options.defaultModelIdFor ? build(options.defaultModelIdFor(target)) : undefined);
+	if (!merged) {
+		return undefined;
+	}
+	// The active provider lives at the top level; keeping a copy in `profiles` would let the two drift.
+	delete profiles[key];
+	return { active: merged, profiles };
+}
+
+
+
+/**
  * The model-id fields this provider's own screens read, in both modes.
  *
  * The webview keeps a model id per provider (`actModeOpenAiModelId`, `actModeOllamaModelId`, …) and resolves the
@@ -328,7 +680,7 @@ function modelIdFields(providerId: string, modelId: string): Record<string, unkn
 		actModeApiModelId: modelId,
 		planModeApiModelId: modelId,
 	};
-	for (const key of MODEL_ID_KEYS_BY_PROVIDER[providerId] ?? []) {
+	for (const key of providerSlotKeys(MODEL_ID_KEYS_BY_PROVIDER, providerId)) {
 		fields[`actMode${key}`] = modelId;
 		fields[`planMode${key}`] = modelId;
 	}

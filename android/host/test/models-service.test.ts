@@ -15,7 +15,10 @@ import {
 	modelIdsFromOpenAiPayload,
 	providerConfigResponse,
 	providerListingResponse,
+	type HostClineRecommendedModels,
 	type HostProviderListing,
+	type HostProviderModels,
+	type HostStoredAuth,
 	sameProvider,
 } from "../src/rpc/services/models-service";
 import type { HostOutbound } from "../src/protocol";
@@ -32,12 +35,21 @@ function setup(options: {
 	selection?: HostProviderSelection;
 	response?: { ok?: boolean; status?: number; payload?: unknown };
 	withFetch?: boolean;
+	/** The core bundle's catalog bridge (`resolveProviderModelCatalog`). */
+	catalog?: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<HostProviderModels>;
+	/** The core bundle's curated lists (`clineRecommendedModels`). */
+	recommended?: () => Promise<HostClineRecommendedModels>;
+	/** The core bundle's stored-credential probe (`storedProviderAuth`). */
+	storedAuth?: (providerId: string) => HostStoredAuth;
 }): Harness {
 	const frames: HostOutbound[] = [];
 	const router = new RpcRouter((frame) => frames.push(frame));
 	let current = options.selection;
 	const requests: string[] = [];
 	registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+		...(options.catalog ? { providerModels: options.catalog } : {}),
+		...(options.recommended ? { clineRecommendedModels: options.recommended } : {}),
+		...(options.storedAuth ? { storedProviderAuth: options.storedAuth } : {}),
 		providerSettings: {
 			save: (patch) => {
 				const merged = mergeProviderSelection(current, patch);
@@ -455,4 +467,163 @@ describe("ModelsService/listProviders", () => {
 		]);
 	});
 });
+
+/**
+ * `resolveProviderModels` — the pickers' data source (`useProviderModels`).
+ *
+ * A dropdown can live with an empty list; ClinePass's panel cannot: it renders one card per catalog entry with manual
+ * entry switched off, so before the core bundle supplied a catalog there was nothing to select and no way to learn a
+ * model id (`cline-pass/kimi-k3.1-pro` is not guessable). A failure answers `ok: false` with the reason rather than
+ * rejecting, because an error frame only reaches logcat while the page can show "couldn't load models" and retry.
+ */
+describe("ModelsService.resolveProviderModels", () => {
+	it("answers not-ok when no catalog bridge is attached", async () => {
+		const { router, frames } = setup({ selection: configured });
+
+		await call(router, "resolveProviderModels", { providerId: "cline-pass" }, "r-1");
+
+		expect(reply(frames, "r-1").message.ok).toBe(false);
+		expect(reply(frames, "r-1").error).toBeUndefined();
+	});
+
+	it("returns the catalog rows and its default model", async () => {
+		const asked: string[] = [];
+		const catalog: HostProviderModels = {
+			models: {
+				"cline-pass/kimi-k3.1-pro": { name: "Kimi K3.1 Pro", contextWindow: 200_000, maxTokens: 8192, inputPrice: 0 },
+				"text-embed-x": { name: "Embeddings" },
+			},
+			defaultModelId: "cline-pass/kimi-k3.1-pro",
+			source: "catalog",
+		};
+		const { router, frames } = setup({
+			catalog: async (providerId) => {
+				asked.push(providerId);
+				return catalog;
+			},
+		});
+
+		await call(router, "resolveProviderModels", { providerId: "cline-pass", requestId: "r-1" }, "r-1");
+
+		const message = reply(frames, "r-1").message;
+		expect(asked).toEqual(["cline-pass"]);
+		expect(message.ok).toBe(true);
+		expect(message.requestId).toBe("r-1");
+		expect(message.defaultModelId).toBe("cline-pass/kimi-k3.1-pro");
+		expect(message.models["cline-pass/kimi-k3.1-pro"]).toEqual({
+			name: "Kimi K3.1 Pro",
+			contextWindow: 200_000,
+			maxTokens: 8192,
+			inputPrice: 0,
+		});
+	});
+
+	it("drops a row whose numbers are not usable rather than feeding the page a NaN budget", async () => {
+		const { router, frames } = setup({
+			catalog: async () => ({
+				models: { "broken/model": { name: "Broken", contextWindow: Number.NaN, maxTokens: -1, outputPrice: 0 } },
+			}),
+		});
+
+		await call(router, "resolveProviderModels", { providerId: "openai-compatible" }, "r-2");
+
+		// `outputPrice: 0` survives — zero is a real price; the broken token counts do not.
+		expect(reply(frames, "r-2").message.models["broken/model"]).toEqual({ name: "Broken", outputPrice: 0 });
+	});
+
+	it("reports a catalog failure as ok:false with the reason, not an error frame", async () => {
+		const { router, frames } = setup({
+			catalog: async () => {
+				throw new Error("catalog endpoint returned 503");
+			},
+		});
+
+		await call(router, "resolveProviderModels", { providerId: "cline-pass" }, "r-3");
+
+		const response = reply(frames, "r-3");
+		expect(response.error).toBeUndefined();
+		expect(response.message.ok).toBe(false);
+		expect(response.message.error.message).toContain("503");
+	});
+
+	it("refuses a request that names no provider", async () => {
+		const { router, frames } = setup({ catalog: async () => ({ models: {} }) });
+
+		await call(router, "resolveProviderModels", {}, "r-4");
+
+		expect(reply(frames, "r-4").error).toBeDefined();
+	});
+});
+
+
+/** The curated lists behind the Cline / ClinePass featured cards. */
+describe("ModelsService.refreshClineRecommendedModelsRpc", () => {
+	it("passes the curated rows through under the proto's field names", async () => {
+		const payload: HostClineRecommendedModels = {
+			recommended: [{ id: "anthropic/claude-sonnet-4.5", name: "Claude Sonnet 4.5" }],
+			free: [{ id: "free-model", name: "Free Model", description: "try me" }],
+			clinePass: [{ id: "cline-pass/kimi-k3.1-pro", name: "Kimi K3.1 Pro" }],
+		};
+		const { router, frames } = setup({ recommended: async () => payload });
+
+		await call(router, "refreshClineRecommendedModelsRpc", {}, "r-5");
+
+		const message = reply(frames, "r-5").message;
+		expect(message.clinePass).toEqual([{ id: "cline-pass/kimi-k3.1-pro", name: "Kimi K3.1 Pro" }]);
+		expect(message.free).toEqual([{ id: "free-model", name: "Free Model", description: "try me" }]);
+	});
+
+	it("answers empty lists when the feed fails, so the cards fall back instead of erroring", async () => {
+		const { router, frames } = setup({
+			recommended: async () => {
+				throw new Error("feed unreachable");
+			},
+		});
+
+		await call(router, "refreshClineRecommendedModelsRpc", {}, "r-6");
+
+		expect(reply(frames, "r-6").error).toBeUndefined();
+		expect(reply(frames, "r-6").message.clinePass).toEqual([]);
+	});
+});
+
+/**
+ * `hasAccessToken` — the field an account-backed provider's panel is built off.
+ *
+ * The Cline token lives in the SDK's `providers.json`, not in this host's file, so a config response that hard-codes
+ * `false` tells a signed-in device it is signed out: the ClinePass panel swaps its account card for a sign-in prompt.
+ */
+describe("ModelsService.readProviderConfig and stored credentials", () => {
+	const signedIn: HostStoredAuth = { accessToken: true, refreshToken: true, accountId: "org_acct_123" };
+
+	it("reports the account token for a provider with nothing configured yet", async () => {
+		const { router, frames } = setup({ storedAuth: (providerId) => (providerId === "cline-pass" ? signedIn : {}) });
+
+		await call(router, "readProviderConfig", { value: "cline-pass" }, "r-7");
+
+		const message = reply(frames, "r-7").message;
+		expect(message.hasAccessToken).toBe(true);
+		expect(message.accountId).toBe("org_acct_123");
+		// Presence only: the token itself never crosses the bridge.
+		expect(message.accessToken).toBeUndefined();
+		expect(message.refreshToken).toBeUndefined();
+	});
+
+	it("still reports it beside a configured provider", async () => {
+		const { router, frames } = setup({ selection: configured, storedAuth: () => signedIn });
+
+		await call(router, "readProviderConfig", { value: "openai-compatible" }, "r-8");
+
+		expect(reply(frames, "r-8").message.hasAccessToken).toBe(true);
+	});
+
+	it("says signed out when nothing holds a token", async () => {
+		const { router, frames } = setup({ selection: configured });
+
+		await call(router, "readProviderConfig", { value: "cline-pass" }, "r-9");
+
+		expect(reply(frames, "r-9").message.hasAccessToken).toBe(false);
+	});
+});
+
 

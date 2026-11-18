@@ -21,13 +21,16 @@ import {
 	completeClineDeviceAuth,
 	createApplyPatchExecutor,
 	getClineDefaultSystemPrompt,
+	fetchClineRecommendedModels,
+	getProviderAuthStorageId,
 	ProviderSettingsManager,
+	resolveProviderConfig,
 	saveLocalProviderOAuthCredentials,
 	startClineDeviceAuth,
 	type AgentToolContext,
 } from "@cline/core";
 import { getProvider, getProviderIds, resolveProviderUsageCostDisplay } from "@cline/llms";
-import { getClineEnvironmentConfig } from "@cline/shared";
+import { getClineEnvironmentConfig, isChatCompatibleModel } from "@cline/shared";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
@@ -277,6 +280,183 @@ export async function listProviderListings(): Promise<HostProviderListing[]> {
 	);
 	return listings.filter((entry): entry is HostProviderListing => entry !== undefined);
 }
+
+/* ---------------------------------------------------------------------------
+ * Provider model catalogs
+ *
+ * Every model picker on the reused webview reads `ModelsService/resolveProviderModels`
+ * (`useProviderModels`). Until this existed Android answered `ok: false`, which a dropdown tolerates and a card grid
+ * does not: ClinePass renders one card per catalog entry with manual entry switched off, so its panel had nothing to
+ * offer — the provider looked selectable and then unusable. The answer comes from the same SDK call the desktop's
+ * catalog uses, over the app's HTTP bridge.
+ * ------------------------------------------------------------------------- */
+
+/** One catalog row, in the subset of `OpenRouterModelInfo` the picker needs. */
+export interface HostCatalogModelInfo {
+	name?: string;
+	description?: string;
+	contextWindow?: number;
+	maxTokens?: number;
+	supportsImages?: boolean;
+	supportsReasoning?: boolean;
+	supportsPromptCache?: boolean;
+	inputPrice?: number;
+	outputPrice?: number;
+	cacheReadsPrice?: number;
+	cacheWritesPrice?: number;
+}
+
+/** A provider's catalog as the host forwards it. */
+export interface HostModelCatalog {
+	models: Record<string, HostCatalogModelInfo>;
+	defaultModelId?: string;
+	/** "catalog" when the SDK resolved a model map, "registry" when only bundled metadata was available. */
+	source: string;
+}
+
+/** The desktop refreshes on demand; a phone should not re-fetch every time a dropdown opens. */
+const CATALOG_CACHE_MS = 5 * 60_000;
+
+/**
+ * The models a provider offers, resolved the way the desktop resolves them.
+ *
+ * `resolveProviderConfig` merges the bundled registry catalog with the live shared catalog (and, for the handful of
+ * providers that own their list, an authenticated call to their endpoint). It reads `globalThis.fetch`, which never
+ * settles in this runtime, so the call runs inside `withBridgedFetch` — the same door the sign-in flow uses.
+ *
+ * Non-chat rows are dropped: a catalog can carry embedding or transcription models, and offering one in a chat picker
+ * produces a turn that cannot work. Matching the desktop's filter (`filterChatModelMap`) keeps both hosts offering the
+ * same list.
+ */
+export async function resolveProviderModelCatalog(input: {
+	providerId: string;
+	fetch?: FetchLike;
+	apiKey?: string;
+	baseUrl?: string;
+	modelId?: string;
+}): Promise<HostModelCatalog> {
+	const providerId = (input?.providerId ?? "").trim();
+	if (!providerId) {
+		throw new Error("providerId is required");
+	}
+	const registryDefault = (await getProvider(providerId))?.defaultModelId;
+	const resolved = await withBridgedFetch(input.fetch, () =>
+		resolveProviderConfig(
+			providerId,
+			{ loadLatestOnInit: true, loadPrivateOnAuth: true, failOnError: false, cacheTtlMs: CATALOG_CACHE_MS },
+			{
+				providerId,
+				// Required by `ProviderConfig`; the catalog merge itself does not depend on it, but the endpoint-specific
+				// fetchers that do read config should see a model this provider actually serves rather than an empty string.
+				modelId: input.modelId || registryDefault || "",
+				...(input.apiKey ? { apiKey: input.apiKey } : {}),
+				...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+			},
+		),
+	);
+
+	const models: Record<string, HostCatalogModelInfo> = {};
+	for (const [modelId, info] of Object.entries(resolved?.knownModels ?? {})) {
+		if (!isChatCompatibleModel(info as never)) {
+			continue;
+		}
+		models[modelId] = catalogModelInfo(info);
+	}
+
+	const preferred = resolved?.modelId || registryDefault || "";
+	const defaultModelId = models[preferred] ? preferred : Object.keys(models)[0];
+	return {
+		models,
+		...(defaultModelId ? { defaultModelId } : {}),
+		source: resolved?.knownModels ? "catalog" : "registry",
+	};
+}
+
+/** SDK model metadata → the row shape `OpenRouterModelInfo` carries (same mapping as the desktop's shape adapter). */
+function catalogModelInfo(info: {
+	name?: string;
+	description?: string;
+	contextWindow?: number;
+	maxTokens?: number;
+	capabilities?: readonly string[];
+	modalities?: { input?: readonly string[] };
+	pricing?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+}): HostCatalogModelInfo {
+	const capabilities = new Set((info.capabilities ?? []).map((capability) => String(capability)));
+	// Modalities win when declared; capabilities are the fallback, because most bundled rows list them and nothing else.
+	const imageCapable = info.modalities?.input
+		? info.modalities.input.includes("image")
+		: capabilities.has("images") || capabilities.has("vision");
+	return {
+		...(info.name ? { name: info.name } : {}),
+		...(info.description ? { description: info.description } : {}),
+		...(typeof info.contextWindow === "number" ? { contextWindow: info.contextWindow } : {}),
+		...(typeof info.maxTokens === "number" ? { maxTokens: info.maxTokens } : {}),
+		...(info.modalities?.input || info.capabilities ? { supportsImages: imageCapable } : {}),
+		...(capabilities.size > 0 ? { supportsReasoning: capabilities.has("reasoning") } : {}),
+		...(capabilities.size > 0 ? { supportsPromptCache: capabilities.has("prompt-cache") } : {}),
+		...(typeof info.pricing?.input === "number" ? { inputPrice: info.pricing.input } : {}),
+		...(typeof info.pricing?.output === "number" ? { outputPrice: info.pricing.output } : {}),
+		...(typeof info.pricing?.cacheRead === "number" ? { cacheReadsPrice: info.pricing.cacheRead } : {}),
+		...(typeof info.pricing?.cacheWrite === "number" ? { cacheWritesPrice: info.pricing.cacheWrite } : {}),
+	};
+}
+
+
+
+/**
+ * Cline's curated lists — recommended, free, and the ClinePass plan's models.
+ *
+ * These drive the featured cards on the Cline and ClinePass panels (`refreshClineRecommendedModelsRpc`). The SDK call
+ * falls back to its bundled list when the feed is unreachable, so a phone with no connection still gets cards rather
+ * than an empty tab; it only needs the bridge for the live version.
+ */
+export async function clineRecommendedModels(
+	bridgeFetch?: FetchLike,
+): Promise<{ recommended: unknown[]; free: unknown[]; clinePass: unknown[] }> {
+	const data = await withBridgedFetch(bridgeFetch, () =>
+		fetchClineRecommendedModels({
+			baseUrl: getClineEnvironmentConfig().apiBaseUrl,
+			// Inside the bridge, `globalThis.fetch` is the app's — which is the whole point of calling it here. (The
+			// parameter is not named `fetch`: `typeof fetch` has to mean the global one this option is typed against.)
+			fetchImpl: globalThis.fetch as unknown as typeof fetch,
+		}),
+	);
+	return {
+		recommended: [...(data.recommended ?? [])],
+		free: [...(data.free ?? [])],
+		clinePass: [...(data.clinePass ?? [])],
+	};
+}
+
+/**
+ * Whether a provider has credentials the SDK holds — for `cline` and `cline-pass`, the Cline account's OAuth token.
+ *
+ * Reported on `readProviderConfig` as `hasAccessToken`: that field is what the ClinePass panel builds its account card
+ * (or its sign-in prompt) from, so answering "never" made a signed-in device look signed out. The storage id comes from
+ * the SDK's auth registry rather than a local guess, because ClinePass stores under `cline` — and the next provider to
+ * share an account slot needs nothing changed here. Only presence and the account id leave this function; never a token.
+ */
+export function storedProviderAuth(providerId: string): {
+	accessToken?: boolean;
+	refreshToken?: boolean;
+	accountId?: string;
+} {
+	const id = providerId.trim().toLowerCase();
+	if (!id) {
+		return {};
+	}
+	const settings = settingsManager().getProviderSettings(getProviderAuthStorageId(id) ?? id);
+	if (!settings) {
+		return {};
+	}
+	return {
+		accessToken: Boolean(settings.auth?.accessToken),
+		refreshToken: Boolean(settings.auth?.refreshToken),
+		...(settings.auth?.accountId ? { accountId: String(settings.auth.accountId) } : {}),
+	};
+}
+
 
 /* ---------------------------------------------------------------------------
  * Cline account sign-in (WorkOS device flow)

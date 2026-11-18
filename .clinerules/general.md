@@ -126,6 +126,28 @@ This file is the secret sauce for working effectively in this codebase. It captu
   "Anthropic" (ApiOptions' `|| "anthropic"` fallback) and no API-key field renders, because every provider block in
   `ApiOptions.tsx` is gated on `apiConfiguration` being truthy. Unit tests written against the split shape pass anyway —
   capture the real frame off a device (`android/host/test/provider-config.test.ts` pins both shapes).
+- **A settings save echoes the provider it was showing, so provider isolation has to compare values, not just ids.** The
+  reused `ApiOptions` sends the **whole** `ApiConfiguration`, and `apiKey` / `actModeApiModelId` have no owner — they hold
+  whichever provider was last active. Tapping "Switch to ClinePass provider" therefore arrived with OpenAI Compatible's key
+  *and* model in fields that read as ClinePass's, which re-broke the account path twice over (a stale `baseUrl` sends the
+  user's traffic to their llama server; a set `apiKey` makes `local-runtime-host.applyInitialOAuthCredentials` return before
+  it tries the signed-in token). `applyProviderPatch` drops every patch field identical to the provider being left
+  (`dropEchoedValues`) before merging onto the target's parked profile. Verify on device: push a clean `provider.json`, tap
+  that chat card, then `run-as ai.cline.host cat /data/data/ai.cline.host/files/host/provider.json` — ClinePass must come out
+  `{providerId, modelId: <its own registry default>}` with no key or endpoint, and switching back must restore the parked entry.
+- **Driving the settings screen over CDP beats coordinate math.** The WebView's CSS pixels are 1/3.75 of a screencap's, so
+  taps measured off a PNG land somewhere else; `Runtime.evaluate` + `.click()` on an option `div` found by `textContent` works
+  for the React comboboxes and needs no scrolling or keyboard dance. `adb push` from git-bash needs a **Windows-style source
+  path** *and* `MSYS_NO_PATHCONV=1` with `//data/local/tmp/x` as the destination — fixing only one still fails.
+- **Detached Gradle: run a `.cmd` that calls `gradlew.bat` by absolute path.** `set "JAVA_HOME=C:\Program Files\…jbr" && gradlew.bat …`
+  handed to `cmd /c` through PowerShell dies with `'gradlew.bat' is not recognized` (the space in the JAVA_HOME value breaks the
+  parse, and this shell also exports `NoDefaultCurrentDirectoryInExePath`). A batch file like `android/tmp/build-apk.cmd` works;
+  confirm a build by APK mtime plus `app/build/generated/assets/host/*` sizes, never by a log tail.
+- **Never name an SDK-bridging parameter `fetch` in `core-entry.ts`.** Inside such a function `typeof fetch` means the
+  *parameter's* type (`FetchLike`), so `fetchImpl: globalThis.fetch as unknown as typeof fetch` fails against the SDK's real
+  `typeof fetch`; and `resolveProviderConfig`'s third argument requires `modelId: string`, so pass the registry default rather
+  than omitting the key. Only `bun run check:sdk-conformance` / `tsc -p tsconfig.sdk-conformance.json` sees either — the default
+  `typecheck` excludes that file, and the device bundle builds fine while both are wrong.
 - **A provider-only save still has to produce a storable selection.** `parseProviderSelection` requires provider *and*
   model, so accepting a picker tap means filling the registry's `defaultModelId` (all 236 SDK providers carry one) —
   see `persistProviderPatch`. Without it, choosing a provider on a fresh device is an error and the form never advances.

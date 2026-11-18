@@ -533,7 +533,7 @@
 	 * from the bundle reports only how it was supplied.
 	 */
 	const providerPath = typeof paths.providerJson === "string" && paths.providerJson ? paths.providerJson : null;
-	let providerCache = { mtimeMs: -1, size: -1, selection: undefined };
+	let providerCache = { mtimeMs: -1, size: -1, file: null };
 
 	function fileSystem() {
 		try {
@@ -544,13 +544,19 @@
 		}
 	}
 
-	function readProviderSelection() {
+	/**
+	 * The parsed provider file: the active selection plus every other provider's stored settings (`profiles`).
+	 *
+	 * `hostModule.parseProviderFile` owns the shape — including a file written before profiles existed — so the rules
+	 * stay in one place and under test rather than being reimplemented here.
+	 */
+	function readProviderFile() {
 		if (!providerPath) {
-			return undefined;
+			return null;
 		}
 		const fs = fileSystem();
 		if (!fs) {
-			return providerCache.selection;
+			return providerCache.file;
 		}
 		try {
 			const stats = fs.statSync(providerPath);
@@ -559,9 +565,9 @@
 				providerCache = {
 					mtimeMs: stats.mtimeMs,
 					size: stats.size,
-					selection: hostModule.parseProviderSelection(parsed),
+					file: hostModule.parseProviderFile(parsed),
 				};
-				if (!providerCache.selection) {
+				if (!providerCache.file.active) {
 					native.log("warn", "[provider] " + providerPath + " has no usable providerId/modelId");
 				}
 			}
@@ -570,21 +576,52 @@
 			if (code !== "ENOENT") {
 				native.log("warn", "[provider] cannot read " + providerPath + ": " + String(error));
 			}
-			providerCache = { mtimeMs: -1, size: -1, selection: undefined };
+			providerCache = { mtimeMs: -1, size: -1, file: null };
 		}
-		return providerCache.selection;
+		return providerCache.file;
 	}
 
-	/** Write a selection to disk and drop the read cache so the next turn sees it. */
-	function writeProviderSelection(selection) {
+	function readProviderSelection() {
+		const file = readProviderFile();
+		return file ? file.active : undefined;
+	}
+
+	/** Write the whole file and drop the read cache so the next turn sees it. */
+	function writeProviderFile(file) {
 		const fs = fileSystem();
 		if (!fs || !providerPath) {
 			return null;
 		}
 		fs.mkdirSync(require("node:path").dirname(providerPath), { recursive: true });
-		fs.writeFileSync(providerPath, JSON.stringify(selection, null, "\t"), { mode: 0o600 });
-		providerCache = { mtimeMs: -1, size: -1, selection: undefined };
-		return readProviderSelection();
+		fs.writeFileSync(providerPath, JSON.stringify(hostModule.serializeProviderFile(file), null, "\t"), {
+			mode: 0o600,
+		});
+		providerCache = { mtimeMs: -1, size: -1, file: null };
+		return readProviderFile();
+	}
+
+	/**
+	 * Registry default model per provider, for a save that switches to one never configured on this device.
+	 *
+	 * Filled from the core bundle's listing as soon as it loads — registry metadata only, no network. A save made in
+	 * the moment before that lands gets no default, and `applyProviderPatch` then refuses: an RPC that says why beats a
+	 * stored provider with no model, which cannot produce a turn.
+	 */
+	let providerDefaults = null;
+
+	function rememberProviderDefaults(entries) {
+		const map = {};
+		(entries || []).forEach(function (entry) {
+			if (entry && entry.id && entry.defaultModelId) {
+				map[entry.id] = entry.defaultModelId;
+			}
+		});
+		providerDefaults = map;
+		native.log("info", "[provider] default models cached for " + Object.keys(map).length + " provider(s)");
+	}
+
+	function defaultProviderModelId(providerId) {
+		return providerDefaults ? providerDefaults[providerId] : undefined;
 	}
 
 	/**
@@ -701,30 +738,33 @@
 	}
 
 	/**
-	 * Merge a patch from the webview's settings screen into what is on disk.
+	 * Apply a patch from the settings screen to what is on disk, keeping each provider's settings its own.
 	 *
-	 * Merging rather than replacing matters: an options-only save arrives with no secret (the page keeps keys in a
-	 * separate store and often does not resend them), and replacing would drop the credential that made the endpoint
-	 * work. Returns the redacted status of what is stored now, or undefined when the result would be unusable — the
-	 * RPC turns that into an error frame instead of reporting a save that did not happen.
+	 * Merging within a provider still matters: an options-only save arrives with no secret (the page keeps keys in a
+	 * separate store and often does not resend them), and replacing the entry would drop the credential that makes the
+	 * endpoint work. Across providers, nothing merges — see `applyProviderPatch` for what carrying a key or base URL
+	 * from one provider to the next did to ClinePass. Returns the redacted status of what is stored now, or undefined
+	 * when the result would be unusable; the RPC turns that into an error frame instead of reporting a save that did
+	 * not happen.
 	 */
 	function saveProviderPatch(patch) {
 		if (!providerPath || !fileSystem()) {
 			native.log("warn", "[provider] cannot save settings: no provider file path or no filesystem");
 			return undefined;
 		}
-		const merged = hostModule.mergeProviderSelection(readProviderSelection(), patch);
-		if (!merged) {
+		const current = readProviderFile() || { profiles: {} };
+		const next = hostModule.applyProviderPatch(current, patch, { defaultModelIdFor: defaultProviderModelId });
+		if (!next) {
 			native.log("warn", "[provider] settings save would leave no usable providerId/modelId; keeping the old file");
 			return undefined;
 		}
 		try {
-			writeProviderSelection(merged);
+			writeProviderFile(next);
 		} catch (error) {
 			native.log("warn", "[provider] cannot write " + providerPath + ": " + String(error));
 			return undefined;
 		}
-		const status = hostModule.providerStatus(merged);
+		const status = hostModule.providerStatus(next.active);
 		native.log("info", "[provider] saved from settings " + JSON.stringify(status));
 		return status;
 	}
@@ -747,13 +787,19 @@
 		} catch (error) {
 			return JSON.stringify({ ok: false, error: "invalid JSON: " + String(error) });
 		}
-		const selection = hostModule.parseProviderSelection(parsed);
-		if (!selection) {
+		const incoming = hostModule.parseProviderFile(parsed);
+		if (!incoming.active) {
 			return JSON.stringify({ ok: false, error: "providerId and modelId are both required" });
 		}
 		try {
-			const stored = writeProviderSelection(selection);
-			const status = hostModule.providerStatus(stored);
+			// Whatever this push named replaces the active entry; other providers keep what they had unless the pushed
+			// file carried their profiles too.
+			const current = readProviderFile() || { profiles: {} };
+			const stored = writeProviderFile({
+				active: incoming.active,
+				profiles: Object.assign({}, current.profiles, incoming.profiles),
+			});
+			const status = hostModule.providerStatus(stored ? stored.active : incoming.active);
 			native.log("info", "[provider] saved " + JSON.stringify(status));
 			return JSON.stringify({ ok: true, provider: status });
 		} catch (error) {
@@ -809,6 +855,17 @@
 	const clineFetch = function (input, init) {
 		return httpBridge.fetch(input, init);
 	};
+
+	/*
+	 * The bridge is also the global `fetch` from here on.
+	 *
+	 * The runtime's own never settles — no response, no rejection, no timeout — and not everything inside the core
+	 * bundle takes an injected implementation: the live models catalog (`getLiveModelsCatalog`) and a few SDK helpers
+	 * reach for `globalThis.fetch` directly. Left alone, those calls hung forever rather than failing, which is the same
+	 * failure mode the timer queue exists for. Calls that *are* handed `clineFetch` explicitly are unaffected, so this
+	 * only turns hangs into working requests.
+	 */
+	globalThis.fetch = clineFetch;
 
 	/* ---------------------------------------------------------------- mcp runtime
 	 *
@@ -1310,6 +1367,14 @@
 					"[boot] core bundle exports no listProviderListings(): " + Object.keys(core).slice(0, 12).join(","),
 				);
 			}
+			if (core && typeof core.listProviderListings === "function") {
+				// Cache every provider's default model as soon as the registry is readable, so a save that switches to a
+				// provider this device has never configured can fill one in without waiting for anyone to open the picker.
+				// Registry metadata only — no network, and nothing blocks on it landing.
+				core.listProviderListings().then(rememberProviderDefaults, function (error) {
+					native.log("warn", "[provider] default models unavailable: " + String(error));
+				});
+			}
 			return hostModule
 				.startHost({
 					bridge: {
@@ -1425,6 +1490,46 @@
 									clear: function () {
 										return typeof core.clearClineAccount === "function" ? core.clearClineAccount() : false;
 									},
+								},
+							}
+						: {}),
+					/* Model catalogs: what every picker on the page reads (`ModelsService/resolveProviderModels`) and the
+					 * curated lists behind the Cline / ClinePass featured cards. The SDK resolves them inside the core
+					 * bundle; the credential and endpoint of the provider being asked about come from this host's own file,
+					 * so a self-hosted endpoint lists its real models rather than a guess. Keyed to
+					 * `HostStartOptions.providerModels` / `.clineRecommendedModels` in javet-entry.ts — handed over under
+					 * any other name they are dropped silently and the pickers go back to "no catalog", which for ClinePass
+					 * (a card grid with no manual entry) means nothing to choose.
+					 */
+					...(core && typeof core.resolveProviderModelCatalog === "function"
+						? {
+								providerModels: function (providerId) {
+									const stored = readProviderSelection();
+									const sameProviderEntry = stored && hostModule.sameProvider(stored.providerId, providerId);
+									return core.resolveProviderModelCatalog({
+										providerId: providerId,
+										fetch: clineFetch,
+										...(sameProviderEntry && stored.apiKey ? { apiKey: stored.apiKey } : {}),
+										...(sameProviderEntry && stored.baseUrl ? { baseUrl: stored.baseUrl } : {}),
+										...(sameProviderEntry && stored.modelId ? { modelId: stored.modelId } : {}),
+									});
+								},
+							}
+						: {}),
+					...(core && typeof core.clineRecommendedModels === "function"
+						? {
+								clineRecommendedModels: function () {
+									return core.clineRecommendedModels(clineFetch);
+								},
+							}
+						: {}),
+					/* Whether the SDK holds a credential for a provider — `readProviderConfig`'s `hasAccessToken`, which is
+					 * what decides whether the ClinePass panel shows an account card or a sign-in prompt. Absence of this
+					 * export reports "not signed in", never an error, so an older bundle degrades to the old behaviour. */
+					...(core && typeof core.storedProviderAuth === "function"
+						? {
+								storedProviderAuth: function (providerId) {
+									return core.storedProviderAuth(providerId) || {};
 								},
 							}
 						: {}),

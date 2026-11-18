@@ -14,10 +14,12 @@ import { TurnTracker } from "../src/agent/turn-tracker";
 
 class FakeCore implements ClineCoreLike {
 	startInputs: ClineCoreStartInputLike[] = [];
-	sent: Array<{ sessionId: string; prompt: string }> = [];
+	sent: Array<{ sessionId: string; prompt: string; userImages?: string[]; userFiles?: string[] }> = [];
 	aborted: string[] = [];
 	stopped: string[] = [];
 	displayReads = 0;
+	/** Canonical (model-facing) messages per session — what a resume start is seeded with. */
+	canonical = new Map<string, readonly unknown[]>();
 	/** Lets a test fire session events while `start` is still in flight. */
 	duringStart: ((emit: (event: CoreSessionEventLike) => void) => void) | null = null;
 	/**
@@ -46,7 +48,7 @@ class FakeCore implements ClineCoreLike {
 		}
 		return { sessionId: this.nextSessionId };
 	}
-	send(input: { sessionId: string; prompt: string }): unknown {
+	send(input: { sessionId: string; prompt: string; userImages?: string[]; userFiles?: string[] }): unknown {
 		this.sent.push(input);
 		this.duringSend?.((event) => this.listener?.(event));
 		return undefined;
@@ -72,6 +74,9 @@ class FakeCore implements ClineCoreLike {
 	async readDisplayMessages(): Promise<readonly DisplayMessageLike[]> {
 		this.displayReads += 1;
 		return this.transcript;
+	}
+	async readMessages(sessionId: string): Promise<readonly unknown[]> {
+		return this.canonical.get(sessionId) ?? [];
 	}
 
 	emit(event: CoreSessionEventLike): void {
@@ -973,6 +978,79 @@ describe("the partial-message channel", () => {
 
 		const rows = store.get().clineMessages as Array<{ text?: string; partial?: boolean }>;
 		expect(rows.some((row) => row.text === "Streaming" && row.partial === true)).toBe(true);
+	});
+});
+
+describe("continuing a conversation opened from history", () => {
+	/** The display projection of a saved chat, and its canonical twin. */
+	const savedTranscript: DisplayMessageLike[] = [
+		{ message: { role: "user", content: "saved question", id: "m1" } },
+		{ message: { role: "assistant", content: "saved answer", id: "m2" } },
+	];
+	const savedCanonical = [
+		{ role: "user", content: "saved question", id: "m1" },
+		{ role: "assistant", content: "saved answer", id: "m2" },
+	];
+
+	it("reopens it under its own id and sends the follow-up into it", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("old", savedCanonical);
+		if (!agent.continueStoredSession) {
+			throw new Error("the adapter must offer continueStoredSession, or a chat opened from history cannot be used");
+		}
+
+		await agent.continueStoredSession("old", "and again?");
+
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		// Naming the stored id is what makes the runtime reuse that session's manifest and message file, so history
+		// keeps one entry for the conversation rather than growing a copy each time it is reopened.
+		expect(start.config).toMatchObject({ sessionId: "old", providerId: "anthropic", modelId: "claude-sonnet-4-5" });
+		// Canonical messages, not display rows: the next turn needs the tool calls and results the projection drops.
+		expect(start.initialMessages).toEqual(savedCanonical);
+		expect(start.interactive).toBe(true);
+		// No prompt on a resume start — carrying one is what tells the runtime to write fresh artifacts instead. The
+		// message goes in as an ordinary follow-up, which also puts its row on screen before any reply can stream.
+		expect(start.prompt).toBeUndefined();
+		expect(core.sent).toEqual([{ sessionId: "sess-1", prompt: "and again?" }]);
+	});
+
+	it("keeps the row ids of the transcript already on screen", async () => {
+		const { core, store, agent } = setup();
+		core.transcript = savedTranscript;
+		core.canonical.set("old", savedCanonical);
+		if (!agent.readSessionTranscript || !agent.continueStoredSession) {
+			throw new Error("opening and continuing a stored conversation both need the session-store surface");
+		}
+
+		const opened = await agent.readSessionTranscript("old");
+		store.beginTranscript({ clineMessages: [...opened] });
+		await agent.continueStoredSession("old", "and again?");
+
+		// The follow-up goes up before its turn can stream a row, so it keeps the lower id and stays below the reply.
+		const midRows = store.get().clineMessages as Array<{ say?: string; text?: string }>;
+		expect(midRows.some((row) => row.say === "user_feedback" && row.text === "and again?")).toBe(true);
+
+		await agent.flush();
+
+		// Rows are keyed by `ts`, and a same-epoch merge never truncates: re-minting ids for rows already shown would
+		// leave the whole conversation on screen twice, permanently.
+		const rows = store.get().clineMessages as Array<{ ts: number; say?: string; text?: string }>;
+		for (const row of opened) {
+			expect(rows.filter((candidate) => candidate.ts === row.ts)).toHaveLength(1);
+		}
+	});
+
+	it("refuses to continue a session with nothing stored", async () => {
+		const { core, agent } = setup();
+		if (!agent.continueStoredSession) {
+			throw new Error("the adapter must offer continueStoredSession");
+		}
+
+		await expect(agent.continueStoredSession("gone", "hello?")).rejects.toThrow(/no stored messages/);
+		expect(core.startInputs).toHaveLength(0);
 	});
 });
 

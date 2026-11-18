@@ -29,10 +29,10 @@ export interface TaskServiceDeps {
 	/**
 	 * A stored conversation the user opened from history, if that is what is on screen.
 	 *
-	 * Reading a saved task works; continuing one does not — `ClineCore` has no resume, and stopping a session
-	 * is terminal (`sdk/packages/core/src/ClineCore.ts:386`). The desktop can do it because its Controller
-	 * reloads the task into memory as the live one. Until the SDK offers it, a follow-up typed here gets an
-	 * explanation rather than a message that vanishes into a session that no longer exists.
+	 * Opening a saved task reads its transcript; the session behind it was stopped when its turn ended, so there is
+	 * nothing live to send into. A follow-up then continues that conversation — `AgentClient.continueStoredSession`
+	 * restarts it under its own id with its stored messages — rather than dropping the message on the floor, which is
+	 * what made a chat opened from history look dead: the webview swallows a rejected send and restores the draft.
 	 */
 	openedSessionId?: () => string | null;
 }
@@ -165,13 +165,35 @@ export class TaskService {
 		}
 		const session = this.resolveSessionId(agent);
 		if (!session) {
+			const stored = this.deps.openedSessionId?.();
+			// A conversation opened from history has no live session: reading it does not load it, and its session was
+			// stopped when its turn ended. Continuing it under its own id is what the runtime's resume start exists
+			// for, and it puts the message in the chat the user is actually looking at.
+			if (stored && agent.continueStoredSession && text?.trim()) {
+				this.deps.tracker.turnStarted();
+				try {
+					const continued = await agent.continueStoredSession(stored, text, {
+						...(request.images?.length ? { images: request.images } : {}),
+					});
+					this.sessionId = continued;
+					this.deps.onSessionChange?.(continued);
+				} catch (error) {
+					this.deps.tracker.turnFailed();
+					this.noteInTranscript(
+						`That conversation could not be reopened: ${error instanceof Error ? error.message : String(error)} ` +
+							"— starting a new task is the way forward from here.",
+					);
+					throw error;
+				}
+				return {};
+			}
 			// Fail visibly. A rejected ask response is swallowed by the webview (it only rolls its
 			// optimistic state back), so without a phase change the user just watches their message sit
 			// in the composer with nothing said about why.
 			this.deps.tracker.turnFailed();
-			if (this.deps.openedSessionId?.()) {
+			if (stored) {
 				this.noteInTranscript(
-					"This is a saved conversation, so it cannot be continued — starting a new task is the way forward from here.",
+					"This conversation could not be continued — starting a new task is the way forward from here.",
 				);
 			}
 			throw new Error(`Cannot respond to an ask (${responseType ?? "unknown"}) with no active session`);

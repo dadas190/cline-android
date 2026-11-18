@@ -13,6 +13,14 @@ class HistoryAgent implements AgentClient {
 	deleted: string[] = [];
 	metadataWrites: Array<[string, Record<string, unknown>]> = [];
 	transcripts = new Map<string, HostClineMessage[]>();
+	/** Follow-ups sent into a live session, and into one that was reopened from history. */
+	sent: Array<[string, string]> = [];
+	continued: Array<[string, string]> = [];
+	/**
+	 * Set only for the cores that can reopen a stopped session. Left undefined otherwise, which is how a runtime
+	 * without `readMessages` looks to the task service — and the answer there is an explanation, not silence.
+	 */
+	continueStoredSession?: (sessionId: string, text: string) => Promise<string>;
 
 	async startTask(_input: StartTaskInput): Promise<string> {
 		return "sess-current";
@@ -20,7 +28,9 @@ class HistoryAgent implements AgentClient {
 	currentSessionId(): string | null {
 		return "sess-current";
 	}
-	async sendInput(): Promise<void> {}
+	async sendInput(sessionId: string, text: string): Promise<void> {
+		this.sent.push([sessionId, text]);
+	}
 	async abortTask(): Promise<void> {}
 	async stopTask(): Promise<void> {}
 	subscribe(_listener: (event: AgentEvent) => void): () => void {
@@ -265,9 +275,31 @@ describe("history RPCs", () => {
 		await expect(bridge.history.getTotalTasksSize()).resolves.toEqual({ value: "150" });
 	});
 
-	it("says so when a follow-up is typed into a saved conversation", async () => {
+	it("continues a saved conversation when a follow-up is typed into it", async () => {
+		const { bridge, agent } = setup();
+		// Nothing live to send into: the stored session was stopped when its turn ended. This core can reopen it.
+		agent.currentSessionId = () => null;
+		agent.continueStoredSession = async (sessionId, text) => {
+			agent.continued.push([sessionId, text]);
+			return sessionId;
+		};
+		agent.sessions = [record("old")];
+		agent.transcripts.set("old", [{ ts: 5, type: "say", say: "task", text: "saved question", partial: false }]);
+
+		await bridge.history.showTaskWithId({ value: "old" });
+
+		await expect(bridge.tasks.askResponse({ responseType: "messageResponse", text: "and again?" })).resolves.toEqual({});
+		expect(agent.continued).toEqual([["old", "and again?"]]);
+
+		// The reopened conversation is live now, so the next message goes into it instead of resuming a second time.
+		await bridge.tasks.askResponse({ responseType: "messageResponse", text: "one more" });
+		expect(agent.sent).toEqual([["old", "one more"]]);
+		expect(agent.continued).toHaveLength(1);
+	});
+
+	it("says so when the runtime cannot reopen a saved conversation", async () => {
 		const { bridge, agent, rows } = setup();
-		// Nothing live to send into: the stored session was stopped when it ended, and cannot be resumed.
+		// No `continueStoredSession` on this core: it cannot read a stored transcript back into a session.
 		agent.currentSessionId = () => null;
 		agent.sessions = [record("old")];
 		agent.transcripts.set("old", [{ ts: 5, type: "say", say: "task", text: "saved question", partial: false }]);
@@ -279,7 +311,7 @@ describe("history RPCs", () => {
 		);
 		const last = rows().at(-1);
 		expect(last?.say).toBe("error");
-		expect(String(last?.text)).toContain("cannot be continued");
+		expect(String(last?.text)).toContain("could not be continued");
 	});
 
 	it("titles a record that has no metadata at all from its prompt", () => {

@@ -22,7 +22,13 @@ import {
 	type HostProviderStatus,
 	type ProtoApiConfigurationShape,
 } from "../agent/provider-config";
-import { registerModelsService, type HostProviderListing } from "./services/models-service";
+import {
+	registerModelsService,
+	type HostClineRecommendedModels,
+	type HostProviderListing,
+	type HostProviderModels,
+	type HostStoredAuth,
+} from "./services/models-service";
 import { registerHistoryService, type HistoryService } from "./services/history-service";
 import { registerFileService } from "./services/file-service";
 import { AccountService, registerAccountService, type ClineAccountBridge } from "./services/account-service";
@@ -146,6 +152,20 @@ export interface BootServiceHooks {
 	 * Android build did before this hook existed.
 	 */
 	clineAccount?: ClineAccountBridge;
+	/**
+	 * A provider's model list, from the SDK catalog in the core bundle (`resolveProviderModelCatalog`). This is what
+	 * every model picker on the reused page reads; without it `resolveProviderModels` answers `ok:false` and, for a
+	 * provider whose panel offers no manual entry (ClinePass), there is no way to choose a model at all.
+	 */
+	providerModels?: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<HostProviderModels>;
+	/** Cline's curated recommended / free / ClinePass lists (`clineRecommendedModels`). */
+	clineRecommendedModels?: () => Promise<HostClineRecommendedModels>;
+	/**
+	 * Whether a provider has credentials stored by the SDK rather than in this host's own file
+	 * (`storedProviderAuth`) — the Cline account token behind `cline` and `cline-pass`. Reported on
+	 * `readProviderConfig`, where it is what turns a "Sign in" prompt into an account card.
+	 */
+	storedProviderAuth?: (providerId: string) => HostStoredAuth;
 }
 
 export function registerBootServices(
@@ -164,6 +184,9 @@ export function registerBootServices(
 		openFile,
 		providerListings,
 		clineAccount,
+		providerModels,
+		clineRecommendedModels,
+		storedProviderAuth,
 	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
@@ -273,20 +296,28 @@ export function registerBootServices(
 	// `ClineRecommendedModelsResponse`), so they fall back to their built-in lists instead of erroring
 	// every time settings or the model picker opens. `ok: false` on resolveProviderModels is the honest
 	// signal that no catalog was resolved, rather than a silently empty one.
-	for (const method of [
-		"refreshOpenRouterModelsRpc",
-		"refreshVercelAiGatewayModelsRpc",
-		"refreshClineRecommendedModelsRpc",
-	]) {
+	for (const method of ["refreshOpenRouterModelsRpc", "refreshVercelAiGatewayModelsRpc"]) {
 		logger.warn(`[host-bridge] ModelsService/${method} answers empty: no model fetch on Android yet`);
 		router.registerUnary("ModelsService", method, () => ({ models: {} }));
 	}
-	logger.warn("[host-bridge] ModelsService/resolveProviderModels answers not-ok: no provider catalog on Android yet");
-	router.registerUnary("ModelsService", "resolveProviderModels", (message: { providerId?: string }) => ({
-		providerId: message?.providerId ?? "",
-		ok: false,
-		models: {},
-	}));
+	if (!clineRecommendedModels) {
+		logger.warn("[host-bridge] ModelsService/refreshClineRecommendedModelsRpc answers empty: no core bundle feed");
+		router.registerUnary("ModelsService", "refreshClineRecommendedModelsRpc", () => ({
+			recommended: [],
+			free: [],
+			clinePass: [],
+		}));
+	}
+	if (!providerModels) {
+		logger.warn(
+			"[host-bridge] ModelsService/resolveProviderModels answers not-ok: no provider catalog from the core bundle",
+		);
+		router.registerUnary("ModelsService", "resolveProviderModels", (message: { providerId?: string }) => ({
+			providerId: message?.providerId ?? "",
+			ok: false,
+			models: {},
+		}));
+	}
 
 	// One place turns a patch into "stored and published", because four RPCs need it: the two `updateApiConfiguration`
 	// spellings, `writeProviderConfig`, and `commitModelSelection`. Publishing after writing is what keeps the panel's
@@ -357,6 +388,12 @@ export function registerBootServices(
 		persist: persistProviderPatch,
 		...(providerSettings?.fetch ? { fetch: providerSettings.fetch } : {}),
 		...(providerListings ? { listProviders: providerListings } : {}),
+		// The pickers' data. Present only when the core bundle is attached and wired through `startHost`; without them
+		// `resolveProviderModels` keeps the not-ok stub above and the Cline/ClinePass featured cards use their bundled
+		// lists, which is what every build before this hook did.
+		...(providerModels ? { providerModels } : {}),
+		...(clineRecommendedModels ? { clineRecommendedModels } : {}),
+		...(storedProviderAuth ? { storedAuth: storedProviderAuth } : {}),
 
 		log: (message) => logger.warn(message),
 	});
@@ -367,7 +404,11 @@ export function registerBootServices(
 	// `{ apiConfiguration: { options, secrets } }`, `updateApiConfiguration` takes `{ updates: { options, secrets } }`.
 	const saveApiConfiguration = async (message: any): Promise<Record<string, never>> => {
 		const payload = (message?.apiConfiguration ?? message?.updates ?? message) as ProtoApiConfigurationShape;
-		await persistProviderPatch(selectionFromApiConfigurationPatch(payload, store.get().mode));
+		// The provider on disk disambiguates a patch that names none: with one model-id field per provider, the page can
+		// carry several, and the stored provider's own field is the one holding the model actually in use.
+		await persistProviderPatch(
+			selectionFromApiConfigurationPatch(payload, store.get().mode, providerSettings?.current?.()?.providerId),
+		);
 		return {};
 	};
 	router.registerUnary("ModelsService", "updateApiConfigurationProto", saveApiConfiguration);

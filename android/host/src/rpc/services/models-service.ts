@@ -16,6 +16,7 @@
  *   them literally would show a configured device as unconfigured.
  */
 
+import { sameProvider } from "../../agent/provider-config";
 import type { HostFetch, HostProviderSelection } from "../../agent/provider-config";
 import type { RpcRouter } from "../router";
 
@@ -35,7 +36,73 @@ export interface ModelsServiceDeps {
 	 * Omit it only when no core bundle is loaded; the picker then shows "no providers" instead of an error frame.
 	 */
 	listProviders?(): Promise<readonly HostProviderListing[]>;
+	/**
+	 * A provider's model list, from the SDK catalog inside the core bundle.
+	 *
+	 * This is what the reused webview's pickers read (`useProviderModels` → `ModelsService/resolveProviderModels`), and
+	 * for some providers it is the only way in: ClinePass ids are its own namespace (`cline-pass/kimi-k3.1-pro`) and its
+	 * settings screen renders a card per catalog entry with no manual-entry field, so an unanswered RPC left the panel
+	 * with nothing to select at all. Omit it on a host with no core bundle and `resolveProviderModels` answers `ok:false`
+	 * — the honest "no catalog", which the page shows as a load error rather than a silently empty list.
+	 */
+	providerModels?(providerId: string, options?: { forceRefresh?: boolean }): Promise<HostProviderModels>;
+	/**
+	 * Cline's curated lists (recommended / free / ClinePass), for the featured cards on the Cline and ClinePass panels.
+	 * Omit it and those cards fall back to the list bundled in the webview.
+	 */
+	clineRecommendedModels?(): Promise<HostClineRecommendedModels>;
+	/**
+	 * Whether a provider has credentials stored outside this host's own file — in practice the Cline account's OAuth
+	 * token, which backs both `cline` and `cline-pass`. Without it the panel can only ever report "not signed in", so an
+	 * account-backed provider looks broken next to a Sign-in button that has already been pressed.
+	 */
+	storedAuth?(providerId: string): HostStoredAuth;
 	log(message: string): void;
+}
+
+/** What `ProviderSettingsManager` holds for a provider, minus the secret itself. */
+export interface HostStoredAuth {
+	accessToken?: boolean;
+	refreshToken?: boolean;
+	accountId?: string;
+}
+
+/** One model row, in the subset of `OpenRouterModelInfo` this host can answer from the catalog. */
+export interface HostModelInfo {
+	name?: string;
+	description?: string;
+	contextWindow?: number;
+	maxTokens?: number;
+	supportsImages?: boolean;
+	supportsReasoning?: boolean;
+	supportsPromptCache?: boolean;
+	inputPrice?: number;
+	outputPrice?: number;
+	cacheReadsPrice?: number;
+	cacheWritesPrice?: number;
+}
+
+/** A provider's catalog as the picker needs it. */
+export interface HostProviderModels {
+	models: Record<string, HostModelInfo>;
+	defaultModelId?: string;
+	/** Where the list came from ("catalog", "bundled"); logged, never interpreted by the page. */
+	source?: string;
+}
+
+/** One row of Cline's curated lists. */
+export interface HostRecommendedModel {
+	id: string;
+	name?: string;
+	description?: string;
+	tags?: string[];
+}
+
+/** `ClineRecommendedModelsResponse`'s payload as the core bundle hands it over. */
+export interface HostClineRecommendedModels {
+	recommended?: readonly HostRecommendedModel[];
+	free?: readonly HostRecommendedModel[];
+	clinePass?: readonly HostRecommendedModel[];
 }
 
 /**
@@ -84,41 +151,33 @@ export function providerListingResponse(
 	return { providers };
 }
 
-/** Ids that mean the same endpoint family. `openai-compatible` is our spelling of the SDK's `openai`. */
-const PROVIDER_FAMILY: Record<string, string> = {
-	openai: "openai",
-	"openai-compatible": "openai",
-	ollama: "ollama",
-	"lm-studio": "ollama",
-	lmstudio: "ollama",
-};
-
-function providerFamily(providerId: string | undefined): string | undefined {
-	return providerId ? PROVIDER_FAMILY[providerId.trim().toLowerCase()] : undefined;
-}
-
-/** True when both ids name the same provider, so config for one answers a question about the other. */
-export function sameProvider(stored: string | undefined, requested: string | undefined): boolean {
-	if (!stored || !requested) {
-		return false;
-	}
-	const storedFamily = providerFamily(stored);
-	return storedFamily !== undefined ? storedFamily === providerFamily(requested) : stored === requested;
-}
+/**
+ * Ids that mean the same endpoint family (`openai-compatible` is our spelling of the SDK's `openai`).
+ *
+ * Lives with the selection model in `agent/provider-config.ts`, because that is where a save decides which stored
+ * config it belongs to; re-exported here so the panel's "is this the provider I asked about?" check and the profile
+ * map can never disagree about what "same provider" means.
+ */
+export { sameProvider } from "../../agent/provider-config";
 
 /** `ProviderConfigResponse` without the secret: length only, plus what is selected per mode. */
 export function providerConfigResponse(
 	selection: HostProviderSelection | undefined,
 	requestedProviderId: string,
+	/** Credentials held outside this host's file — the Cline account token behind `cline` / `cline-pass`. */
+	auth?: HostStoredAuth,
 ): Record<string, unknown> {
 	if (!selection || !sameProvider(selection.providerId, requestedProviderId)) {
 		// Not this provider's config. Empty fields are honest here, and they keep the panel from editing one
-		// provider's endpoint into another provider's record.
+		// provider's endpoint into another provider's record. The account token is still reported: it belongs to the
+		// account, not to whichever endpoint was last configured, and the ClinePass panel decides whether to show a
+		// sign-in prompt off exactly this field.
 		return {
 			providerId: requestedProviderId,
 			apiKeyLength: 0,
-			hasAccessToken: false,
-			hasRefreshToken: false,
+			hasAccessToken: auth?.accessToken === true,
+			hasRefreshToken: auth?.refreshToken === true,
+			...(auth?.accountId ? { accountId: auth.accountId } : {}),
 		};
 	}
 	const modelInfo = {
@@ -137,8 +196,9 @@ export function providerConfigResponse(
 		...(selection.baseUrl ? { baseUrl: selection.baseUrl } : {}),
 		...(selection.headers ? { headers: selection.headers } : {}),
 		apiKeyLength: selection.apiKey?.length ?? 0,
-		hasAccessToken: false,
-		hasRefreshToken: false,
+		hasAccessToken: auth?.accessToken === true,
+		hasRefreshToken: auth?.refreshToken === true,
+		...(auth?.accountId ? { accountId: auth.accountId } : {}),
 		// The host keeps one model for both modes; reporting it twice is what a panel expects from a provider
 		// that does not separate them.
 		...(selection.modelId ? { planSelection: committed, actSelection: committed } : {}),
@@ -309,9 +369,13 @@ async function listModels(
 }
 
 export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps): void {
-	router.registerUnary("ModelsService", "readProviderConfig", (message: { value?: string }) =>
-		providerConfigResponse(deps.selection(), message?.value?.trim() || ""),
-	);
+	/** Credentials this provider has outside `provider.json` — the Cline account token for `cline` / `cline-pass`. */
+	const storedAuth = (providerId: string): HostStoredAuth | undefined => deps.storedAuth?.(providerId);
+
+	router.registerUnary("ModelsService", "readProviderConfig", (message: { value?: string }) => {
+		const providerId = message?.value?.trim() || "";
+		return providerConfigResponse(deps.selection(), providerId, storedAuth(providerId));
+	});
 
 	router.registerUnary(
 		"ModelsService",
@@ -323,16 +387,16 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 			}
 			const stored = deps.selection();
 			if (stored && !sameProvider(stored.providerId, providerId)) {
-				// Switching providers. The previous model id is kept because a config with no model cannot be saved
-				// at all — the alternative is losing the base URL the user just typed. The panel shows the stale id,
-				// and this line says why.
+				// Switching providers. Nothing carries across — a key or endpoint from another provider would be sent to
+				// this one's servers — so the target starts from its own stored profile (or nothing) and needs its model
+				// chosen. The provider being left keeps its settings, so switching back restores it.
 				deps.log(`[models] switching provider ${stored.providerId} -> ${providerId}; re-pick the model`);
 			}
 			await deps.persist({
 				...patchFromWriteProviderConfig(message?.patch),
 				providerId,
 			});
-			return providerConfigResponse(deps.selection(), providerId);
+			return providerConfigResponse(deps.selection(), providerId, storedAuth(providerId));
 		},
 	);
 
@@ -430,4 +494,155 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 			return { providers: [] };
 		}
 	});
+
+	// The model pickers' data source (`useProviderModels`). Without it every dropdown is empty, which is survivable for
+	// a provider whose ids you can type — and fatal for ClinePass, whose panel renders one card per catalog entry with
+	// `allowsCustomIds: false`. A failure therefore answers `ok: false` with the message rather than throwing: the page
+	// shows "couldn't load models" with a retry, while an error frame only reaches logcat.
+	if (deps.providerModels) {
+		router.registerUnary(
+			"ModelsService",
+			"resolveProviderModels",
+			async (message: { providerId?: string; forceRefresh?: boolean; requestId?: string }) => {
+				const providerId = message?.providerId?.trim() ?? "";
+				if (!providerId) {
+					throw new Error("providerId is required.");
+				}
+				const requestId = message?.requestId?.trim() ?? "";
+				try {
+					const catalog = await deps.providerModels!(providerId, {
+						forceRefresh: message?.forceRefresh === true,
+					});
+					const response = providerModelsResponse(providerId, requestId, catalog);
+					deps.log(
+						`[models] resolveProviderModels ${providerId}: ${Object.keys(response.models).length} model(s)` +
+							`${response.defaultModelId ? `, default ${response.defaultModelId}` : ""}`,
+					);
+					return response;
+				} catch (error) {
+					const reason = String((error as Error)?.message ?? error);
+					deps.log(`[models] resolveProviderModels ${providerId} failed: ${reason}`);
+					return {
+						providerId,
+						requestId,
+						fetchedAt: Date.now(),
+						ok: false,
+						models: {},
+						error: { kind: "unknown", message: reason },
+					};
+				}
+			},
+		);
+	}
+
+	// Cline's curated lists, which feed the featured cards on the Cline and ClinePass panels. Not answering is what left
+	// those tabs blank; the page falls back to its bundled list when this comes back empty.
+	if (deps.clineRecommendedModels) {
+		router.registerUnary("ModelsService", "refreshClineRecommendedModelsRpc", async () => {
+			try {
+				const response = recommendedModelsResponse(await deps.clineRecommendedModels!());
+				deps.log(
+					`[models] cline recommended models: ${response.clinePass.length} ClinePass, ${response.free.length} free`,
+				);
+				return response;
+			} catch (error) {
+				deps.log(`[models] cline recommended models failed: ${String(error)}`);
+				return { recommended: [], free: [], clinePass: [] };
+			}
+		});
+	}
 }
+/** `ProviderModelsResponse` as this host answers it (field names match the proto's JSON spelling). */
+export interface ProviderModelsResponseShape {
+	providerId: string;
+	requestId: string;
+	configFingerprint: string;
+	fetchedAt: number;
+	ok: boolean;
+	models: Record<string, Record<string, unknown>>;
+	defaultModelId?: string;
+	source?: string;
+}
+
+/** Shape a catalog for `ProviderModelsResponse`, dropping rows and values the page could not use. */
+export function providerModelsResponse(
+	providerId: string,
+	requestId: string,
+	catalog: HostProviderModels,
+): ProviderModelsResponseShape {
+	const models: Record<string, Record<string, unknown>> = {};
+	for (const [modelId, info] of Object.entries(catalog?.models ?? {})) {
+		if (!modelId || typeof info !== "object" || info === null) {
+			continue;
+		}
+		models[modelId] = {
+			...(info.name ? { name: info.name } : {}),
+			...(info.description ? { description: info.description } : {}),
+			...(positiveNumber(info.contextWindow) !== undefined ? { contextWindow: info.contextWindow } : {}),
+			...(positiveNumber(info.maxTokens) !== undefined ? { maxTokens: info.maxTokens } : {}),
+			...(typeof info.supportsImages === "boolean" ? { supportsImages: info.supportsImages } : {}),
+			...(typeof info.supportsReasoning === "boolean" ? { supportsReasoning: info.supportsReasoning } : {}),
+			...(typeof info.supportsPromptCache === "boolean" ? { supportsPromptCache: info.supportsPromptCache } : {}),
+			...(nonNegative(info.inputPrice) !== undefined ? { inputPrice: info.inputPrice } : {}),
+			...(nonNegative(info.outputPrice) !== undefined ? { outputPrice: info.outputPrice } : {}),
+			...(nonNegative(info.cacheReadsPrice) !== undefined ? { cacheReadsPrice: info.cacheReadsPrice } : {}),
+			...(nonNegative(info.cacheWritesPrice) !== undefined ? { cacheWritesPrice: info.cacheWritesPrice } : {}),
+		};
+	}
+	const defaultModelId = catalog?.defaultModelId?.trim();
+	return {
+		providerId,
+		requestId,
+		configFingerprint: "",
+		fetchedAt: Date.now(),
+		ok: true,
+		models,
+		...(defaultModelId ? { defaultModelId } : {}),
+		...(catalog?.source ? { source: catalog.source } : {}),
+	};
+}
+
+/** One card row of Cline's curated lists. */
+interface RecommendedModelRow {
+	id: string;
+	name?: string;
+	description?: string;
+}
+
+/** Shape the curated lists for `ClineRecommendedModelsResponse`, dropping rows with no id. */
+export function recommendedModelsResponse(data: HostClineRecommendedModels): {
+	recommended: RecommendedModelRow[];
+	free: RecommendedModelRow[];
+	clinePass: RecommendedModelRow[];
+} {
+	const list = (models: readonly HostRecommendedModel[] | undefined): RecommendedModelRow[] =>
+		(models ?? [])
+			.map((model): RecommendedModelRow | undefined => {
+				const id = typeof model?.id === "string" ? model.id.trim() : "";
+				if (!id) {
+					return undefined;
+				}
+				return {
+					id,
+					...(model?.name ? { name: model.name } : {}),
+					...(model?.description ? { description: model.description } : {}),
+				};
+			})
+			.filter((entry): entry is RecommendedModelRow => entry !== undefined);
+	return {
+		recommended: list(data?.recommended),
+		free: list(data?.free),
+		clinePass: list(data?.clinePass),
+	};
+}
+
+/** A usable token count, or nothing — a catalog row with `0` or `NaN` must not reach the page's budget maths. */
+function positiveNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Prices are zero-meaningful (free models), so unlike token counts, zero is kept. */
+function nonNegative(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+

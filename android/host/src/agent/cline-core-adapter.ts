@@ -41,6 +41,15 @@ export interface ClineCoreStartInputLike {
 	 * them down and deletes them as soon as the single turn finishes, so a later `send` finds nothing.
 	 */
 	interactive?: boolean;
+	/**
+	 * A stored conversation to start from, in the runtime's canonical message form (`readMessages`).
+	 *
+	 * Together with `config.sessionId` naming a session that already exists, this is the SDK's resume start
+	 * (`isReadOnlyResumeStart` in `sdk/packages/core/src/runtime/host/local-runtime-host.ts`): that session's manifest
+	 * and message file are reused, so the conversation continues where it stopped instead of becoming a second entry
+	 * in history. A resume start carries no prompt — the follow-up arrives through `send`.
+	 */
+	initialMessages?: readonly unknown[];
 }
 
 /**
@@ -63,12 +72,26 @@ export interface ClineCoreLike {
 	 * The JSDoc example on `ClineCore.send` shows `(sessionId, {...})` and is stale; the
 	 * type is the source of truth here.
 	 */
-	send(input: { sessionId: string; prompt: string }): unknown;
+	send(input: {
+		sessionId: string;
+		prompt: string;
+		userImages?: string[];
+		userFiles?: string[];
+	}): unknown;
 	abort(sessionId: string, reason?: unknown): unknown;
 	/** `ClineCore` exposes this as `stop`; the underlying RuntimeHost calls it `stopSession`. */
 	stop(sessionId: string): unknown;
 	subscribe(listener: (event: CoreSessionEventLike) => void): () => void;
 	readDisplayMessages(sessionId: string): Promise<readonly DisplayMessageLike[]>;
+	/**
+	 * `ClineCore.readMessages` (`RuntimeHost.readSessionMessages`) — the model-facing history.
+	 *
+	 * A resumed session must be seeded with these rather than with display rows: the projection built for the screen
+	 * drops the tool calls and results the next turn needs to pick up where the conversation left off. Optional
+	 * because a core built without the session-store surface cannot resume anything; the RPC then says so instead of
+	 * starting an empty chat under the old title.
+	 */
+	readMessages?(sessionId: string): Promise<readonly unknown[]>;
 	/**
 	 * `ClineCore.listHistory`. Optional so a core built without the session-store surface still satisfies
 	 * the port; the history RPCs then report an empty list rather than failing.
@@ -639,23 +662,85 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		scheduleRefresh();
 	};
 
+	/**
+	 * Stop whatever session is live so a new conversation can take its place.
+	 *
+	 * Unsubscribing first matters: `stop` emits `ended`, whose refresh would read the old transcript back into the
+	 * conversation that is about to be shown. That session's teardown events keep arriving afterwards, which is what
+	 * `abandonedSessionId` filters.
+	 */
+	const retireActiveSession = async (): Promise<void> => {
+		if (!sessionId) {
+			return;
+		}
+		const previous = sessionId;
+		sessionId = null;
+		abandonedSessionId = previous;
+		unsubscribe?.();
+		unsubscribe = null;
+		await stopWithinBudget(previous);
+	};
+
+	/**
+	 * Hand a follow-up to a live session, putting its row on screen first.
+	 *
+	 * A follow-up sent into an idle session runs its entire turn inside this promise: `runTurn` awaits
+	 * `completeInteractiveTurn`, so the turn's `status: idle` envelope can arrive before `send` resolves. Marking the
+	 * boundary as owed first is what lets the check at the end tell that case apart from a message queued into a turn
+	 * that is still running.
+	 *
+	 * The row goes up *before* its turn can stream a single row. `ts` is both the webview's merge key and its order:
+	 * `applyMessage` appends any row with an unseen `ts` and never re-sorts or truncates within an epoch, so leaving
+	 * this to the transcript put the reply out first (streaming mints as it goes) and the user's own message in
+	 * afterwards — a response rendered above the request that caused it, permanently. Minting here gives the request
+	 * the lower id; `adoptTs` passes it to the projected row when the transcript catches up, so it is not duplicated.
+	 * Same mechanism as the prompt row in `startTask`.
+	 */
+	const sendFollowUp = async (
+		id: string,
+		text: string,
+		attachments?: { images?: string[]; files?: string[] },
+	): Promise<void> => {
+		turnInFlight = true;
+		const feedbackText = displayUserText(text);
+		if (feedbackText.length > 0) {
+			const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: "user_feedback", text: feedbackText };
+			lastProjected = [...lastProjected, feedbackRow];
+			streamedRows.push({
+				say: "user_feedback",
+				text: feedbackText,
+				ts: feedbackRow.ts,
+				adopted: false,
+				// Published once and never as a streaming row, so there is no `partial` flag to clear.
+				streamed: false,
+				retired: false,
+			});
+			store.patch({ clineMessages: composeMessages(lastProjected) });
+		}
+		await Promise.resolve(
+			core.send({
+				sessionId: id,
+				prompt: text,
+				...(attachments?.images?.length ? { userImages: attachments.images } : {}),
+				...(attachments?.files?.length ? { userFiles: attachments.files } : {}),
+			}),
+		);
+		// The reply finished while we were awaiting it and nothing else claimed the boundary: land the phase now, or
+		// the footer keeps showing Thinking… + Cancel for a turn that is already over.
+		if (!turnInFlight && tracker.current() === "streaming") {
+			tracker.turnCompleted();
+		}
+		scheduleRefresh();
+	};
+
+
 	return {
 		async startTask(input: StartTaskInput): Promise<string> {
 			// Before the config is read: `buildConfig()` snapshots the MCP tool cache, which boot may still be filling. Never
 			// let a hook's failure cost the user their message.
 			await options.beforeStart?.().catch(() => undefined);
-			// Interactive sessions outlive their turn, so the conversation the user is leaving still owns a
-			// live session. Stop it first — and unsubscribe while doing it, because `stop` emits `ended`,
-			// whose refresh would otherwise read the old transcript back into the fresh conversation.
-			if (sessionId) {
-				const previous = sessionId;
-				sessionId = null;
-				// Its teardown events land after this point; see `abandonedSessionId`.
-				abandonedSessionId = previous;
-				unsubscribe?.();
-				unsubscribe = null;
-				await stopWithinBudget(previous);
-			}
+			// Interactive sessions outlive their turn, so the conversation being left still holds a live session.
+			await retireActiveSession();
 			// A new session is a new conversation: drop the previous one's cached transcript and row
 			// identity before anything can stream. Otherwise the first patch of the new turn composes
 			// `lastProjected` — the conversation the user just cleared — back onto the screen.
@@ -709,45 +794,60 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			return started.sessionId;
 		},
 
+		/**
+		 * Continue a conversation that is on screen from history but no longer resident in the runtime.
+		 *
+		 * Opening a stored task only reads its transcript; the session behind it was stopped when its turn ended, and
+		 * `stop` is terminal. The runtime's resume start is the way back in: name the existing session id in the
+		 * config, hand its canonical messages to `initialMessages`, start it interactive with no prompt, then send the
+		 * follow-up. History keeps one entry for the conversation and the reply appends to the same transcript — which
+		 * is what makes a chat opened from history behave like a chat at all.
+		 */
+		async continueStoredSession(
+			id: string,
+			text: string,
+			attachments?: { images?: string[]; files?: string[] },
+		): Promise<string> {
+			if (!core.readMessages) {
+				throw new Error("This runtime cannot read a stored transcript, so the conversation cannot be reopened.");
+			}
+			const stored = await core.readMessages(id);
+			if (!stored || stored.length === 0) {
+				throw new Error(`Session ${id} has no stored messages to continue from.`);
+			}
+			await retireActiveSession();
+			// Deliberately not `forgetTranscript()`: the rows already on screen belong to this conversation. Dropping
+			// their identity would mint a fresh `ts` for every one of them on the next read, and a same-epoch webview
+			// merge never truncates — the whole transcript would appear twice, permanently.
+			partial.reset();
+			startingSession = true;
+			unsubscribe ??= core.subscribe(handleEnvelope);
+			const started = await core
+				.start({
+					config: { ...options.buildConfig(), sessionId: id },
+					initialMessages: stored,
+					interactive: true,
+				})
+				.finally(() => {
+					startingSession = false;
+				});
+			sessionId = started.sessionId || id;
+			abandonedSessionId = null;
+			// A resume start carries no prompt — that is what makes it reuse the stored artifacts — so the message the
+			// user typed goes in as an ordinary follow-up, which also puts its row on screen before any reply can stream.
+			await sendFollowUp(sessionId, text, attachments);
+			return sessionId;
+		},
+
 		/** The id adopted from the first session event, so asks and follow-ups work mid-turn. */
 		currentSessionId: () => sessionId,
 
-		async sendInput(id: string, text: string): Promise<void> {
-			// A follow-up sent into an idle session runs its entire turn inside this promise: `runTurn`
-			// awaits `completeInteractiveTurn`, so the turn's `status: idle` envelope can arrive before
-			// `send` resolves. Marking the boundary as owed first is what lets the check below tell that
-			// case apart from a message queued into a turn that is still running.
-			turnInFlight = true;
-			// Put the follow-up on screen *before* its turn can stream a single row.
-			//
-			// `ts` is both the webview's merge key and its order: `applyMessage` appends any row with an unseen
-			// `ts` and never re-sorts or truncates within an epoch. Rows mint their id when they first appear, so
-			// leaving this to the transcript put the reply out first (streaming mints as it goes) and the user's own
-			// message in afterwards - a response rendered above the request that caused it, permanently. Minting
-			// here gives the request the lower id; `adoptTs` passes it to the projected row when the transcript
-			// catches up, so it is not duplicated. Same mechanism as the prompt row in `startTask`.
-			const feedbackText = displayUserText(text);
-			if (feedbackText.length > 0) {
-				const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: "user_feedback", text: feedbackText };
-				lastProjected = [...lastProjected, feedbackRow];
-				streamedRows.push({
-					say: "user_feedback",
-					text: feedbackText,
-					ts: feedbackRow.ts,
-					adopted: false,
-					// Published once and never as a streaming row, so there is no `partial` flag to clear.
-					streamed: false,
-					retired: false,
-				});
-				store.patch({ clineMessages: composeMessages(lastProjected) });
-			}
-			await Promise.resolve(core.send({ sessionId: id, prompt: text }));
-			// The reply finished while we were awaiting it and nothing else claimed the boundary: land the
-			// phase now, or the footer keeps showing Thinking… + Cancel for a turn that is already over.
-			if (!turnInFlight && tracker.current() === "streaming") {
-				tracker.turnCompleted();
-			}
-			scheduleRefresh();
+		async sendInput(
+			id: string,
+			text: string,
+			attachments?: { images?: string[]; files?: string[] },
+		): Promise<void> {
+			await sendFollowUp(id, text, attachments);
 		},
 
 		async abortTask(id: string): Promise<void> {
@@ -797,15 +897,26 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 		async readSessionTranscript(id: string): Promise<readonly HostClineMessage[]> {
 			const display = await core.readDisplayMessages(id);
-			// A fresh identity map: rows are keyed by message id, and a saved session's ids have nothing to do
-			// with the ones minted for the conversation being left behind.
-			return projectDisplayMessages(display, {
+			// A fresh identity map — a saved session's message ids have nothing to do with the ones minted for the
+			// conversation being left behind — and then *installed*, because this read is what puts that saved
+			// conversation on screen. Skip the install and continuing it (`continueStoredSession`) projects the same
+			// messages against an empty map, mints a new `ts` for every row, and the webview's same-epoch merge —
+			// which only ever adds — shows the whole transcript twice.
+			const identity = new Map<string, number>();
+			const projected = projectDisplayMessages(display, {
 				baseTs: nextTs(),
 				epoch: store.getTranscriptEpoch(),
 				startSeq: seq,
-				identity: new Map<string, number>(),
+				identity,
 				cwd: primaryWorkspaceRoot(store.get()),
-			}).messages;
+			});
+			seq = projected.nextSeq;
+			rowIdentity = identity;
+			streamedRows.length = 0;
+			if (projected.messages.length > 0) {
+				lastProjected = projected.messages;
+			}
+			return projected.messages;
 		},
 
 		async deleteSession(id: string): Promise<boolean> {
