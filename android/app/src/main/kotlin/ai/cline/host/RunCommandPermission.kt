@@ -68,23 +68,16 @@ object RunCommandPermission {
 	 * Both halves can go wrong on a real phone. Termux's own manifest declares it `dangerous`, but the outdated Google
 	 * Play build predates that, and a permission no package declares is answered without a dialog — so a phone with the
 	 * wrong Termux shows the same dead button as one whose grant was refused.
+	 *
+	 * There is deliberately no sentence here for the two failure shapes: a screen that has to explain them already knows
+	 * whether Termux itself is present, and says so once — as the picker's tip under the phone rows — rather than twice.
+	 * What a screen cannot work out on its own is the refusal Android kept to itself, and that is
+	 * [RequirementFixes.permissionStallMessage].
 	 */
 	data class Declaration(val definingPackage: String?, val runtime: Boolean) {
 
 		/** Whether asking Android can produce a dialog at all. */
 		val askable: Boolean get() = definingPackage != null && runtime
-
-		/** One line naming the problem, or null when the declaration is exactly what it should be. */
-		fun problem(): String? = when {
-			definingPackage == null ->
-				"No app on this phone declares Termux's Run Command permission, so Android has nothing to ask about. " +
-					"The installed Termux is almost certainly the outdated Google Play build — install it from F-Droid " +
-					"or its GitHub releases instead."
-			!runtime ->
-				"$definingPackage declares the Run Command permission as something Android grants at install time, so no " +
-					"dialog can appear. That is an old Termux build; install it from F-Droid or its GitHub releases."
-			else -> null
-		}
 	}
 
 	/** Read the declaration. Never throws: a permission nobody declares is an answer, not an exception. */

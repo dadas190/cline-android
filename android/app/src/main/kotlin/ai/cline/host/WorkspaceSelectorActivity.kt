@@ -31,11 +31,14 @@ import androidx.appcompat.app.AppCompatActivity
  *
  * SSH leads because it asks for nothing: connecting, authorizing a key and running commands all happen inside this app
  * ([NativeSsh]), so a phone with no Termux at all can still work on a remote project. Working *on the phone* is what
- * needs Termux, and that is now one group among others rather than a gate over the whole screen: when Termux is missing
- * or refuses, its rows grey out with the reason and the fix ([Requirements] decides which of the three layers failed;
- * [renderRequirements] turns that into a card with buttons) while the remote rows above stay selectable. Hiding an
- * unavailable option would leave someone hunting for the workspace they know is configured, and a disabled control with
- * no explanation reads as a broken app.
+ * needs Termux, and that is one group among others rather than a gate over the whole screen: when Termux cannot run a
+ * command its rows grey out while the remote rows above stay selectable ([Requirements] decides which of the three layers
+ * failed). A Termux that is simply absent gets nothing louder than [termuxTip] — one line that opens its release page —
+ * because on a fresh device that is the first screen everyone sees, and a card about an app the visitor has not decided to
+ * install buries the workspaces that do work. A Termux that is installed and refusing (no grant, `allow-external-apps`
+ * off, never opened) keeps its card in [renderRequirements], because that fix is a Settings toggle or a command to paste
+ * and there is nowhere else to put it. Hiding an unavailable option would leave someone hunting for the workspace they
+ * know is configured, and a disabled control with no explanation reads as a broken app.
  *
  * Views are built in code, as in [MainActivity]: the app carries no layout XML and no Material dependency, only
  * appcompat, so plain widgets on a dark surface are what matches the rest of the app. The layout is deliberately tight —
@@ -130,7 +133,14 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		// Ask on open, not only from the card's button: on a fresh install this is the screen that decides whether
 		// anything can run, and answering one dialog is cheaper than reading a card about it. [MainActivity] holds its
 		// own request back while this screen is up so the two do not answer each other with no dialog at all.
-		RunCommandPermission.request(this)
+		//
+		// Conditional on Android being able to answer at all: with no Termux installed nothing declares `RUN_COMMAND`, and
+		// `requestPermissions` then replies instantly with a denial and no dialog — a "grant stalled" report on a screen
+		// whose tip already says "install Termux". Nothing waits for it: the same call goes out from the card's button
+		// once there is a Termux to ask about.
+		if (RunCommandPermission.declaration(this).askable) {
+			RunCommandPermission.request(this)
+		}
 		// Open on what was used last so switching back to a distro or a remote box is one tap — and show the folder that
 		// workspace actually uses rather than suggesting a new one over it.
 		store.active()?.let { active ->
@@ -316,7 +326,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				"Termux",
 				ClineHostEngine.DEFAULT_WORKSPACE_ROOT,
 				enabled = phoneUsable,
-				disabledHint = if (phoneUsable) null else blockedHint(),
+				disabledHint = rowHint(),
 			),
 		)
 		when {
@@ -331,7 +341,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 						distro,
 						"Linux user-space inside Termux",
 						enabled = phoneUsable,
-						disabledHint = if (phoneUsable) null else blockedHint(),
+						disabledHint = rowHint(),
 					),
 				)
 			}
@@ -343,7 +353,11 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				},
 			)
 		}
-		phoneHint()?.let { hint -> optionsContainer.addView(ScreenUi.hint(context, hint, ScreenUi.MUTED)) }
+		if (termuxMissing) {
+			optionsContainer.addView(termuxTip(context))
+		} else {
+			phoneHint()?.let { hint -> optionsContainer.addView(ScreenUi.hint(context, hint, ScreenUi.MUTED)) }
+		}
 
 		updateUseButton()
 	}
@@ -448,11 +462,35 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	private fun phoneHint(): String? = when {
 		checking -> "Checking what Termux can do…"
 		blocker == TermuxBlocker.NONE -> null
-		else -> Requirements.shortMessage(blocker) + " Working on a remote machine above needs no Termux."
+		else -> Requirements.shortMessage(blocker)
 	}
 
-	/** Whether a saved connection is being probed right now; the "check again" link stands down until those answers land. */
-	private val probingSsh: Boolean get() = sshHealth.values.any { it == ConnectionHealth.CHECKING }
+	/**
+	 * Whether Termux is not on this phone at all, as opposed to installed and refusing.
+	 *
+	 * [TermuxBlocker.PERMISSION_UNAVAILABLE] belongs here rather than with the permission blockers: it means no installed
+	 * app declares `RUN_COMMAND`, which in practice is nothing at all or the stale Play Store build — both fixed by
+	 * installing a current Termux, not by hunting for a Settings toggle that has nothing to switch.
+	 */
+	private val termuxMissing: Boolean
+		get() = blocker == TermuxBlocker.NOT_INSTALLED || blocker == TermuxBlocker.PERMISSION_UNAVAILABLE
+
+	/**
+	 * The whole of what this screen says about a missing Termux: one line, one destination.
+	 *
+	 * A link rather than a card because installing an app is a decision, not a step in choosing a workspace — the SSH rows
+	 * above work without it, and someone who does want the phone as their machine only needs pointing at the release page.
+	 * The rows stay greyed rather than hidden, so what they would install into is visibly the thing switched off, and
+	 * [onResume] re-probes when they come back from the browser with it installed.
+	 */
+	private fun termuxTip(context: Context): View =
+		ScreenUi.linkButton(context, "Tip: Install Termux to work directly on your phone") {
+			RequirementFixes.openUrl(context, Requirements.TERMUX_GITHUB)
+		}
+
+	/** A greyed row's reason, or nothing when [termuxTip] under the group already says it. */
+	private fun rowHint(): String? = if (localReady || termuxMissing) null else blockedHint()
+
 
 	/** The short reason shown inside a greyed-out row; the full sentence and its buttons live in the card above. */
 	private fun blockedHint(): String = if (checking) {
@@ -483,7 +521,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		if (local != null) {
 			settleRequirements(
 				local,
-				if (local == TermuxBlocker.PERMISSION_UNAVAILABLE) declaration.problem().orEmpty() else "",
+				// No detail to add. The two blockers decided here are the ones the screen explains with its own tip under
+				// the phone rows, and [renderRequirements] shows no card while Termux is missing or still being checked.
+				"",
 				onDone = afterProbe,
 			)
 			return
@@ -522,16 +562,21 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * The cards above the options: one per unmet requirement, required ones first.
+	 * The cards under the options: one per unmet requirement, required ones first.
 	 *
 	 * Order matters here — a missing Termux makes proot-distro and ssh unanswerable, so listing all three as separate
 	 * problems would send the user chasing two install buttons that cannot work until the first thing is fixed. While
 	 * something is required, only that requirement is shown; optional cards appear once commands actually run.
+	 *
+	 * A Termux that is not installed gets no card at all: [termuxTip] under its own group is the whole message, and the
+	 * probe's "checking" line lives there too rather than twice on one screen.
 	 */
 	private fun renderRequirements() {
-		val context = this
 		requirementsContainer.removeAllViews()
 
+		if (termuxMissing || checking) {
+			return
+		}
 		if (blocker != TermuxBlocker.NONE) {
 			requirementCard(
 				title = "Termux is not ready",
@@ -539,10 +584,6 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				color = ScreenUi.ERROR,
 				fixes = Requirements.fixes(blocker),
 			)
-			return
-		}
-		if (checking) {
-			requirementsContainer.addView(ScreenUi.hint(context, "Checking Termux…"))
 			return
 		}
 		for (pkg in listOf(TermuxPackage.PROOT_DISTRO, TermuxPackage.OPENSSH)) {
@@ -619,8 +660,6 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	/** Do what a card's button asked: leave the app for something only the user can do, or re-run the check. */
 	private fun applyFix(fix: Fix, pkg: TermuxPackage?) {
 		when (fix) {
-			Fix.INSTALL_TERMUX -> RequirementFixes.openUrl(this, Requirements.TERMUX_FDROID)
-			Fix.INSTALL_TERMUX_GITHUB -> RequirementFixes.openUrl(this, Requirements.TERMUX_GITHUB)
 			// A request that did not go out has to say so: Android refuses to ask twice inside a breath, and once it has
 			// remembered a refusal it answers without any dialog — either way the tap would otherwise look dead. Already
 			// granted is its own case, or a stale card would be answered with a refusal message.
@@ -900,12 +939,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				} else {
 					null
 				}
-			else ->
-				if (readyToChoose) {
-					null
-				} else {
-					Requirements.message(blocker, blockerDetail).ifBlank { blockedHint() }
-				}
+			else -> if (readyToChoose) null else blockedHint()
 		}
 
 	private fun beginWork(message: String) {
@@ -955,15 +989,26 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * Explain a grant that could not be asked for, rather than repainting the card and waiting for another tap.
+	 * Explain a grant that could not be asked for, rather than repainting the card and waiting for another tap — unless
+	 * the screen already explained it, in which case say nothing.
 	 *
 	 * Android answers a `RUN_COMMAND` request with no dialog once it has remembered a refusal, or when no installed app
-	 * declares the permission as a runtime one. From here both look like a dead button; they have different fixes — the
-	 * permission page for one, a current Termux build for the other — so [RequirementFixes.permissionStallMessage] picks
-	 * from the declaration instead of guessing.
+	 * declares the permission as a runtime one. Only the first is news here: a phone with nothing to ask about has already
+	 * greyed its phone rows and put a tip under them naming the Termux install that fixes it, so the paragraph went where
+	 * the workspace the user was choosing should be. [RequirementFixes.permissionStallMessage] decides which of the two
+	 * this is from the declaration, rather than this screen guessing.
 	 */
 	private fun permissionStalled() {
-		val message = RequirementFixes.permissionStallMessage(RunCommandPermission.declaration(this))
+		val declaration = RunCommandPermission.declaration(this)
+		val message = RequirementFixes.permissionStallMessage(declaration.askable)
+		if (message == null) {
+			Log.i(
+				TAG,
+				"RUN_COMMAND denial needs no message: declared by ${declaration.definingPackage ?: "no installed app"}, " +
+					"so the picker's Termux tip is the whole explanation",
+			)
+			return
+		}
 		Log.w(TAG, "RUN_COMMAND could not be requested: $message")
 		setStatus(message, ScreenUi.ERROR)
 	}

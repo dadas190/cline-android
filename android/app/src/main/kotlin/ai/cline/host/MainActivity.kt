@@ -413,6 +413,19 @@ class MainActivity : AppCompatActivity() {
 		}
 		// Termux owns this permission: the system dialog appears, and Termux then asks the user to
 		// allow this package in its own settings. Commands fail with a clear message until then.
+		//
+		// Only worth asking when Android can answer. With no Termux installed nothing declares `RUN_COMMAND`, so the call
+		// returns an instant denial and this screen would toast about a refusal the user never saw; the workspace picker,
+		// which is where that device goes anyway, says the one useful thing instead — install Termux.
+		val declaration = RunCommandPermission.declaration(this)
+		if (!declaration.askable) {
+			Log.i(
+				TAG,
+				"Run Command request skipped: declared by ${declaration.definingPackage ?: "no installed app"}, " +
+					"so no dialog could appear",
+			)
+			return
+		}
 		RunCommandPermission.request(this)
 	}
 
@@ -423,11 +436,13 @@ class MainActivity : AppCompatActivity() {
 	) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults)
 		if (RunCommandPermission.resolve(this, requestCode, grantResults) ==
-			RunCommandPermission.Outcome.DENIED_WITHOUT_DIALOG
+			RunCommandPermission.Outcome.DENIED_WITHOUT_DIALOG &&
+			RunCommandPermission.declaration(this).askable
 		) {
 			// The chat has no room for a requirement card, and this screen cannot open the right settings page without
 			// pulling the user out of a conversation mid-thought. Say what is wrong in one line and let the workspace
-			// screen — Back, or the picker — carry the buttons that actually fix it.
+			// screen — Back, or the picker — carry the buttons that actually fix it. Only when a dialog was possible: an
+			// unaskable permission is not a refusal, and this screen has no Termux-install advice to give.
 			val message =
 				"Cline can't run commands: Android refused Termux's Run Command permission without asking again. " +
 					"Allow it under Settings → Apps → Cline → Permissions."

@@ -47,8 +47,11 @@ object Requirements {
 	const val EXTERNAL_APPS_COMMAND =
 		"mkdir -p ~/.termux && echo 'allow-external-apps=true' >> ~/.termux/termux.properties && termux-reload-settings"
 
-	/** Where to get Termux. F-Droid and GitHub releases are the maintained channels; the Play build is stale upstream. */
-	const val TERMUX_FDROID = "https://f-droid.org/packages/com.termux/"
+	/**
+	 * Where to get Termux. GitHub releases is what the workspace picker links to; F-Droid carries the same builds, and the
+	 * Play Store one is stale upstream — it does not declare `RUN_COMMAND`, which reads as
+	 * [TermuxBlocker.PERMISSION_UNAVAILABLE].
+	 */
 	const val TERMUX_GITHUB = "https://github.com/termux/termux-app/releases"
 
 	/**
@@ -235,11 +238,12 @@ object Requirements {
 	 * permission" then looks broken with no second route on screen.
 	 */
 	fun fixes(blocker: TermuxBlocker): List<Fix> = when (blocker) {
-		TermuxBlocker.NOT_INSTALLED -> listOf(Fix.INSTALL_TERMUX, Fix.INSTALL_TERMUX_GITHUB, Fix.RECHECK)
+		// Nothing to offer for a Termux that is not installed: installing it happens outside this app, and the workspace
+		// picker points at its release page with one small link (`WorkspaceSelectorActivity.termuxTip`) instead of a card.
+		TermuxBlocker.NOT_INSTALLED -> emptyList()
 		TermuxBlocker.PERMISSION ->
 			listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.PERMISSION_UNAVAILABLE ->
-			listOf(Fix.INSTALL_TERMUX, Fix.INSTALL_TERMUX_GITHUB, Fix.OPEN_PERMISSION_SETTINGS, Fix.RECHECK)
+		TermuxBlocker.PERMISSION_UNAVAILABLE -> listOf(Fix.OPEN_PERMISSION_SETTINGS, Fix.RECHECK)
 		TermuxBlocker.NEVER_OPENED -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
 		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.COPY_COMMAND, Fix.RECHECK)
 		TermuxBlocker.UNRESPONSIVE -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
@@ -319,8 +323,6 @@ enum class ConnectionHealth { UNKNOWN, CHECKING, WORKING, BROKEN }
 
 /** An action a requirement card offers. The label is what the button says; [RequirementFixes] decides what it does. */
 enum class Fix(val label: String) {
-	INSTALL_TERMUX("Install Termux"),
-	INSTALL_TERMUX_GITHUB("More download options"),
 	GRANT_PERMISSION("Grant permission"),
 
 	/**
@@ -438,16 +440,20 @@ object RequirementFixes {
 	}
 
 	/**
-	 * What to show after a request came back denied with no dialog: why it happened, and the one action that still can.
+	 * What to show after a request came back denied with no dialog, or null when there is nothing this screen can add.
 	 *
-	 * [declaration] is quoted rather than paraphrased because its two failure halves need different sentences — an old
-	 * Termux build cannot be fixed from the permission page, and a remembered refusal cannot be fixed by reinstalling.
+	 * A denial from a permission Android *could* have asked about means one thing only: the answer was remembered from a
+	 * previous "Don't allow", and no further tap will produce a dialog. Nothing else on screen says that, so this does,
+	 * with the settings page as the way out.
+	 *
+	 * When the permission was never askable, there is nothing to add: the picker already greyed the phone rows and put a
+	 * tip under them naming the install that fixes it. A five-line paragraph above the confirm button said the same thing
+	 * worse — and on a small screen, in place of the workspace the user was trying to choose.
 	 */
-	fun permissionStallMessage(declaration: RunCommandPermission.Declaration): String =
-		declaration.problem()
-			?: "Android refused without asking you, which means this app is already set to “Don't allow” for Termux's " +
-				"Run Command permission. Open its permission settings and switch it on — or uninstall and reinstall " +
-				"Cline, which resets the answer and brings the dialog back."
+	fun permissionStallMessage(askable: Boolean): String? = if (!askable) null else
+		"Android refused without asking you, which means this app is already set to “Don't allow” for Termux's " +
+			"Run Command permission. Open its permission settings and switch it on — or uninstall and reinstall " +
+			"Cline, which resets the answer and brings the dialog back."
 
 	private fun toast(context: Context, message: String) {
 		Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
