@@ -87,8 +87,15 @@ const MAX_POLL_RETRY_DELAY_MS = 10_000;
 /** Clock skew allowance on top of the code's advertised lifetime. */
 const POLL_GRACE_MS = 5_000;
 
-/** The account state published to `subscribeToAuthStatusUpdate`: `{}` means signed out. */
-export type HostAuthState = { user?: HostAuthUser };
+/**
+ * The account state published to `subscribeToAuthStatusUpdate`: `{}` means signed out.
+ *
+ * `signInError` is the phone telling the page that a sign-in it started is over and did not work. The webview shows the
+ * device code itself until an account turns up, so a flow that dies — declined in the browser, or never approved before
+ * the code expired — has to say so out loud; otherwise the screen keeps offering a spent code, and approving it does
+ * something nothing on the phone will ever report.
+ */
+export type HostAuthState = { user?: HostAuthUser; signInError?: string };
 
 const NO_BRIDGE_MESSAGE = "Sign-in needs the agent bundle, which is not loaded. Sign in on another device for now.";
 
@@ -96,6 +103,8 @@ export class AccountService {
 	private account: HostAuthUser | null;
 	/** The device flow waiting on the browser, so a second tap reopens the link instead of starting over. */
 	private pending: HostDeviceAuth | null = null;
+	/** Why the last attempt ended without an account, published so a spent code is not displayed as still live. */
+	private signInError: string | null = null;
 	private readonly listeners = new Set<(state: HostAuthState) => void>();
 
 	constructor(private readonly options: AccountServiceOptions = {}) {
@@ -118,13 +127,16 @@ export class AccountService {
 			return { value: `Already signed in as ${describe(this.account)}.` };
 		}
 		if (this.pending) {
-			// The user may have closed the tab before approving; reopening the same code beats minting a new one.
+			// The user may have closed the tab before approving; reopening the same code beats minting a new one. A
+			// failure left over from an earlier attempt is retracted here — this page is looking at a live flow again.
+			this.signInError = null;
 			await this.openBrowser(this.pending);
 			return { value: describeDevice(this.pending) };
 		}
 		try {
 			const device = await bridge.start();
 			this.pending = device;
+			this.signInError = null;
 			await this.openBrowser(device);
 			void this.waitForCompletion(device);
 			return { value: describeDevice(device) };
@@ -150,6 +162,7 @@ export class AccountService {
 		// Re-read rather than assume: the state the page is told has to match what the next turn finds in the file.
 		this.account = bridge ? readStored(this.options) : null;
 		this.pending = null;
+		this.signInError = null;
 		this.options.log?.("info", `[auth] signed out${removed ? "" : " (no stored token)"}`);
 		this.publish();
 		return {};
@@ -206,30 +219,38 @@ export class AccountService {
 				// clears it, so a late completion cannot cancel one still waiting in the browser.
 				if (this.pending === device) this.pending = null;
 				this.account = user;
+				this.signInError = null;
 				this.options.log?.("info", `[auth] signed in as ${describe(user)} (poll ${attempt})`);
 				this.publish();
 				return;
 			} catch (error) {
 				const reason = errorMessage(error);
 				// Someone moved on while we were polling — a logout, or a fresh code from a later tap — so this
-				// flow is over, and touching `pending` would cancel the one that replaced it.
+				// flow is over, and touching `pending` would cancel the one that replaced it. That flow owns what the
+				// page should be told, so say nothing here.
 				if (this.pending !== device) {
 					this.options.log?.("warn", `[auth] sign-in attempt was superseded: ${reason}`);
 					return;
 				}
 				const remainingMs = deadline - Date.now();
 				if (isTerminalDeviceError(error)) {
-					// Release the code so the next tap asks for a new one instead of reopening a dead link.
+					// Release the code so the next tap asks for a new one instead of reopening a dead link, and publish
+					// why: the page is still showing this code as though it could be approved, and WorkOS has just said
+					// it never can be.
 					this.pending = null;
+					this.signInError = terminalSignInMessage(error);
 					this.options.log?.("warn", `[auth] sign-in did not complete: ${reason}`);
+					this.publish();
 					return;
 				}
 				if (remainingMs <= 0) {
 					this.pending = null;
+					this.signInError = EXPIRED_SIGN_IN_MESSAGE;
 					this.options.log?.(
 						"warn",
 						`[auth] sign-in did not complete: the code was not approved within ${Math.round(windowMs / 1000)}s (${reason})`,
 					);
+					this.publish();
 					return;
 				}
 				// Back off on consecutive failures — a phone with no route should not knock on WorkOS every two seconds
@@ -257,7 +278,14 @@ export class AccountService {
 	}
 
 	private stateOf(): HostAuthState {
-		return this.account ? { user: this.account } : {};
+		const state: HostAuthState = this.account ? { user: this.account } : {};
+		// A page that opens after the failure has to start out telling the truth as well, not only the streams that
+		// happened to be open when the flow died. A signed-in account outranks it: the error is about a flow that is no
+		// longer the one the phone is on.
+		if (!this.account && this.signInError) {
+			state.signInError = this.signInError;
+		}
+		return state;
 	}
 
 	private publish(): void {
@@ -298,6 +326,19 @@ function describe(user: HostAuthUser): string {
 function describeDevice(device: HostDeviceAuth): string {
 	const minutes = Math.max(1, Math.round(device.expiresInSeconds / 60));
 	return `Enter code ${device.userCode} in the browser to finish signing in (the code expires in about ${minutes} minutes).`;
+}
+
+/** What the page says when a code outlives its own approval window. */
+const EXPIRED_SIGN_IN_MESSAGE = "That sign-in code expired before it was approved. Tap Sign in for a new one.";
+
+/**
+ * The sentence for an error WorkOS calls final. A declined prompt and a dead code look identical from here — a code on
+ * screen that will never be honoured — but they are different things to the reader, so say which one happened.
+ */
+function terminalSignInMessage(error: unknown): string {
+	return errorCodeOf(error) === "access_denied"
+		? "Sign-in was declined in the browser. Tap Sign in to try again."
+		: EXPIRED_SIGN_IN_MESSAGE;
 }
 
 function errorMessage(error: unknown): string {

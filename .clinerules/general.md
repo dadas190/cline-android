@@ -143,6 +143,17 @@ This file is the secret sauce for working effectively in this codebase. It captu
   The 10 s cap is also the ceiling on how long coming back from the browser can take to flip to signed-in,
   so do not raise it. Test hook: `pollWindowMs`. Read any report with `adb logcat -d | grep "\[auth\]"` —
   it logs the window when polling starts and every failed attempt.
+- **A spent device code has to come *off* the screen, not just stop being polled.** `AuthState` gained
+  `sign_in_error` (`apps/vscode/proto/cline/account.proto`) for this: the host publishes a sentence when a flow dies
+  (WorkOS said `access_denied`, or the window ended), `ClineAuthContext` keeps it as `signInError`, and
+  `useClineSignIn` returns it **ahead of** the `authStatusMessage` the RPC handed it — because that message *is* the
+  device code, held in a hook local to whichever component rendered it, so nothing else can retract it and the phone
+  keeps advertising a code that can never be approved. That was the second half of the same lost sign-in: poll dead at
+  17 s, user approved in Chrome anyway, app still showing the matching code, nothing happening. Pinned by
+  `account-service.test.ts` ("telling the page a sign-in died") and `ClineAuthContext.test.tsx` ("the sign-in notice").
+  The field crosses host→webview as plain JSON read by generated `AuthState.fromJSON`, so touching it needs
+  `bun run protos` in `apps/vscode` **and** a standalone webview rebuild (`PLATFORM=standalone vite build`) before
+  Gradle stages anything — the APK copies `webview-ui/build`, it does not build it.
 - **Connect timeouts: three seconds for anything asking "is it there", six for work.**
   `NativeSsh.HEALTH_CONNECT_TIMEOUT_MS` (the picker's per-row health check and *Test connection*) is 3 s,
   `CONNECT_TIMEOUT_MS` (a session real tool calls run on) 6 s, and the host HTTP bridge's connect
@@ -163,6 +174,10 @@ This file is the secret sauce for working effectively in this codebase. It captu
   http://127.0.0.1:9333/json/list`, then `Runtime.evaluate` against `webSocketDebuggerUrl`.
 - **`adb forward` does not survive between shell invocations here.** Recreate it in the same command that uses it:
   `adb forward tcp:9333 "localabstract:webview_devtools_remote_$(adb shell pidof ai.cline.host)"`.
+- **Never launch the app in the same batch as `adb install`.** A streamed install commits *after* it prints `Success`;
+  starting the activity while that finishes makes the installer kill the instance you just opened, and logcat reads it as
+  `stop ai.cline.host due to installPackageLI` plus `Force removing ActivityRecord… app died, no saved state` with an
+  **empty crash buffer** — which looks exactly like the new build crashing on boot. Install, then launch in a later call.
 - **A directory the app just created can read as missing.** `adb shell "run-as com.termux ls -d <new dir>"` — and the WSL
   equivalent over an SSH test server — answered `No such file or directory` right after the app's `mkdir`, then listed the
   same path normally seconds later. Two separate "the write never happened" misdiagnoses came from that. Confirm a

@@ -380,3 +380,79 @@ describe("the completion poll", () => {
 	});
 });
 
+/**
+ * What the page is told when a sign-in ends without an account. The phone shows the device code itself while it waits,
+ * so a dead flow has to be announced: until this existed the screen kept offering a spent code and approving it in the
+ * browser did something nothing on the phone would ever report — which is how a real sign-in was lost, with the user
+ * staring at a code that matched the one in their browser and nothing happening.
+ */
+describe("telling the page a sign-in died", () => {
+	function direct(bridge: ClineAccountBridge, logs: string[], options: { pollWindowMs?: number } = {}): AccountService {
+		return new AccountService({ bridge, log: (_level, message) => logs.push(message), pollRetryDelayMs: 0, ...options });
+	}
+
+	it("replaces a refused code with the reason, and replays it to a page that opens later", async () => {
+		const logs: string[] = [];
+		const bridge = fakeBridge({ completeFailures: [deviceError("access_denied", "The user denied the request")] });
+		const service = direct(bridge, logs);
+
+		const states: HostAuthState[] = [];
+		const controller = new AbortController();
+		const stream = service.subscribe((state) => states.push(state), controller.signal);
+
+		await service.loginClicked();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(states[states.length - 1]).toEqual({ signInError: expect.stringMatching(/declined/i) });
+
+		// A page that mounts afterwards must not start out offering the dead code either.
+		const later: HostAuthState[] = [];
+		service.subscribe((state) => later.push(state), new AbortController().signal);
+		expect(later[0]).toEqual({ signInError: expect.stringMatching(/declined/i) });
+
+		controller.abort();
+		await stream;
+	});
+
+	it("says the code expired when the approval window runs out", async () => {
+		const logs: string[] = [];
+		const bridge = fakeBridge({ alwaysFails: new Error("UnknownHostException: api.workos.com") });
+		const service = direct(bridge, logs, { pollWindowMs: 30 });
+
+		const states: HostAuthState[] = [];
+		const controller = new AbortController();
+		const stream = service.subscribe((state) => states.push(state), controller.signal);
+
+		await service.loginClicked();
+		await new Promise((resolve) => setTimeout(resolve, 150));
+
+		expect(states[states.length - 1]).toEqual({ signInError: expect.stringMatching(/expired/i) });
+		controller.abort();
+		await stream;
+	});
+
+	it("clears the failure once a later attempt signs in", async () => {
+		const logs: string[] = [];
+		const bridge = fakeBridge({ completeFailures: [deviceError("access_denied", "The user denied the request")] });
+		const service = direct(bridge, logs);
+
+		const states: HostAuthState[] = [];
+		const controller = new AbortController();
+		const stream = service.subscribe((state) => states.push(state), controller.signal);
+
+		await service.loginClicked();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(states[states.length - 1]?.signInError).toBeDefined();
+
+		// The refusal released the code, so this tap mints a fresh one; approving it publishes the account with no
+		// failure attached, rather than the stale "declined" sitting under a signed-in header.
+		await service.loginClicked();
+		bridge.stored = USER;
+		bridge.settle(USER);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(states[states.length - 1]).toEqual({ user: USER });
+		controller.abort();
+		await stream;
+	});
+});
+

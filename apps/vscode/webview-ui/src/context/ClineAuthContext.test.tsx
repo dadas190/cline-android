@@ -1,13 +1,14 @@
 import type { AuthState, UserOrganizationsResponse } from "@shared/proto/cline/account"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { ClineAuthProvider, useClineAuth } from "./ClineAuthContext"
+import { ClineAuthProvider, useClineAuth, useClineSignIn } from "./ClineAuthContext"
 
 type AuthStatusCallbacks = {
 	onResponse: (response: AuthState) => void
 }
 
 const grpcMocks = vi.hoisted(() => ({
+	accountLoginClicked: vi.fn(),
 	getUserOrganizations: vi.fn(),
 	subscribeToAuthStatusUpdate: vi.fn(),
 	setUserOrganization: vi.fn(),
@@ -16,6 +17,7 @@ const grpcMocks = vi.hoisted(() => ({
 
 vi.mock("@/services/grpc-client", () => ({
 	AccountServiceClient: {
+		accountLoginClicked: grpcMocks.accountLoginClicked,
 		getUserOrganizations: grpcMocks.getUserOrganizations,
 		subscribeToAuthStatusUpdate: grpcMocks.subscribeToAuthStatusUpdate,
 		setUserOrganization: grpcMocks.setUserOrganization,
@@ -323,5 +325,87 @@ describe("ClineAuthProvider", () => {
 			})
 		})
 		expect(screen.getByTestId("privacy-path-state")).toHaveTextContent("/dashboard/account?tab=privacy")
+	})
+})
+
+/** The slot Account view and onboarding use for "do this in your browser", which is where a dead code would linger. */
+function SignInProbe() {
+	const { authStatusMessage, handleSignIn } = useClineSignIn()
+	return (
+		<>
+			<button onClick={() => void handleSignIn()} type="button">
+				Sign in
+			</button>
+			<div data-testid="sign-in-message">{authStatusMessage ?? "nothing"}</div>
+		</>
+	)
+}
+
+async function tapSignIn() {
+	fireEvent.click(screen.getByText("Sign in"))
+	await act(async () => {
+		await Promise.resolve()
+	})
+}
+
+describe("the sign-in notice", () => {
+	beforeEach(() => {
+		grpcMocks.getUserOrganizations.mockResolvedValue({ organizations: [] })
+	})
+
+	it("replaces the device code with the host's reason once the flow is over", async () => {
+		grpcMocks.accountLoginClicked.mockResolvedValue({ value: "Enter code ABCD-EFGH in the browser to finish signing in." })
+		render(
+			<ClineAuthProvider>
+				<SignInProbe />
+			</ClineAuthProvider>,
+		)
+
+		await tapSignIn()
+		expect(screen.getByTestId("sign-in-message")).toHaveTextContent("ABCD-EFGH")
+
+		// The phone's poll gave up (or WorkOS refused the code): the string on screen has to stop advertising a code
+		// that can no longer be approved, which is exactly what a real user was left staring at.
+		act(() => {
+			grpcMocks.authStatusCallbacks?.onResponse({
+				signInError: "That sign-in code expired before it was approved. Tap Sign in for a new one.",
+			})
+		})
+		expect(screen.getByTestId("sign-in-message")).toHaveTextContent("expired")
+		expect(screen.getByTestId("sign-in-message")).not.toHaveTextContent("ABCD-EFGH")
+	})
+
+	it("gets out of the way when another attempt starts", async () => {
+		grpcMocks.accountLoginClicked.mockResolvedValue({ value: "Enter code WXYZ-1234 in the browser to finish signing in." })
+		render(
+			<ClineAuthProvider>
+				<SignInProbe />
+			</ClineAuthProvider>,
+		)
+
+		act(() => {
+			grpcMocks.authStatusCallbacks?.onResponse({
+				signInError: "Sign-in was declined in the browser. Tap Sign in to try again.",
+			})
+		})
+		expect(screen.getByTestId("sign-in-message")).toHaveTextContent("declined")
+
+		await tapSignIn()
+		expect(screen.getByTestId("sign-in-message")).toHaveTextContent("WXYZ-1234")
+	})
+
+	it("changes nothing on hosts that never report a failed sign-in", async () => {
+		grpcMocks.accountLoginClicked.mockResolvedValue({ value: "Complete sign-in in your browser." })
+		render(
+			<ClineAuthProvider>
+				<SignInProbe />
+			</ClineAuthProvider>,
+		)
+
+		await tapSignIn()
+		act(() => {
+			grpcMocks.authStatusCallbacks?.onResponse({})
+		})
+		expect(screen.getByTestId("sign-in-message")).toHaveTextContent("Complete sign-in in your browser.")
 	})
 })

@@ -21,6 +21,14 @@ export interface ClineAuthContextType {
 	activeOrganization: UserOrganization | null
 	accountSwitch: { organizationId: string | undefined; slow: boolean } | null
 	accountSwitchError: string | null
+	/**
+	 * Why a sign-in the host started ended without an account (`AuthState.signInError`), or null when nothing failed.
+	 * A phone shows a device code while it waits for the browser, and that code says nothing once the flow is over —
+	 * this is what replaces it so a spent code is not offered as though it still worked.
+	 */
+	signInError: string | null
+	/** Forget the failure, because the user has just started another attempt. */
+	clearSignInError: () => void
 	switchOrganization: (organizationId?: string) => Promise<boolean>
 }
 
@@ -37,6 +45,8 @@ export const ClineAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 	const unconfirmedSwitchRef = useRef<{ organizationId: string | undefined } | null>(null)
 	const [accountSwitch, setAccountSwitch] = useState<ClineAuthContextType["accountSwitch"]>(null)
 	const [accountSwitchError, setAccountSwitchError] = useState<string | null>(null)
+	const [signInError, setSignInError] = useState<string | null>(null)
+	const clearSignInError = useCallback(() => setSignInError(null), [])
 
 	// Only the newest read may write context state, but every read returns the
 	// server's answer: a switch confirms itself with a read that the switch's
@@ -123,6 +133,10 @@ export const ClineAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 	useEffect(() => {
 		const cancelSubscription = AccountServiceClient.subscribeToAuthStatusUpdate(EmptyRequest.create(), {
 			onResponse: (response: AuthState) => {
+				// A host that gave up on a sign-in says so on this same stream. The text it replaces is the device code
+				// the page was told to show, which by now can never be approved. Hosts that complete sign-in out of band
+				// never set the field, so for them this stays null and nothing changes.
+				setSignInError(response.signInError ?? null)
 				const responseUser = response.user
 				if (userIdRef.current !== responseUser?.uid) {
 					userIdRef.current = responseUser?.uid
@@ -175,6 +189,8 @@ export const ClineAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 				activeOrganization,
 				accountSwitch,
 				accountSwitchError,
+				signInError,
+				clearSignInError,
 				switchOrganization,
 			}}>
 			{children}
@@ -193,11 +209,16 @@ export const useClineAuth = () => {
 export const useClineSignIn = () => {
 	const [isLoading, setIsLoading] = useState(false)
 	const [authStatusMessage, setAuthStatusMessage] = useState<string | null>(null)
+	// The host's verdict outranks the text this page is holding, because once a sign-in has died that text is a device
+	// code nobody can approve any more. Tapping Sign in clears it first, so a fresh code shows at once instead of
+	// waiting behind yesterday's failure.
+	const { signInError, clearSignInError } = useClineAuth()
 
 	const handleSignIn = useCallback(() => {
 		try {
 			setIsLoading(true)
 			setAuthStatusMessage(null)
+			clearSignInError()
 
 			AccountServiceClient.accountLoginClicked(EmptyRequest.create())
 				.then((response) => {
@@ -215,11 +236,11 @@ export const useClineSignIn = () => {
 			setAuthStatusMessage("Unable to start sign-in. Please try again.")
 			setIsLoading(false)
 		}
-	}, [])
+	}, [clearSignInError])
 
 	return {
 		isLoginLoading: isLoading,
-		authStatusMessage,
+		authStatusMessage: signInError ?? authStatusMessage,
 		handleSignIn,
 	}
 }

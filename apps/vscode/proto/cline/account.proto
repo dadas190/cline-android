@@ -66,6 +66,11 @@ message AuthStateChangedRequest {
 
 message AuthState {
   optional UserInfo user = 1;
+  // Why a sign-in attempt ended without an account: the device code expired, or the user declined it in the browser.
+  // A phone shows the code itself while it waits for approval, so without this the screen goes on advertising a spent
+  // code as though it were live and approving it appears to do nothing. Published in place of any user; the next
+  // sign-in attempt retracts it.
+  optional string sign_in_error = 2;
 }
 
 // User's information
