@@ -52,6 +52,8 @@ function fakeBridge(
 		startError?: string;
 		/** Errors the completion poll throws, in order, before it falls back to waiting on `settle`. */
 		completeFailures?: unknown[];
+		/** What every call after `completeFailures` throws: a network that never comes back within the test's window. */
+		alwaysFails?: unknown;
 	} = {},
 ): FakeBridge {
 	const failures = [...(options.completeFailures ?? [])];
@@ -75,6 +77,7 @@ function fakeBridge(
 			bridge.completeCalls++;
 			const failure = failures.shift();
 			if (failure !== undefined) throw failure;
+			if (options.alwaysFails !== undefined) throw options.alwaysFails;
 			return completion;
 		},
 		read: () => bridge.stored,
@@ -335,17 +338,43 @@ describe("the completion poll", () => {
 		expect(bridge.startCalls).toBe(2);
 	});
 
-	it("stops after the retries run out, leaving the page able to start over", async () => {
+	it("does not give up after a handful of failures, so an approval minutes later is still noticed", async () => {
 		const logs: string[] = [];
-		const dropped = () => new Error("Socket closed");
-		const bridge = fakeBridge({ completeFailures: [dropped(), dropped(), dropped(), dropped(), dropped()] });
-		const service = new AccountService({ bridge, log: (_level, m) => logs.push(m), pollRetryDelayMs: 0 });
+		// Exactly the phone's second attempt: DNS blipped over and over while the user was still working in the browser.
+		// Four tries was the whole budget, so the poll had already stopped by the time the approval landed — the code
+		// stayed on screen and nothing ever asked WorkOS again.
+		const dropped = () => new Error("UnknownHostException: Unable to resolve host api.workos.com");
+		const bridge = fakeBridge({
+			completeFailures: [dropped(), dropped(), dropped(), dropped(), dropped(), dropped()],
+		});
+		const service = new AccountService({ bridge, log: (_level, m) => logs.push(m), pollRetryDelayMs: 1 });
 
 		await service.loginClicked();
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		expect(bridge.completeCalls).toBeGreaterThanOrEqual(6);
 
-		expect(bridge.completeCalls).toBe(4);
-		expect(logs.some((line) => line.includes("sign-in did not complete"))).toBe(true);
+		// Still polling, so approving now is seen — which is the entire point of bounding by window instead of tries.
+		bridge.settle(USER);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(service.user?.email).toBe(USER.email);
+	});
+
+	it("gives up when the code's own window ends and releases it for a fresh tap", async () => {
+		const logs: string[] = [];
+		const bridge = fakeBridge({ alwaysFails: new Error("Socket closed") });
+		const service = new AccountService({
+			bridge,
+			log: (_level, m) => logs.push(m),
+			pollRetryDelayMs: 1,
+			pollWindowMs: 30,
+		});
+
+		await service.loginClicked();
+		await new Promise((resolve) => setTimeout(resolve, 150));
+
+		expect(bridge.completeCalls).toBeGreaterThan(1);
+		expect(logs.some((line) => line.includes("not approved within"))).toBe(true);
+		// The dead code was released, so the next tap asks WorkOS for a new one instead of reopening it.
 		await service.loginClicked();
 		expect(bridge.startCalls).toBe(2);
 	});

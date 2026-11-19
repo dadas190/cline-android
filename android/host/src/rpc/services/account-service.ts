@@ -60,17 +60,32 @@ export interface AccountServiceOptions {
 	openExternal?: (url: string) => void | Promise<void>;
 	log?: (level: "info" | "warn", message: string) => void;
 	/**
-	 * How many times to re-enter the completion poll before giving up on a code, and how long to wait between tries.
-	 * A phone drops a socket mid-flow as a matter of course — DNS blip, cell handover, screen off — while the device
-	 * code the user is being asked to approve stays valid, so one failed attempt must not end a sign-in halfway
-	 * through. Tests shorten the wait; the defaults are what a real network needs.
+	 * How many milliseconds to keep re-entering the completion poll before giving up on a code, and how long to wait
+	 * between tries.
+	 *
+	 * The window is measured in wall clock because that is what the user needs: switching to a browser, signing in, and
+	 * approving takes a minute or two, while a phone drops sockets mid-flow as a matter of course — DNS blip, cell
+	 * handover, screen off — and the device code they are being asked to approve stays valid throughout. Defaults to the
+	 * code's own lifetime from WorkOS; tests shorten it.
 	 */
-	pollAttempts?: number;
+	pollWindowMs?: number;
 	pollRetryDelayMs?: number;
 }
 
-const DEFAULT_POLL_ATTEMPTS = 4;
+/** Between failed polls, before backoff. One failure says nothing, so the next ask is quick. */
 const DEFAULT_POLL_RETRY_DELAY_MS = 2_000;
+
+/**
+ * The most a single wait between polls ever grows to.
+ *
+ * Backoff exists so a phone with no route does not hammer WorkOS every two seconds for a quarter of an hour, and this cap
+ * exists so that backoff never outruns the user: when they walk back from the browser having approved, the next poll is at
+ * most this far away.
+ */
+const MAX_POLL_RETRY_DELAY_MS = 10_000;
+
+/** Clock skew allowance on top of the code's advertised lifetime. */
+const POLL_GRACE_MS = 5_000;
 
 /** The account state published to `subscribeToAuthStatusUpdate`: `{}` means signed out. */
 export type HostAuthState = { user?: HostAuthUser };
@@ -154,17 +169,35 @@ export class AccountService {
 
 	/**
 	 * Wait for the browser side of the flow, then publish. Re-entry is the point: a dropped socket mid-poll says
-	 * nothing about whether the user approved, and the code they are being shown is still good, so a transient
-	 * failure waits a beat and asks again. The answers RFC 8628 §3.5 defines as final (`access_denied`,
-	 * `expired_token`, `invalid_grant`) are the exception — polling cannot undo those, so stop at once and let the
-	 * next tap get a fresh code rather than sit on a dead one.
+	 * nothing about whether the user approved, and the code they are being shown is still good, so a transient failure
+	 * waits a beat and asks again — until the code's own lifetime runs out, which is the only clock that means anything
+	 * here.
+	 *
+	 * The window matters more than it looks. WorkOS hands back `expires_in` in minutes, but each pass through
+	 * [ClineAccountBridge.complete] covers a handful of seconds and then throws on the first network fault, so what this
+	 * loop bounds is how long the phone keeps asking. Bounding it by attempt count — four tries, two seconds apart —
+	 * ended a real sign-in seventeen seconds after the code appeared, with DNS blipping while the user was still typing
+	 * in the browser: the approval landed, nothing ever asked WorkOS again, and the screen went on showing a code that
+	 * had already been spent. A phone has no callback to catch the approval either, so polling is the only thing that
+	 * will ever notice it.
+	 *
+	 * The answers RFC 8628 §3.5 defines as final (`access_denied`, `expired_token`, `invalid_grant`) are the exception —
+	 * polling cannot undo those, so stop at once and let the next tap get a fresh code rather than sit on a dead one.
 	 */
 	private async waitForCompletion(device: HostDeviceAuth): Promise<void> {
 		const bridge = this.options.bridge;
 		if (!bridge) return;
-		const attempts = this.options.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
 		const retryDelayMs = this.options.pollRetryDelayMs ?? DEFAULT_POLL_RETRY_DELAY_MS;
+		// The option is the whole window, so a test can hand it a number of milliseconds; the default is the code's own
+		// lifetime plus a breath for clock skew between this device and WorkOS.
+		const windowMs = this.options.pollWindowMs ?? device.expiresInSeconds * 1_000 + POLL_GRACE_MS;
+		const deadline = Date.now() + windowMs;
+		this.options.log?.(
+			"info",
+			`[auth] polling for approval of ${device.userCode} for up to ${Math.round(windowMs / 1000)}s`,
+		);
 
+		let backoffMs = retryDelayMs;
 		for (let attempt = 1; ; attempt++) {
 			try {
 				const user = await bridge.complete(device);
@@ -173,7 +206,7 @@ export class AccountService {
 				// clears it, so a late completion cannot cancel one still waiting in the browser.
 				if (this.pending === device) this.pending = null;
 				this.account = user;
-				this.options.log?.("info", `[auth] signed in as ${describe(user)}`);
+				this.options.log?.("info", `[auth] signed in as ${describe(user)} (poll ${attempt})`);
 				this.publish();
 				return;
 			} catch (error) {
@@ -184,17 +217,27 @@ export class AccountService {
 					this.options.log?.("warn", `[auth] sign-in attempt was superseded: ${reason}`);
 					return;
 				}
-				if (attempt >= attempts || isTerminalDeviceError(error)) {
+				const remainingMs = deadline - Date.now();
+				if (isTerminalDeviceError(error)) {
 					// Release the code so the next tap asks for a new one instead of reopening a dead link.
 					this.pending = null;
 					this.options.log?.("warn", `[auth] sign-in did not complete: ${reason}`);
 					return;
 				}
-				this.options.log?.(
-					"warn",
-					`[auth] poll attempt ${attempt} failed (${reason}); trying again in ${retryDelayMs}ms`,
-				);
-				await delay(retryDelayMs);
+				if (remainingMs <= 0) {
+					this.pending = null;
+					this.options.log?.(
+						"warn",
+						`[auth] sign-in did not complete: the code was not approved within ${Math.round(windowMs / 1000)}s (${reason})`,
+					);
+					return;
+				}
+				// Back off on consecutive failures — a phone with no route should not knock on WorkOS every two seconds
+				// for fifteen minutes — but never so far that returning to the app means waiting on the backoff.
+				const waitMs = Math.min(backoffMs, remainingMs);
+				this.options.log?.("warn", `[auth] poll attempt ${attempt} failed (${reason}); trying again in ${waitMs}ms`);
+				await delay(waitMs);
+				backoffMs = Math.min(backoffMs * 2, MAX_POLL_RETRY_DELAY_MS);
 			}
 		}
 	}

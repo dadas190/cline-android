@@ -37,8 +37,12 @@ object Requirements {
 	/** Printed last. Without it the reply is treated as a failure: half a listing must not read as "nothing installed". */
 	const val DONE = "CLINE_ENV_DONE"
 
-	/** The environment probe is two `command -v` tests and a distro list; it answers in well under a second. */
-	const val PROBE_TIMEOUT_MS = 20_000L
+	/**
+	 * The environment probe is two `command -v` tests and a distro list; it answers in well under a second, so this only
+	 * bounds a Termux that is wedged — long enough for a cold device to answer, short enough that the picker does not sit
+	 * looking hung while it waits.
+	 */
+	const val PROBE_TIMEOUT_MS = 10_000L
 
 	/**
 	 * The fix for the one blocker that cannot be automated: Termux will not run the command that opens it to external

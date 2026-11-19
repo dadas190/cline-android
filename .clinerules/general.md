@@ -129,11 +129,29 @@ This file is the secret sauce for working effectively in this codebase. It captu
   entitlement error build their links from `appBaseUrl`, so omit it and those buttons go nowhere. Publish it from
   `getClineEnvironmentConfig().appBaseUrl`; never hardcode the host. The four sign-in halves cross boot.js as `core.*` (they live
   in `cline-core.cjs`, not the host bundle), and `test/boot-host-options.test.ts` pins all four names plus the option key.
-- **Sign-in polling must survive a dropped socket, because on a phone it will.** The emulator threw
-  `UnknownHostException: api.workos.com` ten seconds into the first real device flow while the code was still live.
-  `AccountService.waitForCompletion` therefore re-enters the poll (4 attempts, 2 s apart) and stops early only on the answers
-  RFC 8628 §3.5 makes final (`access_denied`, `expired_token`, `invalid_grant`) — read from `error.errorCode` by field, since
-  `ClineOAuthTokenError` crosses a bundle boundary and `instanceof` does not survive it.
+- **Sign-in polling is bounded by the code's lifetime, never by an attempt count — a phone's network blips
+  for longer than any fixed retry budget.** The emulator throws `UnknownHostException: api.workos.com`
+  mid-flow as a matter of course, and each pass through the SDK's `completeClineDeviceAuth` covers ~10 s
+  and then *throws* on the first fault. So "4 attempts, 2 s apart" ended a real sign-in **seventeen
+  seconds** after the code appeared: the user was still typing in the browser, the approval landed into a
+  poll that had already stopped, and the screen went on showing a spent code (the next tap worked only
+  because DNS had recovered by then). `AccountService.waitForCompletion` now polls until WorkOS's own
+  `expires_in` (+5 s for skew), backs off 2 s → capped at 10 s on consecutive failures so a phone with no
+  route doesn't knock every two seconds for fifteen minutes, and stops early only on the answers RFC 8628
+  §3.5 makes final (`access_denied`, `expired_token`, `invalid_grant`) — read from `error.errorCode` **by
+  field**, since `ClineOAuthTokenError` crosses a bundle boundary and `instanceof` does not survive it.
+  The 10 s cap is also the ceiling on how long coming back from the browser can take to flip to signed-in,
+  so do not raise it. Test hook: `pollWindowMs`. Read any report with `adb logcat -d | grep "\[auth\]"` —
+  it logs the window when polling starts and every failed attempt.
+- **Connect timeouts: three seconds for anything asking "is it there", six for work.**
+  `NativeSsh.HEALTH_CONNECT_TIMEOUT_MS` (the picker's per-row health check and *Test connection*) is 3 s,
+  `CONNECT_TIMEOUT_MS` (a session real tool calls run on) 6 s, and the host HTTP bridge's connect
+  (`ClineHostEngine.HTTP_CONNECT_TIMEOUT_MS`) 10 s; read timeouts stay long because a streaming completion
+  goes quiet between chunks. Two traps: `exec()` opens its channel with `min(CONNECT_TIMEOUT_MS,
+  timeoutMs)` — hardcoding the session number there made every quick probe spend it again *after* the
+  socket had already answered — and an unreachable host maps to an **unprobed** picker row
+  (`unreachableReason` → no card by design, since a sleeping box says nothing about the key), so time the
+  check from logcat timestamps rather than looking for a change on screen.
 
 - **Never read a patch's bytes through the fs shim.** The remote fallback reader boot.js installs is one `cat` / `base64`
   capped at the channel budget: base64 reads return null when truncated, and text reads log it and hand back the truncated

@@ -94,9 +94,17 @@ class WorkspaceCommands(private val context: Context) {
 			return
 		}
 		submit {
+			// Timed, because the connect budget is what a dead server costs every row of the picker and it is otherwise
+			// invisible: an unreachable host paints no card at all, so nobody can see how long the row waited for it.
+			val startedAt = System.currentTimeMillis()
 			val result = NativeSsh.probe(context, connection)
 			val detail =
 				result.stderr.ifBlank { result.stdout.trim() }.ifBlank { "the connection test returned nothing" }
+			Log.i(
+				TAG,
+				"ssh health ${connection.destination()} ok=${result.ok} in ${System.currentTimeMillis() - startedAt}ms " +
+					"err=\"${detail.take(120)}\"",
+			)
 			post { onDone(result.ok, detail) }
 		}
 	}

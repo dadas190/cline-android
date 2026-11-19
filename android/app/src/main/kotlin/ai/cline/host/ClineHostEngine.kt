@@ -97,7 +97,10 @@ class ClineHostEngine(private val context: Context) {
 		 * chunks while the model thinks; the chunk size keeps each callback into JS small enough that the host
 		 * thread still drains frames and timers between them.
 		 */
-		private const val HTTP_CONNECT_TIMEOUT_MS = 30_000
+		// Ten seconds to open a socket. Everything riding this bridge — the auth poll, the model catalog, provider turns —
+		// is better off failing and being retried than holding a screen that is staring at a spinner; the read timeout stays
+		// long because a live streaming completion can go quiet between chunks.
+		private const val HTTP_CONNECT_TIMEOUT_MS = 10_000
 		private const val HTTP_READ_TIMEOUT_MS = 180_000
 		private const val HTTP_CHUNK_BYTES = 16 * 1024
 		/** How often a paused read loop re-checks its flags — resume latency only, never load. */

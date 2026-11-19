@@ -91,11 +91,19 @@ object NativeSsh {
 	 */
 	const val TIMEOUT_EXIT = 124
 
-	/** Long enough for a slow but living host; [HEALTH_CONNECT_TIMEOUT_MS] shortens it for list checks. */
-	const val CONNECT_TIMEOUT_MS = 15_000
+	/**
+	 * The budget for a session real work will run on: TCP handshake plus key exchange with a host that is alive but far
+	 * away — cellular, or behind a busy jump box. A host that is *down* is not what this waits out; [HEALTH_CONNECT_TIMEOUT_MS]
+	 * covers that, and the picker shows its verdict before any turn opens a session.
+	 */
+	const val CONNECT_TIMEOUT_MS = 6_000
 
-	/** Health checks walk every saved connection in turn, so a box that is switched off must not hold up the list. */
-	const val HEALTH_CONNECT_TIMEOUT_MS = 8_000
+	/**
+	 * Health checks walk every saved connection in turn, and "test connection" blocks a finger, so an unreachable box gets
+	 * three seconds: enough for a handshake on any live network, short enough that a switched-off server reads as switched
+	 * off while the user is still looking at the screen.
+	 */
+	const val HEALTH_CONNECT_TIMEOUT_MS = 3_000
 
 	/** Keepalive on a session held open between tool calls; a phone's NAT drops idle connections fast. */
 	private const val KEEPALIVE_MS = 15_000
@@ -469,7 +477,9 @@ object NativeSsh {
 			val stderr = BoundedSink()
 			channel.setOutputStream(stdout)
 			channel.setErrStream(stderr)
-			channel.connect(CONNECT_TIMEOUT_MS)
+			// Opening the channel gets the shortened budget a quick probe was given for the socket, or a dead host would
+			// still hold a health check open for the full session timeout after `connect` had already decided it was dead.
+			channel.connect(minOf(CONNECT_TIMEOUT_MS.toLong(), timeoutMs.coerceAtLeast(1_000L)).toInt())
 			val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(1_000L) + SLACK_MS
 			while (!channel.isClosed && System.currentTimeMillis() < deadline) {
 				try {
