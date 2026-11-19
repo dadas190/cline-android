@@ -353,7 +353,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				},
 			)
 		}
-		if (termuxMissing) {
+		if (termuxAbsent) {
 			optionsContainer.addView(termuxTip(context))
 		} else {
 			phoneHint()?.let { hint -> optionsContainer.addView(ScreenUi.hint(context, hint, ScreenUi.MUTED)) }
@@ -462,18 +462,30 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	private fun phoneHint(): String? = when {
 		checking -> "Checking what Termux can do…"
 		blocker == TermuxBlocker.NONE -> null
+		// Its card is the explanation for a Termux on the wrong build, and it says this in full with two buttons under it.
+		termuxWrongBuild -> null
 		else -> Requirements.shortMessage(blocker)
 	}
 
 	/**
-	 * Whether Termux is not on this phone at all, as opposed to installed and refusing.
+	 * Whether Termux is not on this phone at all, as opposed to installed and unusable.
 	 *
-	 * [TermuxBlocker.PERMISSION_UNAVAILABLE] belongs here rather than with the permission blockers: it means no installed
-	 * app declares `RUN_COMMAND`, which in practice is nothing at all or the stale Play Store build — both fixed by
-	 * installing a current Termux, not by hunting for a Settings toggle that has nothing to switch.
+	 * The distinction decides how loud the screen gets, because the two states have different audiences: a visitor who has
+	 * never installed Termux is being told about an app they have not decided to want, so [termuxTip] under its own group is
+	 * the whole message. Someone whose phone already has it and still cannot work is in a state they believe is fine — that
+	 * one needs a card saying why ([termuxWrongBuild]).
 	 */
-	private val termuxMissing: Boolean
-		get() = blocker == TermuxBlocker.NOT_INSTALLED || blocker == TermuxBlocker.PERMISSION_UNAVAILABLE
+	private val termuxAbsent: Boolean get() = blocker == TermuxBlocker.NOT_INSTALLED
+
+	/**
+	 * A Termux that predates Cline's commands: installed, visible, and declaring nothing Cline can be granted.
+	 *
+	 * `com.termux.permission.RUN_COMMAND` has to be declared by an installed package before Android has anything to ask
+	 * about, and the copy of Termux still on the Google Play Store is a snapshot from before it existed. From here that is
+	 * indistinguishable from having nothing installed, except that the user can see Termux on their home screen — so this
+	 * gets the red card with the release page beside it, rather than a tip about installing something they already have.
+	 */
+	private val termuxWrongBuild: Boolean get() = blocker == TermuxBlocker.PERMISSION_UNAVAILABLE
 
 	/**
 	 * The whole of what this screen says about a missing Termux: one line, one destination.
@@ -488,8 +500,13 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			RequirementFixes.openUrl(context, Requirements.TERMUX_GITHUB)
 		}
 
-	/** A greyed row's reason, or nothing when [termuxTip] under the group already says it. */
-	private fun rowHint(): String? = if (localReady || termuxMissing) null else blockedHint()
+	/**
+	 * A greyed row's reason, or nothing when something below the group already says it.
+	 *
+	 * Absent Termux is covered by [termuxTip]; a Termux on the wrong build is covered by its red card, which says the same
+	 * one line and adds the buttons. Repeating it under every phone row is how the screen got tall in the first place.
+	 */
+	private fun rowHint(): String? = if (localReady || termuxAbsent || termuxWrongBuild) null else blockedHint()
 
 
 	/** The short reason shown inside a greyed-out row; the full sentence and its buttons live in the card above. */
@@ -569,17 +586,20 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 * something is required, only that requirement is shown; optional cards appear once commands actually run.
 	 *
 	 * A Termux that is not installed gets no card at all: [termuxTip] under its own group is the whole message, and the
-	 * probe's "checking" line lives there too rather than twice on one screen.
+	 * probe's "checking" line lives there too rather than twice on one screen. A Termux that *is* installed but predates the
+	 * Run Command permission does get one ([termuxWrongBuild]): from the user's side nothing is missing — the app is on their
+	 * home screen — so only a card naming the build explains why every phone workspace is greyed out, and it needs the
+	 * release page as a button because reinstalling is the whole fix.
 	 */
 	private fun renderRequirements() {
 		requirementsContainer.removeAllViews()
 
-		if (termuxMissing || checking) {
+		if (termuxAbsent || checking) {
 			return
 		}
 		if (blocker != TermuxBlocker.NONE) {
 			requirementCard(
-				title = "Termux is not ready",
+				title = if (termuxWrongBuild) "This Termux is too old for Cline" else "Termux is not ready",
 				message = Requirements.message(blocker, blockerDetail),
 				color = ScreenUi.ERROR,
 				fixes = Requirements.fixes(blocker),
@@ -669,6 +689,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			}
 			Fix.OPEN_PERMISSION_SETTINGS -> RequirementFixes.openPermissionSettings(this)
 			Fix.OPEN_TERMUX -> RequirementFixes.openTermux(this)
+			// The wrong-build card's way out: this app cannot uninstall or replace another package, so the release page is
+			// opened and the user does the swap. `Check again` beside it re-probes when they come back.
+			Fix.INSTALL_TERMUX_APK -> RequirementFixes.openUrl(this, Requirements.TERMUX_GITHUB)
 			// Every command that changes something is handed over rather than run: Termux only reports a `RUN_COMMAND`
 			// when the process exits, so a Cline-driven install is a silent screen for minutes, and the same line pasted
 			// into Termux shows its download. A card with a package on it copies that package's `pkg install`; without one

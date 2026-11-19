@@ -597,11 +597,14 @@ The picker is the first screen a fresh device sees, and on that device Termux is
 
 | State | What the screen says |
 | --- | --- |
-| Termux absent (nothing declares `RUN_COMMAND`) | one link under the phone group: *Tip: Install Termux to work directly on your phone*, rows greyed with no per-row hint, **no card** |
+| Termux absent (no `com.termux` package at all) | one link under the phone group: *Tip: Install Termux to work directly on your phone*, rows greyed with no per-row hint, **no card** |
+| Termux installed but too old to declare `RUN_COMMAND` (the Google Play build) | a red **"This Termux is too old for Cline"** card that names the Play snapshot, says which APK architecture to take, and offers *Install Termux from its releases* + *Check again*; no tip, since something called Termux is plainly installed |
 | Termux installed and refusing — no grant, `allow-external-apps` off, never opened | a "Termux is not ready" card with the buttons that fix it (grant, permission settings, open Termux, paste the command) |
 | Grant answered without a dialog because Android remembered "Don't allow" | one status line naming that, plus the settings route — nothing else on screen says it |
 
-`termuxMissing` is what decides: `NOT_INSTALLED` or `PERMISSION_UNAVAILABLE`, the latter because "no installed app declares this permission" is fixed by installing a current Termux (the Play Store build predates the declaration), not by hunting a toggle with nothing to switch.
+Two booleans decide it: `termuxAbsent` (`NOT_INSTALLED`) keeps the screen quiet, `termuxWrongBuild` (`PERMISSION_UNAVAILABLE`) makes it loud. They were one boolean until it mattered which was true — "nothing declares this permission" reads identically from Android's side whether or not Termux is installed, but a user staring at a Termux icon needs to be told *that install* is the problem, and the permission-settings page is a dead end in that state (the permission is not on it and cannot be), so its button is the release page instead of `OPEN_PERMISSION_SETTINGS`.
+
+**The wrong-build state cannot be reproduced with a downloaded Termux.** `RUN_COMMAND` was added in termux-app v0.95, and GitHub only began attaching APKs to releases at v0.118 — every build you can fetch declares it. The builds that lack it are the Play Store ones, which no trustworthy mirror carries, so `android/tools/termux-fixture/` (`./build.sh`) links a manifest-only `com.termux` package instead: the same `getPackageInfo` success and `getPermissionInfo` failure Android reports, and nothing else. Install it on a scratch AVD only (it replaces a working Termux and its data); `adb uninstall com.termux` returns to the absent state, which is how both branches got verified side by side.
 
 **A device whose permission cannot be asked about is never asked.** `RunCommandPermission.declaration()` reads who defines `com.termux.permission.RUN_COMMAND` and whether Android treats it as runtime; when it can't be, both Activities skip `requestPermissions` entirely. Asking anyway produced an instant denial with no dialog, which the picker then reported as a stalled grant — an error about a refusal nobody was shown, in the space where the workspace was about to be chosen.
 

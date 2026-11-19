@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manual-test fixture: a package named `com.termux` that declares nothing. Never shipped, never part of a Gradle module.
+
+  See README.md beside this file for why the state has to be fabricated rather than downloaded.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.termux"
+    android:versionCode="65"
+    android:versionName="0.65-play">
+    <application android:label="Termux" android:hasCode="false" />
+</manifest>

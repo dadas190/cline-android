@@ -237,6 +237,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   unchanged `target=android-35`/`image.sysdir.1`, small `disk.dataPartition.size`) and boot it beside the working one with
   `-port 5556`. It has no Termux at all, which is the only way the absent-Termux branch renders for real; remember
   `adb -s emulator-5556` once two devices are attached.
+- **The "installed Termux is too old" state has to be fabricated — no downloadable Termux lacks `RUN_COMMAND`.** The
+  permission was added in termux-app v0.95 and GitHub only began attaching APKs to releases at v0.118, so every build you can
+  fetch declares it; the ones that don't are Play Store snapshots, which no mirror carries trustworthily. Build the manifest
+  state instead: `android/tools/termux-fixture/build.sh` links a one-element manifest into an 8 KB `com.termux` with
+  `android:hasCode="false"` (`aapt2 link -I <sdk>/platforms/android-34/android.jar --manifest AndroidManifest.xml
+  --min-sdk-version 24 --target-sdk-version 28`, then zipalign, then `apksigner sign --ks ~/.android/debug.keystore`). It
+  installs on API 35 and produces exactly the pair the picker reads: `getPackageInfo("com.termux")` succeeds while
+  `getPermissionInfo("com.termux.permission.RUN_COMMAND")` throws. Two traps in that recipe: an XML comment may not contain
+  `--` (aapt2 answers `not well-formed (invalid token)`, which reads like a broken tag rather than a comment), and targetSdk
+  must stay ≥ 23 or Android 14+ rejects the install with `INSTALL_FAILED_DEPRECATED_SDK_VERSION`. On a scratch AVD only — it
+  replaces a working Termux and its data; `adb uninstall com.termux` returns to the absent state.
+- **Requirement cards are plain `TextView`s, so markdown in their strings shows up verbatim.** Backticks written into
+  `Requirements.message()` rendered as `` `arm64-v8a` `` on screen; write prose or use “quotes”.
 
   Recreating an AVD also wipes Termux — keep a copy of its APK (`adb pull <pm path com.termux>`) to reinstall.
 - **Clearing the transcript needs a new `epoch`, not just `clineMessages: []`.** The webview's replica

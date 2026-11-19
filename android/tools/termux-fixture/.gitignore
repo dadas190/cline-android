@@ -1,0 +1,3 @@
+# The fixture is built, not committed: it is 8 KB of manifest plus a debug signature anyone can regenerate with ./build.sh.
+*.apk
+*.idsig

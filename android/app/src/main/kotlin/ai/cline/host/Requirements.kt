@@ -189,17 +189,24 @@ object Requirements {
 		val base = when (blocker) {
 			TermuxBlocker.NONE -> ""
 			TermuxBlocker.NOT_INSTALLED ->
-				"Termux is not installed. Cline runs every command through it, so nothing can be checked or executed " +
-					"until it is there — and it has to be opened once afterwards to finish setting itself up."
+				"Termux is not installed, and Cline runs every command through it — so nothing here can be checked or started " +
+					"until it is there. Install the APK from Termux's GitHub releases or F-Droid, then open Termux once to " +
+					"finish setting itself up."
 			TermuxBlocker.PERMISSION ->
 				"Cline does not have Termux's Run Command permission. Allow it in the dialog; Termux may then ask you to " +
 					"approve this app in its own notification, too.\n\n" +
-					"If tapping “Grant permission” shows no dialog, Android has already been told not to ask: open " +
-					"Cline's permission settings below and switch the Termux entry on by hand."
+					"If tapping “Grant permission” brings up no dialog, Android has already been told not to ask — use " +
+					"“Open permission settings” below and switch it on by hand."
 			TermuxBlocker.PERMISSION_UNAVAILABLE ->
-				"Cline cannot even ask for Termux's Run Command permission: nothing installed here declares it as a " +
-					"runtime permission, so Android would have no dialog to show. The Termux build on this phone is the " +
-					"cause — install it from F-Droid or its GitHub releases, then check again."
+				"The Termux on this phone predates Cline's commands, so there is nothing for Android to grant. Its Run " +
+					"Command permission has to be declared by an installed app before a dialog or a Settings switch can exist " +
+					"for it, and this build never declares one — which is why every phone workspace here stays greyed out even " +
+					"though Termux itself opens fine.\n\n" +
+					"That is what the Google Play copy of Termux is: a snapshot from before the permission existed, and it will " +
+					"not update. Uninstall it, then install the current APK from Termux's GitHub releases (F-Droid carries the " +
+					"same builds) — take the architecture this phone uses, arm64-v8a on most phones and x86_64 on an emulator. " +
+					"Android asks once whether Cline may install from this source; once the new Termux is in, tap " +
+					"“Check again” and the rows come back."
 			TermuxBlocker.NEVER_OPENED ->
 				"Termux is installed but has never been opened, so its shell does not exist yet. Open Termux once, let it " +
 					"finish setting up, then come back."
@@ -223,7 +230,7 @@ object Requirements {
 		TermuxBlocker.NONE -> "Not available yet."
 		TermuxBlocker.NOT_INSTALLED -> "Install Termux to use this."
 		TermuxBlocker.PERMISSION -> "Grant Cline Termux's Run Command permission to use this."
-		TermuxBlocker.PERMISSION_UNAVAILABLE -> "This Termux does not offer Cline the Run Command permission."
+		TermuxBlocker.PERMISSION_UNAVAILABLE -> "The Termux installed here is too old for Cline — its current APK replaces it."
 		TermuxBlocker.NEVER_OPENED -> "Open Termux once to finish setting it up."
 		TermuxBlocker.EXTERNAL_APPS -> "Allow commands from other apps in Termux to use this."
 		TermuxBlocker.UNRESPONSIVE -> "Termux is not answering."
@@ -233,9 +240,14 @@ object Requirements {
 	/**
 	 * What the user can do about this blocker, quickest fix first.
 	 *
-	 * Both permission blockers offer [Fix.OPEN_PERMISSION_SETTINGS] rather than only the dialog: once Android has been
-	 * told not to ask, `requestPermissions` returns denied without any UI, and a card whose only button is "Grant
-	 * permission" then looks broken with no second route on screen.
+	 * [TermuxBlocker.PERMISSION] offers [Fix.OPEN_PERMISSION_SETTINGS] beside the dialog request: once Android has been told
+	 * not to ask, `requestPermissions` returns denied without any UI, and a card whose only button is "Grant permission" then
+	 * looks broken with no second route on screen.
+	 *
+	 * [TermuxBlocker.PERMISSION_UNAVAILABLE] deliberately does **not**, because there the page is another dead end — the
+	 * permission is not on it and cannot be until a Termux build that declares it is installed. Its action is the release
+	 * page ([Fix.INSTALL_TERMUX_APK]): the state is "the Termux you have is the wrong one", so the card sends the user to get
+	 * the right APK instead of inviting them to hunt for a switch that does not exist.
 	 */
 	fun fixes(blocker: TermuxBlocker): List<Fix> = when (blocker) {
 		// Nothing to offer for a Termux that is not installed: installing it happens outside this app, and the workspace
@@ -243,7 +255,7 @@ object Requirements {
 		TermuxBlocker.NOT_INSTALLED -> emptyList()
 		TermuxBlocker.PERMISSION ->
 			listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.PERMISSION_UNAVAILABLE -> listOf(Fix.OPEN_PERMISSION_SETTINGS, Fix.RECHECK)
+		TermuxBlocker.PERMISSION_UNAVAILABLE -> listOf(Fix.INSTALL_TERMUX_APK, Fix.RECHECK)
 		TermuxBlocker.NEVER_OPENED -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
 		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.COPY_COMMAND, Fix.RECHECK)
 		TermuxBlocker.UNRESPONSIVE -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
@@ -331,6 +343,15 @@ enum class Fix(val label: String) {
 	 */
 	OPEN_PERMISSION_SETTINGS("Open permission settings"),
 	OPEN_TERMUX("Open Termux"),
+
+	/**
+	 * Opens Termux's release page so a build that declares the Run Command permission can be installed over an old one.
+	 *
+	 * Only for [TermuxBlocker.PERMISSION_UNAVAILABLE]. Nothing this app does — no dialog, no Settings page — can make an
+	 * installed package declare a permission it never had, so the way out has to leave the app: uninstall the copy from the
+	 * Play Store, install a current APK, come back and re-check.
+	 */
+	INSTALL_TERMUX_APK("Install Termux from its releases"),
 	OPEN_SSH_MANAGER("Manage SSH connections"),
 
 	/**
