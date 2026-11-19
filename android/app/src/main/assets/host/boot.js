@@ -1353,6 +1353,10 @@
 		}
 	};
 
+	// Said once, not per phase: an app build older than the `onTurnState` bridge cannot keep a minimized turn on a CPU,
+	// and "the agent stopped answering after I switched apps" is otherwise impossible to trace back to that.
+	let keepAliveBridgeWarned = false;
+
 	globalThis.__clineHost = {
 		start: function (seedJson) {
 			const core = loadCoreBundle();
@@ -1420,6 +1424,32 @@
 					// Everything else the settings screens change — toggles, Plan/Act, dismissed banners, favorited
 					// models — lands in `settings.json`, read back into the seed on the next launch.
 					persistSettings: writeStoredSettings,
+					/* Every turn-phase change, reported up to Kotlin, which owns the foreground service that keeps this
+					 * runtime on a CPU while the app is minimized (app/.../ClineForegroundService.kt). Keyed to
+					 * `HostStartOptions.onTurnState` in javet-entry.ts: under any other name it is dropped without a word,
+					 * and a backgrounded turn then quietly stops making progress mid-sentence. An app build from before this
+					 * callback says so once instead of leaving the user with a silent agent.
+					 */
+					onTurnState: function (phase, notify) {
+						if (typeof native.onTurnState !== "function") {
+							if (!keepAliveBridgeWarned) {
+								keepAliveBridgeWarned = true;
+								native.log(
+									"warn",
+									"[boot] this app build has no onTurnState bridge: a minimized turn keeps no wake lock",
+								);
+							}
+							return;
+						}
+						try {
+							// `notify` is Cline's own alert preference, carried so the app can keep a turn alive without
+							// making a sound for someone who turned alerts off. Anything but an explicit false alerts,
+							// which is what this boundary did before the flag existed.
+							native.onTurnState(String(phase || ""), notify !== false);
+						} catch (error) {
+							native.log("warn", "[boot] reporting the turn phase failed: " + String(error));
+						}
+					},
 					// Two things only the app can do. The runtime has no browser and no clipboard, so `UiService/openUrl`,
 					// `WebService/openInBrowser` and `FileService/copyToClipboard` cross into Kotlin here; without them
 					// those RPCs answer "this build cannot", which is a limitation rather than a broken app.

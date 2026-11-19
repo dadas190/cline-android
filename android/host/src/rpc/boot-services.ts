@@ -8,7 +8,7 @@
  * receiving an error frame — and logs once at registration so the gap stays visible.
  */
 
-import { TurnTracker } from "../agent/turn-tracker";
+import { TurnTracker, type TurnPhase } from "../agent/turn-tracker";
 import { AskCoordinator } from "../agent/approvals";
 import { PartialMessageBus } from "../agent/partial-bus";
 import { isToolAutoApproved } from "../agent/auto-approve";
@@ -167,6 +167,21 @@ export interface BootServiceHooks {
 	 * `readProviderConfig`, where it is what turns a "Sign in" prompt into an account card.
 	 */
 	storedProviderAuth?: (providerId: string) => HostStoredAuth;
+	/**
+	 * Every turn-phase transition, as it happens.
+	 *
+	 * Android uses this to hold a foreground service while a turn is live and a wake lock while work is actually
+	 * running: a minimized app gets neither CPU nor network once the device dozes, and this runtime's timers only fire
+	 * when something ticks them, so a sleeping CPU means a turn that stops mid-sentence rather than one that pauses.
+	 * Omit it — as the CLI/desktop hosts do — and nothing changes: the phases still reach the webview inside state
+	 * snapshots exactly as before.
+	 *
+	 * The second argument is Cline's own alert switch (`AutoApprovalSettings.enableNotifications`, the toggle the desktop
+	 * calls "notify me when input is needed"). Keeping a turn alive is not consent to make a sound about it, so the host OS
+	 * gets both facts rather than having to guess one. Read from the live snapshot, like the approval toggles below: a
+	 * setting flipped while the agent works has to apply to the transition that follows it.
+	 */
+	onTurnState?: (phase: TurnPhase, notify: boolean) => void;
 }
 
 export function registerBootServices(
@@ -188,10 +203,18 @@ export function registerBootServices(
 		providerModels,
 		clineRecommendedModels,
 		storedProviderAuth,
+		onTurnState,
 	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
 	const tracker = new TurnTracker(store);
+	if (onTurnState) {
+		// The host OS needs every transition, not just the ones the footer renders: Android's foreground service is what
+		// keeps a minimized app's runtime on a CPU at all. Assigned here rather than passed to the constructor so the
+		// tracker stays constructible without an observer (as every test does).
+		tracker.onPhase = (phase) =>
+			onTurnState(phase, store.get().autoApprovalSettings?.enableNotifications !== false);
+	}
 	const interactions = new AskCoordinator({
 		store,
 		tracker,

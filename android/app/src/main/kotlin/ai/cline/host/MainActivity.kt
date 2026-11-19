@@ -1,10 +1,14 @@
 package ai.cline.host
 
+import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.webkit.ConsoleMessage
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 
 import android.webkit.WebChromeClient
 
@@ -64,6 +68,12 @@ class MainActivity : AppCompatActivity() {
 		 * end the app from a screen that is not the root.
 		 */
 		const val EXTRA_CLOSE = "ai.cline.host.extra.CLOSE"
+
+		/**
+		 * Request code for the notification grant. Deliberately different from [RunCommandPermission.REQUEST_CODE], which
+		 * that object owns: `onRequestPermissionsResult` hands every code to it and expects null for anything else.
+		 */
+		private const val NOTIFICATION_PERMISSION_REQUEST = 4713
 
 		/**
 		 * The phrase `javet-entry.ts` logs when the stored workspace cannot be run (a proot workspace with no distro,
@@ -207,6 +217,9 @@ class MainActivity : AppCompatActivity() {
 			}
 			host.start(seedJson(workspace), targetJson(workspace)) { json -> deliverFrame(json) }
 		}
+
+		// Last, so it can never race the Run Command request above for Android's single pending permission dialog.
+		requestNotificationPermissionIfNeeded()
 
 		view.loadUrl(ENTRY_URL)
 		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -361,6 +374,37 @@ class MainActivity : AppCompatActivity() {
 				null,
 			)
 		}
+	}
+
+	/**
+	 * Ask for notification permission — but only when nothing else is asking.
+	 *
+	 * Android keeps one pending permission request per app and answers the loser with a denial and no dialog, which is the
+	 * same trap that makes [requestRunCommandPermissionIfNeeded] ask first and alone. So this waits until Termux's grant is
+	 * settled; while that one is outstanding, notifications are asked for on a later launch instead.
+	 *
+	 * A denial costs nothing structural: [ClineForegroundService] still protects a minimized turn with the notification
+	 * hidden. What the user loses is the heads-up that says "Cline needs your approval", so a blocked task sits unnoticed
+	 * in the shade until they open the app — which is why it is worth asking once, politely, and never nagging after.
+	 */
+	private fun requestNotificationPermissionIfNeeded() {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+			return
+		}
+		if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+			PackageManager.PERMISSION_GRANTED
+		) {
+			return
+		}
+		if (!RunCommandPermission.isGranted(this)) {
+			Log.i(TAG, "notification permission waits: the Termux Run Command request has not settled yet")
+			return
+		}
+		ActivityCompat.requestPermissions(
+			this,
+			arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+			NOTIFICATION_PERMISSION_REQUEST,
+		)
 	}
 
 	private fun requestRunCommandPermissionIfNeeded() {

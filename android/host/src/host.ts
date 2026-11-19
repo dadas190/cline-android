@@ -100,6 +100,12 @@ export function createAndroidHost(options: {
 	clineRecommendedModels?: BootServiceHooks["clineRecommendedModels"];
 	/** Stored credentials the SDK holds for a provider — the Cline account token behind `cline` / `cline-pass`. */
 	storedProviderAuth?: BootServiceHooks["storedProviderAuth"];
+	/**
+	 * Every turn-phase transition. Forwarded straight to the boot services' `TurnTracker`, which is where every phase
+	 * is decided; this host's only use for it is Android's keep-alive (a foreground service plus a wake lock, so a
+	 * minimized app keeps making progress). Omit it and turns behave exactly as they always did.
+	 */
+	onTurnState?: BootServiceHooks["onTurnState"];
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
 	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger, {
@@ -117,6 +123,7 @@ export function createAndroidHost(options: {
 		...(options.providerModels ? { providerModels: options.providerModels } : {}),
 		...(options.clineRecommendedModels ? { clineRecommendedModels: options.clineRecommendedModels } : {}),
 		...(options.storedProviderAuth ? { storedProviderAuth: options.storedProviderAuth } : {}),
+		...(options.onTurnState ? { onTurnState: options.onTurnState } : {}),
 	});
 	if (options.agent) {
 		bridge.attachAgent(options.agent);

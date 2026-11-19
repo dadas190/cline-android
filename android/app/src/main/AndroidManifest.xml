@@ -5,6 +5,21 @@
          whose sockets never complete. See res/xml/network_security_config.xml for which hosts may use http://. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!--
+        A turn keeps running after the user minimizes Cline, and two things have to survive that: the process (a cached
+        process is the low-memory killer's first target, and it holds the Javet runtime) and the clock (the JS timer queue
+        in assets/host/boot.js only advances when ClineHostEngine ticks it, so a CPU that sleeps stops a turn rather than
+        pausing it). ClineForegroundService answers both for as long as a turn is live. `specialUse` is the type because an
+        agent finishing a task the user started matches none of the predefined ones; its subtype property sits on the
+        <service> below, which Android 14 requires alongside it.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Android 13+. Without it the notification is simply not shown; the keep-alive still protects the turn either way. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Every tool call runs in Termux through its RUN_COMMAND service. Termux declares this
          permission with protectionLevel="dangerous", so it is a runtime request; Termux also gates
          each calling package in its own settings, and the user confirms per command unless they
@@ -20,7 +35,12 @@
         </intent>
     </queries>
 
+    <!--
+        `ClineApplication` is what knows whether Cline is on screen: the keep-alive service takes its wake lock only once
+        the app leaves the foreground, and counting started Activities (there are five) is the only way to know that.
+    -->
     <application
+        android:name=".ClineApplication"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="Cline"
@@ -89,6 +109,23 @@
             android:exported="false"
             android:label="Choose folder"
             android:windowSoftInputMode="adjustResize" />
+
+        <!--
+            The keep-alive for a running turn (ClineForegroundService). Started by the host's own turn-phase reports, never
+            by a user action, and stopped when the turn settles — so its notification appears only while there is work
+            running or waiting on the user. `stopWithTask` stays at its default false: swiping the task away does not
+            cancel work the user asked for, any more than it cancels a song.
+
+            Android 14 requires a subtype property on a `specialUse` service and throws in startForeground without it.
+        -->
+        <service
+            android:name=".ClineForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Continues an AI coding task the user started, while Cline is in the background" />
+        </service>
 
         <!-- Termux sends each command result back to this receiver through a PendingIntent it was
              handed at launch time. Not exported: the PendingIntent is created by this app. -->

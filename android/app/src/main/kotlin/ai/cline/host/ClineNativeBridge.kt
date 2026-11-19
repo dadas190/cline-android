@@ -5,13 +5,14 @@ import com.caoccao.javet.interop.callback.IJavetDirectCallable
 import com.caoccao.javet.interop.callback.JavetCallbackContext
 import com.caoccao.javet.interop.callback.JavetCallbackType
 import com.caoccao.javet.values.V8Value
+import com.caoccao.javet.values.primitive.V8ValueBoolean
 import com.caoccao.javet.values.primitive.V8ValueString
 
 /**
  * The JS-visible half of the V8 &lt;-&gt; JVM boundary, bound onto `globalThis.ClineNative` by
  * [ClineHostEngine].
  *
- * Eleven methods, all strings in; ten return Unit. [runCommandSync] is the exception and returns a string, because its
+ * Twelve methods, all strings in; eleven return Unit. [runCommandSync] is the exception and returns a string, because its
  * caller is `node:fs`'s synchronous API and cannot await anything.
  * Nothing returns a Java object and nothing takes one:
  * Javet can marshal richer types, but every payload here is JSON text already, and keeping the
@@ -43,6 +44,14 @@ class ClineNativeBridge(
 	private val onOpenUrl: (url: String) -> Unit,
 	/** Puts text on the device clipboard, for the copy button on a response or a code block. */
 	private val onCopyText: (text: String) -> Unit,
+	/**
+	 * A turn-phase change from the host (`TurnTracker.onPhase` in `agent/turn-tracker.ts`). This is the only signal the
+	 * app has that work is running with nobody looking at it, and [ClineForegroundService] is what acts on it.
+	 *
+	 * `notify` is Cline's own alert preference (`AutoApprovalSettings.enableNotifications`): keeping a turn alive is not
+	 * consent to interrupt the user about it, so the heads-up obeys it while the ongoing notification does not.
+	 */
+	private val onTurnState: (phase: String, notify: Boolean) -> Unit,
 	private val onRunCommandSync: (requestJson: String) -> String,
 	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
 	private val runtimeProvider: () -> V8Runtime?,
@@ -125,6 +134,14 @@ class ClineNativeBridge(
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onCopyText(args.stringAt(0)) },
 			),
+			// The turn phase, which is what decides whether the app keeps a foreground service and a wake lock while the
+			// user is not looking. A string like everything else on this boundary; [ClineForegroundService] interprets it.
+			JavetCallbackContext(
+				"onTurnState",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onTurnState(args.stringAt(0), args.booleanAt(1)) },
+			),
 			// The synchronous half of the command channel. `node:fs`'s sync API has nothing to await, so the SDK's
 			// workspace checks (`existsSync`, `readFileSync`, `readdirSync`) get their answer before this returns.
 			// Reads only, bounded wait — see the class comment and `ClineHostEngine.runCommandSync`.
@@ -157,4 +174,14 @@ private fun Array<V8Value>.stringAt(index: Int): String = when (val value = getO
 	is V8ValueString -> value.value ?: ""
 	null -> ""
 	else -> value.toString()
+}
+
+/**
+ * The boolean half of the same boundary. A missing argument defaults to `true`: every host that predates the flag alerted,
+ * so a JS side that has not been rebuilt must not silently become quiet.
+ */
+private fun Array<V8Value>.booleanAt(index: Int): Boolean = when (val value = getOrNull(index)) {
+	is V8ValueBoolean -> value.value ?: true
+	null -> true
+	else -> value.toString() != "false"
 }

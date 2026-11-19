@@ -38,6 +38,16 @@ export function isPendingAskPhase(phase: TurnPhase | undefined): boolean {
 export class TurnTracker {
 	private seq = 0;
 	private phase: TurnPhase | undefined;
+	/**
+	 * Notified after every transition, from [plan] — the one place a phase is ever decided.
+	 *
+	 * Android needs this: the host runtime only keeps making progress while something drives its timer
+	 * queue, and a minimized app gets neither CPU nor network once the device dozes. The app holds a
+	 * foreground service (and a wake lock while work is actually running) for exactly as long as this
+	 * says a turn is live, so the phases that mean "waiting on a human" must arrive too — see
+	 * `app/src/main/kotlin/ai/cline/host/ClineForegroundService.kt`.
+	 */
+	onPhase?: (phase: TurnPhase) => void;
 
 	constructor(private readonly store: HostStateStore) {}
 
@@ -63,6 +73,9 @@ export class TurnTracker {
 	plan(phase: TurnPhase, anchorTs?: number): TurnState {
 		this.seq += 1;
 		this.phase = phase;
+		// Every transition routes through here — including the ones published alongside a message rather than by
+		// `setPhase` — so this is the complete picture an OS keep-alive needs, and it cannot miss a turn.
+		this.onPhase?.(phase);
 		return anchorTs === undefined ? { phase, seq: this.seq } : { phase, anchorTs, seq: this.seq };
 	}
 

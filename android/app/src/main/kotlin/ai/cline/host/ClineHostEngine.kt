@@ -140,6 +140,32 @@ class ClineHostEngine(private val context: Context) {
 	private var sshConnectionId: String? = null
 
 	/**
+	 * The workspace root the webview was seeded with, read once in [bootstrap].
+	 *
+	 * Notification subtext only. With more than one project on a phone — Termux home, a distro, a remote host — "Cline is
+	 * working" has to say which of them, or the notification is decoration.
+	 */
+	private var workspaceLabel: String? = null
+
+	/**
+	 * The host's turn phase changed (`agent/turn-tracker.ts` → boot.js → `ClineNative.onTurnState`).
+	 *
+	 * Nothing is decided here: the phases mean what the host says they mean, and [ClineForegroundService] maps them onto
+	 * "keep the process", "keep the CPU", or "stop". This runs on the host thread; the service hops to its own looper.
+	 */
+	private fun onTurnPhase(phase: String, notify: Boolean) {
+		Log.d(TAG, "host reported turn phase: $phase (notify=$notify)")
+		ClineForegroundService.onTurnPhase(context, phase, workspaceLabel, notify)
+	}
+
+	/** The `workspaceRoot` the seed carries, or null. Never throws — a seed that will not parse simply has no label. */
+	private fun seedWorkspaceRoot(seedJson: String): String? = try {
+		JSONObject(seedJson).optString("workspaceRoot").takeIf { it.isNotBlank() }
+	} catch (error: Exception) {
+		null
+	}
+
+	/**
 	 * Host warnings, delivered on the main thread. The host has no other channel for "the user can act on this":
 	 * MainActivity uses it to re-open the workspace picker when the stored execution target turns out to be unrunnable.
 	 */
@@ -238,6 +264,9 @@ class ClineHostEngine(private val context: Context) {
 			Log.w(TAG, "bootstrap ignored: a runtime is already running")
 			return
 		}
+		// Read before the runtime starts: the keep-alive notification can appear as soon as the first turn does, and by
+		// then nothing else has this in scope.
+		workspaceLabel = seedWorkspaceRoot(seedJson)
 		try {
 			val bundlePath = stageAsset(HOST_ASSET)
 			if (bundlePath == null) {
@@ -265,6 +294,7 @@ class ClineHostEngine(private val context: Context) {
 				onResumeHttp = { id -> resumeHttpRequest(id) },
 				onOpenUrl = { url -> openExternalUrl(url) },
 				onCopyText = { text -> copyToClipboard(text) },
+				onTurnState = { phase, notify -> onTurnPhase(phase, notify) },
 				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
 				runtimeProvider = { runtime },
 			)
@@ -947,6 +977,10 @@ class ClineHostEngine(private val context: Context) {
 
 	/** Stop the host and release the runtime. Safe to call more than once. */
 	fun dispose() {
+		// The runtime is going away, so no further turn phase will ever arrive to end the keep-alive. Without this a
+		// notification would go on claiming work that stopped with the isolate — and holding the process, and possibly a
+		// wake lock, for it.
+		ClineForegroundService.onHostDisposed(context)
 		// Release the command channel before the runtime goes away. A worker still holding an exec channel would outlive
 		// the session it belongs to, and a pooled ssh session left open across a workspace switch keeps talking to the
 		// machine the user just walked away from.

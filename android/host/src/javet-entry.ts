@@ -24,6 +24,7 @@ import type { ClineAccountBridge } from "./rpc/services/account-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
 import type { ClineCoreLike } from "./agent/cline-core-adapter";
+import type { TurnPhase } from "./agent/turn-tracker";
 import {
 	buildTurnConfig,
 	providerStatus,
@@ -202,6 +203,19 @@ export interface HostStartOptions {
 	 * of `apply_patch`, so a host with neither has no file-writing tool at all.
 	 */
 	applyPatch?: ApplyPatchExecutorFactory;
+	/**
+	 * Every turn-phase transition, straight from the `TurnTracker` that decides it.
+	 *
+	 * Android is the only host that uses this today: it runs a foreground service while a turn is live and holds a wake
+	 * lock while work is actually executing, because a minimized app otherwise loses CPU and network to Doze — and since
+	 * this runtime's timers only fire when the app ticks them, a sleeping CPU does not pause a turn, it stops one.
+	 *
+	 * Omit it and nothing else changes: the phases still reach the webview inside state snapshots exactly as before.
+	 *
+	 * `notify` carries Cline's own alert preference (`AutoApprovalSettings.enableNotifications`) alongside the phase, so a
+	 * host that alerts about blocked work can stay quiet for the users who turned that off. See `BootServiceHooks.onTurnState`.
+	 */
+	onTurnState?: (phase: TurnPhase, notify: boolean) => void;
 }
 
 export interface HostEntryPoint {
@@ -358,6 +372,8 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.providerModels ? { providerModels: options.providerModels } : {}),
 		...(options.clineRecommendedModels ? { clineRecommendedModels: options.clineRecommendedModels } : {}),
 		...(options.storedProviderAuth ? { storedProviderAuth: options.storedProviderAuth } : {}),
+		// Turn phases go straight to the tracker that decides them; Android is the only host that listens.
+		...(options.onTurnState ? { onTurnState: options.onTurnState } : {}),
 	});
 
 	// The MCP panel is registered whether or not a runtime came with this build: reads answer an empty list, and edits
@@ -526,6 +542,14 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		writeCheck: (sizeBytes?: number, verifyViaShim?: WriteCheckOptions["verifyViaShim"]) =>
 			runWriteCheck(backend, workspaceRoot, { sizeBytes, ...(verifyViaShim ? { verifyViaShim } : {}) }),
 		dispose: async () => {
+			// Say the turn is over before anything else goes quiet. The app's keep-alive (foreground service, wake lock)
+			// ends on a phase change, and a runtime torn down mid-turn never reports one on its own — without this the
+			// notification would go on claiming work that stopped with the isolate.
+			try {
+				options.onTurnState?.("idle", false);
+			} catch (error) {
+				log("warn", `[host] reporting the final turn phase failed: ${String(error)}`);
+			}
 			// MCP first: closing a connection can report a state change, and it is better delivered to a router that still
 			// exists than dropped on the way out. The runtime clears its own listeners before disconnecting.
 			try {
