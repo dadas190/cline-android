@@ -591,6 +591,21 @@ cannot work is not selectable. Each group has a **Manage …** button that opens
 saved connections); the picker stays exported because starting it from a shell is the documented way to recover a device
 whose stored workspace has gone bad.
 
+### How loud each Termux problem is
+
+The picker is the first screen a fresh device sees, and on that device Termux is simply not there. Saying so in a red card pushed the SSH rows — the workspaces that actually work with no Termux at all — off the screen, so the reporting is tiered by whether the phone itself can do anything about it:
+
+| State | What the screen says |
+| --- | --- |
+| Termux absent (nothing declares `RUN_COMMAND`) | one link under the phone group: *Tip: Install Termux to work directly on your phone*, rows greyed with no per-row hint, **no card** |
+| Termux installed and refusing — no grant, `allow-external-apps` off, never opened | a "Termux is not ready" card with the buttons that fix it (grant, permission settings, open Termux, paste the command) |
+| Grant answered without a dialog because Android remembered "Don't allow" | one status line naming that, plus the settings route — nothing else on screen says it |
+
+`termuxMissing` is what decides: `NOT_INSTALLED` or `PERMISSION_UNAVAILABLE`, the latter because "no installed app declares this permission" is fixed by installing a current Termux (the Play Store build predates the declaration), not by hunting a toggle with nothing to switch.
+
+**A device whose permission cannot be asked about is never asked.** `RunCommandPermission.declaration()` reads who defines `com.termux.permission.RUN_COMMAND` and whether Android treats it as runtime; when it can't be, both Activities skip `requestPermissions` entirely. Asking anyway produced an instant denial with no dialog, which the picker then reported as a stalled grant — an error about a refusal nobody was shown, in the space where the workspace was about to be chosen.
+
+
 A screen-side command runs through `TermuxUiRunner`, not the engine: these screens exist *before* a host does, and one
 of them may be the thing that has to fix a host that will not start. Termux answers every `RUN_COMMAND` with a single
 `BroadcastReceiver`, so `TermuxRunCommandClient` keeps a static set of "screen clients" and fans each reply out to all of
