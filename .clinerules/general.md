@@ -58,6 +58,48 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `entryPoints`), so only that file's exports exist at runtime. `android/host/test/boot-host-options.test.ts` now walks
   every `hostModule.<name>(` call in boot.js and requires it in `javet-entry.ts`; extend it when wiring a new option or
   export, and keep the startup guards in boot.js (which fail with "rebuild android/host") pointed at the same names.
+- **A turn only keeps running while something tells Android it is.** Minimizing Cline made the process cached and let the
+  device doze, and `timerTick` (the JS timer queue in `boot.js`, driven by `ClineHostEngine`) stops firing with the CPU — a
+  backgrounded turn therefore neither pauses nor errors, it simply never wakes up. `ClineForegroundService` plus
+  `ClineApplication`'s started-Activity count is the fix, and what drives it is one more untyped seam: `TurnTracker.plan` →
+  `onPhase` → `registerBootServices({ onTurnState })` → `startHost({ onTurnState })` → `ClineNative.onTurnState`. Hook
+  `plan`, not `setPhase`: transitions published inside an `agent_message` snapshot never pass through the latter. Four traps,
+  none of which shows up while the phone stays in your hand — the wake lock must be `PARTIAL_WAKE_LOCK`, taken only while
+  `streaming` *and* no Activity is resumed, and always with a bounded timeout that gets re-taken (an untimed lock outlives
+  the turn and drains a phone overnight); an unrecognised phase string has to mean "stop", not "keep going"; both teardowns
+  (`javet-entry.ts`'s runtime `dispose` and `ClineHostEngine.dispose`) must report `idle`, because a dead isolate emits no
+  final transition and the notification then claims work forever; and a `specialUse` service needs *both*
+  `android:foregroundServiceType="specialUse"` + the `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` property *and* the
+  `FOREGROUND_SERVICE_SPECIAL_USE` permission — missing any of them throws at `startForeground`, in the field, not at build
+  time. Ask for `POST_NOTIFICATIONS` only after Termux's Run Command grant has settled: Android keeps one pending permission
+  request per app and answers the loser denied with no dialog. Pinned by `android/host/test/keep-alive.test.ts`; on a device
+  read it with `adb logcat -s ClineKeepAlive`. Two more things that only show up when you drive them:
+  - **The phase bridge carries a second argument** — `AutoApprovalSettings.enableNotifications`, so the heads-up obeys Cline's
+    own notification toggle while the ongoing FGS notification (Android's requirement, silent) does not. `boot.js` sends
+    `(phase, notify !== false)` and `ClineNativeBridge.booleanAt(1)` defaults a missing argument to **true**, because every
+    install predating the flag alerted; defaulting it quiet would have silenced them all. To exercise the approval path set
+    `"enabled": false` in `<filesDir>/host/approvals.json` (push to `/data/local/tmp` then `run-as … cp`, like provider.json),
+    and note the card's affirmative button is labelled with the action — **"Run Command"**, not "Approve" — so a scripted tap
+    that looks for "Approve" silently approves nothing.
+  - **Verify the lock with `dumpsys power`, not with the log alone** (`sed -n '/Wake Locks/,+3p'` should show
+    `'Cline::TurnWork'` while streaming in the background and `size=0` once the turn settles or an approval is pending), and
+    check the notification by id: 4712 ongoing on `cline_turn`, 4713 the heads-up on `cline_attention`. A grep that finds
+    neither usually means the pattern, not the app.
+- **A laptop-side mock LLM needs `adb reverse`, not `adb forward`, and framed HTTP/1.1.** Pointing `provider.json`'s
+  `baseUrl` at `http://127.0.0.1:8100/v1` while only *forwarding* that port means the device connects to itself: the mock's
+  handler never fires and the app just sits there (or answers its own SSE text as JSON). Emulators can skip both and use
+  `http://10.0.2.2:<port>/v1`; on USB use `adb reverse tcp:<port> tcp:<port>` — same number, opposite direction to `forward`.
+  Second trap: the OpenAI SDK rejects a hand-rolled `HTTP/1.0` response body written as raw SSE; it needs
+  `Content-Type: application/json` plus genuine `Transfer-Encoding: chunked` framing (hex length line per frame) or every turn
+  ends with `Failed to process successful response: ProtocolException: expected chunk size and optional extensions`, which
+  reads like an app bug. Prove the mock itself first (`curl` it from the laptop), then check the device sees it in logcat
+  (`ClineHost: http http-N POST 10.0.2.2 -> 200`). The fixture is `android/host/scripts/mock-llm-server.ts` (like
+  `mcp-loopback-server.ts`, it exists so a device question can be answered against something real):
+  `bun scripts/mock-llm-server.ts --port 8123 [--words N] [--delay-ms N] [--fail-after N] [--tool run_commands]`. It streams
+  one word per second by default — a turn that finishes in 400 ms cannot show whether the process stayed awake — and
+  `--tool` answers with a streamed tool call, which is the only way to reach the approval path without a real model. No bun
+  on Windows? `C:\\Users\\David\\tools\\node\\node.exe --experimental-strip-types scripts/mock-llm-server.ts` runs it natively,
+  which matters because a WSL-hosted server dies with the distro and is not reachable from the emulator at `10.0.2.2` anyway.
 - **`apply_patch` spans three bundles and nothing typechecks the middle.** The engine is `@cline/core`'s (it takes an
   injectable `PatchFileSystem` — the four operations that touch a disk); `android/host/src/core-entry.ts` exports
   `createApplyPatchExecutorForTarget`; boot.js hands it to `startHost({ applyPatch })`; `javet-entry.ts` calls it back with a
