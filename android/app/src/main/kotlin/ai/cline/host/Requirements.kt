@@ -202,11 +202,11 @@ object Requirements {
 					"Command permission has to be declared by an installed app before a dialog or a Settings switch can exist " +
 					"for it, and this build never declares one — which is why every phone workspace here stays greyed out even " +
 					"though Termux itself opens fine.\n\n" +
-					"That is what the Google Play copy of Termux is: a snapshot from before the permission existed, and it will " +
-					"not update. Uninstall it, then install the current APK from Termux's GitHub releases (F-Droid carries the " +
-					"same builds) — take the architecture this phone uses, arm64-v8a on most phones and x86_64 on an emulator. " +
-					"Android asks once whether Cline may install from this source; once the new Termux is in, tap " +
-					"“Check again” and the rows come back."
+					"The Google Play copy of Termux is a snapshot from before that permission existed, and it will not update. " +
+					"Uninstall this Termux first, then install the current APK from Termux's GitHub releases (F-Droid carries " +
+					"the same builds): arm64-v8a on most phones, x86_64 on an emulator. The order matters, because these " +
+					"builds are signed with different keys — installing over the old one fails and Android quietly keeps the " +
+					"app that is already there. Once the new Termux is in, tap “Check again”."
 			TermuxBlocker.NEVER_OPENED ->
 				"Termux is installed but has never been opened, so its shell does not exist yet. Open Termux once, let it " +
 					"finish setting up, then come back."
@@ -238,6 +238,26 @@ object Requirements {
 	}
 
 	/**
+	 * The line that makes the wrong-build verdict checkable.
+	 *
+	 * Someone told their Termux is too old goes and installs a new one, and that install can fail without the installer
+	 * making itself clear: Android refuses an update whose signing key differs from the installed package's — exactly the
+	 * case here, the Play build against the GitHub/F-Droid key — keeps the old app, and says very little. A card that then
+	 * repeats its advice reads like a button that does nothing, so this names what the phone actually holds, and when the
+	 * version and timestamp have not moved since the last look it says that outright instead of letting `Check again`
+	 * answer with silence a second time.
+	 */
+	fun wrongBuildEvidence(installedAs: String?, unchangedSinceLastLook: Boolean = false): String {
+		val seen = installedAs?.let { "On this phone: $it." }
+			?: "Nothing called Termux is installed now, so the old one is gone — install the current APK and tap “Check again”."
+		if (!unchangedSinceLastLook) {
+			return seen
+		}
+		return "$seen Still the same installation as the last check, so that update did not land: uninstall Termux " +
+			"first, then install the APK."
+	}
+
+	/**
 	 * What the user can do about this blocker, quickest fix first.
 	 *
 	 * [TermuxBlocker.PERMISSION] offers [Fix.OPEN_PERMISSION_SETTINGS] beside the dialog request: once Android has been told
@@ -245,9 +265,9 @@ object Requirements {
 	 * looks broken with no second route on screen.
 	 *
 	 * [TermuxBlocker.PERMISSION_UNAVAILABLE] deliberately does **not**, because there the page is another dead end — the
-	 * permission is not on it and cannot be until a Termux build that declares it is installed. Its action is the release
-	 * page ([Fix.INSTALL_TERMUX_APK]): the state is "the Termux you have is the wrong one", so the card sends the user to get
-	 * the right APK instead of inviting them to hunt for a switch that does not exist.
+	 * permission is not on it and cannot be until a Termux build that declares it is installed. Its buttons are the two
+	 * steps in order instead: [Fix.UNINSTALL_TERMUX] then [Fix.INSTALL_TERMUX_APK], because the state is "the Termux you
+	 * have is the wrong one" and installing over it fails on the signing key, so removing it comes first.
 	 */
 	fun fixes(blocker: TermuxBlocker): List<Fix> = when (blocker) {
 		// Nothing to offer for a Termux that is not installed: installing it happens outside this app, and the workspace
@@ -255,7 +275,8 @@ object Requirements {
 		TermuxBlocker.NOT_INSTALLED -> emptyList()
 		TermuxBlocker.PERMISSION ->
 			listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.PERMISSION_UNAVAILABLE -> listOf(Fix.INSTALL_TERMUX_APK, Fix.RECHECK)
+		TermuxBlocker.PERMISSION_UNAVAILABLE ->
+			listOf(Fix.UNINSTALL_TERMUX, Fix.INSTALL_TERMUX_APK, Fix.RECHECK)
 		TermuxBlocker.NEVER_OPENED -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
 		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.COPY_COMMAND, Fix.RECHECK)
 		TermuxBlocker.UNRESPONSIVE -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
@@ -343,6 +364,16 @@ enum class Fix(val label: String) {
 	 */
 	OPEN_PERMISSION_SETTINGS("Open permission settings"),
 	OPEN_TERMUX("Open Termux"),
+
+	/**
+	 * Opens the system dialog that removes Termux, so a build signed with a different key can take its place.
+	 *
+	 * The step before installing rather than an alternative to it: Android refuses an update whose signature differs from
+	 * the installed package's, keeps the old app, and says very little while doing it — which is how "I installed the new
+	 * Termux and Cline still says it is too old" happens. Cline cannot uninstall another app on its own; ACTION_DELETE puts
+	 * the confirmation in the user's hands.
+	 */
+	UNINSTALL_TERMUX("Uninstall this Termux"),
 
 	/**
 	 * Opens Termux's release page so a build that declares the Run Command permission can be installed over an old one.
@@ -457,6 +488,36 @@ object RequirementFixes {
 			}
 		}
 		toast(context, "Open Settings → Apps → Cline → Permissions and allow the Termux entry by hand.")
+		return false
+	}
+
+	/**
+	 * Open the system sheet that removes Termux, falling back to its app-info page.
+	 *
+	 * Exists because the wrong-build fix has two steps and only the second one is obvious. A Termux that predates the Run
+	 * Command permission is almost always the Play Store build, which is signed with a different key than the GitHub or
+	 * F-Droid APK; installing over it fails (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), Android keeps the old app, and file
+	 * managers often reduce that to a toast someone misses — leaving Cline's card looking like it refused to notice the new
+	 * install. Removing the old package is what makes the new one land.
+	 *
+	 * `ACTION_DELETE` shows Android's own confirmation, so nothing disappears without the user agreeing; package visibility
+	 * can hide Settings from a `resolveActivity` query while still letting the intent launch, so both routes are attempted
+	 * directly rather than queried first.
+	 */
+	fun uninstallTermux(context: Context): Boolean {
+		val target = "package:${TermuxRunCommandClient.TERMUX_PACKAGE}"
+		val uninstall = Intent(Intent.ACTION_DELETE, Uri.parse(target))
+		val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse(target))
+
+		for (intent in listOf(uninstall, appDetails)) {
+			try {
+				context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+				return true
+			} catch (error: Exception) {
+				Log.w(TAG, "Termux uninstall page did not open: ${error.message}")
+			}
+		}
+		toast(context, "Open Settings → Apps → Termux and uninstall it, then install the current APK.")
 		return false
 	}
 

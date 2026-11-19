@@ -70,6 +70,9 @@ class TermuxUiRunner(context: Context) {
 	/** See [termuxInstalled]. Also the flag to re-read from `onRequestPermissionsResult` after a grant. */
 	val permissionGranted: Boolean get() = client.hasPermission()
 
+	/** What the installed Termux reports about itself; null when there is none. See [TermuxRunCommandClient.installed]. */
+	val install: TermuxInstall? get() = client.installed()
+
 	/** Runs [script] in Termux's login shell and calls [onDone] on the main thread with whatever came back. */
 	fun run(script: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS, onDone: (Output) -> Unit) {
 		if (!busy.compareAndSet(false, true)) {

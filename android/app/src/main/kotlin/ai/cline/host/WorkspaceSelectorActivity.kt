@@ -1,9 +1,13 @@
 package ai.cline.host
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -16,6 +20,10 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Where Cline runs its commands, chosen once and remembered.
@@ -49,6 +57,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	companion object {
 		private const val TAG = "ClineWorkspacePicker"
+
+		/** How long to wait after a Termux package broadcast before re-probing — one install sends several. */
+		private const val PACKAGE_SETTLE_MS = 700L
+
+		/** How often [termuxPoll] re-reads Android while a blocker is on screen. Reads only; never a command. */
+		private const val TERMUX_POLL_MS = 2_000L
 	}
 
 	private val store by lazy { WorkspaceStore(this) }
@@ -88,6 +102,98 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	/** The command's own complaint, shown under the blocker's sentence so a failure is not reduced to a guess. */
 	private var blockerDetail = ""
+
+	/**
+	 * What `com.termux` reported the last time this screen called it too old: version name and install timestamp.
+	 *
+	 * Comparing the pair on every probe is what turns `Check again` into an answer rather than a repeat of the same card.
+	 * An update whose signing key differs from the installed package's fails quietly and leaves the old app in place, so
+	 * unchanged numbers mean the user's new APK never landed — which is the one thing the card has to say out loud.
+	 */
+	private var wrongBuildSeen: Pair<String, Long>? = null
+
+	/** Main-thread clock for the package watcher below; everything on this screen settles on the main thread. */
+	private val handler = Handler(Looper.getMainLooper())
+
+	/** Whether [termuxChanges] is registered — `onResume` can run again without an intervening pause. */
+	private var watcherRegistered = false
+
+	/**
+	 * Termux being installed, replaced, or removed while this screen is open.
+	 *
+	 * `onResume` re-probes, which covers the install done in another app and reported when the user comes back. It does not
+	 * cover a package that changes while someone is standing here — and that is now a path this card itself opens: tap
+	 * "Uninstall this Termux", confirm in Android's sheet, and the screen would otherwise go on insisting that the build it
+	 * just lost is too old.
+	 *
+	 * Every direction arrives in practice: ADDED, CHANGED and REMOVED each reached this receiver on an API 35 emulator. The
+	 * reason it has to exist is that nothing else did — `onResume` was the only other re-probe, so a package that changed
+	 * while this screen stayed open (the uninstall sheet this card opens, an install started from a download notification)
+	 * left it asserting whatever was true when the screen first drew itself. [lookAtTermuxAgain] debounces the burst;
+	 * [termuxPoll] is the cheap net for a re-check that has to be skipped because a probe already owns Termux's runner.
+	 */
+	private val termuxChanges = object : BroadcastReceiver() {
+
+		override fun onReceive(context: Context, intent: Intent) {
+			if (intent.data?.schemeSpecificPart != TermuxRunCommandClient.TERMUX_PACKAGE) {
+				return
+			}
+			Log.i(TAG, "package broadcast ${intent.action}; re-reading Termux")
+			// One install arrives as a burst — ADDED, then one or more CHANGED — and the environment probe is a command
+			// against Termux's single runner, so react once, after the burst settles.
+			handler.removeCallbacks(onPackageChange)
+			handler.postDelayed(onPackageChange, PACKAGE_SETTLE_MS)
+		}
+	}
+
+	/** What Android said at the last full check; [lookAtTermuxAgain] compares against this instead of re-probing blindly. */
+	private var lastLocalBlocker: TermuxBlocker? = null
+
+	/** The broadcast's debounced hop into [lookAtTermuxAgain]. */
+	private val onPackageChange = Runnable { lookAtTermuxAgain("broadcast") }
+
+	/**
+	 * Re-read Android's view of Termux and act only if it moved.
+	 *
+	 * Both the broadcast and [termuxPoll] come through here so neither can stampede: a probe already in flight is left
+	 * alone (the next tick sees the change anyway, so skipping loses nothing), and an unchanged answer costs three
+	 * PackageManager reads rather than another command against Termux's one-at-a-time runner.
+	 */
+	private fun lookAtTermuxAgain(reason: String) {
+		if (checking || working) {
+			return
+		}
+		val local = Requirements.localBlocker(
+			runner.termuxInstalled,
+			runner.permissionGranted,
+			RunCommandPermission.declaration(this).askable,
+		)
+		if (local == lastLocalBlocker) {
+			return
+		}
+		Log.i(TAG, "Termux changed ($reason): ${lastLocalBlocker?.name ?: "nothing missing"} -> ${local?.name ?: "nothing missing"}")
+		checkRequirements()
+	}
+
+	/**
+	 * The safety net behind [termuxChanges].
+	 *
+	 * While this screen shows a blocker it re-reads Android every couple of seconds — three cheap reads and never a Termux
+	 * command, so it cannot collide with the single runner, and it stops as soon as the rows go live. [lookAtTermuxAgain]
+	 * keeps it quiet: an unchanged answer does nothing. It is here for what a broadcast cannot settle by itself — a change
+	 * that lands while a probe is in flight has to be skipped, and without a second look the card would go on saying what
+	 * was true before it.
+	 */
+	private val termuxPoll = object : Runnable {
+
+		override fun run() {
+			// No resumed-check here: `onPause` removes this callback, so a tick can only ever land while the screen is up.
+			if (blocker != TermuxBlocker.NONE) {
+				lookAtTermuxAgain("poll")
+			}
+			handler.postDelayed(this, TERMUX_POLL_MS)
+		}
+	}
 
 	/** True while the environment probe is in flight; see [readyToChoose] for why that greys the screen out. */
 	private var checking = false
@@ -156,6 +262,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 */
 	override fun onResume() {
 		super.onResume()
+		registerTermuxWatcher()
+		handler.removeCallbacks(termuxPoll)
+		handler.postDelayed(termuxPoll, TERMUX_POLL_MS)
 		connections = sshStore.all()
 		renderOptions()
 		val target = selection
@@ -172,6 +281,41 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				prefillPath(target)
 			}
 		}
+	}
+
+	/** Stop listening: a picker nobody is looking at has no business reacting to installs, and Android wants it gone. */
+	override fun onPause() {
+		super.onPause()
+		if (watcherRegistered) {
+			unregisterReceiver(termuxChanges)
+			watcherRegistered = false
+		}
+		handler.removeCallbacks(termuxPoll)
+		handler.removeCallbacks(onPackageChange)
+	}
+
+	/**
+	 * Start listening for Termux coming and going. See [termuxChanges] for why resume alone is not enough.
+	 *
+	 * `RECEIVER_NOT_EXPORTED` states the flag Android 14+ requires, and it is the honest choice: every action on the filter
+	 * is a protected system broadcast, so nothing outside the system can send one, while an exported receiver would be an
+	 * invitation to fake an install into this screen.
+	 */
+	private fun registerTermuxWatcher() {
+		if (watcherRegistered) {
+			return
+		}
+		val filter = IntentFilter().apply {
+			addAction(Intent.ACTION_PACKAGE_ADDED)
+			addAction(Intent.ACTION_PACKAGE_REMOVED)
+			addAction(Intent.ACTION_PACKAGE_CHANGED)
+			// No PACKAGE_FULLY_REPLACED / PACKAGE_REPLACED: the first is not public at this compileSdk, and both are covered
+			// anyway — a reinstall sends ADDED (with or without the replacing extra), and PACKAGE_REPLACED only ever goes to
+			// the app that was replaced, never to an onlooker like us.
+			addDataScheme("package")
+		}
+		ContextCompat.registerReceiver(this, termuxChanges, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+		watcherRegistered = true
 	}
 
 	override fun onDestroy() {
@@ -525,8 +669,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 *
 	 * [afterProbe] runs on every path, including the blocked ones, so the folder suggestion can never fire while this
 	 * command still owns Termux's one-at-a-time runner.
+	 *
+	 * [explicitRecheck] marks a call from the card's `Check again` as opposed to a resume. Only then does an unchanged
+	 * Termux version count as an install that failed: nobody who merely walked back to this screen tried anything, and
+	 * telling them their update did not land would be blaming them for not tapping a button.
 	 */
-	private fun checkRequirements(afterProbe: () -> Unit = {}) {
+	private fun checkRequirements(explicitRecheck: Boolean = false, afterProbe: () -> Unit = {}) {
 		val declaration = RunCommandPermission.declaration(this)
 		val local = Requirements.localBlocker(
 			runner.termuxInstalled,
@@ -535,14 +683,11 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			// Grant button forever. See [RunCommandPermission.declaration].
 			declaration.askable,
 		)
+		// What the poll compares the next read against. Recorded here, at the one place that computes it, so a change is
+		// never missed by a second caller deciding the same thing independently.
+		lastLocalBlocker = local
 		if (local != null) {
-			settleRequirements(
-				local,
-				// No detail to add. The two blockers decided here are the ones the screen explains with its own tip under
-				// the phone rows, and [renderRequirements] shows no card while Termux is missing or still being checked.
-				"",
-				onDone = afterProbe,
-			)
+			settleRequirements(local, localDetail(local, explicitRecheck), onDone = afterProbe)
 			return
 		}
 		checking = true
@@ -568,6 +713,32 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			probeConnections(0)
 		}
 	}
+
+	/**
+	 * The evidence a locally-decided blocker can back itself up with, or nothing.
+	 *
+	 * Only the wrong-build card needs it. Its advice is "run a different Termux install", and whether that happened is
+	 * readable from the installed package's version and timestamp — the same two numbers Android weighs when it refuses an
+	 * update over a signature mismatch. The other blockers settled here either get their explanation from the screen's own
+	 * tip under the phone rows or from the probe command, not from PackageManager.
+	 */
+	private fun localDetail(found: TermuxBlocker, explicitRecheck: Boolean): String {
+		if (found != TermuxBlocker.PERMISSION_UNAVAILABLE) {
+			return ""
+		}
+		val install = runner.install
+		val seen = install?.let { it.versionName to it.lastUpdateAt }
+		val unchanged = explicitRecheck && seen != null && seen == wrongBuildSeen
+		wrongBuildSeen = seen
+		return Requirements.wrongBuildEvidence(
+			install?.let { "${it.versionName}, updated ${updateLabel(it.lastUpdateAt)}" },
+			unchanged,
+		)
+	}
+
+	/** `19 Nov, 15:41` — short enough for one line of a card, precise enough to tell two installs apart. */
+	private fun updateLabel(epochMs: Long): String =
+		SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(epochMs))
 
 	private fun settleRequirements(found: TermuxBlocker, detail: String, onDone: () -> Unit) {
 		checking = false
@@ -691,6 +862,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			Fix.OPEN_TERMUX -> RequirementFixes.openTermux(this)
 			// The wrong-build card's way out: this app cannot uninstall or replace another package, so the release page is
 			// opened and the user does the swap. `Check again` beside it re-probes when they come back.
+			// The wrong-build card's first step. The current APK cannot replace a Termux signed with a different key, so
+			// removing the old one is what makes an install land at all; `Check again` then names the version that arrived.
+			Fix.UNINSTALL_TERMUX -> RequirementFixes.uninstallTermux(this)
 			Fix.INSTALL_TERMUX_APK -> RequirementFixes.openUrl(this, Requirements.TERMUX_GITHUB)
 			// Every command that changes something is handed over rather than run: Termux only reports a `RUN_COMMAND`
 			// when the process exits, so a Cline-driven install is a silent screen for minutes, and the same line pasted
@@ -703,7 +877,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			Fix.OPEN_SSH_MANAGER -> startActivity(Intent(this, SshConnectionsActivity::class.java))
 			Fix.RECHECK -> {
 				sshHealth = emptyMap()
-				checkRequirements()
+				// Explicit, so a Termux that has not moved since the last look gets reported as an install that did not
+				// land instead of the card repeating itself with no word about the tap that brought the user here.
+				checkRequirements(explicitRecheck = true)
 			}
 		}
 	}

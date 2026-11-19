@@ -248,6 +248,20 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `--` (aapt2 answers `not well-formed (invalid token)`, which reads like a broken tag rather than a comment), and targetSdk
   must stay ≥ 23 or Android 14+ rejects the install with `INSTALL_FAILED_DEPRECATED_SDK_VERSION`. On a scratch AVD only — it
   replaces a working Termux and its data; `adb uninstall com.termux` returns to the absent state.
+- **"I installed a new Termux and Cline still says it is too old" almost always means the install never landed.** The Play
+  build and the GitHub/F-Droid APK are signed with different keys, so an update over them is refused
+  (`INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.termux signatures do not match newer version; ignoring!`),
+  Android keeps the old app, and a file manager reduces that to a toast. Reproduce it by installing the fixture then
+  `adb install`-ing a real Termux over it, and **check `dumpsys package com.termux | grep versionName` before believing any
+  screen or any report** — it still reads `0.65-play`. The card now prints that version and `lastUpdateTime`, says outright
+  when an explicit *Check again* finds both unmoved, and offers `ACTION_DELETE` for `com.termux` first, because uninstalling
+  is what lets the new APK in.
+- **A picker card only moves when something re-probes; nothing caches.** `installed()`, `isTermuxInstalled()`,
+  `hasPermission()` and `RunCommandPermission.declaration()` all read Android fresh, so a stuck card is a screen that has not
+  looked again — and before the package watcher, `onResume` was the only look, which an uninstall from the sheet the card
+  itself opens does not trigger. `PACKAGE_ADDED`/`CHANGED`/`REMOVED` now debounce into `lookAtTermuxAgain` (acts only if the
+  verdict moved) with a 2 s read-only poll while a blocker is showing; `adb logcat -s ClineWorkspacePicker` says each change
+  and why it looked. Keep the poll free of Termux commands — that runner takes one at a time.
 - **Requirement cards are plain `TextView`s, so markdown in their strings shows up verbatim.** Backticks written into
   `Requirements.message()` rendered as `` `arm64-v8a` `` on screen; write prose or use “quotes”.
 

@@ -206,6 +206,22 @@ class TermuxRunCommandClient(
 	}
 
 	/**
+	 * What the installed `com.termux` says about itself, or null when there is none.
+	 *
+	 * Read live, like every other flag here, because it settles a question a screen cannot otherwise answer. When the
+	 * Termux on the phone predates what Cline needs, the advice is "install a current build" — and that install can fail
+	 * without the installer making itself clear: Android refuses an update whose signing key differs from the installed
+	 * package's (the Play build versus the GitHub/F-Droid one), keeps the old app, and says very little. Version plus
+	 * timestamp is what the user can compare against, and what tells the card whether anything changed since it last looked.
+	 */
+	fun installed(): TermuxInstall? = try {
+		val info = context.packageManager.getPackageInfo(TERMUX_PACKAGE, 0)
+		TermuxInstall(versionName = info.versionName ?: "unknown", lastUpdateAt = info.lastUpdateTime)
+	} catch (error: PackageManager.NameNotFoundException) {
+		null
+	}
+
+	/**
 	 * @param requestJson a host `ShellChannelRequest`: `{ command, cwd?, env?, timeoutMs }`.
 	 */
 	override fun beginCommand(id: String, requestJson: String) {
@@ -365,3 +381,11 @@ class TermuxRunCommandClient(
 		postToHostThread(Runnable { onSettle(id, resultJson, error) })
 	}
 }
+
+/**
+ * The two facts about an installed Termux that answer "did my update actually land?".
+ *
+ * `[lastUpdateAt]` is Android's own `PackageInfo.lastUpdateTime`, so it moves the moment an install replaces the package —
+ * which is precisely what does not happen when the new APK is signed with a different key.
+ */
+data class TermuxInstall(val versionName: String, val lastUpdateAt: Long)
