@@ -228,6 +228,17 @@ This file is the secret sauce for working effectively in this codebase. It captu
   partition is `disk.dataPartition.size=<bytes>` (the default 6 GB fills up on repeated ~260 MB installs). Launch with
   `powershell -Command "Start-Process -FilePath '<sdk>\emulator\emulator.exe' -ArgumentList '-avd','<name>','-gpu','host','-no-snapshot-load','-no-boot-anim'"`.
   Recreating an AVD also wipes Termux — keep a copy of its APK (`adb pull <pm path com.termux>`) to reinstall.
+- **To test the "Termux is not installed" screens, boot a Termux-free AVD; `pm disable-user com.termux` does not simulate it.**
+  A disabled package still resolves through `getPackageInfo`, and the permission it declares still resolves through
+  `getPermissionInfo`, so both `isTermuxInstalled()` and `RunCommandPermission.declaration().askable` stay true — the picker
+  just sits on "Checking what Termux can do…" until the watchdog files it as NEVER_OPENED. Uninstalling is destructive:
+  Termux's data holds the proot distro and the `cline-<id>` key that pairs with the WSL sshd. Hand-author a second AVD
+  instead (`~/.android/avd/Cline_Clean.ini` + `Cline_Clean.avd/config.ini`, copying the real config with a new `AvdId`,
+  unchanged `target=android-35`/`image.sysdir.1`, small `disk.dataPartition.size`) and boot it beside the working one with
+  `-port 5556`. It has no Termux at all, which is the only way the absent-Termux branch renders for real; remember
+  `adb -s emulator-5556` once two devices are attached.
+
+  Recreating an AVD also wipes Termux — keep a copy of its APK (`adb pull <pm path com.termux>`) to reinstall.
 - **Clearing the transcript needs a new `epoch`, not just `clineMessages: []`.** The webview's replica
   (`messageReducer.applyStateSnapshot`) merges same-epoch transcripts and *never truncates* — deliberately, so a snapshot
   missing a message cannot erase one the partial stream delivered. So the only way to replace a conversation is to raise
