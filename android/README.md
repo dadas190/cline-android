@@ -834,6 +834,56 @@ a silent-failure candidate:
 A started command cannot be cancelled, so a watchdog (request timeout + 15 s slack) settles anything
 Termux never answers. Without it, a killed task would leave the agent awaiting forever.
 
+### Keeping a turn alive when the user leaves the app
+
+Minimizing Cline used to end the turn: the process becomes cached (the low-memory killer's first target, and it holds the
+Javet runtime), and once the device dozes the CPU stops running our timer queue — `ClineHostEngine.timerTick` is a
+`Handler.postDelayed` loop with no wake lock, so `await sleep()`, retry backoff and the streaming flush simply stop firing.
+The turn does not pause; it sits unfired until something wakes the device, while provider network access is suspended in the
+same breath. So `ClineForegroundService` runs for as long as a turn is live.
+
+**What decides it is one string per transition, from the place phases are actually decided.** `TurnTracker.plan` is the only
+method that ever sets a phase — including the transitions published inside an `agent_message` snapshot, which never go
+through `setPhase` — so it now calls `onPhase`, which travels: `registerBootServices({ onTurnState })` →
+`createAndroidHost({ onTurnState })` → `startHost({ onTurnState })` (`javet-entry.ts`) → `boot.js` →
+`ClineNative.onTurnState` → `ClineNativeBridge` → `ClineHostEngine.onTurnPhase` → the service. Kotlin never reads transcript
+frames to guess whether work is running, and the CLI/desktop hosts simply omit the hook.
+
+The transition travels with one more value: Cline's own alert preference (`AutoApprovalSettings.enableNotifications`, the
+same toggle the desktop's notification setting writes), read from the live snapshot so a flip applies to the next transition.
+Keeping a turn alive is not consent to interrupt someone about it, so that flag gates **only** the heads-up — the ongoing
+notification stays whatever it says, because Android requires one of a foreground service and it makes no sound; gating it
+would mean giving up the keep-alive the user asked for. A Javet argument that is missing (an app build older than the flag)
+defaults to alerting, which is what every existing install did.
+
+| Phase | Notification | Process | Wake lock (backgrounded) |
+| --- | --- | --- | --- |
+| `streaming` | ongoing "Cline is working · X min" | foreground-service | **held** |
+| `awaiting_approval` / `awaiting_followup` | heads-up "Cline needs your approval" (unless Cline's notifications are off) | foreground-service | released |
+| `completed` / `error` / `resumable` | one-shot summary, service stops | cached | none |
+
+Four rails keep this from costing battery or lying to the user: the lock is `PARTIAL_WAKE_LOCK` (screens off, CPU on) and is
+**never taken while an Activity is resumed** — foreground apps get CPU anyway; it is acquired with a 5-minute timeout and
+re-taken while work continues, so a leaked lock dies with the timeout instead of draining a phone overnight; an
+unrecognized phase maps to "stop", because holding a lock for a name this file has never heard of is the worse way to be
+wrong; and `dispose` (both the JS runtime's and the engine's) reports `idle`, since a torn-down isolate never emits another
+transition and would otherwise leave the notification claiming work that ended with it.
+
+Verification lives in `host/test/keep-alive.test.ts`, which pins each link of that chain — every boundary is stringly typed,
+and a broken one looks exactly like a working feature until the phone leaves your hand (the same failure class as
+`boot-host-options.test.ts`). On a device: `adb logcat -s ClineKeepAlive` shows the phase transitions, lock changes and any
+suppressed heads-up; `adb shell dumpsys power | sed -n '/Wake Locks/,+3p'` shows whether `'Cline::TurnWork'` is held; and
+`adb shell dumpsys notification --noredact | grep -A2 ai.cline.host` says which channel is posted (4712 ongoing, 4713 the
+attention one). Reproduce a long turn with `bun host/scripts/mock-llm-server.ts --port 8123 --words 60`, and an approval with
+its `--tool run_commands` mode plus `"enabled": false` in `<filesDir>/host/approvals.json`.
+
+One known gap, inherited rather than introduced: when a turn dies inside the agent loop (a provider error mid-stream), the
+host's last transition is `completed`, not `error`. `cline-core-adapter.ts` lands `tracker.turnCompleted()` once the awaited
+run settles if nothing else claimed the boundary — and it settles the same way whether the reply succeeded or the loop gave up;
+`turnFailed()` only runs on the RPC-level failures in `task-service.ts`. The heads-up therefore reads "Cline finished the task"
+over a transcript whose last row is the failure. Fixing that belongs with the turn-state machine (it also drives the footer's
+Resume button), not here; Kotlin deliberately does not re-derive failure by reading transcript rows.
+
 ### When "Grant permission" does nothing
 
 `com.termux.permission.RUN_COMMAND` is declared `dangerous` by Termux, so asking for it is an ordinary
@@ -954,6 +1004,14 @@ per-provider defaults are wrong for most local GGUFs:
 (different parts of the SDK read each, so the model knobs go into both), the workspace as `cwd`, Cline's system
 prompt from the core bundle, checkpoints off (they need a git the shell target may not have), and
 sub-agents/agent teams off (they need a hub). Editing the file takes effect on the next message — no restart.
+
+To point the phone at a laptop-side mock instead of a real provider, set `baseUrl` to `http://10.0.2.2:<port>/v1`
+(emulator) or run `adb reverse tcp:<port> tcp:<port>` and use `http://127.0.0.1:<port>/v1` (emulator or USB). Note the
+direction: `adb forward` maps a laptop port *into* the device, which is the wrong way round for a server on the laptop —
+the symptom is a POST that never reaches the mock's request handler. The mock must also speak framed HTTP/1.1: an OpenAI
+SDK call wants `Content-Type: application/json` and, for `stream: true`, real `Transfer-Encoding: chunked` bodies (hex
+length lines). A raw hand-written `HTTP/1.0` response with unframed SSE text fails as
+`ProtocolException: expected chunk size and optional extensions`, which looks like an app bug but is the mock.
 
 **The webview can write this file now.** `ModelsService.updateApiConfigurationProto` / `updateApiConfiguration`
 (the settings screen's Save button) map `ModelsApiOptions` onto a selection and merge it into what is on disk:
