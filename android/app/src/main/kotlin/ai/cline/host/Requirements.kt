@@ -17,10 +17,10 @@ import android.widget.Toast
  *  1. **Termux itself** — installed, granted `RUN_COMMAND`, opened once so its `$PREFIX` exists, and willing to take
  *     commands from another app (`allow-external-apps`). Without these nothing can be probed or executed at all, so a
  *     screen greys out entirely and names which of the four is missing.
- *  2. **A package inside Termux** — `proot-distro` for distro workspaces, `openssh` for remote ones. Neither is required
- *     by the app, each is required by one option group: that group greys out with an install action and the rest of the
- *     screen keeps working. Saying "No distros installed yet." when proot-distro itself is absent is a lie a user cannot
- *     act on.
+ *  2. **A package inside Termux** — `proot-distro`, needed by the distro group alone: that group greys out with an install
+ *     action while the rest of the screen keeps working. Saying "No distros installed yet." when proot-distro itself is
+ *     absent is a lie a user cannot act on. Remote workspaces ask for nothing here: Cline speaks SSH itself over its own
+ *     socket ([NativeSsh]), so there is no `openssh` package to install and no card about it.
  *  3. **The target behind a saved choice** — a server that no longer accepts this phone's key, a distro removed in
  *     Termux. That one row greys out; the others stay selectable.
  *
@@ -61,15 +61,14 @@ object Requirements {
 	 * [UNKNOWN], where nothing is known because the probe never ran. Conflating them is what made a missing proot-distro
 	 * look like an empty distro list.
 	 */
-	data class Environment(val prootDistro: Boolean, val ssh: Boolean, val distros: List<String>) {
+	data class Environment(val prootDistro: Boolean, val distros: List<String>) {
 		fun has(pkg: TermuxPackage): Boolean = when (pkg) {
 			TermuxPackage.PROOT_DISTRO -> prootDistro
-			TermuxPackage.OPENSSH -> ssh
 		}
 
 		companion object {
 			/** Optional groups stay grey until a probe answers, rather than offering a guess the user can pick. */
-			val UNKNOWN = Environment(false, false, emptyList())
+			val UNKNOWN = Environment(false, emptyList())
 		}
 	}
 
@@ -105,7 +104,6 @@ object Requirements {
 			return null
 		}
 		var prootDistro = false
-		var ssh = false
 		val distros = mutableListOf<String>()
 		var completed = false
 		for (raw in output.stdout.lines()) {
@@ -113,7 +111,6 @@ object Requirements {
 			when {
 				line == DONE -> completed = true
 				line == TOOL_PREFIX + TermuxPackage.PROOT_DISTRO.command -> prootDistro = true
-				line == TOOL_PREFIX + TermuxPackage.OPENSSH.command -> ssh = true
 				line.startsWith(DISTRO_PREFIX) -> {
 					val name = line.substring(DISTRO_PREFIX.length).trim()
 					if (TargetCommands.isDistroName(name) && name !in distros) {
@@ -125,7 +122,7 @@ object Requirements {
 		if (!completed) {
 			return null
 		}
-		return Environment(prootDistro, ssh, distros)
+		return Environment(prootDistro, distros)
 	}
 
 	/**
@@ -206,7 +203,7 @@ object Requirements {
 					"Uninstall this Termux first, then install the current APK from Termux's GitHub releases (F-Droid carries " +
 					"the same builds): arm64-v8a on most phones, x86_64 on an emulator. The order matters, because these " +
 					"builds are signed with different keys — installing over the old one fails and Android quietly keeps the " +
-					"app that is already there. Once the new Termux is in, tap “Check again”."
+					"app that is already there. Once the new Termux is in, this screen notices and the card clears itself."
 			TermuxBlocker.NEVER_OPENED ->
 				"Termux is installed but has never been opened, so its shell does not exist yet. Open Termux once, let it " +
 					"finish setting up, then come back."
@@ -214,7 +211,7 @@ object Requirements {
 				"Termux refuses commands from other apps. Open Termux and run this to allow Cline:\n\n" +
 					EXTERNAL_APPS_COMMAND + "\n\nRestart Termux if the change does not take effect."
 			TermuxBlocker.UNRESPONSIVE ->
-				"Termux did not answer. Open it once, check it is running, then check again."
+				"Termux did not answer. Open it once, check it is running, then come back here."
 			TermuxBlocker.UNKNOWN -> "Termux could not run a command."
 		}
 		return listOf(base, detail).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -242,20 +239,14 @@ object Requirements {
 	 *
 	 * Someone told their Termux is too old goes and installs a new one, and that install can fail without the installer
 	 * making itself clear: Android refuses an update whose signing key differs from the installed package's — exactly the
-	 * case here, the Play build against the GitHub/F-Droid key — keeps the old app, and says very little. A card that then
-	 * repeats its advice reads like a button that does nothing, so this names what the phone actually holds, and when the
-	 * version and timestamp have not moved since the last look it says that outright instead of letting `Check again`
-	 * answer with silence a second time.
+	 * case here, the Play build against the GitHub/F-Droid key — keeps the old app, and says very little. So the card names
+	 * what the phone actually holds: `versionName` and `lastUpdateTime` are Android's own answer to "did the new one land?",
+	 * readable without adb, and both move the moment an install takes.
 	 */
-	fun wrongBuildEvidence(installedAs: String?, unchangedSinceLastLook: Boolean = false): String {
-		val seen = installedAs?.let { "On this phone: $it." }
-			?: "Nothing called Termux is installed now, so the old one is gone — install the current APK and tap “Check again”."
-		if (!unchangedSinceLastLook) {
-			return seen
-		}
-		return "$seen Still the same installation as the last check, so that update did not land: uninstall Termux " +
-			"first, then install the APK."
-	}
+	fun wrongBuildEvidence(installedAs: String?): String =
+		installedAs?.let { "On this phone: $it." }
+			?: "Nothing called Termux is installed now, so the old one is gone — install the current APK, and this card " +
+				"clears itself once Android reports it."
 
 	/**
 	 * What the user can do about this blocker, quickest fix first.
@@ -268,19 +259,22 @@ object Requirements {
 	 * permission is not on it and cannot be until a Termux build that declares it is installed. Its buttons are the two
 	 * steps in order instead: [Fix.UNINSTALL_TERMUX] then [Fix.INSTALL_TERMUX_APK], because the state is "the Termux you
 	 * have is the wrong one" and installing over it fails on the signing key, so removing it comes first.
+	 *
+	 * No card carries a re-check button. Every fix here means leaving this app — a dialog, the Settings page, Termux, an
+	 * installer — and coming back, and `WorkspaceSelectorActivity` reads Android again both on resume and continuously while
+	 * a card is showing (package broadcasts, then a slow poll). A button that only repeats what the screen does by itself
+	 * invites tapping it twice when the real problem is that nothing changed out there.
 	 */
 	fun fixes(blocker: TermuxBlocker): List<Fix> = when (blocker) {
 		// Nothing to offer for a Termux that is not installed: installing it happens outside this app, and the workspace
 		// picker points at its release page with one small link (`WorkspaceSelectorActivity.termuxTip`) instead of a card.
 		TermuxBlocker.NOT_INSTALLED -> emptyList()
-		TermuxBlocker.PERMISSION ->
-			listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.PERMISSION_UNAVAILABLE ->
-			listOf(Fix.UNINSTALL_TERMUX, Fix.INSTALL_TERMUX_APK, Fix.RECHECK)
-		TermuxBlocker.NEVER_OPENED -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.COPY_COMMAND, Fix.RECHECK)
-		TermuxBlocker.UNRESPONSIVE -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
-		TermuxBlocker.UNKNOWN -> listOf(Fix.OPEN_TERMUX, Fix.RECHECK)
+		TermuxBlocker.PERMISSION -> listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX)
+		TermuxBlocker.PERMISSION_UNAVAILABLE -> listOf(Fix.UNINSTALL_TERMUX, Fix.INSTALL_TERMUX_APK)
+		TermuxBlocker.NEVER_OPENED -> listOf(Fix.OPEN_TERMUX)
+		TermuxBlocker.EXTERNAL_APPS -> listOf(Fix.COPY_COMMAND)
+		TermuxBlocker.UNRESPONSIVE -> listOf(Fix.OPEN_TERMUX)
+		TermuxBlocker.UNKNOWN -> listOf(Fix.OPEN_TERMUX)
 		TermuxBlocker.NONE -> emptyList()
 	}
 
@@ -296,8 +290,6 @@ object Requirements {
 		val why = when (pkg) {
 			TermuxPackage.PROOT_DISTRO ->
 				"proot-distro is not installed in Termux, so no Linux distro can be listed or entered."
-			TermuxPackage.OPENSSH ->
-				"The OpenSSH client is not installed in Termux, so Cline cannot reach a remote machine."
 		}
 		return "$why\n\n$PASTE_INSTRUCTIONS\n\n${pkg.installCommand}"
 	}
@@ -307,11 +299,12 @@ object Requirements {
 	 *
 	 * Spelled once because the same three steps apply to every command this app hands over — `pkg install`,
 	 * `allow-external-apps`, `proot-distro install` — and a card that explains only half of the round trip is how someone
-	 * ends up tapping "Check again" while the download is still running.
+	 * comes back while the download is still running and reads the still-standing card as a failed install.
 	 */
 	private const val PASTE_INSTRUCTIONS =
 		"Tap “Copy the command and open Termux”, paste it there with a long press and press Enter. You will see it " +
-			"download as it goes. Come back here once Termux shows its prompt again and tap “Check again”."
+			"download as it goes. Leave it running, then come back here: this screen re-reads Termux and the card clears " +
+			"itself once the package is there."
 
 	/** What this app's own client writes when the grant is missing — matched before ever asking Termux. */
 	private const val PERMISSION_REFUSAL = "RUN_COMMAND permission has not been granted"
@@ -340,10 +333,16 @@ enum class TermuxBlocker {
 	UNKNOWN
 }
 
-/** A package inside Termux that one option group needs: optional for the app, required for that group. */
+/**
+ * A package inside Termux that one option group needs: optional for the app, required for that group.
+ *
+ * SSH is deliberately not on this list. Remote workspaces used to ask for the `openssh` client here, which read as a
+ * prerequisite the user could never satisfy by their own doing; [NativeSsh] has since taken those connections over —
+ * its own socket, its own key handling — so a phone with nothing but Termux reaches a server fine. Probing for a binary
+ * nobody calls only ever produced a warning that was wrong.
+ */
 enum class TermuxPackage(val command: String, val label: String, val installCommand: String) {
 	PROOT_DISTRO("proot-distro", "proot-distro", "pkg install -y proot-distro"),
-	OPENSSH("ssh", "the OpenSSH client", "pkg install -y openssh"),
 }
 
 /**
@@ -380,7 +379,7 @@ enum class Fix(val label: String) {
 	 *
 	 * Only for [TermuxBlocker.PERMISSION_UNAVAILABLE]. Nothing this app does — no dialog, no Settings page — can make an
 	 * installed package declare a permission it never had, so the way out has to leave the app: uninstall the copy from the
-	 * Play Store, install a current APK, come back and re-check.
+	 * Play Store, install a current APK, come back.
 	 */
 	INSTALL_TERMUX_APK("Install Termux from its releases"),
 	OPEN_SSH_MANAGER("Manage SSH connections"),
@@ -395,8 +394,6 @@ enum class Fix(val label: String) {
 	 * command itself is printed in the card, so what is about to be pasted is visible before the button is tapped.
 	 */
 	COPY_COMMAND("Copy the command and open Termux"),
-
-	RECHECK("Check again"),
 }
 
 /**

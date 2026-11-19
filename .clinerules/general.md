@@ -253,9 +253,10 @@ This file is the secret sauce for working effectively in this codebase. It captu
   (`INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.termux signatures do not match newer version; ignoring!`),
   Android keeps the old app, and a file manager reduces that to a toast. Reproduce it by installing the fixture then
   `adb install`-ing a real Termux over it, and **check `dumpsys package com.termux | grep versionName` before believing any
-  screen or any report** — it still reads `0.65-play`. The card now prints that version and `lastUpdateTime`, says outright
-  when an explicit *Check again* finds both unmoved, and offers `ACTION_DELETE` for `com.termux` first, because uninstalling
-  is what lets the new APK in.
+  screen or any report** — it still reads `0.65-play`. The card now prints that version and `lastUpdateTime`, and offers
+  `ACTION_DELETE` for `com.termux` first, because uninstalling is what lets the new APK in. There is no *Check again* button
+  anywhere on the picker (`Fix.RECHECK` is gone): coming back to the screen re-runs everything, and the watcher below covers
+  changes made while it stays open.
 - **A picker card only moves when something re-probes; nothing caches.** `installed()`, `isTermuxInstalled()`,
   `hasPermission()` and `RunCommandPermission.declaration()` all read Android fresh, so a stuck card is a screen that has not
   looked again — and before the package watcher, `onResume` was the only look, which an uninstall from the sheet the card
@@ -346,10 +347,11 @@ This file is the secret sauce for working effectively in this codebase. It captu
   (1080×2400 here) — `uiautomator dump` does not produce a file on this emulator, so there is no text-based locator fallback.
 - **The requirements checker is testable without breaking anything: `adb shell pm revoke ai.cline.host
   com.termux.permission.RUN_COMMAND`.** The picker then renders the "Termux is not ready" card (with *Grant permission* /
-  *Open Termux* / *Check again*), greys the Termux row with its reason, and degrades the distro/SSH groups to
-  "Install proot-distro / OpenSSH client". `adb shell pm grant …` + *Check again* restores it — `permissionGranted` is a live
-  `checkSelfPermission`, so no restart is needed. Deny the system dialog once and the permission becomes `USER_FIXED`: later
-  in-app requests return denied with no dialog, so only adb can restore it.
+  *Open permission settings* / *Open Termux*), greys the Termux row with its reason, and degrades the distro group.
+  `adb shell pm grant …` restores it **with no tap at all** — `permissionGranted` is a live `checkSelfPermission`, and the
+  picker's 2 s poll logs `Termux changed (poll): PERMISSION -> nothing missing` and re-runs the check on its own. Deny the
+  system dialog once and the permission becomes `USER_FIXED`: later in-app requests return denied with no dialog, so only adb
+  can restore it.
 - **A plain webview build silently ships the wrong platform to the APK.** The app needs `PLATFORM=standalone`
   (`android/build-assets.sh` sets it); `bun run build:webview` or a bare `vite build` produces a `vscode` bundle in the same
   output directory, and everything gated on `PlatformType.STANDALONE` — including the Back handler — then does nothing at all

@@ -103,15 +103,6 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	/** The command's own complaint, shown under the blocker's sentence so a failure is not reduced to a guess. */
 	private var blockerDetail = ""
 
-	/**
-	 * What `com.termux` reported the last time this screen called it too old: version name and install timestamp.
-	 *
-	 * Comparing the pair on every probe is what turns `Check again` into an answer rather than a repeat of the same card.
-	 * An update whose signing key differs from the installed package's fails quietly and leaves the old app in place, so
-	 * unchanged numbers mean the user's new APK never landed — which is the one thing the card has to say out loud.
-	 */
-	private var wrongBuildSeen: Pair<String, Long>? = null
-
 	/** Main-thread clock for the package watcher below; everything on this screen settles on the main thread. */
 	private val handler = Handler(Looper.getMainLooper())
 
@@ -266,6 +257,10 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		handler.removeCallbacks(termuxPoll)
 		handler.postDelayed(termuxPoll, TERMUX_POLL_MS)
 		connections = sshStore.all()
+		// Whether this phone's key still gets in is a live fact, and the reason someone comes back to this screen is
+		// usually that they just fixed it somewhere else — a password entered in the manager, a server switched back on.
+		// Dropping the verdicts lets the probes below ask again; holding onto them is what a re-check button existed for.
+		sshHealth = emptyMap()
 		renderOptions()
 		val target = selection
 		// The folder suggestion needs a command (ask the target for its home), and Termux answers one at a time — so it
@@ -670,11 +665,10 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 * [afterProbe] runs on every path, including the blocked ones, so the folder suggestion can never fire while this
 	 * command still owns Termux's one-at-a-time runner.
 	 *
-	 * [explicitRecheck] marks a call from the card's `Check again` as opposed to a resume. Only then does an unchanged
-	 * Termux version count as an install that failed: nobody who merely walked back to this screen tried anything, and
-	 * telling them their update did not land would be blaming them for not tapping a button.
+	 * No caller passes a flag: a check is a check. It happens on resume, on a package broadcast, and on the poll that runs
+	 * while a card is up — see [termuxChanges] and [termuxPoll] — so nothing needs to ask for one by hand.
 	 */
-	private fun checkRequirements(explicitRecheck: Boolean = false, afterProbe: () -> Unit = {}) {
+	private fun checkRequirements(afterProbe: () -> Unit = {}) {
 		val declaration = RunCommandPermission.declaration(this)
 		val local = Requirements.localBlocker(
 			runner.termuxInstalled,
@@ -687,7 +681,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		// never missed by a second caller deciding the same thing independently.
 		lastLocalBlocker = local
 		if (local != null) {
-			settleRequirements(local, localDetail(local, explicitRecheck), onDone = afterProbe)
+			settleRequirements(local, localDetail(local), onDone = afterProbe)
 			return
 		}
 		checking = true
@@ -722,17 +716,13 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 * update over a signature mismatch. The other blockers settled here either get their explanation from the screen's own
 	 * tip under the phone rows or from the probe command, not from PackageManager.
 	 */
-	private fun localDetail(found: TermuxBlocker, explicitRecheck: Boolean): String {
+	private fun localDetail(found: TermuxBlocker): String {
 		if (found != TermuxBlocker.PERMISSION_UNAVAILABLE) {
 			return ""
 		}
 		val install = runner.install
-		val seen = install?.let { it.versionName to it.lastUpdateAt }
-		val unchanged = explicitRecheck && seen != null && seen == wrongBuildSeen
-		wrongBuildSeen = seen
 		return Requirements.wrongBuildEvidence(
 			install?.let { "${it.versionName}, updated ${updateLabel(it.lastUpdateAt)}" },
-			unchanged,
 		)
 	}
 
@@ -752,9 +742,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	/**
 	 * The cards under the options: one per unmet requirement, required ones first.
 	 *
-	 * Order matters here — a missing Termux makes proot-distro and ssh unanswerable, so listing all three as separate
-	 * problems would send the user chasing two install buttons that cannot work until the first thing is fixed. While
-	 * something is required, only that requirement is shown; optional cards appear once commands actually run.
+	 * Order matters here — a missing Termux makes proot-distro unanswerable, so listing both as separate problems would
+	 * send the user chasing an install button that cannot work until the first thing is fixed. While something is required,
+	 * only that requirement is shown; optional cards appear once commands actually run.
 	 *
 	 * A Termux that is not installed gets no card at all: [termuxTip] under its own group is the whole message, and the
 	 * probe's "checking" line lives there too rather than twice on one screen. A Termux that *is* installed but predates the
@@ -777,13 +767,13 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			)
 			return
 		}
-		for (pkg in listOf(TermuxPackage.PROOT_DISTRO, TermuxPackage.OPENSSH)) {
+		for (pkg in TermuxPackage.entries) {
 			if (!environment.has(pkg)) {
 				requirementCard(
 					title = "${pkg.label} is not installed",
 					message = Requirements.missingPackageMessage(pkg),
 					color = ScreenUi.MUTED,
-					fixes = listOf(Fix.COPY_COMMAND, Fix.RECHECK),
+					fixes = listOf(Fix.COPY_COMMAND),
 					pkg = pkg,
 				)
 			}
@@ -797,7 +787,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 						" did not accept this phone's key. Open “Manage SSH connections” and enter the password once to " +
 						"authorize it — or copy that screen's public key line into the server's authorized_keys.",
 				color = ScreenUi.MUTED,
-				fixes = listOf(Fix.OPEN_SSH_MANAGER, Fix.RECHECK),
+				fixes = listOf(Fix.OPEN_SSH_MANAGER),
 			)
 		}
 	}
@@ -848,7 +838,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		requirementsContainer.addView(card)
 	}
 
-	/** Do what a card's button asked: leave the app for something only the user can do, or re-run the check. */
+	/**
+	 * Do what a card's button asked — all of which mean leaving this app for something only the user can do.
+	 *
+	 * There is nothing to tap to make this screen look again: returning here re-runs the whole check ([onResume]), and a
+	 * package that changes while the screen is open is caught by [termuxChanges]. So no button repeats the probe.
+	 */
 	private fun applyFix(fix: Fix, pkg: TermuxPackage?) {
 		when (fix) {
 			// A request that did not go out has to say so: Android refuses to ask twice inside a breath, and once it has
@@ -860,10 +855,10 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			}
 			Fix.OPEN_PERMISSION_SETTINGS -> RequirementFixes.openPermissionSettings(this)
 			Fix.OPEN_TERMUX -> RequirementFixes.openTermux(this)
-			// The wrong-build card's way out: this app cannot uninstall or replace another package, so the release page is
-			// opened and the user does the swap. `Check again` beside it re-probes when they come back.
-			// The wrong-build card's first step. The current APK cannot replace a Termux signed with a different key, so
-			// removing the old one is what makes an install land at all; `Check again` then names the version that arrived.
+			// The wrong-build card's two steps in order. This app cannot uninstall or replace another package, so Android's
+			// own confirmation removes the old one and the release page supplies the new one — and removing has to come
+			// first, because a current APK cannot be installed over a different signing key. [termuxChanges] notices either
+			// landing and repaints the screen, which is why neither button needs a re-check beside it.
 			Fix.UNINSTALL_TERMUX -> RequirementFixes.uninstallTermux(this)
 			Fix.INSTALL_TERMUX_APK -> RequirementFixes.openUrl(this, Requirements.TERMUX_GITHUB)
 			// Every command that changes something is handed over rather than run: Termux only reports a `RUN_COMMAND`
@@ -875,12 +870,6 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				setStatus("Copied. Run it in Termux — this card clears itself when you come back.", ScreenUi.MUTED)
 			}
 			Fix.OPEN_SSH_MANAGER -> startActivity(Intent(this, SshConnectionsActivity::class.java))
-			Fix.RECHECK -> {
-				sshHealth = emptyMap()
-				// Explicit, so a Termux that has not moved since the last look gets reported as an install that did not
-				// land instead of the card repeating itself with no word about the tap that brought the user here.
-				checkRequirements(explicitRecheck = true)
-			}
 		}
 	}
 
