@@ -45,7 +45,9 @@ import {
 	type TargetTransport,
 } from "./exec/target-transport";
 import { TermuxRunCommandBackend } from "./exec/termux";
-import { createLoopbackMover, type TransferBridge } from "./exec/transfer";
+import type { TransferBridge } from "./exec/transfer";
+import { createBulkMover, describeBulkRoute } from "./exec/bulk-route";
+import type { SftpBridge } from "./exec/sftp";
 import type { UploadTarget } from "./rpc/services/file-upload";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import { registerMcpService } from "./mcp/service";
@@ -117,6 +119,14 @@ export interface HostStartOptions {
 	 * as base64 inside shell commands — one round trip per 72 KiB, which on an 8 MB pick reads as the app hanging.
 	 */
 	transfer?: TransferBridge;
+	/**
+	 * The app's own SFTP client (`ClineNative.beginSftp`), supplied by boot.js whenever the build binds it.
+	 *
+	 * It is what a workspace on another machine uses to move a file whole: without it every large read or write there
+	 * pages base64 through `ssh exec`, one command per 72 KiB. Only an SSH workspace whose commands this app delivers
+	 * itself gets routed through it — see `exec/bulk-route.ts`.
+	 */
+	sftp?: SftpBridge;
 	/**
 	 * `ClineCore.create` from the SDK bundle Kotlin loads separately. Supplying it is what turns
 	 * task RPCs from a clear error into a real agent turn.
@@ -284,6 +294,10 @@ function defaultProfile(target: TargetDescriptor & { id?: string; name?: string 
 			host,
 			...(target.ssh?.port ? { port: target.ssh.port } : {}),
 			...(target.ssh?.user?.trim() ? { user: target.ssh.user.trim() } : {}),
+			// Which side holds the credential decides what can move bytes (see `exec/bulk-route.ts`), so the profile
+			// carries it rather than leaving every reader to re-derive it from the transport.
+			...(target.ssh?.delivery ? { delivery: target.ssh.delivery } : {}),
+			...(target.ssh?.connectionId ? { connectionId: target.ssh.connectionId } : {}),
 		};
 	}
 	return profile;
@@ -451,30 +465,41 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// so it must run on the phone even when the project lives in a distro or on another machine, and a bulk transfer
 		// addresses a distro's container path, which means nothing once you are inside the chroot.
 		const rawTermux = new TermuxRunCommandBackend({ profile, channel: termuxChannel });
+		const targetChannel = createTargetChannel(termuxChannel, targetTransport);
 		/**
-		 * The loopback route for this workspace, or null when there is none (an app build with no transfer server).
+		 * The workspace transport with no bulk route of its own: the runner a mover uses to finish its work. An SFTP write
+		 * stages bytes on the server and then needs one command there to check and rename them; handing that back through
+		 * the real backend would re-enter the mover, so it comes to this instance instead.
+		 */
+		const targetRunner = new TermuxRunCommandBackend({ profile, channel: targetChannel });
+		/**
+		 * The bulk route for this workspace: loopback slots for Termux and its distros, SFTP for a machine reached
+		 * through this app's own ssh session, or null when neither is available (see `exec/bulk-route.ts`).
 		 *
 		 * One mover, consulted by every read and write above the direct-transfer size — patching a file, reading one
 		 * through the fs shim, saving an attachment. A target it cannot serve keeps the chunked path because that is its
 		 * only route, not a consolation prize after a failure.
 		 */
-		bulkMover = options.transfer
-			? createLoopbackMover({
-					bridge: options.transfer,
-					profile,
-					exec: (request) => rawTermux.exec(request),
-					log: (message) => log("info", `[transfer] ${message}`),
-				})
-			: null;
+		bulkMover = createBulkMover({
+			profile,
+			...(options.transfer ? { transfer: options.transfer } : {}),
+			...(options.sftp ? { sftp: options.sftp } : {}),
+			rawExec: (request) => rawTermux.exec(request),
+			targetExec: (request) => targetRunner.exec(request),
+			log: (message) => log("info", `[transfer] ${message}`),
+		});
 		backend = new TermuxRunCommandBackend({
 			profile,
-			channel: createTargetChannel(termuxChannel, targetTransport),
+			channel: targetChannel,
 			...(bulkMover ? { bulk: bulkMover } : {}),
 		});
 		// `termux-open` runs on the phone whatever kind of workspace this is. For a Termux workspace both backends share
 		// one channel; for any other, `rawTermux` is the phone's own shell.
 		deviceBackend = targetTransport.kind === "termux" ? backend : rawTermux;
 		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);
+		// Said once per workspace, because "why did that 3 MB attachment take forty seconds?" is otherwise unanswerable
+		// from Logcat: the route decides the cost, and only this line says which one was in force.
+		log("info", `[transfer] large files move by ${describeBulkRoute(profile, bulkMover)}`);
 		const executors = {
 			...createRemoteToolExecutors(backend, {
 				// `fetch_web_content` needs the app's HTTP bridge; without it the tool is disabled by policy

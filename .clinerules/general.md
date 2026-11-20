@@ -233,8 +233,9 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **The bulk route is one injected object, and the fake shell's quoting is load-bearing.** `createLoopbackMover()`
   (`android/host/src/exec/transfer.ts`) builds a `BulkMover` that `javet-entry.ts` passes to `TermuxRunCommandBackend` as its
   `bulk` option, so reads bigger than one command's page and writes over `DIRECT_TRANSFER_LIMIT_BYTES` (32 KiB — the same
-  constant `file-upload.ts` now re-exports rather than restating) pick loopback for Termux *and* a distro, while SSH answers
-  `null` and keeps chunking. Two guards ride along: a read that comes back short **throws** unless the target proves the
+  constant `file-upload.ts` now re-exports rather than restating) pick loopback for Termux *and* a distro — the chooser is
+  `createBulkMover()` (`exec/bulk-route.ts`), which gives an SSH workspace on the app's own connection `createSftpMover` and
+  answers `null` for anything else. Two guards ride along: a read that comes back short **throws** unless the target proves the
   file shrank between the size check and the fetch (the old truncated buffer let `apply_patch` patch half a file and report
   success), and a write whose caller passed `WriteExpectations` (`wc -c` + `stat -c %Y`) refuses with `changed_on_target`
   before a payload byte moves. Both are shell scripts, so `test/support/minishell.ts` has to parse them — and it used to
@@ -243,6 +244,22 @@ This file is the secret sauce for working effectively in this codebase. It captu
   ran all three constructs together until the mover was wired. Pinned by `test/minishell-quoting.test.ts`; when a generated
   script fails there, fix the fake (quote-aware `matchParen` / `matchDoubleQuote`, redirects handled at their own nesting
   level) instead of contorting the script around a test toy.
+- **SFTP is the second bulk route, and its seam is asynchronous on purpose.** A remote workspace cannot dial the phone, so
+  `createSftpMover` (`android/host/src/exec/sftp.ts`) moves bytes over the sftp subsystem of the session every command already
+  uses. Crossing the bridge it is `native.beginSftp(id, json)` out and `globalThis.__clineSettleSftp(id, json, error)` back —
+  boot.js keeps a pending map for transfers *separate* from its command map, settled by `ClineHostEngine.settleSftp`. It must
+  not reuse the synchronous slot calls: an sftp round trip to a host across the internet is seconds, and parking the Javet host
+  thread that long stalls the queue that carries webview frames. A write still only ever lands on `<dir>/.cline-xfer-<token>`,
+  with one command on the target re-checking `WriteExpectations` and renaming (`sftpPromoteScript`) — moving bytes off the
+  command channel must not cost the concurrent-edit guard. Three traps, all hit for real: (a) a code missing from the mover's
+  `SFTP_FAILURES` map degrades silently to `failed`, so a correct `changed_on_target` refusal read as "the transfer broke";
+  (b) JSch says `SftpATTRS.isDir()`, not `isDirectory`, and publishes status codes only as far as `SSH_FX_OP_UNSUPPORTED` — the
+  `FILE_ALREADY_EXISTS` that makes a raced `mkdir` a success has no constant (11); (c) Termux's own sshd refuses authentication
+  outright when `files/home` is group- or world-writable (`Authentication refused: bad ownership or modes for directory`), which
+  arrives at the app as `Permission denied (publickey)` and looks exactly like an unauthorized key — read the server's log
+  (`sshd -E <file>` with `LogLevel VERBOSE`) before touching keys. Measured against that sshd (127.0.0.1:2224, sftp subsystem):
+  a 3 MiB upload in **0.52–0.66 s** where chunking took ~2.3 s, and a 3 MiB read whole in **355 ms**; `logcat -s ClineSftp` times
+  each one and never logs the payload.
 - **An uploaded file reaches the model as inlined text, so the copy inside the workspace is for the *tools*, not the
   prompt.** Core turns `userFiles` paths into `{type:"file", path, content}` with `loadUserFileContent`
   (`sdk/packages/core/src/runtime/host/local/user-files.ts`): `node:fs` stat + `readFile(path,"utf8")`, ≤20 MB, and it

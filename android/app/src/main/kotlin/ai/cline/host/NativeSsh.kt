@@ -3,12 +3,16 @@ package ai.cline.host
 import android.content.Context
 import android.util.Log
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.SftpException
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.Security
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.json.JSONObject
@@ -242,6 +246,9 @@ object NativeSsh {
 	/** Drop a cached session — after the connection is edited or forgotten, or when the engine shuts down. */
 	fun close(connectionId: String) {
 		slots.remove(connectionId)?.let { slot -> synchronized(slot.lock) { slot.session?.disconnect() } }
+		// A folder that existed on one session may not exist on the next (a container restarted, a mount gone), so the
+		// directory cache dies with the socket it described.
+		knownDirs.remove(connectionId)
 	}
 
 	fun closeAll() = slots.keys.toList().forEach { close(it) }
@@ -531,6 +538,217 @@ object NativeSsh {
 				Log.d(TAG, "channel cleanup: ${error.message}")
 			}
 		}
+	}
+
+	/* ---------------------------------------------------------------------- sftp */
+
+	/**
+	 * One whole file pulled back from a remote workspace. [dataBase64] crosses the Javet bridge as text — the same shape
+	 * the loopback transfer server uses, because that boundary marshals primitives and nothing else.
+	 */
+	data class SftpRead(val sizeBytes: Long, val dataBase64: String)
+
+	/** Why an sftp operation stopped, in the codes `exec/sftp.ts` turns into a sentence the user can act on. */
+	class SftpFailure(val code: String, val message: String)
+
+	/** Thrown inside [withSftp]'s action to stop with one of those codes instead of an exception class JS cannot read. */
+	private class TransferAbort(val failure: SftpFailure) : Exception(failure.message)
+
+	/**
+	 * The budget for one transfer.
+	 *
+	 * Two minutes covers a megabyte over a phone's own connection with room to spare; what it cannot do is wait out a host
+	 * that has gone to sleep, which is what the caller's own timeout is for. It matches `SFTP_MAX_TIME_MS` on the JS side.
+	 */
+	const val SFTP_TIMEOUT_MS = 120_000L
+
+	/** Refuses to pull more than this regardless of what was asked for: the bytes land in memory, and so does their base64. */
+	const val MAX_SFTP_TRANSFER_BYTES = 32L * 1024 * 1024
+
+	/**
+	 * `SSH_FX_FILE_ALREADY_EXISTS` (draft-ietf-secsh-filexfer-02, code 11).
+	 *
+	 * JSch publishes the status codes only as far as `OP_UNSUPPORTED`, so this one — the answer to a `mkdir` that raced
+	 * another creator — has no constant to name it. Which matters because that race is success, not a failure worth
+	 * telling the user about.
+	 */
+	private const val SFTP_FILE_ALREADY_EXISTS = 11
+
+	/**
+	 * Read one remote file whole.
+	 *
+	 * The size is checked on the server before anything is downloaded, because the caller's limit exists to protect its
+	 * own heap and a 2 GB log would otherwise arrive before anyone could object.
+	 */
+	fun sftpRead(
+		context: Context,
+		connection: SshConnection,
+		path: String,
+		maxBytes: Long,
+		timeoutMs: Long = SFTP_TIMEOUT_MS,
+	): Pair<SftpRead?, SftpFailure?> =
+		withSftp(context, connection, timeoutMs) { channel ->
+			val attrs = channel.stat(path)
+			if (attrs.isDir) {
+				throw TransferAbort(SftpFailure("not_a_file", "$path is a directory"))
+			}
+			val limit = minOf(maxBytes.coerceAtLeast(1L), MAX_SFTP_TRANSFER_BYTES)
+			if (attrs.size > limit) {
+				throw TransferAbort(SftpFailure("too_large", "$path is ${attrs.size} bytes, over the $limit byte limit"))
+			}
+			val sink = ByteArrayOutputStream(attrs.size.toInt().coerceAtLeast(8192))
+			channel.get(path, sink)
+			SftpRead(sizeBytes = sink.size().toLong(), dataBase64 = Base64.getEncoder().encodeToString(sink.toByteArray()))
+		}
+
+	/**
+	 * Write bytes to a staging path on the remote workspace and report how many landed.
+	 *
+	 * Deliberately not the destination: the caller finishes the job with one command there that re-checks the file it read
+	 * under, restores its mode and renames this into place (`sftpPromoteScript` in `exec/sftp.ts`). That is what makes a
+	 * transfer cut by a dropped connection leave a temp nobody reads instead of half a file somebody does.
+	 */
+	fun sftpWriteTemp(
+		context: Context,
+		connection: SshConnection,
+		path: String,
+		dataBase64: String,
+		timeoutMs: Long = SFTP_TIMEOUT_MS,
+	): Pair<Long?, SftpFailure?> =
+		withSftp(context, connection, timeoutMs) { channel ->
+			val bytes = try {
+				Base64.getDecoder().decode(dataBase64)
+			} catch (error: IllegalArgumentException) {
+				throw TransferAbort(SftpFailure("failed", "the staged payload was not valid base64"))
+			}
+			ensureParentDirs(channel, connection.id, path)
+			try {
+				channel.put(ByteArrayInputStream(bytes), path, ChannelSftp.OVERWRITE)
+			} catch (error: Exception) {
+				// A half-written temp is worse than none: nothing will ever rename it, and the sweep that clears stale
+				// temps is a shell command, so this side has to try.
+				runCatching { channel.rm(path) }
+				throw error
+			}
+			bytes.size.toLong()
+		}
+
+	/**
+	 * Run [action] on an sftp channel over the cached session for this connection.
+	 *
+	 * Same session and same lock as [run]: a phone that slept through a keepalive looks dead on the first call afterwards,
+	 * so a connection-shaped failure reopens once before giving up — but only a connection-shaped one, because an action
+	 * that already reached the server may have written something and must not be repeated.
+	 */
+	private fun <T> withSftp(
+		context: Context,
+		connection: SshConnection,
+		timeoutMs: Long,
+		action: (ChannelSftp) -> T,
+	): Pair<T?, SftpFailure?> {
+		if (!hasKey(context, connection) && ensureKey(context, connection) == null) {
+			return null to SftpFailure("failed", "this device could not create a key for ${describe(connection)}")
+		}
+		val slot = slots.getOrPut(connection.id) { Slot() }
+		synchronized(slot.lock) {
+			var attempt = 0
+			while (true) {
+				attempt++
+				if (slot.session?.isConnected != true) {
+					val (opened, reason) = openOrReason(context, connection, slot, quick = false)
+					if (opened == null) {
+						return null to SftpFailure("channel_unavailable", reason ?: "could not reach ${describe(connection)}")
+					}
+				}
+				val session = slot.session ?: return null to SftpFailure("channel_unavailable", "could not reach ${describe(connection)}")
+				var channel: ChannelSftp? = null
+				try {
+					// A bounded socket read, so a host that stops mid-transfer fails with a timeout instead of holding the
+					// session lock — and therefore every command queued behind it — forever.
+					session.setTimeout(timeoutMs.coerceAtLeast(1_000L).toInt())
+					channel = session.openChannel("sftp") as ChannelSftp
+					channel.connect(minOf(CONNECT_TIMEOUT_MS.toLong(), timeoutMs.coerceAtLeast(1_000L)).toInt())
+					return action(channel) to null
+				} catch (error: TransferAbort) {
+					return null to error.failure
+				} catch (error: Exception) {
+					val text = messageOf(error)
+					val reopenable = error is java.io.IOException || text.contains("connection", true)
+					if (reopenable && attempt == 1) {
+						Log.w(TAG, "sftp session to ${describe(connection)} died mid-transfer; reconnecting once")
+						session.disconnect()
+						slot.session = null
+						continue
+					}
+					return null to SftpFailure(codeForSftpError(error, text), text)
+				} finally {
+					try {
+						session.setTimeout(0)
+					} catch (error: Exception) {
+						Log.d(TAG, "session timeout reset: ${error.message}")
+					}
+					try {
+						channel?.disconnect()
+					} catch (error: Exception) {
+						Log.d(TAG, "sftp channel cleanup: ${error.message}")
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * The server's reason, in the vocabulary `exec/sftp.ts` knows.
+	 *
+	 * "subsystem request failed" is the one worth naming: it means sshd has no sftp subsystem configured, which is a fix in
+	 * `sshd_config` — not a key to re-authorize, and not something to retry.
+	 */
+	private fun codeForSftpError(error: Exception, text: String): String =
+		when {
+			error is SftpException && error.id == ChannelSftp.SSH_FX_NO_SUCH_FILE -> "not_found"
+			error is SftpException && error.id == ChannelSftp.SSH_FX_PERMISSION_DENIED -> "permission_denied"
+			text.contains("subsystem", ignoreCase = true) -> "channel_unavailable"
+			error is java.net.SocketTimeoutException || text.contains("timeout", ignoreCase = true) -> "timeout"
+			error is java.io.IOException -> "channel_unavailable"
+			else -> "failed"
+		}
+
+	/** Directories this session has already confirmed, so a second write into the same folder does not stat it again. */
+	private val knownDirs = ConcurrentHashMap<String, MutableSet<String>>()
+
+	/**
+	 * Make the directory a staged upload belongs in, because SFTP has no `mkdir -p`.
+	 *
+	 * The workspace root itself is assumed to exist — a session whose root does not is reported by the picker long before a
+	 * write gets here — but a subfolder of it (`.cline/uploads`, a new source directory) legitimately does not, and a
+	 * `put` into one fails with a bare `SSH_FX_FAILURE` that tells nobody anything.
+	 */
+	private fun ensureParentDirs(channel: ChannelSftp, connectionId: String, path: String) {
+		val parent = path.substringBeforeLast('/', "")
+		if (parent.isEmpty() || knownDirs[connectionId]?.contains(parent) == true) {
+			return
+		}
+		val segments = parent.split('/').filter { it.isNotEmpty() }
+		var current = if (path.startsWith("/")) "" else "."
+		for (segment in segments) {
+			current = if (current.isEmpty()) "/$segment" else "$current/$segment"
+			try {
+				channel.stat(current)
+			} catch (error: SftpException) {
+				if (error.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) {
+					throw error
+				}
+				try {
+					channel.mkdir(current)
+				} catch (exists: SftpException) {
+					// Somebody created it between the stat and the mkdir; that is success, not a failure.
+					if (exists.id != SFTP_FILE_ALREADY_EXISTS) {
+						throw exists
+					}
+				}
+			}
+		}
+		knownDirs.getOrPut(connectionId) { ConcurrentHashMap.newKeySet() }.add(parent)
 	}
 
 	/** A command that never reached the far side, in ssh's vocabulary so the host can classify it. */

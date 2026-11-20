@@ -38,6 +38,9 @@ class TermuxRunCommandClient(
 	private val context: Context,
 	private val postToHostThread: (Runnable) -> Unit,
 	private val onSettle: (id: String, resultJson: String?, error: String?) -> Unit,
+	/** Settles an SFTP request. This client can never satisfy one; it only ever reports why. */
+	private val onSettleTransfer: (id: String, resultJson: String?, error: String?) -> Unit =
+		{ id, _, error -> onSettle(id, null, error ?: "this build has no sftp transfer route") },
 ) : CommandClient {
 	companion object {
 		const val TERMUX_PACKAGE = "com.termux"
@@ -367,6 +370,25 @@ class TermuxRunCommandClient(
 			waiter.latch.countDown()
 		}
 		syncWaiters.clear()
+	}
+
+	/**
+	 * There is nothing to sftp here, and that has to be an answer rather than silence.
+	 *
+	 * A Termux workspace's commands reach a remote host through Termux's own `ssh` binary, so the app holds no session to
+	 * open a subsystem on. The host reads `unsupported` as "no bulk route", keeps paging bytes through the command channel
+	 * exactly as it always did, and — unlike a request that never settled — the turn that asked is not left waiting.
+	 */
+	override fun beginSftp(id: String, requestJson: String) {
+		postToHostThread(
+			Runnable {
+				onSettleTransfer(
+					id,
+					sftpErrorJson("unsupported", "this workspace runs its commands through Termux, so the app has no ssh session to transfer over"),
+					null,
+				)
+			},
+		)
 	}
 
 	private fun settle(id: String, resultJson: String?, error: String?) {

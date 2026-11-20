@@ -150,6 +150,89 @@
 		};
 	}
 
+	/* ---------------------------------------------------------------- sftp transfer
+
+	 * A workspace on another machine cannot dial the phone, so loopback slots do not help it; its bytes go over the sftp
+	 * subsystem of the ssh session the app already authenticated (`NativeSsh.sftpRead` / `sftpWriteTemp`). The command
+	 * channel is text-only and one-shot, so before this a 3 MiB file cost ~42 serialized `ssh exec` round trips there.
+	 *
+	 * Unlike the loopback bridge these calls are **asynchronous**: a hop across the internet takes seconds, and parking
+	 * the host thread that long would stall the queue carrying webview frames. So it follows the command channel's shape —
+	 * `native.beginSftp(id, json)` out, `__clineSettleSftp(id, json, error)` back — with a promise owned by this side.
+	 * The names must match `ClineNativeBridge.kt` exactly; an absent one means an app build with no sftp client, and the
+	 * host keeps chunking rather than failing. Pinned by test/boot-host-options.test.ts.
+	 */
+	const pendingSftp = new Map();
+	let sftpSeq = 0;
+
+	function sftpCall(request) {
+		return new Promise(function (resolve, reject) {
+			if (typeof native.beginSftp !== "function") {
+				reject(new Error("this app build has no sftp client"));
+				return;
+			}
+			sftpSeq += 1;
+			const id = String(sftpSeq);
+			pendingSftp.set(id, { resolve: resolve, reject: reject });
+			try {
+				native.beginSftp(id, JSON.stringify(request));
+			} catch (error) {
+				pendingSftp.delete(id);
+				reject(error);
+			}
+		});
+	}
+
+	function createSftpBridge() {
+		if (typeof native.beginSftp !== "function") {
+			native.log("warn", "[boot] no sftp client in this app build; large files on a remote workspace will chunk through commands");
+			return undefined;
+		}
+		return {
+			read: function (path, maxBytes) {
+				return sftpCall({ op: "read", path: path, maxBytes: maxBytes });
+			},
+			write: function (path, dataBase64) {
+				return sftpCall({ op: "write", path: path, dataBase64: dataBase64 });
+			},
+		};
+	}
+
+	/**
+	 * Kotlin's only way to answer an sftp request. `resultJson` is `{sizeBytes, dataBase64}` for a read or `{bytesWritten}`
+	 * for a write; a failure arrives as `{error: {code, message}}` so the host can name the fix ("the server has no sftp
+	 * subsystem" is not the same advice as "that file is not there"), and only a transport that never answered at all
+	 * comes back through `errorMessage`.
+	 */
+	globalThis.__clineSettleSftp = function (id, resultJson, errorMessage) {
+		const pending = pendingSftp.get(id);
+		if (!pending) {
+			// A late or duplicate settle: whoever asked has already moved on. Resolving again would corrupt whichever
+			// transfer reused the id.
+			native.log("warn", "[boot] sftp settle for unknown request " + id);
+			return;
+		}
+		pendingSftp.delete(id);
+		if (errorMessage) {
+			pending.reject(new Error(String(errorMessage)));
+			return;
+		}
+		var parsed;
+		try {
+			parsed = JSON.parse(resultJson);
+		} catch (error) {
+			pending.reject(new Error("malformed sftp result: " + String(error)));
+			return;
+		}
+		if (parsed && parsed.error) {
+			var failure = new Error(String(parsed.error.message || "the sftp transfer failed"));
+			failure.code = String(parsed.error.code || "failed");
+			pending.reject(failure);
+			return;
+		}
+		pending.resolve(parsed);
+	};
+
 	/* -------------------------------------------------------------------- timers
 
 	 * libuv never runs inside Javet's Node runtime on Android, so the built-in setTimeout/setInterval
@@ -1519,6 +1602,9 @@
 					// Bulk file transfer over loopback (see "bulk transfer" above). Undefined on an app build with no
 					// listener, and then the host keeps using chunked writes — a slower path, not a broken one.
 					transfer: createTransferBridge(),
+					// SFTP for a workspace on another machine (see "sftp transfer" above). Undefined on an app build with
+					// no sftp client, and then that workspace keeps the chunked path it always had.
+					sftp: createSftpBridge(),
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,
 					// task RPCs answer "no agent client attached" and nothing else changes.
 					newCore: core ? core.newCore : undefined,

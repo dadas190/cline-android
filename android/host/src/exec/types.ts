@@ -43,15 +43,21 @@ export interface ExecutionTargetProfile {
 	/** Guest user to run as; empty means the distro's default (root). */
 	prootUser?: string;
 	/**
-	 * Only for kind === "ssh". The phone never holds a key of its own: commands go to the `ssh` binary inside Termux,
-	 * which authenticates with the keys and `~/.ssh/config` the user set up there. That is why there is no private-key
-	 * field here — nothing in this app can keep one, and copying a key into an app's storage would only widen its
-	 * exposure.
+	 * Only for kind === "ssh".
+	 *
+	 * Two routes exist and the profile has to say which one is in force, because they differ in what the *phone* can do:
+	 * `termux` (the default) hands each script to the `ssh` binary inside Termux, which authenticates with the keys and
+	 * `~/.ssh/config` the user set up there — nothing here holds a credential. `native` means this app connects itself
+	 * (`NativeSsh`, keyed per connection in app-private storage), identified by [connectionId]; the same two facts are
+	 * what Kotlin checks before it will run a script over its own socket, and they decide whether large files can go
+	 * over SFTP rather than paged through the command channel (see `exec/bulk-route.ts`).
 	 */
 	ssh?: {
 		host: string;
 		port?: number;
 		user?: string;
+		delivery?: "native" | "termux";
+		connectionId?: string;
 	};
 	createdAtMs: number;
 	updatedAtMs: number;

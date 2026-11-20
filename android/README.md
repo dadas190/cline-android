@@ -1343,12 +1343,14 @@ token, and the target's own `curl` moves the whole payload in **one** command: `
 `PUT` for a read (the target pushes them back). The host half is `android/host/src/exec/transfer.ts`, which composes the
 scripts and maps each framed failure onto a sentence.
 
-The route reaches the tools through one injected object: `createLoopbackMover()` builds a `BulkMover` (`read` /
-`readBytes` / `readText` / `write`, each returning `null` for "this target has no bulk route") and `javet-entry.ts` hands
-it to `TermuxRunCommandBackend` as its `bulk` option. So patching a file, reading one through the fs shim, and saving an
-attachment all pick the same route under the same rule — nothing about bulk-ness is specific to uploads any more. Reads use
-it whenever the file is bigger than one command's page (the chunked path truncates at ~96 KiB), and a `readText` range that
-would have been clipped now fetches the whole file and slices locally, which is what the model used to get from a desktop.
+The route reaches the tools through one injected object: `createBulkMover()` (`exec/bulk-route.ts`) picks the mover for the
+target and `javet-entry.ts` hands it to `TermuxRunCommandBackend` as its `bulk` option. Two movers implement `BulkMover`
+(`readBytes` / `readText` / `write`, each answering `null` only for "this target has no bulk route"):
+`createLoopbackMover()` for Termux and its distros, and `createSftpMover()` (`exec/sftp.ts`) for a workspace reached through
+the app's own ssh session. So patching a file, reading one through the fs shim, and saving an attachment all pick the same
+route under the same rule — nothing about bulk-ness is specific to uploads any more. Reads use it whenever the file is bigger
+than one command's page (the chunked path truncates at ~96 KiB), and a `readText` range that would have been clipped now
+fetches the whole file and slices locally, which is what the model used to get from a desktop.
 
 - **A short read is an error, not content.** The chunked reader used to hand back the truncated buffer, so `apply_patch`
   patched a partial file and reported success — and `readFileStrippingUtf8Bom` on a log made the model believe it had read
@@ -1378,13 +1380,35 @@ would have been clipped now fetches the whole file and slices locally, which is 
   reads that constant instead of keeping its own threshold, and the mover answers `null` (chunked path) rather than
   throwing when a target has no listener.
 - **A distro's write lands on Termux's filesystem**, at `…/proot-distro/containers/<distro>/rootfs/<guest path>`, and runs
-  on the *raw* Termux channel — wrapping it in `proot-distro login` would look for a guest path that is not there. SSH
-  targets have no loopback route at all (nothing out there can dial the phone) and keep chunked writes; native SFTP is the
-  route for them, still to do.
+  on the *raw* Termux channel — wrapping it in `proot-distro login` would look for a guest path that is not there.
 
-The seam crosses three languages — Kotlin serves, `boot.js` wraps it as `HostStartOptions.transfer`, `transfer.ts` dials
-it — and nothing typechecks any pair, so every name is pinned in `test/boot-host-options.test.ts` alongside the JS↔Kotlin
-`ClineNative` calls. Script shapes and failure mapping are in `test/transfer.test.ts`; routing in `test/file-upload.test.ts`.
+**A workspace on another machine moves its bytes over SFTP** (`exec/sftp.ts`, `NativeSsh.sftpRead` / `sftpWriteTemp`). Nothing
+loopback can reach a remote host, so the second mover uses the sftp subsystem of the session every command already runs on —
+no second connection, no second credential, and only for an SSH workspace whose commands this app delivers itself
+(`ssh.delivery == "native"` with a `connectionId`; one delivered by Termux's `ssh` binary holds no credential here and stays
+on the chunked path rather than getting a mover that would throw).
+
+- **A write is a `put` plus one command on the target.** Bytes land in `<dir>/.cline-xfer-<token>` and
+  `sftpPromoteScript` re-checks the caller's `WriteExpectations`, restores the mode of the file being replaced, and renames.
+  Same two-step as loopback for the same reason: the guard against clobbering a concurrent edit has to run on the target, in
+  the same breath as the rename. A failed upload removes its own temp, because the sweep that catches stale ones is a shell
+  command over there.
+- **These calls are asynchronous; the loopback slot calls are not.** An sftp round trip to a host across the internet is
+  seconds, and the Javet host thread also carries webview frames, so `native.beginSftp(id, json)` answers later through
+  `globalThis.__clineSettleSftp` — boot.js keeps a promise map for transfers separate from its command map. The slot calls
+  stay synchronous because staging bytes is local work that never touches a socket.
+- **A refused channel says which.** `subsystem request failed` maps to `channel_unavailable` and names `sshd_config`, because
+  that is a server setting to fix, not a key to re-authorize; `SSH_FX_NO_SUCH_FILE` and `PERMISSION_DENIED` keep their own
+  codes so the message can match the advice.
+- **A new file takes the server's umask.** Replacing a file keeps its mode (tested); creating one does what `fs.writeFile`
+  on a desktop or an editor over ssh does. On a shared host that means an attachment written into `.cline/uploads` is as
+  readable as anything else the user creates there — worth knowing, not something this route should silently override.
+
+The seam crosses three languages — Kotlin serves, `boot.js` wraps it as `HostStartOptions.transfer` (and `sftp`, for a remote
+workspace), `transfer.ts` / `sftp.ts` drive it — and nothing typechecks any pair, so every name is pinned in
+`test/boot-host-options.test.ts` alongside the JS↔Kotlin `ClineNative` calls. Script shapes and failure mapping are in
+`test/transfer.test.ts` and `test/sftp-transfer.test.ts`; which target gets which mover is in both of those and
+`test/file-upload.test.ts`.
 
 **Measured on a device** (emulator, Termux workspace): one RUN_COMMAND round trip costs ~380 ms regardless of what it
 carries — a 4 KB chunked write took 391 ms, a 2 MB loopback transfer 374 ms. So the win scales with size: 2 MB goes from
@@ -1395,22 +1419,26 @@ of it: `probe=writebig:2048` writes 2 MiB and reads every byte back through the 
 Two ways to re-verify on a device, both without an agent turn: `python android/tmp/cdp/upload_probe.py <bytes> <name>`
 drives `FileService/uploadFiles` (the write route through the picker's code path), and
 `adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe 'writebig:<KB>'` runs the write-then-read-back
-check. Read logcat for `ClineTransfer` / `[transfer]` / `probe writebig`; a probe delivered while the app is backgrounded
-can be dropped, so re-send it if nothing appears.
+check. Read logcat for `ClineTransfer` / `ClineSftp` / `[transfer]` / `probe writebig`; a probe delivered while the app is
+backgrounded can be dropped, so re-send it if nothing appears. `ClineSftp` prints one line per transfer with its own clock —
+`u0_a208@127.0.0.1:2224 write /srv/…/.cline-xfer-9f2c in 57ms -> {"bytesWritten":3145728}` — and never the payload.
 
 **Measured per target.** `python android/tmp/cdp/perf_probe.py --label <target> --upload NAME:KIND:KB` sends a pick through
-the page's own channel and times the whole round trip (base64 frame included). Every write landed byte-exact at mode 0600.
+the page's own channel and times the whole round trip (base64 frame included). Every write landed byte-exact; a *new* file
+takes the target's umask (`0600` under Termux, `0644` through that sshd), while replacing an existing file keeps its mode.
 
 | A 3 MiB attachment | Termux direct | proot (alpine) | SSH† | route |
 | --- | --- | --- | --- | --- |
-| text    | 1.08 s cold / 0.53 s | 0.90 s | 2.41 s | bulk loopback in one command — everything except SSH |
-| binary  | 0.53 s | 0.55 s | 2.27 s | |
-| image bytes | 0.53 s | 0.54 s | 2.27 s | |
+| text    | 1.08 s cold / 0.53 s | 0.90 s | **0.66 s** | one transfer: loopback slot, or SFTP `put` + rename |
+| binary  | 0.53 s | 0.55 s | **0.52 s** | |
+| image bytes | 0.53 s | 0.54 s | — | |
 
-† The emulator's user-mode networking was dead during this run (no DNS, no route to the host), so the SSH column came from a
-real `sshd` running on the device — Termux's own, listening on `127.0.0.1:2224`. That flatters a real network hop; what it
-isolates is the route. SSH still chunks (~42 commands for 3 MiB), which is the ~4× it costs over loopback at this size, and
-it is the argument for native SFTP.
+† The emulator's user-mode networking was dead during these runs (no DNS, no route to the host), so the SSH column came from a
+real `sshd` running on the device — Termux's own, listening on `127.0.0.1:2224`, sftp subsystem included. That flatters a real
+network hop; what it isolates is the route. SSH went from ~2.3–2.4 s chunked (~42 commands for 3 MiB) to ~0.5–0.7 s over SFTP,
+which is the last of the four columns to leave the command channel behind — and a 3 MiB *read* there now takes 355 ms
+(`probe=writebig:3072` reports `writtenBytes`, `readBackBytes` and `statSizeBytes` all 3145728 with `mismatchAt: -1`), where
+the chunked reader could not return more than ~96 KiB at all.
 
 The `@` menu over a folder holding three ~3 MiB files answers in tens of milliseconds everywhere: a listing carries entry
 names, not bytes.

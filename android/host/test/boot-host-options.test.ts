@@ -178,3 +178,29 @@ describe("boot.js -> ClineNative transfer calls", () => {
 	});
 });
 
+/**
+ * The SFTP half of the same three-language seam: `ClineNativeBridge.kt` binds the call, boot.js turns it into a promise,
+ * and `exec/sftp.ts` awaits it. A remote workspace's large files ride on this, and every name is invisible to the compiler.
+ */
+describe("boot.js -> ClineNative sftp calls", () => {
+	const bridgeSource = read("../../app/src/main/kotlin/ai/cline/host/ClineNativeBridge.kt");
+	const engineSource = read("../../app/src/main/kotlin/ai/cline/host/ClineHostEngine.kt");
+
+	it("declares the option the app fills in, and boot.js passes it under that key", () => {
+		expect(hostStartOptionKeys(entrySource)).toContain("sftp");
+		expect(bootSource).toMatch(/sftp: createSftpBridge\(\)/);
+	});
+
+	it("binds the one call it needs, and boot.js calls it by that name", () => {
+		expect(bridgeSource, "ClineNativeBridge.kt no longer binds beginSftp").toContain('"beginSftp"');
+		expect(bootSource, "boot.js no longer calls native.beginSftp").toContain("native.beginSftp(");
+	});
+
+	it("settles on a global both sides agree on", () => {
+		// The answer arrives on a different global from a command's: boot.js keeps two pending maps, and settling the
+		// wrong one would resolve nothing while the transfer promise hangs the turn that awaits it.
+		expect(bootSource).toMatch(/globalThis\.__clineSettleSftp = function/);
+		expect(engineSource, "ClineHostEngine.kt no longer settles __clineSettleSftp").toContain("__clineSettleSftp");
+	});
+});
+

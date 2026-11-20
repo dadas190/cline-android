@@ -226,11 +226,17 @@ class ClineHostEngine(private val context: Context) {
 				context = context,
 				postToHostThread = { task -> hostHandler.post(task) },
 				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
+				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
 			)
 			commands = termux
 		} else {
 			sshConnectionId = connection.id
-			commands = NativeSshCommandClient(context, connection) { id, resultJson, error -> settleCommand(id, resultJson, error) }
+			commands = NativeSshCommandClient(
+				context = context,
+				connection = connection,
+				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
+				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
+			)
 			Log.i(TAG, "commands run on ${NativeSsh.describe(connection)} through the in-app ssh client (no Termux)")
 		}
 		hostHandler.post { bootstrap(seedJson, targetJson) }
@@ -312,6 +318,16 @@ class ClineHostEngine(private val context: Context) {
 				onTakeSlotText = { slot -> transfers.takeText(slot) },
 				onTakeSlotBase64 = { slot -> transfers.takeBase64(slot) },
 				onDropSlot = { slot -> transfers.drop(slot) },
+				// Bytes for a workspace on another machine. Like a command, this is answered later (see [settleSftp]): a
+				// hop across the internet takes seconds and the host thread must stay free to carry webview frames.
+				onBeginSftp = { id, requestJson ->
+					val client = commands
+					if (client == null) {
+						settleSftp(id, null, "no execution target is configured")
+					} else {
+						client.beginSftp(id, requestJson)
+					}
+				},
 				runtimeProvider = { runtime },
 			)
 
@@ -596,18 +612,30 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	fun settleCommand(id: String, resultJson: String?, error: String?) {
+		settleOnHostThread("__clineSettleCommand", id, resultJson, error)
+	}
+
+	/**
+	 * Answer an SFTP transfer. Same one-shot handoff as [settleCommand] on a different global, because the promise being
+	 * settled belongs to `boot.js`'s transfer map rather than its command map.
+	 */
+	fun settleSftp(id: String, resultJson: String?, error: String?) {
+		settleOnHostThread("__clineSettleSftp", id, resultJson, error)
+	}
+
+	private fun settleOnHostThread(global: String, id: String, resultJson: String?, error: String?) {
 		hostHandler.post {
 			val current = runtime ?: return@post
 			try {
 				evaluate(
 					current,
-					"globalThis.__clineSettleCommand(${JSONObject.quote(id)}, " +
+					"globalThis.$global(${JSONObject.quote(id)}, " +
 						(resultJson?.let { JSONObject.quote(it) } ?: "null") + ", " +
 						(error?.let { JSONObject.quote(it) } ?: "null") +
 						");",
 				)
 			} catch (evaluationError: Exception) {
-				Log.e(TAG, "failed to settle command $id", evaluationError)
+				Log.e(TAG, "failed to settle $global $id", evaluationError)
 			}
 		}
 	}

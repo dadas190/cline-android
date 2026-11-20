@@ -29,9 +29,30 @@ interface CommandClient {
 	 */
 	fun runSync(requestJson: String, waitMs: Long): Pair<String?, String?>
 
+	/**
+	 * Move bytes to or from the workspace over SFTP and settle [id] with the answer.
+	 *
+	 * Only a client that holds an ssh session can do this — which is exactly one of the two implementations. The other
+	 * answers `{"error":{"code":"unsupported", …}}` rather than staying silent: the host's caller awaits a promise, and a
+	 * request that never settles hangs the turn that asked for it.
+	 *
+	 * Request shape (`boot.js` → [NativeSshCommandClient]): `{op: "read"|"write", path, maxBytes?, dataBase64?}`. A read
+	 * settles `{sizeBytes, dataBase64}`, a write `{bytesWritten}`.
+	 */
+	fun beginSftp(id: String, requestJson: String)
+
 	/** Release whatever the delivery holds (receiver, threads). Idempotent. */
 	fun dispose()
 }
+
+/**
+ * The failure shape `exec/sftp.ts` reads: a code it can turn into advice, and a message a person can read.
+ *
+ * Structured rather than a bare error string on purpose — "the server has no sftp subsystem" and "that file is not there"
+ * need different fixes, and a transport-level `errorMessage` carries no way to tell them apart.
+ */
+internal fun sftpErrorJson(code: String, message: String): String =
+	JSONObject().put("error", JSONObject().put("code", code).put("message", message)).toString()
 
 /**
  * A [CommandClient] that runs on a remote host through [NativeSsh].
@@ -50,6 +71,14 @@ class NativeSshCommandClient(
 	context: Context,
 	private val connection: SshConnection,
 	private val onSettle: (id: String, resultJson: String?, error: String?) -> Unit,
+	/**
+	 * Settles an SFTP transfer instead of a command — `__clineSettleSftp` on the JS side.
+	 *
+	 * Defaults to reporting a failure through [onSettle] so an engine built before transfers existed cannot leave the
+	 * host awaiting a promise nothing will answer.
+	 */
+	private val onSettleTransfer: (id: String, resultJson: String?, error: String?) -> Unit =
+		{ id, _, error -> onSettle(id, null, error ?: "this build has no sftp transfer route") },
 ) : CommandClient {
 
 	private val appContext = context.applicationContext
@@ -108,6 +137,67 @@ class NativeSshCommandClient(
 		}
 	}
 
+	override fun beginSftp(id: String, requestJson: String) {
+		val request = try {
+			JSONObject(requestJson)
+		} catch (error: Exception) {
+			onSettleTransfer(id, sftpErrorJson("failed", "malformed sftp request: ${error.message}"), null)
+			return
+		}
+		val op = request.optString("op")
+		if ((op != "read" && op != "write") || request.optString("path").isEmpty()) {
+			onSettleTransfer(id, sftpErrorJson("failed", "an sftp request needs op=read|write and a path"), null)
+			return
+		}
+		try {
+			executor.execute {
+				if (disposed) {
+					return@execute
+				}
+				val startedAt = android.os.SystemClock.elapsedRealtime()
+				val resultJson = runTransfer(op, request)
+				// Never the payload: a megabyte of base64 in Logcat would bury everything around it and could carry
+				// whatever the workspace file held. Path, size and elapsed time are what makes a slow transfer visible.
+				Log.i(
+					SFTP_TAG,
+					"${NativeSsh.describe(connection)} $op ${request.optString("path")} in " +
+						"${android.os.SystemClock.elapsedRealtime() - startedAt}ms -> ${resultJson.take(120)}",
+				)
+				onSettleTransfer(id, resultJson, null)
+			}
+		} catch (error: Exception) {
+			onSettleTransfer(id, sftpErrorJson("failed", "the sftp transfer could not be started: ${error.message}"), null)
+		}
+	}
+
+	/** One sftp operation, answered in the JSON shape `boot.js` resolves or rejects its promise with. */
+	private fun runTransfer(op: String, request: JSONObject): String {
+		val path = request.optString("path")
+		val timeoutMs = request.optLong("timeoutMs", NativeSsh.SFTP_TIMEOUT_MS)
+		return if (op == "read") {
+			val maxBytes = request.optLong("maxBytes", NativeSsh.MAX_SFTP_TRANSFER_BYTES)
+			val (read, failure) = NativeSsh.sftpRead(appContext, connection, path, maxBytes, timeoutMs)
+			if (read == null) {
+				sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")
+			} else {
+				JSONObject().put("sizeBytes", read.sizeBytes).put("dataBase64", read.dataBase64).toString()
+			}
+		} else {
+			val (written, failure) = NativeSsh.sftpWriteTemp(
+				appContext,
+				connection,
+				path,
+				request.optString("dataBase64"),
+				timeoutMs,
+			)
+			if (written == null) {
+				sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")
+			} else {
+				JSONObject().put("bytesWritten", written).toString()
+			}
+		}
+	}
+
 	override fun dispose() {
 		disposed = true
 		executor.shutdownNow()
@@ -145,6 +235,9 @@ class NativeSshCommandClient(
 
 	private companion object {
 		const val TAG = "ClineSshCommands"
+
+		/** Separate from the command tag so `logcat -s ClineSftp` answers "how fast did that file move?". */
+		const val SFTP_TAG = "ClineSftp"
 
 		/** Matches `CWD_UNREACHABLE_EXIT` in the host's transport: "this workspace path is wrong". */
 		const val CWD_UNREACHABLE_EXIT = 68

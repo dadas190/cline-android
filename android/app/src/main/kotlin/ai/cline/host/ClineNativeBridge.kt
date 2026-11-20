@@ -12,7 +12,7 @@ import com.caoccao.javet.values.primitive.V8ValueString
  * The JS-visible half of the V8 &lt;-&gt; JVM boundary, bound onto `globalThis.ClineNative` by
  * [ClineHostEngine].
  *
- * Seventeen methods, all strings in; twelve return Unit. [runCommandSync] and the four transfer calls are the
+ * Eighteen methods, all strings in; thirteen return Unit. [runCommandSync] and the four transfer slot calls are the
  * exception and return a string, because their callers are `node:fs`'s synchronous API and the bulk file path, and
  * neither can await anything.
  * Nothing returns a Java object and nothing takes one:
@@ -67,6 +67,14 @@ class ClineNativeBridge(
 	private val onTakeSlotText: (slot: String) -> String,
 	private val onTakeSlotBase64: (slot: String) -> String,
 	private val onDropSlot: (slot: String) -> Unit,
+	/**
+	 * An SFTP transfer for a workspace on another machine, which no loopback slot can reach.
+	 *
+	 * Unlike the slot calls this one answers **later**: boot.js awaits `__clineSettleSftp`, because an ssh hop to a remote
+	 * host takes seconds and parking the host thread that long would stall the queue carrying webview frames (see
+	 * [ClineHostEngine.settleSftp]). Nothing returns here but the fact that it was accepted.
+	 */
+	private val onBeginSftp: (id: String, requestJson: String) -> Unit,
 	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
 	private val runtimeProvider: () -> V8Runtime?,
 ) : IJavetDirectCallable {
@@ -186,6 +194,17 @@ class ClineNativeBridge(
 				this,
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onDropSlot(args.stringAt(0)) },
+			),
+			// SFTP for a remote workspace: `{op, path, maxBytes?, dataBase64?}` in, settled later as
+			// `__clineSettleSftp(id, json, error)`. The name must match boot.js exactly — an unbound one is `undefined`
+			// there, which the host reads as "no sftp client" and quietly goes back to chunking.
+			JavetCallbackContext(
+				"beginSftp",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args ->
+					onBeginSftp(args.stringAt(0), args.stringAt(1))
+				},
 			),
 		)
 		callbackContexts = contexts
