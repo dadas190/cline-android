@@ -42,6 +42,8 @@ export type SftpErrorCode = Extract<
 	| "not_a_file"
 	| "permission_denied"
 	| "too_large"
+	/** The app ran out of room holding the payload, before the wire had anything to do with it. */
+	| "payload_too_large"
 	| "timeout"
 	| "channel_unavailable"
 	| "unsupported"
@@ -132,7 +134,8 @@ const SFTP_FAILURES: Record<SftpErrorCode, string> = {
 	timeout: "the transfer took too long; the host may be asleep or far away",
 	channel_unavailable:
 		"the ssh session could not open an sftp channel — some servers disable the sftp subsystem in sshd_config",
-	unsupported: "this build has no sftp client attached",
+	payload_too_large: "the file was too big for the app to hold in memory",
+	unsupported: "this workspace has no sftp route attached",
 	failed: "the transfer did not finish cleanly",
 };
 

@@ -623,12 +623,21 @@ object NativeSsh {
 			}
 			ensureParentDirs(channel, connection.id, path)
 			try {
-				channel.put(ByteArrayInputStream(bytes), path, ChannelSftp.OVERWRITE)
+				putStaged(channel, bytes, path)
 			} catch (error: Exception) {
-				// A half-written temp is worse than none: nothing will ever rename it, and the sweep that clears stale
-				// temps is a shell command, so this side has to try.
-				runCatching { channel.rm(path) }
-				throw error
+				// A folder this session confirmed can stop existing underneath it — a container restarted, a cleanup job ran.
+				// OpenSSH answers that with NO_SUCH_FILE and others with a bare FAILURE; either way the cache is now known to
+				// be wrong, so drop it and stage again. Unlike a command that may have half-run, putting the same bytes at the
+				// same staging path is idempotent — which is what makes retrying here safe rather than merely tempting.
+				if (!folderVanished(error)) {
+					throw error
+				}
+				// Worth a line: without it a folder that vanished mid-session looks like a write that randomly worked on
+				// the second try, and this is the only place that knows which of the two happened.
+				Log.w(TAG, "${describe(connection)} lost ${path.substringBeforeLast('/', "")} mid-write; re-creating and staging again")
+				forgetKnownDir(connection.id, path)
+				ensureParentDirs(channel, connection.id, path)
+				putStaged(channel, bytes, path)
 			}
 			bytes.size.toLong()
 		}
@@ -750,6 +759,42 @@ object NativeSsh {
 		}
 		knownDirs.getOrPut(connectionId) { ConcurrentHashMap.newKeySet() }.add(parent)
 	}
+
+	/**
+	 * Un-confirm a directory for this connection, because the server just refused to write into it.
+	 *
+	 * The cache only exists to skip a `stat` per segment on the second upload into the same folder; being wrong about a
+	 * folder is survivable exactly as long as nothing keeps trusting it. [ensureParentDirs] re-creates what is missing on
+	 * the next write once this has run.
+	 */
+	private fun forgetKnownDir(connectionId: String, filePath: String) {
+		knownDirs[connectionId]?.remove(filePath.substringBeforeLast('/', ""))
+	}
+
+	/**
+	 * Stage bytes at [path], never leaving a partial temp behind.
+	 *
+	 * A cut transfer is fine — nothing renames half a file — but the temp itself has to go, because the sweep that clears
+	 * stale ones is a shell command on the target and this is the only side that knows the write was interrupted.
+	 */
+	private fun putStaged(channel: ChannelSftp, bytes: ByteArray, path: String) {
+		try {
+			channel.put(ByteArrayInputStream(bytes), path, ChannelSftp.OVERWRITE)
+		} catch (error: Exception) {
+			runCatching { channel.rm(path) }
+			throw error
+		}
+	}
+
+	/**
+	 * Did the server refuse the write because a folder this session vouched for is gone?
+	 *
+	 * OpenSSH answers a missing parent with `SSH_FX_NO_SUCH_FILE`; other servers answer the bare `SSH_FX_FAILURE` that says
+	 * nothing, so both are treated as "re-check the folder" rather than leaving the cache wrong until the socket drops.
+	 */
+	private fun folderVanished(error: Exception): Boolean =
+		error is SftpException &&
+			(error.id == ChannelSftp.SSH_FX_NO_SUCH_FILE || error.id == ChannelSftp.SSH_FX_FAILURE)
 
 	/** A command that never reached the far side, in ssh's vocabulary so the host can classify it. */
 	private fun failure(message: String): SshCommandResult =

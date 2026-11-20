@@ -7,6 +7,9 @@
  * that actually interprets the script can tell those apart.
  */
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
 import { ExecutionTargetError, type ExecResult } from "../src/exec/types";
 import {
@@ -301,6 +304,51 @@ describe("sftp failure messages", () => {
 
 	it("keeps a detail a person can act on", () => {
 		expect(sftpFailure("timeout", "Writing /srv/app/x", "after 120000ms").message).toContain("took too long");
+	});
+
+	it("has its own words for a payload the app could not hold", () => {
+		// Kotlin answers `payload_too_large` when turning bytes into base64 exhausts the heap on a write, which is not the
+		// same advice as "the file is larger than the read limit": nothing about the server or the file is wrong.
+		const error = sftpFailure("payload_too_large", "Writing /srv/app/big.bin");
+		expect(error.code).toBe("payload_too_large");
+		expect(error.message).toContain("too big for the app to hold in memory");
+	});
+
+	it("says a workspace has no route, not that the build is old", () => {
+		// `unsupported` now comes from two places — a Termux workspace with no ssh session of ours, and a client closed
+		// before its transfer ran — and neither means "reinstall the app".
+		expect(sftpFailure("unsupported", "Reading /srv/app/x").message).toContain("no sftp route attached");
+	});
+
+	it("has a message for every code the Kotlin side can send", () => {
+		// The trap this pins: a code missing from the map degrades to `failed`, so a precise refusal reaches the user as
+		// "the transfer did not finish cleanly". Nothing typechecks Kotlin against that map, so read the codes out of its
+		// source — the same way `boot-host-options.test.ts` reads the names across the same seam.
+		const here = dirname(fileURLToPath(import.meta.url));
+		const kotlinDir = join(here, "../../app/src/main/kotlin/ai/cline/host");
+		const sent = new Set<string>();
+		for (const file of ["CommandClient.kt", "NativeSsh.kt", "TermuxRunCommandClient.kt"]) {
+			const source = readFileSync(join(kotlinDir, file), "utf8");
+			for (const match of source.matchAll(/(?:sftpErrorJson|SftpFailure)\(\s*"([a-z_]+)"/g)) {
+				if (match[1]) {
+					sent.add(match[1]);
+				}
+			}
+			// A classifier returns its codes as `when` arms, so a code can reach the wire without ever appearing in a
+			// call. Read those bodies too, and add to this list whenever a new one appears.
+			for (const classifierName of ["codeForSftpError", "abortCode"]) {
+				const body = source.match(new RegExp(`fun ${classifierName}[\\s\\S]*?\\n\\t\\}`))?.[0];
+				for (const match of body?.matchAll(/-> "([a-z_]+)"/g) ?? []) {
+					if (match[1]) {
+						sent.add(match[1]);
+					}
+				}
+			}
+		}
+		expect(sent.size).toBeGreaterThanOrEqual(9);
+		expect(sent.has("payload_too_large")).toBe(true);
+		const unmapped = [...sent].filter((code) => sftpFailure(code, "the transfer").code !== code);
+		expect(unmapped).toEqual([]);
 	});
 });
 

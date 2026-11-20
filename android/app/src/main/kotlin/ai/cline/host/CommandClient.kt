@@ -152,10 +152,27 @@ class NativeSshCommandClient(
 		try {
 			executor.execute {
 				if (disposed) {
+					// `beginSftp` answers, always: JS holds a promise per transfer and nothing else settles it. Every dispose
+					// today is followed by the isolate going away, so an abandoned request died with its waiter — but that is a
+					// property of this teardown, not of the contract, and a switch that kept the runtime would turn a silent
+					// return into a tool call waiting forever.
+					onSettleTransfer(
+						id,
+						sftpErrorJson("unsupported", "the ssh client for this workspace closed before the transfer ran"),
+						null,
+					)
 					return@execute
 				}
 				val startedAt = android.os.SystemClock.elapsedRealtime()
-				val resultJson = runTransfer(op, request)
+				val resultJson = try {
+					runTransfer(op, request)
+				} catch (error: Throwable) {
+					// Not every abort is an Exception: turning 32 MB into base64 can exhaust a phone's heap, and an Error
+					// escaping here would kill the worker with the promise still outstanding. That is the failure mode this
+					// runtime punishes hardest — a turn that simply stops saying anything — so it comes back as a failure.
+					Log.e(SFTP_TAG, "${NativeSsh.describe(connection)} $op ${request.optString("path")} aborted", error)
+					sftpErrorJson(abortCode(error, op), "the transfer aborted: ${error.message ?: error.javaClass.simpleName}")
+				}
 				// Never the payload: a megabyte of base64 in Logcat would bury everything around it and could carry
 				// whatever the workspace file held. Path, size and elapsed time are what makes a slow transfer visible.
 				Log.i(
@@ -196,6 +213,18 @@ class NativeSshCommandClient(
 				JSONObject().put("bytesWritten", written).toString()
 			}
 		}
+	}
+
+	/**
+	 * The code for an abort that never reached the wire.
+	 *
+	 * A heap that cannot hold 32 MB of base64 is neither a slow server nor a refusing one, and "the file is larger than the
+	 * read limit" would send someone to look at `sshd_config` over a problem that belongs to this phone.
+	 */
+	private fun abortCode(error: Throwable, op: String): String = when {
+		error !is OutOfMemoryError -> "failed"
+		op == "write" -> "payload_too_large"
+		else -> "too_large"
 	}
 
 	override fun dispose() {

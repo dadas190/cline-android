@@ -1400,6 +1400,17 @@ on the chunked path rather than getting a mover that would throw).
 - **A refused channel says which.** `subsystem request failed` maps to `channel_unavailable` and names `sshd_config`, because
   that is a server setting to fix, not a key to re-authorize; `SSH_FX_NO_SUCH_FILE` and `PERMISSION_DENIED` keep their own
   codes so the message can match the advice.
+- **`beginSftp` answers, always.** A client closed mid-flight, a worker that dies on an `Error`, a heap that cannot hold the
+  base64 of a 32 MB file — each comes back as a failure rather than silence, because JS holds one promise per transfer and an
+  unanswered one parks whichever tool call is waiting on it. A phone running out of room is `payload_too_large`, deliberately
+  not `too_large`: nothing about the server or the file is wrong in that case.
+- **The folder cache is dropped when the server says the folder is gone, and the write is retried.** `ensureParentDirs`
+  remembers directories it has confirmed, so a second upload into `.cline/uploads` does not stat every segment again. A `put`
+  that comes back "no such file" — or, on servers that report it that way, a bare failure — means the cache was wrong: forget
+  the entry, re-create the folder, and stage again. Staging the same bytes at the same path is idempotent, which is what makes
+  that retry safe where retrying a command would not be. Verified on device by deleting `.cline` between two uploads:
+  `logcat -s ClineNativeSsh` says `lost /…/.cline/uploads mid-write; re-creating and staging again` and the second upload
+  lands byte-exact (`ls` shows 65536 of 65536).
 - **A new file takes the server's umask.** Replacing a file keeps its mode (tested); creating one does what `fs.writeFile`
   on a desktop or an editor over ssh does. On a shared host that means an attachment written into `.cline/uploads` is as
   readable as anything else the user creates there — worth knowing, not something this route should silently override.
@@ -1408,7 +1419,8 @@ The seam crosses three languages — Kotlin serves, `boot.js` wraps it as `HostS
 workspace), `transfer.ts` / `sftp.ts` drive it — and nothing typechecks any pair, so every name is pinned in
 `test/boot-host-options.test.ts` alongside the JS↔Kotlin `ClineNative` calls. Script shapes and failure mapping are in
 `test/transfer.test.ts` and `test/sftp-transfer.test.ts`; which target gets which mover is in both of those and
-`test/file-upload.test.ts`.
+`test/file-upload.test.ts`. The failure codes get the same treatment: a test reads every code Kotlin can put on the wire — out
+of its calls *and* the `when` arms of the classifier functions, listed by name there — and requires a message for each.
 
 **Measured on a device** (emulator, Termux workspace): one RUN_COMMAND round trip costs ~380 ms regardless of what it
 carries — a 4 KB chunked write took 391 ms, a 2 MB loopback transfer 374 ms. So the win scales with size: 2 MB goes from

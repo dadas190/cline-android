@@ -252,14 +252,24 @@ This file is the secret sauce for working effectively in this codebase. It captu
   thread that long stalls the queue that carries webview frames. A write still only ever lands on `<dir>/.cline-xfer-<token>`,
   with one command on the target re-checking `WriteExpectations` and renaming (`sftpPromoteScript`) — moving bytes off the
   command channel must not cost the concurrent-edit guard. Three traps, all hit for real: (a) a code missing from the mover's
-  `SFTP_FAILURES` map degrades silently to `failed`, so a correct `changed_on_target` refusal read as "the transfer broke";
+  `SFTP_FAILURES` map degrades silently to `failed`, so a correct `changed_on_target` refusal read as "the transfer broke" —
+  `test/sftp-transfer.test.ts` now reads the codes out of the Kotlin source (its calls *and* the `when` arms of
+  `codeForSftpError` / `abortCode`, named in that test) so drift fails a build instead of softening a message;
   (b) JSch says `SftpATTRS.isDir()`, not `isDirectory`, and publishes status codes only as far as `SSH_FX_OP_UNSUPPORTED` — the
   `FILE_ALREADY_EXISTS` that makes a raced `mkdir` a success has no constant (11); (c) Termux's own sshd refuses authentication
   outright when `files/home` is group- or world-writable (`Authentication refused: bad ownership or modes for directory`), which
   arrives at the app as `Permission denied (publickey)` and looks exactly like an unauthorized key — read the server's log
   (`sshd -E <file>` with `LogLevel VERBOSE`) before touching keys. Measured against that sshd (127.0.0.1:2224, sftp subsystem):
   a 3 MiB upload in **0.52–0.66 s** where chunking took ~2.3 s, and a 3 MiB read whole in **355 ms**; `logcat -s ClineSftp` times
-  each one and never logs the payload.
+  each one and never logs the payload. Two edges to keep: **a transfer always answers** — a disposed client or a worker dying
+  on an `Error` must settle it, because boot.js holds one promise per transfer and an unanswered one parks the tool call
+  (turning 32 MB into base64 is a plausible `OutOfMemoryError`, which is not an `Exception`, so catch `Throwable`); and a
+  cached remote directory must be **forgotten when a `put` proves it vanished and the write retried** — staging the same bytes
+  at the same path is idempotent, unlike a command that may have half-run. `logcat -s ClineNativeSsh` logs
+  `lost <dir> mid-write; re-creating and staging again`, which is how it was verified (delete `.cline` between two uploads).
+  Note this emulator lies about directory contents in **both** directions — a folder the app just created, or just deleted,
+  can still read as the opposite for a second or two — so confirm a target-side listing with a second call before concluding
+  anything from one.
 - **An uploaded file reaches the model as inlined text, so the copy inside the workspace is for the *tools*, not the
   prompt.** Core turns `userFiles` paths into `{type:"file", path, content}` with `loadUserFileContent`
   (`sdk/packages/core/src/runtime/host/local/user-files.ts`): `node:fs` stat + `readFile(path,"utf8")`, ≤20 MB, and it
