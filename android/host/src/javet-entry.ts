@@ -45,6 +45,8 @@ import {
 	type TargetTransport,
 } from "./exec/target-transport";
 import { TermuxRunCommandBackend } from "./exec/termux";
+import { createLoopbackMover, type TransferBridge } from "./exec/transfer";
+import type { UploadTarget } from "./rpc/services/file-upload";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import { registerMcpService } from "./mcp/service";
 import type { McpPort } from "./mcp/types";
@@ -54,7 +56,7 @@ import type {
 	HostProviderModels,
 	HostStoredAuth,
 } from "./rpc/services/models-service";
-import type { ExecutionTargetProfile } from "./exec/types";
+import type { BulkMover, ExecutionTargetProfile } from "./exec/types";
 
 // boot.js validates and reports the provider file through these, so the parsing rules stay in one
 // place (and under test) instead of being reimplemented in the asset script.
@@ -109,6 +111,12 @@ export interface HostStartOptions {
 	 * reached with the `ssh` binary installed in it. See `exec/target-transport.ts`.
 	 */
 	target?: TargetDescriptor & { id?: string; name?: string };
+	/**
+	 * Bulk file transfer, supplied by boot.js when the app carries a loopback listener (`ClineNative.stageBytes` and its
+	 * four siblings). With it, an attached file or a large read costs one command on the target; without it both travel
+	 * as base64 inside shell commands — one round trip per 72 KiB, which on an 8 MB pick reads as the app hanging.
+	 */
+	transfer?: TransferBridge;
 	/**
 	 * `ClineCore.create` from the SDK bundle Kotlin loads separately. Supplying it is what turns
 	 * task RPCs from a clear error into a real agent turn.
@@ -325,6 +333,35 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	let deviceBackend: TermuxRunCommandBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
+	/** The loopback transfer route for the active workspace, or null when this target has none. */
+	let bulkMover: BulkMover | null = null;
+
+	/**
+	 * The workspace as the upload service sees it: `stat` and `writeBytes` through whatever transport this target uses,
+	 * plus a forced bulk write for a payload too big to be worth chunking.
+	 *
+	 * Both routes end in the same place — `writeBytes` picks the mover itself above the direct-transfer size — so an
+	 * upload cannot drift from what a patch does. A distro's bulk write runs on the **raw** Termux channel because its
+	 * destination is the container's location on Termux's own filesystem; handing that script to `proot-distro login`
+	 * would look for a guest path that is not there.
+	 */
+	function uploadTarget(): UploadTarget | null {
+		const active = backend;
+		if (!active) {
+			return null;
+		}
+		const mover = bulkMover;
+		return {
+			stat: (path) => active.stat(path),
+			writeBytes: (path, data) => active.writeBytes(path, data),
+			...(mover
+				? {
+						bulkWrite: async (path: string, data: Uint8Array) =>
+							(await mover.write(path, data)) ?? active.writeBytes(path, data),
+					}
+				: {}),
+		};
+	}
 
 	const host: AndroidHost = createAndroidHost({
 		transport,
@@ -363,6 +400,14 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			device: () => deviceBackend ?? backend ?? undefined,
 			log: (message) => log("info", `[file] ${message}`),
 		}),
+		// The `@` menu in the chat input lists this workspace through the same transport every tool call uses, so a
+		// mention resolves to a path the tools can actually open. Read lazily: the router exists before a workspace
+		// does, and until one is attached the menu says there is nothing to search rather than showing an empty tree.
+		workspaceListing: { target: () => backend, workspaceRoot: () => workspaceRoot ?? "" },
+		// The `+` button's picker writes through the same transport, into `<workspace>/.cline/uploads`, so a file the
+		// user attached is readable by every tool exactly like one that was already in the project. Big picks go over
+		// loopback rather than chunking — see `uploadTarget`.
+		uploads: { target: () => uploadTarget(), workspaceRoot: () => workspaceRoot ?? "" },
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		// Cline sign-in, same arrangement: only the core bundle has the WorkOS client and the credential file.
@@ -402,14 +447,33 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		const profile = defaultProfile(options.target);
 		const termuxChannel = createTermuxChannel(options.shell);
 		workspaceRoot = profile.workspaceRoot;
+		// Bare Termux, no transport in front of it. Two things need that: `termux-open` hands a file to an Android viewer
+		// so it must run on the phone even when the project lives in a distro or on another machine, and a bulk transfer
+		// addresses a distro's container path, which means nothing once you are inside the chroot.
+		const rawTermux = new TermuxRunCommandBackend({ profile, channel: termuxChannel });
+		/**
+		 * The loopback route for this workspace, or null when there is none (an app build with no transfer server).
+		 *
+		 * One mover, consulted by every read and write above the direct-transfer size — patching a file, reading one
+		 * through the fs shim, saving an attachment. A target it cannot serve keeps the chunked path because that is its
+		 * only route, not a consolation prize after a failure.
+		 */
+		bulkMover = options.transfer
+			? createLoopbackMover({
+					bridge: options.transfer,
+					profile,
+					exec: (request) => rawTermux.exec(request),
+					log: (message) => log("info", `[transfer] ${message}`),
+				})
+			: null;
 		backend = new TermuxRunCommandBackend({
 			profile,
 			channel: createTargetChannel(termuxChannel, targetTransport),
+			...(bulkMover ? { bulk: bulkMover } : {}),
 		});
-		// `termux-open` runs on the phone whatever kind of workspace this is, so a non-Termux target gets a second
-		// backend that skips the transport. For a Termux workspace they are the same object — one channel, one budget.
-		deviceBackend =
-			targetTransport.kind === "termux" ? backend : new TermuxRunCommandBackend({ profile, channel: termuxChannel });
+		// `termux-open` runs on the phone whatever kind of workspace this is. For a Termux workspace both backends share
+		// one channel; for any other, `rawTermux` is the phone's own shell.
+		deviceBackend = targetTransport.kind === "termux" ? backend : rawTermux;
 		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);
 		const executors = {
 			...createRemoteToolExecutors(backend, {

@@ -3,6 +3,7 @@ package ai.cline.host
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -13,6 +14,7 @@ import androidx.core.content.ContextCompat
 import android.webkit.WebChromeClient
 
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -120,6 +122,42 @@ class MainActivity : AppCompatActivity() {
 		}
 	}
 
+	/**
+	 * The page's `+` button builds an `<input type="file">`, and a WebView only opens a sheet when the app answers
+	 * `onShowFileChooser` — without that override the tap does nothing at all, which is what attaching a file looked
+	 * like before this existed.
+	 */
+	private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
+
+	/**
+	 * The system's file sheet. What comes back is the picker's own `content://` URI, which the system lets this app
+	 * read for the length of the upload — no storage permission involved.
+	 */
+	private val fileChooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+		val callback = pendingFileChooser ?: return@registerForActivityResult
+		pendingFileChooser = null
+		val chosen = if (result.resultCode == RESULT_OK) chosenUris(result.data) else emptyArray()
+		Log.i(TAG, "file sheet returned ${chosen.size} file(s)")
+		// The page must be answered either way: a callback left unset hangs its input, and the composer stops working.
+		callback.onReceiveValue(chosen)
+	}
+
+	/** A multi-select sheet arrives in `clipData`; a single pick arrives in `data`. */
+	private fun chosenUris(data: Intent?): Array<Uri> {
+		val clip = data?.clipData
+		if (clip != null && clip.itemCount > 0) {
+			return Array(clip.itemCount) { index -> clip.getItemAt(index).uri }
+		}
+		return data?.data?.let { arrayOf(it) } ?: emptyArray()
+	}
+
+	/** Used only when the page gave no usable intent to build; the sheet then offers anything. */
+	private fun fallbackFileIntent(): Intent =
+		Intent(Intent.ACTION_GET_CONTENT).apply {
+			type = "*/*"
+			putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+		}
+
 	/** True once the page has its `__clineDeliverFrame`; frames before that would be dropped. */
 	private var pageReady = false
 
@@ -146,7 +184,10 @@ class MainActivity : AppCompatActivity() {
 			domStorageEnabled = true
 			// The page has no reason to touch the filesystem; assets come through the loader.
 			allowFileAccess = false
-			allowContentAccess = false
+			// The page never navigates to a `content://` URL, but a picked file is exactly one: the sheet hands the
+			// WebView a `content://` URI and the upload streams it through here. Left off, an attachment arrives empty,
+			// so this stays on for the picker's sake alone.
+			allowContentAccess = true
 			cacheMode = WebSettings.LOAD_DEFAULT
 		}
 
@@ -169,6 +210,33 @@ class MainActivity : AppCompatActivity() {
 					else -> Log.d("ClineWeb", text)
 				}
 				return true
+			}
+
+			/**
+			 * Hand the page's file input to the system sheet. `createIntent()` already carries what the `<input>` asked
+			 * for — `multiple` and the `accept` list (see `acceptAttribute` in the webview's `deviceFiles.ts`) — so this
+			 * does not interpret either; its whole job is to not drop the answer.
+			 */
+			override fun onShowFileChooser(
+				view: WebView?,
+				callback: ValueCallback<Array<Uri>>,
+				params: FileChooserParams?,
+			): Boolean {
+				// A sheet opened while one is pending means the first was abandoned. Say "no files" to it, or that
+				// input never settles and no later pick can start.
+				pendingFileChooser?.onReceiveValue(null)
+				pendingFileChooser = callback
+				return try {
+					fileChooser.launch(params?.createIntent() ?: fallbackFileIntent())
+					true
+				} catch (error: Exception) {
+					// Nothing on the device offers a file (a stripped or headless image). The tap must not crash, and the
+					// page has to hear that nothing came of it.
+					Log.w(TAG, "no activity can show a file sheet: ${error.message}")
+					pendingFileChooser = null
+					callback.onReceiveValue(null)
+					false
+				}
 			}
 		}
 

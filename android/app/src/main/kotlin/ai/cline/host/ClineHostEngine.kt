@@ -180,6 +180,14 @@ class ClineHostEngine(private val context: Context) {
 		Thread(runnable, "cline-http").apply { isDaemon = true }
 	}
 
+	/**
+	 * Bytes waiting to move between the phone and the execution target. The command channel is text-only and one-shot, so
+	 * a file that goes through it travels as base64 in ~72 KiB pieces — over a hundred round trips for an 8 MB attachment.
+	 * This holds them on `127.0.0.1` instead, where the target's own `curl` takes the whole thing in one command
+	 * (see [LoopbackTransferServer] and `android/host/src/exec/transfer.ts`).
+	 */
+	private val transfers = LoopbackTransferServer()
+
 	/** In-flight requests by correlation id, so [cancelHttpRequest] can pull the plug. */
 	private val httpConnections = ConcurrentHashMap<String, HttpURLConnection>()
 	private val cancelledHttp = ConcurrentHashMap.newKeySet<String>()
@@ -299,6 +307,11 @@ class ClineHostEngine(private val context: Context) {
 				onCopyText = { text -> copyToClipboard(text) },
 				onTurnState = { phase, notify -> onTurnPhase(phase, notify) },
 				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
+				onStageBytes = { name, dataBase64 -> transfers.stage(name, dataBase64) },
+				onOpenSlot = { name -> transfers.open(name) },
+				onTakeSlotText = { slot -> transfers.takeText(slot) },
+				onTakeSlotBase64 = { slot -> transfers.takeBase64(slot) },
+				onDropSlot = { slot -> transfers.drop(slot) },
 				runtimeProvider = { runtime },
 			)
 
@@ -989,6 +1002,9 @@ class ClineHostEngine(private val context: Context) {
 		// machine the user just walked away from.
 		commands?.dispose()
 		commands = null
+		// Nobody is left to fetch what is staged, and a listener outliving its engine would hold a port and whatever
+		// bytes a slot still carried. The target's curl is long gone: its command ended when the runtime did.
+		transfers.stop()
 		sshConnectionId?.let { NativeSsh.close(it) }
 		sshConnectionId = null
 		hostHandler.post {

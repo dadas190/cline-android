@@ -12,8 +12,9 @@ import com.caoccao.javet.values.primitive.V8ValueString
  * The JS-visible half of the V8 &lt;-&gt; JVM boundary, bound onto `globalThis.ClineNative` by
  * [ClineHostEngine].
  *
- * Twelve methods, all strings in; eleven return Unit. [runCommandSync] is the exception and returns a string, because its
- * caller is `node:fs`'s synchronous API and cannot await anything.
+ * Seventeen methods, all strings in; twelve return Unit. [runCommandSync] and the four transfer calls are the
+ * exception and return a string, because their callers are `node:fs`'s synchronous API and the bulk file path, and
+ * neither can await anything.
  * Nothing returns a Java object and nothing takes one:
  * Javet can marshal richer types, but every payload here is JSON text already, and keeping the
  * surface primitive means the JS side never depends on how a proxy resolves a method or when a
@@ -53,11 +54,38 @@ class ClineNativeBridge(
 	 */
 	private val onTurnState: (phase: String, notify: Boolean) -> Unit,
 	private val onRunCommandSync: (requestJson: String) -> String,
+	/**
+	 * Bulk file transfer. A file moves as base64 through the command channel otherwise — one `RUN_COMMAND` per 72 KiB,
+	 * so an 8 MB attachment was over a hundred round trips of visible nothing. These four calls hand bytes to
+	 * [LoopbackTransferServer] and read them back; the target's own `curl` does the moving in one command.
+	 *
+	 * All four answer inside the callback, like [onRunCommandSync], and none of them touches the network: registering a
+	 * slot and reading bytes that already arrived are local work, so the host thread is never parked on a socket here.
+	 */
+	private val onStageBytes: (name: String, dataBase64: String) -> String,
+	private val onOpenSlot: (name: String) -> String,
+	private val onTakeSlotText: (slot: String) -> String,
+	private val onTakeSlotBase64: (slot: String) -> String,
+	private val onDropSlot: (slot: String) -> Unit,
 	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
 	private val runtimeProvider: () -> V8Runtime?,
 ) : IJavetDirectCallable {
 
 	private var callbackContexts: Array<JavetCallbackContext>? = null
+
+	/** A string-returning callback, factored out because five of them differ only in name and handler. */
+	private fun stringResult(name: String, handler: (Array<V8Value>) -> String): JavetCallbackContext =
+		JavetCallbackContext(
+			name,
+			this,
+			JavetCallbackType.DirectCallNoThisAndResult,
+			IJavetDirectCallable.NoThisAndResult<Exception> { args ->
+				val runtime = runtimeProvider()
+					?: throw IllegalStateException("$name has no runtime to answer with")
+				V8ValueString(runtime, handler(args))
+			},
+		)
+
 
 	override fun getCallbackContexts(): Array<JavetCallbackContext> {
 		callbackContexts?.let { return it }
@@ -145,15 +173,19 @@ class ClineNativeBridge(
 			// The synchronous half of the command channel. `node:fs`'s sync API has nothing to await, so the SDK's
 			// workspace checks (`existsSync`, `readFileSync`, `readdirSync`) get their answer before this returns.
 			// Reads only, bounded wait — see the class comment and `ClineHostEngine.runCommandSync`.
+			stringResult("runCommandSync") { args -> onRunCommandSync(args.stringAt(0)) },
+			// Bulk transfer. `stageBytes`/`openSlot` answer with `{slot,url,sizeBytes}` (or `{error}`) for the target's
+			// curl to dial; `takeSlot*` hand back whatever it pushed once its command returns; `dropSlot` retires the
+			// token early when the turn is abandoned. Names here must match boot.js's `transfer` option exactly.
+			stringResult("stageBytes") { args -> onStageBytes(args.stringAt(0), args.stringAt(1)) },
+			stringResult("openSlot") { args -> onOpenSlot(args.stringAt(0)) },
+			stringResult("takeSlotText") { args -> onTakeSlotText(args.stringAt(0)) },
+			stringResult("takeSlotBase64") { args -> onTakeSlotBase64(args.stringAt(0)) },
 			JavetCallbackContext(
-				"runCommandSync",
+				"dropSlot",
 				this,
-				JavetCallbackType.DirectCallNoThisAndResult,
-				IJavetDirectCallable.NoThisAndResult<Exception> { args ->
-					val runtime = runtimeProvider()
-						?: throw IllegalStateException("runCommandSync has no runtime to answer with")
-					V8ValueString(runtime, onRunCommandSync(args.stringAt(0)))
-				},
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onDropSlot(args.stringAt(0)) },
 			),
 		)
 		callbackContexts = contexts

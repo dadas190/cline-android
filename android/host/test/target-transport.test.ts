@@ -290,8 +290,10 @@ describe("createTargetChannel", () => {
 
 describe("prootRootfsPath", () => {
 	test("maps a guest path onto where Termux can read it", () => {
+		// proot-distro 5.x keeps each container at `<containers>/<name>/rootfs`; an older installed-rootfs tree does
+		// not exist on a current install, so mapping into one pointed at nothing.
 		expect(prootRootfsPath("debian", "/root/app/notes.md")).toBe(
-			"/data/data/com.termux/files/home/usr/var/lib/proot-distro/installed-rootfs/debian/root/app/notes.md",
+			"/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/app/notes.md",
 		);
 	});
 

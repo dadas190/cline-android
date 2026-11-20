@@ -34,6 +34,12 @@ service FileService {
   // Select images and other files from the file system and returns as data URLs & paths respectively
   rpc selectFiles(BooleanRequest) returns (StringArrays);
 
+  // Place files picked outside the workspace (a phone's file sheet, which hands over bytes rather than a path)
+  // into it so tools can read them. Returns StringArrays: values2 carries the workspace-relative paths written,
+  // in the order they were offered. Hosts that share a filesystem with the workspace answer an error instead —
+  // `selectFiles` already gives them paths.
+  rpc uploadFiles(UploadFilesRequest) returns (StringArrays);
+
   // Convert URIs to workspace-relative paths
   rpc getRelativePaths(RelativePathsRequest) returns (RelativePaths);
 
@@ -126,6 +132,22 @@ message RelativePathsRequest {
 // Response containing the converted relative paths
 message RelativePaths {
   repeated string paths = 1;
+}
+
+// One file handed over by a picker that has no path into the workspace: a phone's file sheet returns bytes, not
+// something the agent could open. The host writes it under the workspace root and answers with the relative path.
+message UploadedFile {
+  // Name as the picker reported it. The host sanitizes it before writing — no separators, no "..", capped length.
+  string name = 1;
+  // MIME type as the picker reported it, when it reported one.
+  optional string mime_type = 2;
+  // The file's bytes, base64-encoded for transport.
+  string data_base64 = 3;
+}
+
+// Files to place into the workspace, in the order the user picked them.
+message UploadFilesRequest {
+  repeated UploadedFile files = 1;
 }
 
 // Enum for file search type filtering

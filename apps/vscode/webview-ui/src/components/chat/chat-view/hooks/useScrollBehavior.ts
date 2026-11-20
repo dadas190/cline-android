@@ -9,6 +9,35 @@ import { ScrollBehavior } from "../types/chatTypes"
 const STICKY_HEADER_HEIGHT = 32
 
 /**
+ * How far the scroll position has to move up before it counts as someone reading backwards.
+ * Sub-pixel rounding (fractional device pixel ratios, virtuoso's own adjustments) lands inside this
+ * band, so a resting list never reads as an upward drag.
+ */
+const UPWARD_SCROLL_EPSILON = 2
+
+/**
+ * How long after the last touch / wheel / press on the scroller an upward scroll is still
+ * attributed to that interaction. A fling keeps firing scroll events after the finger lifts, but
+ * the first upward movement lands during the drag itself; this window only has to cover the gap
+ * between `touchstart` and the scroll it produces, plus a scrollbar drag where the pointer holds
+ * still while the list moves.
+ */
+const USER_SCROLL_INTENT_WINDOW_MS = 1_000
+
+/**
+ * The element that actually scrolls. Virtuoso owns its own scroller and puts the className we pass
+ * on a child of it, so both spellings are checked before falling back to the container.
+ */
+function findScrollableElement(container: HTMLElement): HTMLElement {
+	const virtuosoScroller = container.querySelector('[data-virtuoso-scroller="true"]') as HTMLElement | null
+	if (virtuosoScroller) {
+		return virtuosoScroller
+	}
+	const scrollable = container.querySelector(".scrollable") as HTMLElement | null
+	return scrollable ?? container
+}
+
+/**
  * Custom hook for managing scroll behavior
  * Handles auto-scrolling, manual scrolling, and scroll-to-message functionality
  */
@@ -98,19 +127,7 @@ export function useScrollBehavior(
 			return
 		}
 
-		// The scrollable element is the Virtuoso scroller or a child with overflow
-		const findScrollableElement = () => {
-			// Try finding the Virtuoso scroller
-			const virtuosoScroller = scrollContainer.querySelector('[data-virtuoso-scroller="true"]') as HTMLElement
-			if (virtuosoScroller) {
-				return virtuosoScroller
-			}
-			// Fallback to the first child with scrollable class
-			const scrollable = scrollContainer.querySelector(".scrollable") as HTMLElement
-			return scrollable || scrollContainer
-		}
-
-		const scrollableElement = findScrollableElement()
+		const scrollableElement = findScrollableElement(scrollContainer)
 
 		const handleScroll = () => {
 			checkScrolledPastUserMessage()
@@ -125,6 +142,62 @@ export function useScrollBehavior(
 			scrollableElement.removeEventListener("scroll", handleScroll)
 		}
 	}, [checkScrolledPastUserMessage])
+
+	// Stop following the stream when the reader scrolls back for older messages.
+	//
+	// `disableAutoScrollRef` is the gate every bottom-pinning path checks: a new row, a growing
+	// row, the 500 ms layout-settle timer, and MessagesArea's turn-start pin. Until now the only
+	// thing that could set it was a `wheel` event with a negative delta — an event a touchscreen
+	// never fires. On Android therefore no gesture meant "stay here": every row that arrived while
+	// the user read history re-pinned the transcript to the bottom, and old messages were
+	// unreadable for the length of a turn.
+	//
+	// The scroll position is the platform-independent signal, but it also moves up on its own when
+	// content above the viewport shrinks (a row collapsing, virtuoso re-measuring). So upward
+	// movement counts as reading backwards only while the user is driving the scroller — a touch, a
+	// wheel, or a press on it. Reaching the bottom clears the opt-out again (`atBottomStateChange`
+	// in MessagesArea), so one flick up does not silently stop following for the rest of the task.
+	useEffect(() => {
+		const scrollContainer = scrollContainerRef.current
+		if (!scrollContainer) {
+			return
+		}
+
+		const scroller = findScrollableElement(scrollContainer)
+		let lastScrollTop = scroller.scrollTop
+		let lastInteractionAt = 0
+
+		const markInteraction = () => {
+			lastInteractionAt = Date.now()
+		}
+
+		const handleUserScroll = () => {
+			const { scrollTop } = scroller
+			const movedUp = scrollTop < lastScrollTop - UPWARD_SCROLL_EPSILON
+			lastScrollTop = scrollTop
+			if (movedUp && Date.now() - lastInteractionAt <= USER_SCROLL_INTENT_WINDOW_MS) {
+				disableAutoScrollRef.current = true
+			}
+		}
+
+		const interactionEvents: ReadonlyArray<"touchstart" | "touchmove" | "pointerdown" | "wheel"> = [
+			"touchstart",
+			"touchmove",
+			"pointerdown",
+			"wheel",
+		]
+		for (const event of interactionEvents) {
+			scroller.addEventListener(event, markInteraction, { passive: true })
+		}
+		scroller.addEventListener("scroll", handleUserScroll, { passive: true })
+
+		return () => {
+			for (const event of interactionEvents) {
+				scroller.removeEventListener(event, markInteraction)
+			}
+			scroller.removeEventListener("scroll", handleUserScroll)
+		}
+	}, [])
 
 	// Handler for when visible range changes in Virtuoso (kept for compatibility but not used for sticky)
 	const handleRangeChanged = useCallback((_range: ListRange) => {

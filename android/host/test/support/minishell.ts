@@ -26,11 +26,15 @@ interface Ctx {
 	cwd: string;
 	rgAvailable: boolean;
 	binaries: Set<string>;
+	/** Octal modes as `chmod` set them. Absent means the fake's default of 644, which is what a fresh file gets here. */
+	modes: Map<string, string>;
 }
 
 export class FakeTarget {
 	readonly fs = new Map<string, Bytes>();
 	readonly dirs = new Set<string>(["/"]);
+	/** Modes set by a `chmod` in some earlier command; the fake's default for anything unlisted is 644. */
+	readonly modes = new Map<string, string>();
 	rgAvailable = false;
 	execCalls = 0;
 
@@ -47,6 +51,16 @@ export class FakeTarget {
 			}
 			dir = parent;
 		}
+	}
+
+	/** Set a file's mode the way `chmod` would, so a test can prove an edit preserves `+x`. */
+	chmod(path: string, mode: string): void {
+		this.modes.set(posixPath.normalize(path), mode);
+	}
+
+	/** The mode a reader would see: what was set, or the fake's default. */
+	modeOf(path: string): string {
+		return this.modes.get(posixPath.normalize(path)) ?? "644";
 	}
 
 	read(path: string): Bytes | undefined {
@@ -66,6 +80,7 @@ export class FakeTarget {
 			cwd: posixPath.normalize(cwd || "/"),
 			rgAvailable: this.rgAvailable,
 			binaries: new Set(this.ctx.binaries ?? []),
+			modes: this.modes,
 		};
 		try {
 			const result = runScript(command, ctx);
@@ -113,23 +128,13 @@ function tokenize(input: string, ctx?: Ctx): string[] {
 			continue;
 		}
 		if (ch === '"') {
-			let j = i + 1;
-			let inner = "";
-			while (j < input.length && input[j] !== '"') {
-				if (input[j] === "\\") {
-					inner += input.slice(j + 1, j + 2);
-					j += 2;
-					continue;
-				}
-				inner += input[j];
-				j += 1;
-			}
-			if (j >= input.length) {
-				fail(`unbalanced double quote in ${input}`);
-			}
+			// The run ends at the quote that closes *this* word, which is not the next `"` when the word holds a
+			// substitution like "$(stat -c %Y "$f")" — those restart quoting in a real shell.
+			const end = matchDoubleQuote(input, i);
+			const inner = input.slice(i + 1, end).replace(/\\(.)/g, "$1");
 			current += ctx ? expand(inner, ctx) : inner;
 			has = true;
-			i = j;
+			i = end;
 			continue;
 		}
 		if (ch === "\\" && i + 1 < input.length) {
@@ -214,12 +219,39 @@ function expand(value: string, ctx: Ctx): string {
 	return out;
 }
 
+/**
+ * Index of the `)` that closes a `$( … )` whose `(` sits at `open`.
+ *
+ * Quoting matters here: a substitution like `$(stat -c %Y "$f" | tr -d '[:space:]')` contains quotes whose contents can
+ * look like parens, and counting raw would close the substitution early and cut the line in half at its own pipe.
+ */
 function matchParen(value: string, open: number): number {
 	let depth = 0;
 	for (let i = open; i < value.length; i += 1) {
-		if (value[i] === "(") {
+		const ch = value[i] as string;
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") {
+			const quoted = value.indexOf("'", i + 1);
+			if (quoted === -1) {
+				return fail(`unbalanced quote in ${value}`);
+			}
+			i = quoted;
+			continue;
+		}
+		if (ch === '"') {
+			i = matchDoubleQuote(value, i);
+			continue;
+		}
+		if (ch === "$" && value[i + 1] === "(") {
+			i = matchParen(value, i + 1);
+			continue;
+		}
+		if (ch === "(") {
 			depth += 1;
-		} else if (value[i] === ")") {
+		} else if (ch === ")") {
 			depth -= 1;
 			if (depth === 0) {
 				return i;
@@ -227,6 +259,41 @@ function matchParen(value: string, open: number): number {
 		}
 	}
 	return fail(`unbalanced parentheses in ${value}`);
+}
+
+/**
+ * Index of the `"` closing a double-quoted word that starts at `open`. A `$( … )` inside the word is skipped whole, so
+ * the quotes it holds do not end this one — `"$(wc -c < "$f")"` is a single word in a real shell, and the guards the
+ * transfer layer emits are written exactly that way.
+ */
+function matchDoubleQuote(input: string, open: number, lenient = false): number {
+	for (let i = open + 1; i < input.length; i += 1) {
+		const ch = input[i] as string;
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "$" && input[i + 1] === "(") {
+			i = matchParen(input, i + 1);
+			continue;
+		}
+		if (ch === "'") {
+			const quoted = input.indexOf("'", i + 1);
+			if (quoted === -1) {
+				return fail(`unbalanced quote in ${input}`);
+			}
+			i = quoted;
+			continue;
+		}
+		if (ch === '"') {
+			return i;
+		}
+	}
+	// Lenient callers are mapping spans, not validating: an unpaired quote claims the rest of the line and moves on.
+	if (lenient) {
+		return input.length;
+	}
+	return fail(`unbalanced double quote in ${input}`);
 }
 
 /** Arithmetic expansion: `$((expr))` uses bare variable names, not `$name`. */
@@ -381,56 +448,44 @@ function protectedSpans(line: string): Array<[number, number]> {
 			spans.push([match.index, match.index + match[0].length]);
 		}
 	}
-	const openStack: number[] = [];
-	let single = false;
-	let doubleQuoted = false;
+	const braceStack: number[] = [];
 	for (let index = 0; index < line.length; index += 1) {
 		const ch = line[index] as string;
-		if (single) {
-			if (ch === "'") {
-				const open = openStack.pop();
-				single = false;
-				if (open !== undefined) {
-					spans.push([open, index + 1]);
-				}
-			}
-			continue;
-		}
-		if (doubleQuoted) {
-			if (ch === "\\") {
-				index += 1;
-				continue;
-			}
-			if (ch === '"') {
-				const open = openStack.pop();
-				doubleQuoted = false;
-				if (open !== undefined) {
-					spans.push([open, index + 1]);
-				}
-			}
-			continue;
-		}
-		if (ch === "'") {
-			single = true;
-			openStack.push(index);
-			continue;
-		}
-		if (ch === '"') {
-			doubleQuoted = true;
-			openStack.push(index);
-			continue;
-		}
-		if (ch === "$" && line[index + 1] === "(") {
-			openStack.push(index);
+		// Outside quotes a backslash escapes whatever follows, which is how `shq` writes an apostrophe into a path:
+		// `'/home/x/it'\''s.txt'`. Without it the pair that closes and reopens the quote reads as one lone quote.
+		if (ch === "\\") {
 			index += 1;
 			continue;
 		}
+		if (ch === "'") {
+			const end = line.indexOf("'", index + 1);
+			// An unpaired quote takes the rest of the line with it rather than throwing: these lines are generated, and a
+			// stray apostrophe in a message should not look like a shell syntax error.
+			const closed = end === -1 ? line.length : end;
+			spans.push([index, closed + 1]);
+			index = closed;
+			continue;
+		}
+		if (ch === '"') {
+			const end = matchDoubleQuote(line, index, true);
+			spans.push([index, end + 1]);
+			index = Math.min(end, line.length);
+			continue;
+		}
+		// A command substitution protects everything inside it — including its own pipes — and restarts quoting, so the
+		// whole `$( … )` becomes one span rather than a stack entry that a nested quote could desync.
+		if (ch === "$" && line[index + 1] === "(") {
+			const end = matchParen(line, index + 1);
+			spans.push([index, end + 1]);
+			index = end;
+			continue;
+		}
 		if (ch === "{" || ch === "(") {
-			openStack.push(index);
+			braceStack.push(index);
 			continue;
 		}
 		if (ch === "}" || ch === ")") {
-			const open = openStack.pop();
+			const open = braceStack.pop();
 			if (open !== undefined) {
 				spans.push([open, index + 1]);
 			}
@@ -553,7 +608,7 @@ function runPipeline(statement: string, ctx: Ctx): RunOutput {
 			continue;
 		}
 		let redirect: { op: ">" | ">>" | "<"; target: string } | undefined;
-		const redirectMatch = /(>>|>|<)\s*(?:'([^']*)'|(\S+))/.exec(stage);
+		const redirectMatch = findPipelineRedirect(stage);
 		if (redirectMatch) {
 			redirect = {
 				op: (redirectMatch[1] ?? ">") as ">" | ">>" | "<",
@@ -587,6 +642,24 @@ function runPipeline(statement: string, ctx: Ctx): RunOutput {
 		stdin = last.stdout;
 	}
 	return last;
+}
+
+/**
+ * The first redirect that belongs to this pipeline stage.
+ *
+ * One written inside a `$( … )` is the inner command's own business: hoisting it out here would take the file away from
+ * the substitution (which gets its input by running the inner script, not from this stage's stdin) and leave `wc -c`
+ * counting nothing — which reads as a size check that always fails.
+ */
+function findPipelineRedirect(stage: string): RegExpExecArray | null {
+	const spans = protectedSpans(stage);
+	const pattern = /(>>|>|<)\s*(?:'([^']*)'|(\S+))/g;
+	for (let match = pattern.exec(stage); match !== null; match = pattern.exec(stage)) {
+		if (!isProtected(spans, match.index)) {
+			return match;
+		}
+	}
+	return null;
 }
 
 /** Split a pipeline on `|`, ignoring separators inside quotes, groups and `$(…)`. */
@@ -772,7 +845,31 @@ function runCommand(text: string, stdin: Uint8Array, ctx: Ctx): RunOutput {
 			}
 			ctx.fs.set(to, data);
 			ctx.fs.delete(from);
+			// A rename keeps the inode's mode, which is exactly why the writer has to copy it onto its temp first.
+			const mode = ctx.modes.get(from);
+			ctx.modes.delete(from);
+			if (mode !== undefined) {
+				ctx.modes.set(to, mode);
+			} else {
+				ctx.modes.delete(to);
+			}
 			ensureParents(ctx, to);
+			return out(EMPTY);
+		}
+		case "chmod": {
+			const operands = args.filter((arg) => !arg.startsWith("-"));
+			const mode = operands[0];
+			const paths = operands.slice(1);
+			if (!mode || paths.length === 0) {
+				return { stdout: EMPTY, stderr: `chmod: missing operand in ${text}\n`, exitCode: 1 };
+			}
+			for (const target of paths) {
+				const path = resolve(ctx.cwd, target);
+				if (!ctx.fs.has(path) && !ctx.dirs.has(path)) {
+					return { stdout: EMPTY, stderr: `chmod: ${path}: No such file\n`, exitCode: 1 };
+				}
+				ctx.modes.set(path, mode);
+			}
 			return out(EMPTY);
 		}
 		case "cat": {
@@ -798,6 +895,11 @@ function runCommand(text: string, stdin: Uint8Array, ctx: Ctx): RunOutput {
 		}
 		case "pwd":
 			return out(toBytes(`${ctx.cwd}\n`));
+		// Shell builtins the write guards use to end a statement list without changing its exit code.
+		case "true":
+			return out(EMPTY);
+		case "false":
+			return { stdout: EMPTY, stderr: "", exitCode: 1 };
 		case "[":
 		case "test": {
 			const operands = args.at(-1) === "]" ? args.slice(0, -1) : args;
@@ -867,7 +969,11 @@ function runCommand(text: string, stdin: Uint8Array, ctx: Ctx): RunOutput {
 			if (!data && !ctx.dirs.has(path)) {
 				return { stdout: EMPTY, stderr: `stat: ${path}: No such file\n`, exitCode: 1 };
 			}
-			const rendered = format.replace("%Y", "1700000000").replace("%s", String(data?.byteLength ?? 0));
+			const rendered = format
+				.replace("%Y", "1700000000")
+				.replace("%s", String(data?.byteLength ?? 0))
+				// `%a` is the octal mode — what a writer reads so that renaming a temp over a file keeps its +x.
+				.replace("%a", ctx.modes.get(path) ?? (ctx.dirs.has(path) ? "755" : "644"));
 			return out(toBytes(`${rendered}\n`));
 		}
 		default:

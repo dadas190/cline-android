@@ -24,7 +24,7 @@
  */
 
 import { isInsidePath, normalizeTargetPath, shq } from "./shell";
-import { ExecutionTargetError, type ExecutionBackend } from "./types";
+import { ExecutionTargetError, type ExecutionBackend, type WriteExpectations } from "./types";
 
 /**
  * Structural mirror of `PatchFileSystem` from `@cline/core`.
@@ -75,6 +75,16 @@ export function createTargetPatchFileSystem(
 ): TargetPatchFileSystem {
 	const workspaceRoot = backend.profile.workspaceRoot;
 
+	/**
+	 * What each file looked like when the engine read it, so its write can be checked against that.
+	 *
+	 * The patch engine reads a file, rewrites it in memory, and writes the whole thing back — and on this host the gap
+	 * between those two operations is seconds of round trips rather than a millisecond. Anything that touched the file in
+	 * that window (an editor in Termux, a build regenerating it) would otherwise be reverted with no indication. Cleared
+	 * per path once its write lands.
+	 */
+	const readState = new Map<string, WriteExpectations>();
+
 	/** Normalise and contain: nothing here may reach outside the workspace the user picked. */
 	function inside(path: string): string {
 		const target = normalizeTargetPath(path);
@@ -101,11 +111,16 @@ export function createTargetPatchFileSystem(
 		async readFile(path) {
 			const target = inside(path);
 			try {
-				const bytes = await backend.readBytes(target);
-				options.log?.(`apply_patch read ${target} (${bytes.byteLength} bytes)`);
+				// The state-aware read costs nothing extra — a byte read already stats the file — and it is what lets the
+				// matching write refuse to overwrite someone else's change.
+				const read = backend.readBytesWithState
+					? await backend.readBytesWithState(target)
+					: { bytes: await backend.readBytes(target), state: {} };
+				readState.set(target, read.state);
+				options.log?.(`apply_patch read ${target} (${read.bytes.byteLength} bytes)`);
 				// UTF-8, like the Node default. A file in another encoding round-trips lossily here exactly as it would on
 				// a desktop; the patch engine never claims binary safety.
-				return new TextDecoder().decode(bytes);
+				return new TextDecoder().decode(read.bytes);
 			} catch (error) {
 				if (error instanceof ExecutionTargetError && MISSING_CODES.has(error.code)) {
 					return null;
@@ -122,13 +137,16 @@ export function createTargetPatchFileSystem(
 		async writeFile(path, content) {
 			const target = inside(path);
 			const bytes = new TextEncoder().encode(content);
-			const { bytesWritten } = await backend.writeBytes(target, bytes);
+			const expectations = readState.get(target);
+			const { bytesWritten } = await backend.writeBytes(target, bytes, expectations);
+			readState.delete(target);
 			options.log?.(`apply_patch wrote ${target} (${bytesWritten} bytes)`);
 		},
 
 		async remove(path) {
 			const target = inside(path);
 			await runChecked(`rm -f -- ${shq(target)}`, `Could not delete ${target}`);
+			readState.delete(target);
 			options.log?.(`apply_patch deleted ${target}`);
 		},
 	};

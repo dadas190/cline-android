@@ -169,6 +169,101 @@ This file is the secret sauce for working effectively in this codebase. It captu
   content anyway. Acceptable for `.clinerules`; a file being patched must arrive whole, so `exec/patch-fs.ts` goes through
   `backend.readBytes` (chunked, byte-exact) and `writeBytes` (chunked, atomic rename). It also re-checks `workspaceRoot`
   itself — `backend.exec()` takes a script and checks no paths, and this is the only place the host deletes files.
+- **Attaching a picked file crosses three layers, and each one can swallow it silently.** A `content://` URI is readable
+  only by the app, and an agent in Termux, a distro, or over SSH cannot open it, so the page reads the bytes itself
+  (`webview-ui/src/components/chat/chat-view/utils/deviceFiles.ts`, used when `PLATFORM_CONFIG.type === STANDALONE`):
+  images become data URLs like a pasted screenshot, everything else goes to `FileService/uploadFiles`, which writes
+  `<workspace>/.cline/uploads/<name>` and answers a **workspace-relative** path — core's `prepareTurnInput` resolves
+  `userFiles` against the session cwd, so an absolute device path would be the wrong answer here. The page half is
+  worthless without the Kotlin half: a WebView shows no sheet unless `WebChromeClient.onShowFileChooser` is overridden
+  (`MainActivity.kt` — the default returns false, which looked like a dead `+` button), and `allowContentAccess` must
+  stay **true** or an attachment streams back empty. `params.createIntent()` already carries `multiple` and `accept`, so
+  nothing parses those; the pending `ValueCallback` must be answered on every path — picked, dismissed, no handler,
+  thrown — or that input never settles and later picks do nothing.
+- **Bulk file transfer goes over loopback; the command channel carries the script, never the bytes.** The round trip, not
+  the base64, was the cost: one `RUN_COMMAND` is ~380 ms whatever it carries (measured on emulator-5554 — a 4 KB chunked
+  write took 391 ms, a 2 MB loopback pull 374 ms), so an 8 MB pick was ~113 serialized commands. `LoopbackTransferServer.kt`
+  holds bytes on `127.0.0.1:<random port>` under a one-shot token (60 s TTL, non-loopback peer closed silently, dropped the
+  moment the command returns) and the target's own `curl` moves them in one command: `host/src/exec/transfer.ts` composes
+  the script, `app/.../boot.js` exposes it as `HostStartOptions.transfer`. Three languages, nothing typechecking any pair —
+  `test/boot-host-options.test.ts` pins every `native.*` name against the `JavetCallbackContext` strings in
+  `ClineNativeBridge.kt`. Four things that are easy to break: `-H 'Expect:'` plus the server's `100 Continue` (either half
+  alone → curl error 52); the destination is only ever reached by `mv` after a `wc -c` match, so a truncated transfer can't
+  land at a real path; a **distro** writes to `…/proot-distro/containers/<distro>/rootfs/<guest path>` on the *raw* Termux
+  channel (`bulkDestination()`), because wrapping that script in `proot-distro login` looks for a guest path that is not
+  there; and an SSH target returns `undefined` from `bulkDestination()` — nothing out there can dial the phone, so it keeps
+  chunked writes (native SFTP is the route still to build). The bulk path deliberately has **no** fallback to chunking: a
+  firewall app or work-profile VPN that drops loopback must say so, not silently go back to 100 commands. Routing is by
+  size in `file-upload.ts` (≤32 KiB direct — a slot costs a round trip of its own). The bridge answers `""` for both
+  "nothing arrived" and "empty file", which is why `bulkRead` trusts the target's reported `sent=` over the string.
+  To re-verify on a device: `python android/tmp/cdp/upload_probe.py <bytes> <name>` drives `FileService/uploadFiles` with
+  base64 built inside the page, then read logcat (`ClineTransfer: transfer listener on …`, `[transfer] wrote N bytes … in
+  one transfer`) and confirm with `run-as com.termux ls -l <workspace>/.cline/uploads/` — no `.cline-xfer-*` temp should
+  remain.
+- **The real `+` sheet cannot be driven over CDP — use touches.** Chromium will not open a file chooser for a synthetic
+  `.click()` (no user activation), and `DOM.setFileInputFiles` on the input the app built is worse than useless: the change
+  event fires, the renderer cannot read the injected `/sdcard/...` path, `FileReader` fails, and `attachPickedFiles` logs to
+  the *page console* only — nothing uploads and logcat says nothing. Tap it instead: `[data-testid="files-button"]`, then walk
+  DocumentsUI off `uiautomator dump /sdcard/ui.xml` (every adb call carrying a device path needs `MSYS_NO_PATHCONV=1`, or
+  git-bash rewrites it). The sheet remembers the last folder, so a scripted sequence that starts from *Recent* breaks the
+  second time — check where it opened before tapping. Also: `.bin` is not in the accept list (same as desktop), so binary
+  payload shapes can only be exercised through `uploadFiles`, never by hand.
+- **The app's SSH keys are its own, at `/data/data/ai.cline.host/files/ssh/cline-<connectionId>.pub` — not Termux's `~/.ssh`.**
+  Authorizing the Termux-side key and editing a profile's host/port/user through `shared_prefs` leaves every symptom of a good
+  setup while each command dies with `Permission denied (publickey)` (`ClineNativeSsh` logs it; the write surfaces as
+  "Failed to write …: Permission denied"). Copy the app's `.pub` into the target's `authorized_keys`.
+- **A real sshd for SSH-target testing can run on the device** when the emulator's networking is unusable: Termux ships one —
+  `sshd -f <config>` listening on `127.0.0.1`, then a workspace profile with `host: "127.0.0.1"` and `user` set to the Termux
+  uid name (`u0_a208`). Drop `UsePAM`: Termux's OpenSSH build has no such option and refuses to start with it. Loopback
+  flatters the latency a real hop adds, so label those numbers; what it does prove is which *route* a target takes — SSH
+  chunks, at ~4× the loopback cost for a few megabytes.
+- **A proot container installs with no network at all**: `proot-distro install -n <alias> ./alpine.tar.gz` (5.x accepts a
+  tarball path), and missing packages come back from cached debs via `dpkg -i ~/debs/*.deb`. An emulator can lose *all* of its
+  user-mode networking (DNS, outbound, reachability to host ports) while Windows and WSL are healthy — restarting the AVD did
+  not restore it here, so treat "curl from Termux times out" as an environment fault and route around it instead of debugging
+  app code through it.
+
+- **A framed script's stdout is the frame; nothing else may print there.** `parseFrame` only recognises a frame at offset 0,
+  so a command that echoes anything else breaks silently. The bulk read path failed exactly this way on device — curl prints
+  the slot's `{"bytes":N}` PUT response body, so `-T` needs `-o /dev/null` — and every unit test passed because the fake
+  bridge never echoes. Verify transfers on a device without an agent turn:
+  `adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe 'writebig:<KB>'` writes then reads back byte-exact
+  through the real backend (logcat: `probe writebig`, `[transfer]`) — 2 MiB round-trips in ~350 ms. A probe delivered while
+  the app is backgrounded can be dropped with no log at all, so re-send before concluding the handler did not run.
+- **The bulk route is one injected object, and the fake shell's quoting is load-bearing.** `createLoopbackMover()`
+  (`android/host/src/exec/transfer.ts`) builds a `BulkMover` that `javet-entry.ts` passes to `TermuxRunCommandBackend` as its
+  `bulk` option, so reads bigger than one command's page and writes over `DIRECT_TRANSFER_LIMIT_BYTES` (32 KiB — the same
+  constant `file-upload.ts` now re-exports rather than restating) pick loopback for Termux *and* a distro, while SSH answers
+  `null` and keeps chunking. Two guards ride along: a read that comes back short **throws** unless the target proves the
+  file shrank between the size check and the fetch (the old truncated buffer let `apply_patch` patch half a file and report
+  success), and a write whose caller passed `WriteExpectations` (`wc -c` + `stat -c %Y`) refuses with `changed_on_target`
+  before a payload byte moves. Both are shell scripts, so `test/support/minishell.ts` has to parse them — and it used to
+  pair the `"` inside `"$(stat -c %Y "$f")"` with the quote that opened the word, and hoist `< "$p"` out of the `$( … )`
+  that owns it. A *correct* guard script then answered "the file changed" while every test stayed green, because nothing
+  ran all three constructs together until the mover was wired. Pinned by `test/minishell-quoting.test.ts`; when a generated
+  script fails there, fix the fake (quote-aware `matchParen` / `matchDoubleQuote`, redirects handled at their own nesting
+  level) instead of contorting the script around a test toy.
+- **An uploaded file reaches the model as inlined text, so the copy inside the workspace is for the *tools*, not the
+  prompt.** Core turns `userFiles` paths into `{type:"file", path, content}` with `loadUserFileContent`
+  (`sdk/packages/core/src/runtime/host/local/user-files.ts`): `node:fs` stat + `readFile(path,"utf8")`, ≤20 MB, and it
+  **throws on a NUL byte** — so a PDF/docx/xlsx pick arrives as "Cannot read binary file into context" wherever those
+  bytes are written. On device that read goes through the fs shim (`fsPromisesShim` in `android/host/esbuild.mjs`),
+  which tries the phone's own filesystem *first* and only then the execution target: a phone-local path would therefore
+  still inline on turn 1, but every later `read_files` by the agent (which runs inside Termux, a distro, or over SSH)
+  would fail to find it — that is what writing into the workspace buys. Two costs follow: text read back through the
+  remote fallback is capped at the transport budget (~96 KiB on Termux), so a multi-megabyte log arrives **truncated**
+  however generous `MAX_UPLOAD_BYTES` is, and each write is ~72 KiB of base64 per `RUN_COMMAND`, so an 8 MB pick is
+  over a hundred serialized round trips of visible nothing.
+- **`@` mention search answers from a scoped `ls`, not a whole-repo walk** (`android/host/src/rpc/services/file-search.ts`).
+  A query naming a directory (`src/comp`, trailing-slash `src/`) lists only that directory; a bare name lists the root and
+  escalates to depth-4 then depth-8 `find` only when the shallow pass under-fills (`SHALLOW_RESULT_FLOOR`). Listings live
+  in a `LISTING_TTL_MS` (4 s) cache that `uploadFiles` clears through `FileUploadDeps.onWritten`, because Termux
+  serializes `RUN_COMMAND` and `ChatTextArea` refires behind only a 200 ms debounce — a full walk per keystroke queues
+  behind whatever command the agent is running mid-turn. Both listings are POSIX on purpose: `ls -1Ap` (trailing `/` =
+  directory) and two `find -print` passes tagged by `sed`. GNU `find -printf` — still used by
+  `TermuxRunCommandBackend.listDirectory` — answers nothing on BSD/macOS/BusyBox hosts, which reads as an empty project.
+  The typed path is clamped to the workspace by `parseMentionQuery` and again by `joinWorkspace` before it reaches a shell.
+
 - **Playwright cannot attach to this WebView.** `chromium.connectOverCDP` dies with `Browser.setDownloadBehavior: Browser
   context management is not supported` (Chrome 124 WebView). Drive DevTools over the page's own websocket instead: `GET
   http://127.0.0.1:9333/json/list`, then `Runtime.evaluate` against `webSocketDebuggerUrl`.

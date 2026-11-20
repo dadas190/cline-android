@@ -32,6 +32,8 @@ import {
 } from "./services/models-service";
 import { registerHistoryService, type HistoryService } from "./services/history-service";
 import { registerFileService } from "./services/file-service";
+import { registerFileSearchService, type FileSearchDeps } from "./services/file-search";
+import { registerFileUploadService, type FileUploadDeps } from "./services/file-upload";
 import { AccountService, registerAccountService, type ClineAccountBridge } from "./services/account-service";
 import {
 	HostStateStore,
@@ -142,6 +144,17 @@ export interface BootServiceHooks {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
+	 * The execution target the chat input's `@` menu searches, plus the workspace root to search. Read lazily and
+	 * nullable: the router is wired before a workspace exists, and until one does the menu answers why it has
+	 * nothing to show instead of appearing to return an empty project.
+	 */
+	workspaceListing?: Omit<FileSearchDeps, "log">;
+	/**
+	 * Where a file the user picked on the phone gets written so tools can read it (see
+	 * `rpc/services/file-upload.ts`). Same lazy, nullable arrangement as `workspaceListing`.
+	 */
+	uploads?: Omit<FileUploadDeps, "log">;
+	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what fills the settings
 	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
 	 */
@@ -198,6 +211,8 @@ export function registerBootServices(
 		openExternal,
 		copyToClipboard,
 		openFile,
+		workspaceListing,
+		uploads,
 		providerListings,
 		clineAccount,
 		providerModels,
@@ -502,6 +517,28 @@ export function registerBootServices(
 		...(openFile ? { openFile } : {}),
 		workspaceRoot: () => primaryWorkspaceRoot(store.get()),
 		log: (message) => logger.warn(`[file] ${message}`),
+	});
+
+	// The `@` menu in the chat input. Without this the button opens and every keystroke answers an error, which is
+	// how a phone reads as "this feature is missing" even though the workspace it wants to point at is right there.
+	// Registered unconditionally — with no target attached it answers why the list is empty, so the method is on the
+	// router either way (see test/rpc-surface-parity.test.ts).
+	const fileSearch = registerFileSearchService(router, {
+		target: workspaceListing?.target ?? (() => null),
+		...(workspaceListing?.workspaceRoot ? { workspaceRoot: workspaceListing.workspaceRoot } : {}),
+		log: (message) => logger.warn(`[file] ${message}`),
+	});
+
+	// ...and the "+" button's file picker. The page reads bytes off Android's storage framework and hands them here,
+	// because the agent's tools can only open what is inside the workspace. Registered unconditionally for the same
+	// reason as the search above: with no target it answers why nothing was attached.
+	registerFileUploadService(router, {
+		target: uploads?.target ?? (() => null),
+		...(uploads?.workspaceRoot ? { workspaceRoot: uploads.workspaceRoot } : {}),
+		log: (message) => logger.warn(`[file] ${message}`),
+		// A write into the workspace makes every cached listing stale, and the picker should find the new file on the
+		// very next keystroke rather than after its TTL.
+		onWritten: () => fileSearch.clearListings(),
 	});
 
 	/** Shared by the two spellings of "open this link", so their error text cannot drift apart. */

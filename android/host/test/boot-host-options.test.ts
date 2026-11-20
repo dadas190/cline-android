@@ -143,3 +143,38 @@ describe("boot.js -> startHost options", () => {
 		expect(bootSource).toMatch(/shell: \{ runCommand: runCommand \}/);
 	});
 });
+
+/**
+ * The other half of the same seam: `boot.js` ↔ `ClineNativeBridge.kt`.
+ *
+ * Bulk file transfer crosses three languages — Kotlin serves the bytes, boot.js wraps them as functions, and
+ * `exec/transfer.ts` composes a curl command for the target to dial. Nothing typechecks any of the pairs: an unbound
+ * name in Kotlin is `undefined` on `globalThis.ClineNative`, which the host reads as "this build cannot transfer" and
+ * quietly goes back to chunking an 8 MB attachment over a hundred commands. So every name is pinned on both sides here.
+ */
+describe("boot.js -> ClineNative transfer calls", () => {
+	const bridgeSource = read("../../app/src/main/kotlin/ai/cline/host/ClineNativeBridge.kt");
+
+	it("declares the option the app fills in, and boot.js passes it under that key", () => {
+		expect(hostStartOptionKeys(entrySource)).toContain("transfer");
+		expect(bootSource).toMatch(/transfer: createTransferBridge\(\)/);
+	});
+
+	it("binds every method the host's transfer bridge calls", () => {
+		for (const name of ["stageBytes", "openSlot", "takeSlotText", "takeSlotBase64", "dropSlot"]) {
+			expect(bridgeSource, `ClineNativeBridge.kt no longer binds ${name}`).toContain(`"${name}"`);
+			expect(bootSource, `boot.js no longer calls native.${name}`).toContain(`native.${name}(`);
+		}
+	});
+
+	it("never calls a ClineNative method Kotlin does not bind", () => {
+		const called = [...bootSource.matchAll(/native\.([A-Za-z_$][\w$]*)\s*\(/g)].map((match) => match[1]);
+		expect(called.length, "boot.js no longer calls anything on ClineNative — update this test").toBeGreaterThan(0);
+		for (const name of new Set(called)) {
+			expect(bridgeSource, `boot.js calls native.${name}(), which ClineNativeBridge.kt never binds`).toContain(
+				`"${name}"`,
+			);
+		}
+	});
+});
+

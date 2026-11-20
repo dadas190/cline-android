@@ -740,8 +740,9 @@ Things that are deliberate, and easy to undo by accident:
 - **Never prompt.** `BatchMode=yes` plus `ConnectTimeout`: a password or host-key question inside `RUN_COMMAND` has no
   terminal to answer on, so the command would hang until Termux's watchdog killed it.
 - **`termux-open` is not wrapped.** Opening a file raises an Android viewer, so it runs on the phone: for a distro the
-  guest path is translated to its `installed-rootfs/<distro>/…` location, and for SSH the host says plainly that the
-  file is not on this device rather than inventing a path. See `exec/open-file.ts` (`openCommandFor`).
+  guest path is translated into that container's rootfs (`$PREFIX/var/lib/proot-distro/containers/<distro>/rootfs/…`,
+  proot-distro 5.x), and for SSH the host says plainly that the file is not on this device rather than inventing a path.
+  See `exec/open-file.ts` (`openCommandFor`).
 - **The fs shim follows the workspace.** `boot.js` builds the same transport from `targetJson` and routes the shim's
   reads through `runProjectCommand`, because `.clinerules` and skills live where the project does. `runCommand` itself
   stays raw for the `termux-open` reason above — which is why both exist side by side, pinned by
@@ -1330,10 +1331,106 @@ that from adb needs the approval probes in the table earlier, since every tool a
   checks are two things a unit test cannot make: that a diff fits a phone screen once paths are relative, and that
   `termux-open` actually raises a viewer for a workspace file.
 
+## Bulk file transfer over loopback
+
+A file that travels through `com.termux.RUN_COMMAND` travels as base64 inside a shell command: the script is one argv
+string capped at 128 KiB and the reply is one Binder transaction, so writes chunk at ~72 KiB and reads truncate at ~96 KiB.
+The encoding costs nothing — bash starts in ~2 ms and base64 of a megabyte is microseconds — the *round trips* are the
+entire cost, and an 8 MB attachment was over a hundred of them, serialized, with nothing on screen while they ran.
+
+So the bytes go somewhere else. `LoopbackTransferServer.kt` holds them on `127.0.0.1:<random port>` under a one-shot
+token, and the target's own `curl` moves the whole payload in **one** command: `GET` for a write (the app staged bytes),
+`PUT` for a read (the target pushes them back). The host half is `android/host/src/exec/transfer.ts`, which composes the
+scripts and maps each framed failure onto a sentence.
+
+The route reaches the tools through one injected object: `createLoopbackMover()` builds a `BulkMover` (`read` /
+`readBytes` / `readText` / `write`, each returning `null` for "this target has no bulk route") and `javet-entry.ts` hands
+it to `TermuxRunCommandBackend` as its `bulk` option. So patching a file, reading one through the fs shim, and saving an
+attachment all pick the same route under the same rule — nothing about bulk-ness is specific to uploads any more. Reads use
+it whenever the file is bigger than one command's page (the chunked path truncates at ~96 KiB), and a `readText` range that
+would have been clipped now fetches the whole file and slices locally, which is what the model used to get from a desktop.
+
+- **A short read is an error, not content.** The chunked reader used to hand back the truncated buffer, so `apply_patch`
+  patched a partial file and reported success — and `readFileStrippingUtf8Bom` on a log made the model believe it had read
+  the log. A read now throws unless the target proves the file genuinely shrank between the size check and the fetch.
+- **A write that races an edit is refused.** A caller that read the file passes what it saw (`WriteExpectations`: size and
+  `stat -c %Y`) into `writeBytes`; the script checks both against the target *before* a payload byte moves and answers
+  `changed_on_target` rather than overwriting. The patch engine gets this for free because its reads go through
+  `readBytesWithState`.
+
+- **The destination only ever appears via `mv`.** curl writes a sibling temp (`<dir>/.cline-xfer-<token>`), the target
+  reports `wc -c`, and only an exact size match renames — so a blocked or truncated transfer cannot leave a half-file at
+  a real path. Temps are swept by `sweepScript` (30 min) because an app that is killed never cleans up after itself.
+- **`-H 'Expect:'` is not decoration.** curl sends `Expect: 100-continue` on a large body; the server answers it, and the
+  client still suppresses it, because either half alone leaves PUT failing with curl error 52 on some devices.
+- **A script's stdout is its frame channel — nothing else may print there.** `parseFrame` only recognises a frame at offset
+  0, and curl writes a *response body* to stdout unless redirected. The slot answers a PUT with `{"bytes":N}`, so the read
+  script needs `-o /dev/null`; without it every bulk read failed with "the transfer did not finish cleanly" while unit tests
+  stayed green (the fake bridge never echoes a body). Failure now reports the exit code and a scrubbed excerpt of what the
+  target printed, because this route has no fallback to hide behind.
+- **Slots are short-lived and loopback-only**: 60 s TTL, dropped by the host the moment its command returns, and a peer
+  whose address is not loopback is closed without a response. The token appears in a URL, so it is never logged.
+- **A blocked route says so.** `curl` ships in Termux's bootstrap, so failure means something unusual — a firewall app or
+  work-profile VPN dropping loopback, a stripped install with no curl — and there is deliberately *no* fallback to chunked
+  writes on the bulk path: silently going back to a hundred commands would hide exactly the condition the user needs to see.
+- **One size rule, in one place**: `DIRECT_TRANSFER_LIMIT_BYTES` (32 KiB) in `transfer.ts`. At or below it a write rides
+  inside the command — a slot costs a round trip of its own; above it the payload goes over loopback. `file-upload.ts`
+  reads that constant instead of keeping its own threshold, and the mover answers `null` (chunked path) rather than
+  throwing when a target has no listener.
+- **A distro's write lands on Termux's filesystem**, at `…/proot-distro/containers/<distro>/rootfs/<guest path>`, and runs
+  on the *raw* Termux channel — wrapping it in `proot-distro login` would look for a guest path that is not there. SSH
+  targets have no loopback route at all (nothing out there can dial the phone) and keep chunked writes; native SFTP is the
+  route for them, still to do.
+
+The seam crosses three languages — Kotlin serves, `boot.js` wraps it as `HostStartOptions.transfer`, `transfer.ts` dials
+it — and nothing typechecks any pair, so every name is pinned in `test/boot-host-options.test.ts` alongside the JS↔Kotlin
+`ClineNative` calls. Script shapes and failure mapping are in `test/transfer.test.ts`; routing in `test/file-upload.test.ts`.
+
+**Measured on a device** (emulator, Termux workspace): one RUN_COMMAND round trip costs ~380 ms regardless of what it
+carries — a 4 KB chunked write took 391 ms, a 2 MB loopback transfer 374 ms. So the win scales with size: 2 MB goes from
+~28 commands (~11 s) to one, and an 8 MB pick from ~113 (~44 s) to one. Reads moved the same way and got *correctness* out
+of it: `probe=writebig:2048` writes 2 MiB and reads every byte back through the backend in **353 ms**, byte-exact
+(`mismatchAt: -1`, NULs intact), where the chunked path could not return more than ~96 KiB at all.
+
+Two ways to re-verify on a device, both without an agent turn: `python android/tmp/cdp/upload_probe.py <bytes> <name>`
+drives `FileService/uploadFiles` (the write route through the picker's code path), and
+`adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe 'writebig:<KB>'` runs the write-then-read-back
+check. Read logcat for `ClineTransfer` / `[transfer]` / `probe writebig`; a probe delivered while the app is backgrounded
+can be dropped, so re-send it if nothing appears.
+
+**Measured per target.** `python android/tmp/cdp/perf_probe.py --label <target> --upload NAME:KIND:KB` sends a pick through
+the page's own channel and times the whole round trip (base64 frame included). Every write landed byte-exact at mode 0600.
+
+| A 3 MiB attachment | Termux direct | proot (alpine) | SSH† | route |
+| --- | --- | --- | --- | --- |
+| text    | 1.08 s cold / 0.53 s | 0.90 s | 2.41 s | bulk loopback in one command — everything except SSH |
+| binary  | 0.53 s | 0.55 s | 2.27 s | |
+| image bytes | 0.53 s | 0.54 s | 2.27 s | |
+
+† The emulator's user-mode networking was dead during this run (no DNS, no route to the host), so the SSH column came from a
+real `sshd` running on the device — Termux's own, listening on `127.0.0.1:2224`. That flatters a real network hop; what it
+isolates is the route. SSH still chunks (~42 commands for 3 MiB), which is the ~4× it costs over loopback at this size, and
+it is the argument for native SFTP.
+
+The `@` menu over a folder holding three ~3 MiB files answers in tens of milliseconds everywhere: a listing carries entry
+names, not bytes.
+
+| Typing `@…` | Termux | proot | SSH |
+| --- | --- | --- | --- |
+| `p` — everything at the root | 205 ms | 350 ms | 113 ms |
+| `perf/` — scoped `ls` | 35 ms | 153 ms | 44 ms |
+| `perf/sc`, `notes` — cache hit | 5 ms, 4 ms | 2 ms, 3 ms | 3 ms, 3 ms |
+
+Through the real `+` sheet rather than the RPC: a 3 MiB text pick reached disk **626 ms** after its frame arrived, and a
+3 MiB screenshot attached as an inline data URL in **0.18 s** without touching the workspace — images go to the model, not to
+`.cline/uploads` (`chat-view/utils/deviceFiles.ts`). The sheet's accept list is also why `.bin` cannot be picked by hand on
+any platform: binary payloads have to be driven through the RPC to exercise that shape.
+
 ## Constraints worth knowing
 
-- The Termux broadcast caps a reply around 96 KB, so reads are paginated and large writes
-  go through chunked base64 temp files rather than one command line.
+- The Termux broadcast caps a reply around 96 KB, so the *chunked* path paginates reads and splits writes into ~72 KiB
+  base64 slots. That path is now the fallback — what an SSH target still uses until native SFTP exists — not the default
+  for Termux or a distro, which move payloads over loopback in one command.
 - Budgets belong to the caller: `exec` does not clip, because a read frame reserves room
   for its header and clipping at one global size makes truncation undetectable.
 - Javet's Node runtime is the only credible way to run the SDK on-device; V8 alone cannot

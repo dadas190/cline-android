@@ -1,0 +1,311 @@
+package ai.cline.host
+
+import android.util.Base64
+import android.util.Log
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import org.json.JSONObject
+
+/**
+ * A loopback HTTP server the execution target can talk to.
+ *
+ * The command channel this app has with Termux is text-only and one-shot: `com.termux.RUN_COMMAND` carries a script in
+ * one argv string (128 KiB) and answers with a Binder-sized result, so moving a file through it means base64 in chunks
+ * of ~72 KiB, strictly sequential — an 8 MB attachment was over a hundred round trips of visible nothing. The encoding
+ * costs nothing; the round trips are everything. So the bytes go somewhere else: this server holds them on
+ * `127.0.0.1`, and one `curl` on the target fetches (a download for the target) or pushes (an upload to us) the whole
+ * thing in a single command.
+ *
+ * Scope, stated plainly because each limit is a decision:
+ *
+ *  - **Loopback only.** The socket binds to `127.0.0.1` and a peer whose address is not loopback is closed without a
+ *    word. Nothing here is meant to be reachable from another device, and a slot token in a URL is the only thing
+ *    standing between a listener and someone's files.
+ *  - **Short-lived by construction.** A slot lives for [SLOT_TTL_MS] and the host drops it the moment its command
+ *    returns, so a token that leaks into a log line stops being an offer on its own.
+ *  - **Bounded payload.** [MAX_SLOT_BYTES] caps what one slot accepts, because an uploaded body is buffered in memory;
+ *    the alternative was writing to app storage and cleaning up after a crash, which trades a size limit for garbage.
+ *  - **One connection at a time.** Termux's runner serializes commands anyway, so a queue here would only hide that.
+ *
+ * A target that cannot reach this gets an error out of its own `curl` (`-f`), which the host turns into a sentence
+ * naming loopback: a firewall app or a work-profile VPN can block it, and there is no slower path left to fall back to,
+ * so silence would read as a broken transfer rather than a blocked one.
+ */
+class LoopbackTransferServer {
+
+	/** What a slot holds: bytes waiting to be fetched, or the promise that someone will push some. */
+	private class Slot(val staged: ByteArray?) {
+		@Volatile var uploaded: ByteArray? = null
+		@Volatile var expiresAtMs: Long = System.currentTimeMillis() + SLOT_TTL_MS
+	}
+
+	private val slots = ConcurrentHashMap<String, Slot>()
+	private val random = SecureRandom()
+
+	@Volatile private var server: ServerSocket? = null
+	@Volatile private var acceptThread: Thread? = null
+	@Volatile private var stopping = false
+
+	/** The port in use, or -1 before the first transfer asks for one. Handy in a log line; nothing branches on it. */
+	val port: Int get() = server?.localPort ?: -1
+
+	/**
+	 * Register bytes for the target to fetch. Returns JSON `{slot,url,sizeBytes}`, or `{error}` when the payload is
+	 * unusable — which includes the listener failing to start, because that is not something JS can fix and has to be
+	 * reported rather than swallowed.
+	 */
+	fun stage(name: String, base64: String): String {
+		val bytes = try {
+			Base64.decode(base64, Base64.DEFAULT)
+		} catch (error: IllegalArgumentException) {
+			return errorJson("the payload was not valid base64")
+		}
+		if (bytes.size > MAX_SLOT_BYTES) {
+			return errorJson("a transfer slot holds at most ${MAX_SLOT_BYTES / (1024 * 1024)} MB")
+		}
+		return putSlot(Slot(bytes), name)
+	}
+
+	/** Open a slot for the target to push into, holding nothing yet. Same JSON shape as [stage]. */
+	fun open(name: String): String = putSlot(Slot(null), name)
+
+	/** The uploaded body as UTF-8 text, or "" when nothing arrived. No envelope: wrapping megabytes in JSON is pure cost. */
+	fun takeText(slot: String): String = takeBytes(slot)?.toString(Charsets.UTF_8) ?: ""
+
+	/** The uploaded body as base64, for a caller that needs bytes rather than characters. */
+	fun takeBase64(slot: String): String {
+		val bytes = takeBytes(slot) ?: return ""
+		return Base64.encodeToString(bytes, Base64.NO_WRAP)
+	}
+
+	/** Stop answering this token. The host calls it the moment the command that used it returns. */
+	fun drop(slot: String) {
+		if (slot.isNotEmpty()) slots.remove(slot)
+	}
+
+	/** Close the listener. Safe to call more than once, and safe if nothing ever started. */
+	fun stop() {
+		stopping = true
+		slots.clear()
+		try {
+			server?.close()
+		} catch (error: IOException) {
+			Log.d(TAG, "closing the transfer listener raised", error)
+		}
+		server = null
+		acceptThread = null
+	}
+
+	private fun takeBytes(slot: String): ByteArray? = slots.remove(slot)?.uploaded
+
+	private fun putSlot(slot: Slot, name: String): String {
+		purgeExpired()
+		val token = token()
+		slots[token] = slot
+		val listener = ensureStarted() ?: return errorJson("could not start the transfer listener on loopback")
+		return JSONObject()
+			.put("slot", token)
+			// The name is only for the far side's temp file and its log lines. It never goes in the URL, so a filename
+			// carrying a quote or a path cannot change what the target's curl is asked to do.
+			.put("name", name)
+			.put("url", "http://127.0.0.1:${listener.localPort}/$token")
+			.put("sizeBytes", slot.staged?.size ?: 0)
+			.toString()
+	}
+
+	/** Start the listener on first use, so a device that never transfers pays for no socket and no thread. */
+	private fun ensureStarted(): ServerSocket? {
+		server?.let { return if (it.isClosed) null else it }
+		if (stopping) return null
+		return try {
+			val opened = ServerSocket(0, 16, InetAddress.getByName(LOOPBACK))
+			server = opened
+			acceptThread = Thread({ acceptLoop(opened) }, "cline-transfer").apply {
+				isDaemon = true
+				start()
+			}
+			Log.i(TAG, "transfer listener on 127.0.0.1:${opened.localPort}")
+			opened
+		} catch (error: IOException) {
+			Log.w(TAG, "cannot bind a loopback listener; bulk transfers are unavailable", error)
+			null
+		}
+	}
+
+	private fun acceptLoop(listening: ServerSocket) {
+		while (!stopping && !listening.isClosed) {
+			val connection = try {
+				listening.accept()
+			} catch (error: IOException) {
+				// A closed listener is the normal way out; anything else is worth one line and then leaving, because
+				// spinning on a dead socket would burn battery for nothing.
+				if (!stopping && !listening.isClosed) Log.w(TAG, "transfer accept failed", error)
+				return
+			}
+			try {
+				serve(connection)
+			} catch (error: Exception) {
+				// One broken client must not end the listener: the next transfer is already counting on it.
+				Log.w(TAG, "transfer request failed", error)
+			} finally {
+				runCatching { connection.close() }
+			}
+		}
+	}
+
+	private fun serve(connection: Socket) {
+		val peer = connection.inetAddress
+		if (peer == null || !peer.isLoopbackAddress) {
+			Log.w(TAG, "refused transfer request from ${peer?.hostAddress}: not loopback")
+			return
+		}
+		connection.soTimeout = SOCKET_TIMEOUT_MS
+		val input = connection.getInputStream()
+		val requestLine = readLine(input) ?: return
+		val parts = requestLine.split(" ")
+		if (parts.size < 2) return
+		val method = parts[0].uppercase()
+		val token = parts[1].trimStart('/').substringBefore('?')
+
+		var contentLength = 0
+		var expectContinue = false
+		while (true) {
+			val header = readLine(input) ?: return
+			if (header.isEmpty()) break
+			val split = header.indexOf(':')
+			if (split <= 0) continue
+			val value = header.substring(split + 1).trim()
+			when (header.substring(0, split).lowercase()) {
+				"content-length" -> contentLength = value.toIntOrNull() ?: 0
+				// curl sends this for a large body unless told otherwise. Answering it costs two lines; not answering
+				// is how a PUT ends in curl error 52, which reads like a broken app.
+				"expect" -> expectContinue = value.contains("100-continue", ignoreCase = true)
+			}
+		}
+
+		val slot = slots[token]
+		if (slot == null || slot.expiresAtMs < System.currentTimeMillis()) {
+			write(connection, statusLine(410, "Gone"), ByteArray(0), null)
+			return
+		}
+		when (method) {
+			"GET" -> {
+				val payload = slot.staged
+				if (payload == null) write(connection, statusLine(405, "Method Not Allowed"), ByteArray(0), null)
+				else write(connection, statusLine(200, "OK"), payload, "application/octet-stream")
+			}
+			"PUT", "POST" -> {
+				if (contentLength > MAX_SLOT_BYTES) {
+					write(connection, statusLine(413, "Payload Too Large"), ByteArray(0), null)
+					return
+				}
+				if (expectContinue) write(connection, statusLine(100, "Continue"), ByteArray(0), null)
+				val body = readExactly(input, contentLength)
+				slot.uploaded = body
+				write(
+					connection,
+					statusLine(200, "OK"),
+					JSONObject().put("bytes", body.size).toString().toByteArray(Charsets.UTF_8),
+					"application/json",
+				)
+			}
+			else -> write(connection, statusLine(405, "Method Not Allowed"), ByteArray(0), null)
+		}
+	}
+
+	/** Slots are dropped by the host when their command returns; this catches the ones whose command never did. */
+	private fun purgeExpired() {
+		val now = System.currentTimeMillis()
+		for ((token, slot) in slots) {
+			if (slot.expiresAtMs < now) slots.remove(token)
+		}
+	}
+
+	private fun token(): String {
+		val bytes = ByteArray(12)
+		random.nextBytes(bytes)
+		return bytes.joinToString("") { "%02x".format(it) }
+	}
+
+	/**
+	 * Read one CRLF-terminated HTTP line. Latin-1 on purpose: header names and values are ASCII by spec, and decoding a
+	 * stray byte as UTF-8 would throw halfway through parsing a request we only need enough of to answer.
+	 */
+	private fun readLine(input: InputStream): String? {
+		val buffer = ByteArrayOutputStream(96)
+		while (true) {
+			val value = input.read()
+			if (value == -1) return if (buffer.size() == 0) null else buffer.toString("ISO-8859-1")
+			if (value == '\n'.code) break
+			if (value != '\r'.code) buffer.write(value)
+			// A request line that never ends is someone else's problem, and a hostile one; stop rather than grow a
+			// buffer forever on the thread the next transfer needs.
+			if (buffer.size() > 8 * 1024) return null
+		}
+		return buffer.toString("ISO-8859-1")
+	}
+
+	/**
+	 * Read exactly [count] bytes, or whatever the peer actually sent. A short body is stored short — and then fails the
+	 * size check the host put in the target's command, which is where truncation is supposed to be caught.
+	 */
+	private fun readExactly(input: InputStream, count: Int): ByteArray {
+		if (count <= 0) return ByteArray(0)
+		val body = ByteArrayOutputStream(count.coerceAtMost(64 * 1024))
+		val chunk = ByteArray(minOf(count, 32 * 1024))
+		var read = 0
+		while (read < count) {
+			val got = try {
+				input.read(chunk, 0, minOf(chunk.size, count - read))
+			} catch (error: IOException) {
+				-1
+			}
+			if (got <= 0) break
+			body.write(chunk, 0, got)
+			read += got
+		}
+		return body.toByteArray()
+	}
+
+	private fun statusLine(code: Int, reason: String): String = "HTTP/1.1 $code $reason\r\n"
+
+	/**
+	 * One response, then the connection ends. `Connection: close` is deliberate: keep-alive would mean tracking a socket
+	 * per transfer for no gain, since curl makes exactly one request here and a lingering socket holds the accept loop.
+	 */
+	private fun write(connection: Socket, status: String, body: ByteArray, contentType: String?) {
+		val out = BufferedOutputStream(connection.getOutputStream())
+		val headers = StringBuilder(status)
+		if (status.startsWith("HTTP/1.1 100")) {
+			// An interim response has no body and no headers of its own; the blank line is what ends it.
+			headers.append("\r\n")
+		} else {
+			headers.append("Content-Length: ${body.size}\r\n")
+			if (contentType != null) headers.append("Content-Type: $contentType\r\n")
+			headers.append("Connection: close\r\n\r\n")
+		}
+		out.write(headers.toString().toByteArray(Charsets.ISO_8859_1))
+		if (body.isNotEmpty()) out.write(body)
+		out.flush()
+	}
+
+	private companion object {
+		const val TAG = "ClineTransfer"
+		const val LOOPBACK = "127.0.0.1"
+		/** Long enough for a slow target to start curl, short enough that a forgotten token stops being an offer. */
+		const val SLOT_TTL_MS = 60_000L
+		const val SOCKET_TIMEOUT_MS = 30_000
+		/** What one slot will hold in RAM. Well above any file a phone session realistically moves. */
+		const val MAX_SLOT_BYTES = 64L * 1024 * 1024
+
+		fun errorJson(message: String): String = JSONObject().put("error", message).toString()
+	}
+}
+

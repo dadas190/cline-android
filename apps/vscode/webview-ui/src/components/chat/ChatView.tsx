@@ -5,6 +5,7 @@ import { getApiMetrics, getLastApiReqTotalTokens } from "@shared/getApiMetrics"
 import { BooleanRequest, StringRequest } from "@shared/proto/cline/common"
 import { useCallback, useEffect, useMemo, useRef } from "react"
 import { useMount } from "react-use"
+import { PLATFORM_CONFIG, PlatformType } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { useShowNavbar } from "@/context/PlatformContext"
 import { useNormalizedApiConfiguration } from "@/hooks/useNormalizedApiConfiguration"
@@ -30,6 +31,7 @@ import {
 	useScrollBehavior,
 	WelcomeSection,
 } from "./chat-view"
+import { selectDeviceFilesAndImages } from "./chat-view/utils/deviceFiles"
 import {
 	hasPendingMessageConfirmation,
 	isPendingResponseUnconfirmed,
@@ -241,11 +243,15 @@ const ChatView = ({ isHidden, showAnnouncement, hideAnnouncement, showHistoryVie
 
 	const selectFilesAndImages = useCallback(async () => {
 		try {
-			const response = await FileServiceClient.selectFiles(
-				BooleanRequest.create({
-					value: selectedModelInfo.supportsImages,
-				}),
-			)
+			// A standalone build (the Android app) has no host filesystem to pick from: its file sheet returns bytes,
+			// images go to the model inline, and anything else is written into the workspace by `uploadFiles`. Both
+			// answer the same pair of arrays, so everything below this is unaware of which picker produced them. An
+			// unknown capability means "cannot see images", which is how the host's own picker treats it.
+			const imagesAllowed = selectedModelInfo.supportsImages === true
+			const response =
+				PLATFORM_CONFIG.type === PlatformType.STANDALONE
+					? await selectDeviceFilesAndImages(imagesAllowed)
+					: await FileServiceClient.selectFiles(BooleanRequest.create({ value: imagesAllowed }))
 			if (response && imagesOnly) {
 				response.values2 = []
 			}

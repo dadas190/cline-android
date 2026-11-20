@@ -135,6 +135,8 @@ export type ExecutionTargetErrorCode =
 	| "outside_workspace"
 	| "channel_unavailable"
 	| "unsupported"
+	/** The file on the target is not the one that was read: something else wrote it between the read and the write. */
+	| "changed_on_target"
 	| "failed";
 
 export interface ExecutionBackend {
@@ -145,12 +147,55 @@ export interface ExecutionBackend {
 	stat(path: string): Promise<FileStat>;
 	listDirectory(path: string): Promise<DirectoryEntry[]>;
 	readText(path: string, options?: ReadTextOptions): Promise<ReadTextResult>;
-	/** Byte-exact read. Chunked transparently against `capabilities.maxOutputBytes`. */
+	/** Byte-exact read. One loopback transfer where the target can reach the app, paged where it cannot. */
 	readBytes(path: string, maxBytes?: number): Promise<Uint8Array>;
-	/** Byte-exact write via chunked transfer plus an atomic rename on the target. */
-	writeBytes(path: string, data: Uint8Array): Promise<{ bytesWritten: number }>;
+	/**
+	 * A byte-exact read that also reports what the file looked like, for a caller that means to write it back.
+	 *
+	 * Optional because not every backend can answer cheaply; `apply_patch` uses it when present and degrades to an
+	 * unguarded write when it is not.
+	 */
+	readBytesWithState?(path: string, maxBytes?: number): Promise<{ bytes: Uint8Array; state: WriteExpectations }>;
+	/** Byte-exact write, atomic on the target. Pass `expectations` to refuse clobbering a concurrent edit. */
+	writeBytes(
+		path: string,
+		data: Uint8Array,
+		expectations?: WriteExpectations,
+	): Promise<{ bytesWritten: number }>;
 	search(query: string, cwd: string, options?: SearchOptions): Promise<string>;
 	dispose(): Promise<void>;
+}
+
+/**
+ * The state the caller saw when it read the file, so a write can be refused instead of overwriting.
+ *
+ * Patching in memory means writing the whole file back, and the window between reading it and writing it is two round
+ * trips — seconds, where a desktop's is a millisecond. Anything that touched the file in that time (an editor in Termux,
+ * a build regenerating it, another tool call) would otherwise be reverted silently. A write carrying these fields checks
+ * them on the target inside the same command that renames the file into place, and fails with `changed_on_target`.
+ */
+export interface WriteExpectations {
+	sizeBytes?: number;
+	/** Seconds since the epoch, as `stat -c %Y` reports it. */
+	modifiedAtSec?: number;
+}
+
+/**
+ * Move a whole file between the phone and an execution target in one operation, whatever its size.
+ *
+ * Two implementations: loopback HTTP slots for Termux and its distros (`exec/transfer.ts`), and SFTP for a workspace on
+ * another machine. `null` answers "this target has no bulk route" — a routing decision made once per backend, never the
+ * answer to a failed transfer. A mover that tried and failed throws, because silently paging a 20 MB file through
+ * `RUN_COMMAND` as a consolation prize costs minutes and reads as the app hanging.
+ */
+export interface BulkMover {
+	write(
+		path: string,
+		bytes: Uint8Array,
+		expectations?: WriteExpectations,
+	): Promise<{ bytesWritten: number } | null>;
+	readBytes(path: string, maxBytes: number): Promise<Uint8Array | null>;
+	readText(path: string, maxBytes: number): Promise<string | null>;
 }
 
 /**

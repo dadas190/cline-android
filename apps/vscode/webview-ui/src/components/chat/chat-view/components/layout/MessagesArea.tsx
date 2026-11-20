@@ -150,16 +150,31 @@ export const MessagesArea: React.FC<MessagesAreaProps> = ({
 		}, 50)
 	}, [displayedGroupedMessages.length, lastTailTs, scrollToBottomSmooth, scrollToBottomAuto, disableAutoScrollRef])
 
-	// Re-engage auto scroll when a new turn starts streaming. In the old extension every turn start
-	// came from a webview action (send, approve, resume) whose handler reset disableAutoScrollRef;
-	// a turnState-driven start like plan -> act auto-continue has no webview-side action, so reset
-	// it here to keep the old "new turn pins to bottom" behavior.
+	// A fresh conversation always starts pinned: a reader's opt-out belongs to the transcript they
+	// were reading, and Virtuoso remounts on `key={task.ts}` anyway. Declared before the turn-phase
+	// effect so a task swap that also starts a turn pins instead of honoring the stale opt-out.
+	const prevTaskTsRef = useRef(task.ts)
+	useEffect(() => {
+		if (prevTaskTsRef.current === task.ts) {
+			return
+		}
+		prevTaskTsRef.current = task.ts
+		disableAutoScrollRef.current = false
+	}, [task.ts, disableAutoScrollRef])
+
+	// Pin to bottom when a new turn starts streaming — unless the reader has scrolled up. In the
+	// old extension every turn start came from a webview action (send, approve, resume) whose
+	// handler reset disableAutoScrollRef; a turnState-driven start like plan -> act auto-continue
+	// has no webview-side action, so pin here to keep that behavior. What this effect used to do in
+	// addition was *clear* the opt-out, and on Android — where every phase transition arrives from
+	// the host, several times a turn — that pulled anyone reading history back to the bottom once
+	// per turn. Deliberate sends re-engage following themselves (`useMessageHandlers`), and so does
+	// scrolling back down (`atBottomStateChange` above).
 	const prevTurnPhaseRef = useRef(turnState?.phase)
 	useEffect(() => {
 		const prevPhase = prevTurnPhaseRef.current
 		prevTurnPhaseRef.current = turnState?.phase
-		if (turnState?.phase === "streaming" && prevPhase !== "streaming") {
-			disableAutoScrollRef.current = false
+		if (turnState?.phase === "streaming" && prevPhase !== "streaming" && !disableAutoScrollRef.current) {
 			scrollToBottomSmooth()
 		}
 	}, [turnState?.phase, scrollToBottomSmooth, disableAutoScrollRef])

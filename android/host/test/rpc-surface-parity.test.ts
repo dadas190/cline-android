@@ -40,9 +40,12 @@ function declaredMethods(): string[] {
 			service = classMatch[1] ?? "";
 			continue;
 		}
-		// `static async name(` is a unary; `static name(` returning a disposer is a stream. Both are calls the
-		// page can make, so both have to be answered or declared unavailable.
-		const methodMatch = /^\tstatic (?:async )?([a-zA-Z]\w*)\(/.exec(line);
+		// `static async name(` is a unary; `static name(` returning a dispatcher is a stream. Both are calls the
+		// page can make, so both have to be answered or declared unavailable. Indentation is matched loosely on
+		// purpose: this file is generated and gitignored, and a generation that ran without the trailing
+		// `biome format` (4-space lines instead of tabs) made a tab-only matcher parse zero methods — every check
+		// below then passed vacuously, which is exactly what the "reads a real surface" case exists to catch.
+		const methodMatch = /^\s*static (?:async )?([a-zA-Z]\w*)\(/.exec(line);
 		if (methodMatch && service) {
 			methods.push(`${service}.${methodMatch[1]}`);
 		}
@@ -223,11 +226,11 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	},
 	{
 		reason:
-			"@-mention autocomplete and commit search run against the extension host's ripgrep and git index. The " +
-			"device reaches files through Termux, and no equivalent search index is wired.",
+			"Commit search wants the extension host's git index, and the two path helpers answer from its file watcher. " +
+			"The `@` menu's own listing does run here now: `searchFiles` walks the workspace on the execution target and " +
+			"ranks it in the host (`src/rpc/services/file-search.ts`).",
 		methods: [
 			"FileService.getRelativePaths",
-			"FileService.searchFiles",
 			"FileService.ifFileExistsRelativePath",
 			"FileService.searchCommits",
 		],

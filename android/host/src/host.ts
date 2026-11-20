@@ -101,6 +101,17 @@ export function createAndroidHost(options: {
 	/** Stored credentials the SDK holds for a provider — the Cline account token behind `cline` / `cline-pass`. */
 	storedProviderAuth?: BootServiceHooks["storedProviderAuth"];
 	/**
+	 * The execution target behind the chat input's `@` menu (see `rpc/services/file-search.ts`). Read lazily, because
+	 * the router is built before a workspace exists; omit it and the menu answers that there is nowhere to look rather
+	 * than showing an empty project.
+	 */
+	workspaceListing?: BootServiceHooks["workspaceListing"];
+	/**
+	 * Where a file picked outside the workspace (the `+` button's picker) gets written — see
+	 * `rpc/services/file-upload.ts`. Omit it and attaching a file answers that this build cannot.
+	 */
+	uploads?: BootServiceHooks["uploads"];
+	/**
 	 * Every turn-phase transition. Forwarded straight to the boot services' `TurnTracker`, which is where every phase
 	 * is decided; this host's only use for it is Android's keep-alive (a foreground service plus a wake lock, so a
 	 * minimized app keeps making progress). Omit it and turns behave exactly as they always did.
@@ -123,6 +134,8 @@ export function createAndroidHost(options: {
 		...(options.providerModels ? { providerModels: options.providerModels } : {}),
 		...(options.clineRecommendedModels ? { clineRecommendedModels: options.clineRecommendedModels } : {}),
 		...(options.storedProviderAuth ? { storedProviderAuth: options.storedProviderAuth } : {}),
+		...(options.workspaceListing ? { workspaceListing: options.workspaceListing } : {}),
+		...(options.uploads ? { uploads: options.uploads } : {}),
 		...(options.onTurnState ? { onTurnState: options.onTurnState } : {}),
 	});
 	if (options.agent) {

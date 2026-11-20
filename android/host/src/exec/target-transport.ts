@@ -475,17 +475,22 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
 /**
  * Where a proot distro's filesystem sits from Termux's side.
  *
- * proot-distro installs each rootfs under a fixed path in Termux's home, so a guest path maps onto a real Termux
- * path by prefixing it. Only one thing needs this: opening a file for the user has to name it where Android's viewer
- * can read it, and inside the guest there is nothing that can hand a file to Android.
+ * proot-distro 5.x assembles each container from OCI layers under `$PREFIX/var/lib/proot-distro/containers/<name>/`
+ * and the guest root is the `rootfs` directory inside it. Read off a device rather than assumed: that path holds
+ * `cache`, `containers`, `locks` and `sessions`, while upstream documents the older `installed-rootfs/<name>` tree as
+ * something it re-roots into this layout on restore. The base used to be `files/home/usr/.../installed-rootfs`, which
+ * exists on no install — so anything naming a distro path through it (see `exec/open-file.ts`) pointed at nothing.
+ *
+ * Only one thing needs this: opening a file for the user has to name it where Android's viewer can read it, and inside
+ * the guest there is nothing that can hand a file to Android.
  */
-export const PROOT_ROOTFS_PREFIX = "/data/data/com.termux/files/home/usr/var/lib/proot-distro/installed-rootfs";
+export const PROOT_CONTAINERS_DIR = "/data/data/com.termux/files/usr/var/lib/proot-distro/containers";
 
 /** Translate a guest path to its Termux-side location, or undefined when the distro name is unusable. */
 export function prootRootfsPath(distro: string | undefined, guestPath: string): string | undefined {
 	if (!distro || !DISTRO_NAME.test(distro) || !guestPath.startsWith("/")) {
 		return undefined;
 	}
-	return `${PROOT_ROOTFS_PREFIX}/${distro}${guestPath}`;
+	return `${PROOT_CONTAINERS_DIR}/${distro}/rootfs${guestPath}`;
 }
 

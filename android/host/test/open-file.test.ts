@@ -63,8 +63,8 @@ describe("openCommandFor", () => {
 		const plan = openCommandFor(profile({ kind: "termux-proot", prootDistro: "debian" }), "/root/app/notes.md");
 
 		expect(plan).toEqual({
-			command: `termux-open '/data/data/com.termux/files/home/usr/var/lib/proot-distro/installed-rootfs/debian/root/app/notes.md'`,
-			shownAs: "/data/data/com.termux/files/home/usr/var/lib/proot-distro/installed-rootfs/debian/root/app/notes.md",
+			command: `termux-open '/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/app/notes.md'`,
+			shownAs: "/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/app/notes.md",
 		});
 	});
 
@@ -93,7 +93,7 @@ describe("createFileOpener", () => {
 
 		expect(projectCalls).toEqual([]);
 		expect(deviceCalls).toHaveLength(1);
-		expect(deviceCalls[0]).toContain("installed-rootfs/debian/root/app/notes.md");
+		expect(deviceCalls[0]).toContain("containers/debian/rootfs/root/app/notes.md");
 	});
 
 	test("uses the workspace backend when there is no separate device one — the Termux case", async () => {

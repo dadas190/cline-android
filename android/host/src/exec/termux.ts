@@ -17,6 +17,7 @@
 
 import { randomBytes } from "node:crypto";
 import type { ShellChannel } from "./channel";
+import { DIRECT_TRANSFER_LIMIT_BYTES, preconditionLines, preserveModeLines } from "./transfer";
 import {
 	chunkCount,
 	decodeBase64,
@@ -41,6 +42,7 @@ import {
 	DEFAULT_FILE_READ_MAX_BYTES,
 	DEFAULT_SEARCH_MAX_MATCHES,
 	ExecutionTargetError,
+	type BulkMover,
 	type DirectoryEntry,
 	type ExecRequest,
 	type ExecResult,
@@ -51,6 +53,7 @@ import {
 	type ReadTextOptions,
 	type ReadTextResult,
 	type SearchOptions,
+	type WriteExpectations,
 } from "./types";
 
 /** Bytes sniffed for NULs when deciding whether a file is binary. */
@@ -64,6 +67,14 @@ export interface TermuxBackendOptions {
 	defaultTimeoutMs?: number;
 	/** Skip the workspace confinement check (used by the target-picker "test" action). */
 	enforceWorkspace?: boolean;
+	/**
+	 * The bulk route for this target, when it has one: loopback slots for Termux and a distro, SFTP for a remote host.
+	 *
+	 * Injected rather than composed here because only the caller knows what the phone can reach — this file builds POSIX
+	 * scripts and knows nothing about where they are delivered. Without it the backend stays exactly what it was: every
+	 * payload chunked through the command channel.
+	 */
+	bulk?: BulkMover;
 }
 
 export class TermuxRunCommandBackend implements ExecutionBackend {
@@ -73,12 +84,14 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 	private readonly channel: ShellChannel;
 	private readonly defaultTimeoutMs: number;
 	private readonly enforceWorkspace: boolean;
+	private readonly bulk?: BulkMover;
 	private rgAvailable?: boolean;
 	private disposed = false;
 
 	constructor(options: TermuxBackendOptions) {
 		this.profile = options.profile;
 		this.channel = options.channel;
+		this.bulk = options.bulk;
 		const maxOutputBytes = options.maxOutputBytes ?? 96 * 1024;
 		const maxInputBytes = options.maxInputBytes ?? 96 * 1024;
 		this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
@@ -230,6 +243,21 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 		// The script asks for one byte more than the budget, so reaching the cap is a
 		// definitive "there is more content" signal instead of a guess.
 		const truncated = toBytes(rawBody).byteLength > budget;
+		// A file too big for one command's stdout used to come back cut in half with only a log line to say so — and the
+		// model had no way to tell that from the whole file. Now the same range is fetched over the bulk route, which has
+		// no such ceiling. Small files never get here, so they pay nothing for the guarantee.
+		if (truncated && this.bulk) {
+			const whole = await this.bulk.readText(target, maxBytes);
+			if (whole !== null) {
+				return {
+					content: sliceLines(whole, startLine, options.endLine),
+					totalLines,
+					sizeBytes,
+					binary: false,
+					truncated: false,
+				};
+			}
+		}
 		const body = truncated ? truncateToBudget(rawBody, budget).text : rawBody;
 		return {
 			content: body.replace(/\n$/, ""),
@@ -241,6 +269,19 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 	}
 
 	async readBytes(path: string, maxBytes = DEFAULT_FILE_READ_MAX_BYTES): Promise<Uint8Array> {
+		return (await this.readBytesWithState(path, maxBytes)).bytes;
+	}
+
+	/**
+	 * Read a file and report the state it was in, in the same number of commands as a plain read.
+	 *
+	 * A caller that means to write the file back needs what it saw — size and mtime — to refuse clobbering someone else's
+	 * edit. Asking separately would cost a round trip per patched file, and `readBytes` already stats the target anyway.
+	 */
+	async readBytesWithState(
+		path: string,
+		maxBytes = DEFAULT_FILE_READ_MAX_BYTES,
+	): Promise<{ bytes: Uint8Array; state: WriteExpectations }> {
 		const target = this.assertPath(path);
 		const info = await this.stat(target);
 		if (!info.exists) {
@@ -249,8 +290,30 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 		if (info.isDirectory) {
 			throw new ExecutionTargetError("is_directory", `Is a directory: ${target}`, this.profile.id);
 		}
+		const bytes = await this.readContents(target, info, maxBytes);
+		return {
+			bytes,
+			state: {
+				...(info.sizeBytes !== undefined ? { sizeBytes: info.sizeBytes } : {}),
+				// Second resolution is what `stat -c %Y` reports; an edit inside the same second as this read is the one
+				// race the guard cannot see, which is why it is a guard and not a lock.
+				...(info.modifiedAtMs !== undefined ? { modifiedAtSec: Math.floor(info.modifiedAtMs / 1000) } : {}),
+			},
+		};
+	}
+
+	private async readContents(target: string, info: FileStat, maxBytes: number): Promise<Uint8Array> {
 		const size = Math.min(info.sizeBytes ?? maxBytes, maxBytes);
 		const chunk = rawChunkSize(this.capabilities.maxOutputBytes);
+		// Anything past one command's payload comes over the bulk route: at 72 KiB per page, a 3 MB file is 42 serialized
+		// round trips (~16 s at the measured floor) where one transfer takes a fraction of a second. `null` here means
+		// "this target has no bulk route" — never "the transfer failed", which throws instead of degrading.
+		if (this.bulk && size > chunk) {
+			const moved = await this.bulk.readBytes(target, maxBytes);
+			if (moved) {
+				return moved.subarray(0, maxBytes);
+			}
+		}
 		if (size <= chunk) {
 			const script = [
 				`p=${shq(target)}`,
@@ -283,12 +346,48 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			pieces.push(piece);
 			collected += piece.byteLength;
 		}
+		if (collected < size) {
+			await this.assertReadComplete(target, collected, size);
+		}
 		return concatBytes(pieces, Math.min(collected, size));
 	}
 
-	async writeBytes(path: string, data: Uint8Array | string): Promise<{ bytesWritten: number }> {
+	/**
+	 * Refuse a short read instead of returning it.
+	 *
+	 * A page that came back empty used to end the paging loop and hand back a short buffer with nothing said about it.
+	 * That is data loss rather than an incomplete read: `apply_patch` reads through here, decodes what it got, patches it,
+	 * and writes the whole file back — so one lost page silently rewrites the user's file as its first N bytes, and the
+	 * patch even reports success. Accept a short read only when the target proves the file genuinely shrank under us (a
+	 * log being rotated); anything else throws, because the caller can retry but cannot un-truncate what it wrote.
+	 */
+	private async assertReadComplete(target: string, collected: number, expected: number): Promise<void> {
+		const now = await this.stat(target).catch(() => undefined);
+		if (now?.exists && !now.isDirectory && (now.sizeBytes ?? Number.POSITIVE_INFINITY) <= collected) {
+			return;
+		}
+		throw new ExecutionTargetError(
+			"failed",
+			`Short read of ${target}: got ${collected} of ${expected} bytes and the file is still that size, so a page was lost. Retry the read; do not write back what arrived.`,
+			this.profile.id,
+		);
+	}
+
+	async writeBytes(
+		path: string,
+		data: Uint8Array | string,
+		expectations?: WriteExpectations,
+	): Promise<{ bytesWritten: number }> {
 		const target = this.assertPath(path);
 		const bytes = toBytes(data);
+		// Above a few dozen KiB the chunked writer costs one round trip per 72 KiB — minutes for an attachment — so it
+		// goes over the bulk route. Below it, one command is already one command and the slot dance only adds ceremony.
+		if (this.bulk && bytes.byteLength > DIRECT_TRANSFER_LIMIT_BYTES) {
+			const moved = await this.bulk.write(target, bytes, expectations);
+			if (moved) {
+				return moved;
+			}
+		}
 		const dir = parentDir(target);
 		const transferId = randomBytes(6).toString("hex");
 		const b64Path = `${dir}/.cline-write-${transferId}.b64`;
@@ -324,10 +423,13 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			}
 		}
 
-		// Decode then rename: a partially written file never appears at the target path.
+		// Decode then rename: a partially written file never appears at the target path. The guards run before the rename,
+		// so a refused write leaves the user's file exactly as it was.
 		const finalize = [
+			...preconditionLines(target, expectations),
 			`base64 -d ${shq(b64Path)} > ${shq(tmpPath)} || { ${frameError("failed")}; exit 0; }`,
 			`rm -f ${shq(b64Path)}`,
+			...preserveModeLines(target, tmpPath),
 			`mv -f ${shq(tmpPath)} ${shq(target)}`,
 			// Read the size back from the target so the caller can trust the write.
 			`w=$(wc -c < ${shq(target)} 2>/dev/null | tr -d '[:space:]')`,
@@ -339,6 +441,12 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			throw new ExecutionTargetError("failed", `Failed to write ${target}: ${finalResult.stderr}`, this.profile.id);
 		}
 		const frame = parseFrame(finalResult.stdout);
+		// A guard inside the script refused the write. Without this branch the missing `written=` field would fall
+		// through and report success — a silent no-op on a file the user still believes they own.
+		if (frame?.kind === "error") {
+			await this.cleanup(b64Path, tmpPath);
+			throw errorFromCode(frame.fields[0] ?? "failed", target, this.profile.id);
+		}
 		const written = frame?.kind === "meta" ? parseNumber(toRecord(frame.fields).written) : undefined;
 		if (written !== undefined && written !== bytes.byteLength) {
 			throw new ExecutionTargetError(
@@ -464,6 +572,18 @@ function errorFromCode(
 			return new ExecutionTargetError("is_directory", `Is a directory: ${path}`, targetId);
 		case "too_large":
 			return new ExecutionTargetError("too_large", `File is larger than the read limit: ${path}`, targetId);
+		case "permission_denied":
+			return new ExecutionTargetError(
+				"permission_denied",
+				`The workspace would not accept changes to ${path}`,
+				targetId,
+			);
+		case "changed_on_target":
+			return new ExecutionTargetError(
+				"changed_on_target",
+				`${path} changed on the target after it was read, so this write was refused rather than overwrite that change. Read it again and reapply.`,
+				targetId,
+			);
 		default:
 			return new ExecutionTargetError("failed", `Failed to read ${path} (${code})`, targetId);
 	}
@@ -481,6 +601,17 @@ function concatBytes(pieces: readonly Uint8Array[], total: number): Uint8Array {
 		offset += Math.min(piece.byteLength, remaining);
 	}
 	return out;
+}
+
+/**
+ * Lines `[startLine, endLine]` of a file already read whole.
+ *
+ * Mirrors what the paged `sed -n 'a,bp'` returns, including the rule that a trailing newline is not an extra line — the
+ * two paths have to agree or a bulk read and a chunked one would hand back different content for the same request.
+ */
+function sliceLines(content: string, startLine: number, endLine: number | undefined): string {
+	const lines = content.endsWith("\n") ? content.slice(0, -1).split("\n") : content.split("\n");
+	return lines.slice(startLine - 1, endLine === undefined ? undefined : endLine).join("\n");
 }
 
 /** POSIX dirname without pulling platform-specific path semantics onto Windows. */
