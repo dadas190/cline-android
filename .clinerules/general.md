@@ -269,7 +269,10 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `lost <dir> mid-write; re-creating and staging again`, which is how it was verified (delete `.cline` between two uploads).
   Note this emulator lies about directory contents in **both** directions — a folder the app just created, or just deleted,
   can still read as the opposite for a second or two — so confirm a target-side listing with a second call before concluding
-  anything from one.
+  anything from one. And **a new remote file keeping the server's umask is a decision, not an oversight**: an explicit
+  `chmod 0644` in the promote script was considered and declined (loopback and chunked inherit umask too, so an explicit mode
+  would make SSH writes disagree with every other route, and it would expose attachments on shared hosts), while `chown`
+  needs privilege the session does not have. Do not re-propose either.
 - **An uploaded file reaches the model as inlined text, so the copy inside the workspace is for the *tools*, not the
   prompt.** Core turns `userFiles` paths into `{type:"file", path, content}` with `loadUserFileContent`
   (`sdk/packages/core/src/runtime/host/local/user-files.ts`): `node:fs` stat + `readFile(path,"utf8")`, ≤20 MB, and it

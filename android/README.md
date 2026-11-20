@@ -1411,9 +1411,13 @@ on the chunked path rather than getting a mover that would throw).
   that retry safe where retrying a command would not be. Verified on device by deleting `.cline` between two uploads:
   `logcat -s ClineNativeSsh` says `lost /…/.cline/uploads mid-write; re-creating and staging again` and the second upload
   lands byte-exact (`ls` shows 65536 of 65536).
-- **A new file takes the server's umask.** Replacing a file keeps its mode (tested); creating one does what `fs.writeFile`
-  on a desktop or an editor over ssh does. On a shared host that means an attachment written into `.cline/uploads` is as
-  readable as anything else the user creates there — worth knowing, not something this route should silently override.
+- **A new file takes the server's umask — by decision.** Replacing a file keeps its mode (tested); creating one does what
+  `fs.writeFile` on a desktop or an editor over ssh does. An explicit `chmod 0644` in the promote script would cost nothing —
+  that shell is already running and already carries `preserveModeLines` for the replace case — but it was declined: it would
+  make remote SSH writes disagree with both other routes (loopback `curl` and chunked base64 inherit umask too), and on a
+  shared host it publishes an attachment to every account where the operator's `077` chose otherwise. `chown` is not on the
+  table at all: it needs privilege an unprivileged session does not have, and the owner is already the user whose tools read
+  the file.
 
 The seam crosses three languages — Kotlin serves, `boot.js` wraps it as `HostStartOptions.transfer` (and `sftp`, for a remote
 workspace), `transfer.ts` / `sftp.ts` drive it — and nothing typechecks any pair, so every name is pinned in
