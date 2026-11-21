@@ -52,14 +52,26 @@ export interface McpServerView {
  */
 export interface McpPort {
 	servers(): readonly McpServerView[];
+	/** False when this host has no way to run a process on the workspace target, so stdio servers cannot start. */
+	canRunStdio?(): boolean;
 	/** Fires after anything that changes `servers()` — a connect, a failure, an edit. Returns the unsubscribe. */
 	onChanged(listener: () => void): () => void;
 
+	/**
+	 * Writes a new entry into the settings file and connects to it. Give it a `url` for an http transport or a `command`
+	 * for a process on the workspace target; `cwd` overrides where that process starts and `persistent` keeps it up while
+	 * the app is idle instead of closing it when the last turn's grace period ends.
+	 */
 	addServer(input: {
 		name: string;
-		url: string;
+		url?: string;
 		transport?: string;
 		headers?: Record<string, string>;
+		command?: string;
+		args?: readonly string[];
+		env?: Record<string, string>;
+		cwd?: string;
+		persistent?: boolean;
 	}): Promise<void>;
 	deleteServer(name: string): Promise<void>;
 	setDisabled(name: string, disabled: boolean): Promise<void>;
@@ -84,6 +96,22 @@ export interface McpPort {
 	 * report that no MCP tools exist.
 	 */
 	waitForInitialConnect?(timeoutMs: number): Promise<void>;
+
+	/**
+	 * Awaited with `waitForInitialConnect` at the start of each turn: brings up whatever is configured but not connected —
+	 * stdio servers included, since those are deliberately not started at boot — and marks the runtime busy so an idle
+	 * teardown cannot fire mid-conversation. Optional because a fake port has nothing to bring up.
+	 */
+	verifyBeforeTurn?(budgetMs?: number): Promise<void>;
+
+	/**
+	 * Called when an MCP screen is opened (the settings view, or the chat's servers popover). Brings up every enabled server
+	 * that is down — stdio bridges included, since those are deliberately not started at boot — so the rows report what a
+	 * server can do instead of sitting on "not connected" until the next message. Callers must not await it: the panel needs
+	 * its list immediately, and connects arrive over `subscribeToMcpServers` as they finish. Optional because a fake port has
+	 * nothing to bring up.
+	 */
+	wakeForUi?(budgetMs?: number): Promise<void>;
 
 	dispose(): Promise<void>;
 }

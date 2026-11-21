@@ -574,8 +574,14 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				// every message. Measured on device: a reachable server settles well inside this (initialize→tools/list ≈ 0.7s).
 				...(options.mcp
 					? {
-							beforeStart: () =>
-								Promise.resolve((options.mcp as McpPort).waitForInitialConnect?.(2_500)).catch(() => undefined),
+							beforeStart: async () => {
+								const mcp = options.mcp as McpPort;
+								await Promise.resolve(mcp.waitForInitialConnect?.(2_500)).catch(() => undefined);
+								// ...then whatever the file gained since boot, stdio included: a local server added from the form
+								// starts here rather than at launch, so its tools are in this message. Capped, and a server
+								// that will not start is left alone for a minute afterwards.
+								await Promise.resolve(mcp.verifyBeforeTurn?.(5_000)).catch(() => undefined);
+							},
 						}
 					: {}),
 				log: (message) => log("info", message),

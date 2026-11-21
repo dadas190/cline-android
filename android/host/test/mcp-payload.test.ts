@@ -12,6 +12,7 @@ import {
 	mcpServersPayload,
 	normalizeRemoteUrl,
 	normalizeServerName,
+	normalizeStdioLaunch,
 	normalizeTimeoutSeconds,
 	normalizeTransportType,
 	serverConfigJson,
@@ -139,9 +140,37 @@ describe("normalizeTransportType", () => {
 		expect(normalizeTransportType("http")).toBe("streamableHttp");
 	});
 
-	test("says why stdio cannot be added here", () => {
-		expect(() => normalizeTransportType("stdio")).toThrow(/process this app cannot start/);
-		expect(() => normalizeTransportType("websocket")).toThrow(/use sse or streamableHttp/);
+	test("reads stdio as a transport and rejects anything else", () => {
+		expect(normalizeTransportType("stdio")).toBe("stdio");
+		expect(() => normalizeTransportType("websocket")).toThrow(/use sse, streamableHttp or stdio/);
+	});
+});
+
+describe("normalizeStdioLaunch", () => {
+	test("takes the command with its args and environment", () => {
+		const launch = normalizeStdioLaunch({
+			command: "  node  ",
+			args: ["/data/server.js", "--verbose"],
+			env: { API_KEY: "sk-test" },
+		});
+
+		expect(launch).toEqual({
+			command: "node",
+			args: ["/data/server.js", "--verbose"],
+			env: { API_KEY: "sk-test" },
+			persistent: false,
+		});
+	});
+
+	test("keeps a server up across idle only when asked", () => {
+		expect(normalizeStdioLaunch({ command: "node", persistent: true }).persistent).toBe(true);
+	});
+
+	test("refuses what could not be put on a command line", () => {
+		expect(() => normalizeStdioLaunch({ command: "  " })).toThrow(/needs a command/);
+		expect(() => normalizeStdioLaunch({ command: "node\nrm -rf /" })).toThrow(/newline/);
+		expect(() => normalizeStdioLaunch({ command: "node", args: ["a\nb"] })).toThrow(/Argument 1 cannot contain a newline/);
+		expect(() => normalizeStdioLaunch({ command: "node", env: { "9BAD": "x" } })).toThrow(/environment variable/);
 	});
 });
 

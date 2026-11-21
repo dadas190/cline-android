@@ -25,6 +25,51 @@ This file is the secret sauce for working effectively in this codebase. It captu
 
 ## Android app (`android/`): building, emulator, WebView debugging
 
+- **`RUN_COMMAND` has no timeout extra, cannot stream, and `background=true` does not detach** — it only selects the headless
+  `AppShell` runner (`RunCommandService.java:107-109`). The 45 s ceiling is entirely ours (`DEFAULT_TIMEOUT_MS` 30 s +
+  `WATCHDOG_SLACK_MS` 15 s in `TermuxRunCommandClient.kt`), and when it fires we kill nothing and discard the real answer on
+  arrival (`onResult` returns early for a settled id). Getting a job to actually survive was three separate causes: a child
+  that **inherits stdout/stderr** keeps `AppShell`'s gobblers from ever reaching EOF, so no result is sent at all; passing a
+  `PENDING_INTENT` puts the command in Termux's documented "kill on teardown" bucket; and when Termux's task list empties its
+  service stops, the app goes cached, and Android freezes/reaps the cgroup (our own foreground service does not help — those
+  processes are Termux's UID). The fix for all three (redirect all fds, tolerate late results, `termux-wake-lock` while any job
+  lives) plus the loopback **dial-in** bridge that makes stdio MCP possible on the phone is designed in
+  `android/docs/background-execution.md`. `/dev/tcp` is compiled into stock Termux bash while node/python/netcat/socat are *not*,
+  and a **proot guest needs no `/dev/tcp` of its own**: dial from native Termux bash and
+  `exec proot-distro login <alias> -- <runtime> <&3 >&3`, since the socket arrives as inherited fds and proot shares the network
+  stack — but route stderr to a log, because proot's `proot info:` lines would otherwise land in the MCP stream. The seam that
+  makes it cheap is `McpServerClientFactory` (`sdk/packages/core/src/extensions/mcp/types.ts:143`): `InMemoryMcpManager` takes
+  any client factory, so a stdio server needs only a byte pipe — the dial-in socket on Termux, a dedicated SSH exec channel
+  remotely. Do **not** design an HTTP face in the app or SSH port forwarding for this; both are dead ends next to the pipe.
+
+- **"Declared unavailable" in `rpc-surface-parity.test.ts` is not "unreachable".** That list only guarantees a gap is *named*; the
+  shared webview still calls those methods, so `MarketplaceView` (rendered with no platform gate, `webview-ui/src/App.tsx:98`,
+  calling `getMarketplaceCatalog` on mount) shows *"No handler for MarketplaceService/getMarketplaceCatalog"* on the phone while
+  the suite stays green. Gate entries on `PlatformType.STANDALONE` — idiom in `chat-view/utils/deviceFiles.ts` — or handle them.
+  Related MCP facts: **no proto RPC creates a local/stdio server** (desktop edits JSON; `openMcpSettings` throws here with the
+  path), so an Android form needs a new `McpService.addLocalMcpServer`; phones kill connections, so reconnect at turn start
+  (`McpRuntime.refresh()`, core `manager.connectServer`) rather than trusting boot state; and stdio disconnect is budgeted at
+  250 ms graceful / 2 s forced (`extensions/mcp/client.ts:78-79`), so never wait on a polite round trip into Termux. A stdio
+  server always runs on the **workspace target** (Termux, its distro, or the SSH host) — no `target` field in the config. And MCP
+  connections are task-scoped: tear *local* bridges down after an idle grace on the existing `TurnTracker.onPhase` seam, never per
+  message (turns arrive in bursts and a cold `npx` is 3-20 s), while http(s) sockets stay up — holding one is free, rebuilding it
+  costs TCP+TLS+initialize on every message. **Three MCP clocks, never conflate them:** 10 s connect/initialize
+  (`mcp/client.ts:64`), 60 s default *per request* (settings `timeout`, seconds, clamped 1-3600 — `shared/src/mcp.ts:10-12`, editable
+  through the already-implemented `McpService.updateMcpTimeout`), and **no clock at all on process lifetime**. The 30 s figure in
+  core's comments is `HUB_DEFAULT_COMMAND_TIMEOUT_MS`, a hub RPC budget that does not apply here (Android runs runtime kind
+  `"local"`, `host/src/agent/core-factory.ts:115`), and MCP tool calls must never inherit command budgets (Termux's 45 s watchdog,
+  core's `bashTimeoutMs`) — only the launcher may. **The local stdio bridge is a raw `ServerSocket` on `127.0.0.1`** (the pattern in
+  `LoopbackTransferServer.kt:128`, but a separate listener — that one speaks minimal HTTP with one-shot slots). Plain TCP because the
+  only dialer guaranteed on the target is bash's `/dev/tcp`; UDS, websockets and duplex-HTTP all need something absent from stock
+  Termux. Kotlin stays a **dumb byte pump** (base64 over the bridge, delivered via a `settleOnHostThread`-style global) and framing
+  stays in TS — line-splitting in Kotlin would corrupt the `Content-Length` retry frame. A random token must arrive as the first line
+  before any JSON-RPC is honored (any app can dial another app's loopback port), writes serialize on one queue, and closing the socket
+  is the kill: EOF exits the server. **Ports come from `ServerSocket(0)` + `localPort`, never from picking or retrying a number** —
+  Android's ephemeral range is already 32768-60999 (measured in `/proc/sys/net/ipv4/ip_local_port_range`), probe-then-bind races with
+  everything else on the device, and a deterministic port is DoS-able by any app that binds it first. Bind *before* launching so
+  port+token ride into the command line, and one listener per server so `close()` is the whole teardown. SSH targets get no socket —
+  a dedicated exec channel *is* the pipe there.
+
 - **A `*/` inside a KDoc comment breaks the Kotlin build with a cascade of unrelated errors.** A doc line reading
   `` `filesDir/host/*.json` `` closes the comment early: `compileDebugKotlin` reports `Syntax error: Unclosed comment` at
   EOF plus bogus downstream failures in *other* files (`Unresolved reference 'WorkspaceStore'`, "Cannot infer type for
@@ -294,6 +339,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `TermuxRunCommandBackend.listDirectory` — answers nothing on BSD/macOS/BusyBox hosts, which reads as an empty project.
   The typed path is clamped to the workspace by `parseMentionQuery` and again by `joinWorkspace` before it reaches a shell.
 
+- **A pipe handle must expose every member the MCP SDK reads, and `stdin.writable` gates all of them.** `StdioMcpClient.request()`
+  and `.notify()` both do `if (!child?.stdin.writable) throw new Error('MCP server "x" is not connected.')`, so a stand-in handle
+  missing that getter fails `initialize` before a byte is written, and the client then **respawns** for its framed-protocol retry:
+  on device that was two Termux servers dialing in over one perfectly healthy socket, the panel reading "not connected", and no
+  error anywhere pointing at the flag. `@cline/core` is external in both Android bundles, so nothing typechecks
+  `createPipeChildProcess` against `ChildProcessWithoutNullStreams`, and `mcp-core-runtime.test.ts` skips itself wherever the SDK
+  isn't linked — `android/host/test/mcp-stdio-process.test.ts` (fake socket, no SDK) is what pins it. Same file also pins that
+  `stdin.end()` really closes the socket: `disconnect()` ends stdin and waits 250 ms for a `close` that never arrives otherwise.
+- **Opening an MCP screen is what starts stdio bridges** (`McpService/getLatestMcpServers` → `McpPort.wakeForUi`, debounced 2 s,
+  fired by the handler rather than awaited so the list answers now). Boot deliberately skips them and a turn-only policy left the
+  panel on "not connected" until a message went out. `subscribeToMcpServers` cannot be the open-signal — `ExtensionStateContext`
+  subscribes once for the whole app session, not per view — and there is no close signal, so teardown is the idle sweep: quiet
+  bridge 60 s + no MCP activity (turn *or* panel) 45 s.
 - **Playwright cannot attach to this WebView.** `chromium.connectOverCDP` dies with `Browser.setDownloadBehavior: Browser
   context management is not supported` (Chrome 124 WebView). Drive DevTools over the page's own websocket instead: `GET
   http://127.0.0.1:9333/json/list`, then `Runtime.evaluate` against `webSocketDebuggerUrl`.
@@ -564,6 +622,13 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `settings.json` (the whole preference slice, rewritten on each change — not a diff, so the file stays readable). The
   key list is `PERSISTED_STATE_KEYS` in `host-state.ts`; reads go through `sanitizeUserSettings` so an edited file can only
   supply preferences, never `clineMessages`/`turnState`/availability flags.
+- **A rebuilt host bundle can install and still not run: `stageAsset` compared sizes.** Kotlin copies
+  `assets/host/{cline-host.cjs,cline-core.cjs}` into `files/host/` at launch, and until this was a content hash it re-staged
+  only when the byte length differed. esbuild writes `300_000` as `3e5` and `60_000` as `6e4`, so changing a constant ships an
+  asset of exactly the same size: `adb install` said Success, the APK demonstrably contained the change (`unzip -p app-debug.apk
+  assets/host/cline-core.cjs | grep -o "CONST = [^;]*"`), and the device kept running yesterday's bundle from `files/`. Check
+  what is actually loaded with `run-as ai.cline.host sha256sum files/host/cline-core.cjs` against the local `host/dist/` file —
+  that pair, not the APK, is the truth about a device run. (`<name>.cjs.sha256` beside each copy is what re-stages now.)
 - **Detached builds: verify artifacts, never log tails.** A job detached from `run_commands` (`setsid nohup … &` inside
   `wsl.exe`, or `Start-Process`) can be killed before it writes anything, leaving the *previous* run's log behind — which
   then reads as `BUILD SUCCESSFUL` while nothing was staged. The WSL distro idles out when no console stays attached;

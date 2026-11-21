@@ -371,6 +371,8 @@ export {
 	McpSettingsMutatorPurityError,
 	McpSettingsUpdateSkippedError,
 	type McpSseTransportConfig,
+	type McpStdioLauncher,
+	type McpStdioProcess,
 	type McpStdioTransportConfig,
 	type McpStreamableHttpTransportConfig,
 	type McpToolCallRequest,

@@ -1,0 +1,466 @@
+/**
+ * A byte pipe to a process the app started on the execution target — the transport a stdio MCP server needs.
+ *
+ * **Why a socket instead of the command channel.** `com.termux.RUN_COMMAND` is one-way and one-shot: a script goes in an
+ * argv string, and stdout/stderr arrive buffered, once, when the process exits (see `android/docs/background-execution.md`).
+ * MCP needs the opposite — a request, then its response, forever, with neither side allowed to close. So the bytes go the
+ * other way round: this app binds a loopback socket, and the target *dials in* to it. That direction works from stock
+ * Termux because bash there has `/dev/tcp` built in, and it works from a proot guest by dialing from native bash and
+ * handing the connected socket to the guest runtime as stdin/stdout — a guest needs no `/dev/tcp` of its own.
+ *
+ * ```text
+ * app    : ServerSocket(0) on 127.0.0.1  <-- one accepted connection per server
+ *            token line first, then JSON-RPC both ways
+ * Termux : bash -lc 'exec 3<>/dev/tcp/127.0.0.1/<port>; printf TOKEN >&3; exec proot-distro login <d> -- node x.js <&3 >&3'
+ * ```
+ *
+ * Three things follow from that shape and are load-bearing:
+ *
+ * - **The port is the kernel's.** `ServerSocket(0)` plus `localPort`: Android's ephemeral range is already 32768-60999, so
+ *   probing a number inside it races every other socket on the device, and a fixed number can be squatted by any app.
+ * - **The token is the only thing between a loopback listener and this server's traffic.** Any app on the phone can dial
+ *   another app's loopback port, so nothing is honored until the expected first line arrives, and the socket closes if it
+ *   does not. The token rides in the command line, which Termux can see — the same trust boundary a desktop stdio server
+ *   lives inside: whatever can run your commands can already read what they pipe.
+ * - **Closing the socket is the kill.** EOF is how a well-behaved server exits; `SIGKILL` after that is the app's job, and
+ *   only of the pid it launched.
+ */
+
+import { shq } from "./shell";
+
+/** The native half of a pipe, as `ClineNativeBridge` exposes it. */
+export interface PipeNative {
+	/** Bind a loopback listener for `id`. Returns `{port,token}` or `{error}` — synchronously, because binding is. */
+	openMcpPipe?(id: string, json: string): string;
+	/** Queue bytes for the connected peer. Returns "" on success, or why it failed. */
+	writeMcpPipe?(id: string, base64: string): string;
+	/** Close the connection and the listener, and kill what was launched for it. */
+	closeMcpPipe?(id: string): void;
+	/** Fire a background command — the one that dials in. It never settles; the pipe is the channel from then on. */
+	runCommand(json: string): void;
+}
+
+/** What the caller wants running on the target. */
+export interface PipeProcessSpec {
+	/** The server's configured name; used for the log path and log lines. */
+	name: string;
+	command: string;
+	args?: readonly string[];
+	env?: Record<string, string>;
+	cwd?: string;
+	/** When set, the process runs inside this proot-distro guest rather than in native Termux. */
+	distroAlias?: string;
+	/**
+	 * Keep the bridge open however long the server has been quiet. Off by default: a live server is a process holding memory
+	 * and (with `proot-distro`) a mount, which costs battery for as long as the app runs, and the next turn pays only a fresh
+	 * launch to get it back. Set when a server is expensive to start or keeps state in memory.
+	 */
+	persistent?: boolean;
+}
+
+/** A live pipe. Bytes go out with {@link write}; incoming bytes and the close arrive on the callbacks. */
+export interface TargetPipe {
+	readonly id: string;
+	/** Send raw bytes to the server. Rejects once the pipe is closed. */
+	write(bytes: Uint8Array): Promise<void>;
+	/** Deliver every chunk received after this is set, plus anything that arrived before it. */
+	onData(listener: (bytes: Uint8Array) => void): void;
+	/** One-shot: the peer hung up, the launch failed, or {@link close} ran. `reason` is for a human. */
+	onClosed(listener: (reason: string) => void): void;
+	close(reason?: string): void;
+}
+
+/** Where the server's stderr goes. Stdout is the protocol channel, so stderr has nowhere else to go. */
+export function pipeLogPath(name: string, home = "/data/data/com.termux/files/home"): string {
+	// Slashes are already gone, but a name of ".." would otherwise produce "...log" — a hidden file that no one would ever
+	// open looking for a server's stderr. Leading dots become a dash so every log is visible with its server's name.
+	const safe = name.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^\.+/, "-");
+	return `${home}/.cline/mcp/${safe}.log`;
+}
+/**
+ * The script that starts a server and hands it this app's socket as its stdin/stdout.
+ *
+ * Written for `bash -lc` (Termux's shell), not `sh`, because `/dev/tcp` is a bash feature. Order matters: dial, prove the
+ * token, then `exec` the runtime with `<&3 >&3` so it *becomes* the process on that socket — a wrapper left in between
+ * would be the thing handed SIGPIPE when we close, and the server would keep running behind it.
+ */
+export function dialInScript(spec: PipeProcessSpec & { port: number; token: string; logPath?: string }): string {
+	const log = spec.logPath ?? pipeLogPath(spec.name);
+	const runtime = [spec.command, ...(spec.args ?? [])].map((part) => shq(part)).join(" ");
+	// `env` only when there is something to set, so a server with no variables resolves its command the plain way.
+	const envPrefix =
+		spec.env && Object.keys(spec.env).length > 0
+			? `env ${Object.entries(spec.env)
+					.map(([key, value]) => shq(`${key}=${value ?? ""}`))
+					.join(" ")} `
+			: "";
+	const launched = `${envPrefix}${runtime}`;
+	const inGuest = spec.distroAlias ? `proot-distro login ${shq(spec.distroAlias)} -- ${launched}` : launched;
+	return [
+		`exec 3<>/dev/tcp/127.0.0.1/${spec.port} || { echo cline:\\ cannot\\ reach\\ the\\ app\\ on\\ loopback >&2; exit 1; }`,
+		`printf %s ${shq(`${spec.token}\n`)} >&3`,
+		// A missing cwd is the server's problem to report, not a reason to refuse to start it.
+		spec.cwd ? `cd ${shq(spec.cwd)} 2>/dev/null || true` : "",
+		// Bash opens `2>><log>` before exec'ing anything, so a directory that does not exist kills the launch with nothing
+		// written anywhere to explain it — which is how a server that was failing at startup looked like a dead socket.
+		`mkdir -p ${shq(log.slice(0, Math.max(log.lastIndexOf("/"), 1)))} 2>/dev/null || true`,
+		`exec ${inGuest} <&3 >&3 2>>${shq(log)}`,
+	]
+		.filter((line) => line.length > 0)
+		.join("; ");
+}
+
+/** The JSON handed to {@link PipeNative.runCommand} to launch a dial-in. Background: it must never be waited on. */
+export function dialInRequest(script: string, timeoutMs = 30_000): string {
+	return JSON.stringify({ command: script, timeoutMs, background: true });
+}
+
+/**
+ * How long outbound bytes may sit queued before the pipe is declared dead, and how often it tries.
+ *
+ * The wait has to outlast a real cold start — bash, `proot-distro login`, then an interpreter import, which took 1-2 s in
+ * Alpine on device and can take longer on a loaded phone — while staying under the launch's own 30 s budget, so that the last
+ * word about a server that never dials in comes from here (with its log path) rather than from a socket nobody is holding.
+ */
+const WRITE_WAIT_MS = 25_000;
+const WRITE_RETRY_MS = 150;
+
+function toBase64(bytes: Uint8Array): string {
+	const bufferCtor = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+	if (bufferCtor) {
+		return bufferCtor.from(bytes).toString("base64");
+	}
+	let binary = "";
+	for (const byte of bytes) {
+		binary += String.fromCharCode(byte);
+	}
+	const encode = (globalThis as { btoa?: (data: string) => string }).btoa;
+	return encode ? encode(binary) : "";
+}
+
+function fromBase64(text: string): Uint8Array {
+	const bufferCtor = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+	if (bufferCtor) {
+		return new Uint8Array(bufferCtor.from(text, "base64"));
+	}
+	const decode = (globalThis as { atob?: (data: string) => string }).atob;
+	const binary = decode ? decode(text) : "";
+	const bytes = new Uint8Array(binary.length);
+	for (let index = 0; index < binary.length; index += 1) {
+		bytes[index] = binary.charCodeAt(index);
+	}
+	return bytes;
+}
+
+/**
+ * Pipes in flight, fed by `globalThis.__clineMcpPipeData` / `__clineMcpPipeClosed` — the app calling in on the host thread,
+ * which is the same settling seam `__clineSettleCommand` uses because a Javet bridge marshals primitives and nothing else.
+ */
+export class PipeRegistry {
+	private readonly pending = new Map<string, PipeRecord>();
+	/**
+	 * Per pipe: whose it is, whether the idle sweep may close it, and when bytes last moved.
+	 *
+	 * Traffic rather than a turn counter is the clock here, because it is what actually proves the server is being used — a
+	 * bridge that has carried nothing for five minutes costs memory and battery for a tool call no one has made yet.
+	 */
+	private readonly lifetime = new Map<string, { name: string; persistent: boolean; lastActivity: number }>();
+
+	constructor(
+		private readonly native: PipeNative,
+		private readonly log: (message: string) => void = () => {},
+	) {}
+
+	/** Install the global settle hooks. Idempotent; call once at startup. */
+	install(): void {
+		const globals = globalThis as Record<string, unknown>;
+		globals.__clineMcpPipeData = (id: string, base64: string): void => {
+			const entry = this.lifetime.get(id);
+			if (entry) {
+				entry.lastActivity = Date.now();
+			}
+			this.pending.get(id)?.deliver(base64);
+		};
+		globals.__clineMcpPipeClosed = (id: string, reason?: string): void => {
+			const record = this.pending.get(id);
+			if (!record) {
+				return;
+			}
+			this.pending.delete(id);
+			this.lifetime.delete(id);
+			record.finish(reason ?? "the connection closed");
+		};
+	}
+
+	/** Mark every pipe as used just now, so a sweep cannot fire while the app is doing something with them. */
+	touchAll(now = Date.now()): void {
+		for (const entry of this.lifetime.values()) {
+			entry.lastActivity = now;
+		}
+	}
+
+	/**
+	 * Names of the live pipes that have carried nothing for `timeoutMs` and did not ask to stay up.
+	 *
+	 * The caller closes them through the MCP manager rather than here: a pipe can belong to a client that is mid-request, and
+	 * only the manager can end that conversation cleanly (which then kills the process by EOF).
+	 */
+	idleNames(options: { timeoutMs: number; now?: number }): string[] {
+		const at = options.now ?? Date.now();
+		const idle: string[] = [];
+		for (const [id, entry] of this.lifetime) {
+			if (!this.pending.has(id) || entry.persistent) {
+				continue;
+			}
+			if (at - entry.lastActivity >= options.timeoutMs) {
+				idle.push(entry.name);
+			}
+		}
+		return idle;
+	}
+
+	/**
+	 * Bind a socket, launch the server against it, and hand back the pipe — synchronously, because both native calls are:
+	 * binding is instant and the launch is fire-and-forget (a background command never settles). The launcher that needs a
+	 * handle before anything has connected depends on this.
+	 *
+	 * A server that fails to start surfaces as {@link TargetPipe.onClosed} naming its stderr log, the same shape as desktop
+	 * when the binary is missing.
+	 */
+	open(spec: PipeProcessSpec): TargetPipe {
+		const id = `mcp-${spec.name}-${Date.now().toString(36)}`;
+		const answer = this.native.openMcpPipe?.(id, JSON.stringify({ name: spec.name })) ?? "";
+		const opened = parseOpen(id, answer);
+		if ("error" in opened) {
+			throw new Error(opened.error);
+		}
+		const record = new PipeRecord(id, this.native, this.log, () => {
+			const entry = this.lifetime.get(id);
+			if (entry) {
+				entry.lastActivity = Date.now();
+			}
+		});
+		this.pending.set(id, record);
+		this.lifetime.set(id, { name: spec.name, persistent: spec.persistent === true, lastActivity: Date.now() });
+
+		try {
+			this.native.runCommand(dialInRequest(dialInScript({ ...spec, port: opened.port, token: opened.token })));
+		} catch (error) {
+			this.pending.delete(id);
+			this.lifetime.delete(id);
+			this.native.closeMcpPipe?.(id);
+			throw new Error(`Could not start ${spec.name}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return record;
+	}
+
+	/** Drop every pipe — app shutdown, or a workspace change that invalidates them all. */
+	closeAll(reason: string): void {
+		for (const record of [...this.pending.values()]) {
+			record.close(reason);
+		}
+		this.pending.clear();
+		this.lifetime.clear();
+	}
+}
+
+function parseOpen(id: string, json: string): { port: number; token: string } | { error: string } {
+	if (!json) {
+		return { error: `${id}: the app did not answer when asked for a loopback socket.` };
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(json);
+	} catch {
+		return { error: `${id}: the loopback socket answer was not JSON.` };
+	}
+	const record = (parsed ?? {}) as { port?: unknown; token?: unknown; error?: unknown };
+	if (typeof record.error === "string" && record.error) {
+		return { error: record.error };
+	}
+	if (typeof record.port !== "number" || typeof record.token !== "string" || !record.token) {
+		return { error: `${id}: the loopback socket answer carried no port or token.` };
+	}
+	return { port: record.port, token: record.token };
+}
+
+/** One connected (or connecting) server. Buffering until a reader attaches is the whole point of this class. */
+class PipeRecord implements TargetPipe {
+	private dataListener?: (bytes: Uint8Array) => void;
+	private closeListener?: (reason: string) => void;
+	/** Bytes that arrived before the reader subscribed — an `initialize` reply can beat us there. */
+	private buffered: Uint8Array[] = [];
+	/**
+	 * Bytes waiting to go out, in order, each with the promise its caller got back.
+	 *
+	 * **Why this exists.** The launch is asynchronous: `open()` binds the socket and fires the command, and the server dials in
+	 * some time later (bash, then a distro login, then a Python import — 150 ms to 2 s on device). A stdio client writes
+	 * `initialize` the instant it has a handle, so that first write lands while nothing is connected yet, and the app answers
+	 * "nothing has connected to <id> yet". Treating that as fatal killed every stdio server on device ~50 ms after it started:
+	 * the client saw stdin die and retried with the framed protocol, spawning a **second** server. A real `spawn()` buffers
+	 * stdin in the kernel, so this queue is what makes the pipe behave like the handle the SDK believes it holds.
+	 */
+	private outbox: Array<{ bytes: Uint8Array; resolve: () => void; reject: (error: Error) => void }> = [];
+	/** Set by the first write that lands; from then on a failed write is a dead socket, not a server that has not arrived. */
+	private connected = false;
+	private flushing = false;
+	private retryTimer?: ReturnType<typeof setTimeout>;
+	private readonly openedAt = Date.now();
+	private closed = false;
+	private closeReason = "";
+
+	constructor(
+		readonly id: string,
+		private readonly native: PipeNative,
+		private readonly log: (message: string) => void,
+		/** Called with every outbound write so the registry's idle clock sees this pipe as used. */
+		private readonly onActivity: () => void = () => {},
+	) {}
+
+	write(bytes: Uint8Array): Promise<void> {
+		if (this.closed) {
+			return Promise.reject(new Error(`${this.id}: ${this.closeReason}`));
+		}
+		this.onActivity();
+		return new Promise<void>((resolve, reject) => {
+			this.outbox.push({ bytes, resolve, reject });
+			this.flush();
+		});
+	}
+
+	onData(listener: (bytes: Uint8Array) => void): void {
+		this.dataListener = listener;
+		const queued = this.buffered;
+		this.buffered = [];
+		for (const bytes of queued) {
+			listener(bytes);
+		}
+	}
+
+	onClosed(listener: (reason: string) => void): void {
+		this.closeListener = listener;
+		if (this.closed) {
+			listener(this.closeReason);
+		}
+	}
+
+	close(reason = "Cline closed the connection"): void {
+		try {
+			this.native.closeMcpPipe?.(this.id);
+		} catch (error) {
+			this.log(`${this.id}: closing the socket raised ${error instanceof Error ? error.message : String(error)}`);
+		}
+		this.finish(reason);
+	}
+
+	deliver(base64: string): void {
+		if (this.closed || !base64) {
+			return;
+		}
+		const bytes = fromBase64(base64);
+		if (bytes.byteLength === 0) {
+			return;
+		}
+		// Bytes arriving prove the peer is there, so anything queued can go now — before this reply is handled, so the exchange
+		// stays in the order the server sees it.
+		this.flush();
+		if (!this.dataListener) {
+			this.buffered.push(bytes);
+			return;
+		}
+		this.dataListener(bytes);
+	}
+
+	finish(reason: string): void {
+		if (this.closed) {
+			return;
+		}
+		this.closed = true;
+		this.closeReason = reason;
+		if (this.retryTimer !== undefined) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = undefined;
+		}
+		const waiting = this.outbox;
+		this.outbox = [];
+		for (const write of waiting) {
+			write.reject(new Error(`${this.id}: ${reason}`));
+		}
+		const listener = this.closeListener;
+		this.closeListener = undefined;
+		listener?.(reason);
+	}
+
+	/**
+	 * Push the queue out, stopping at the first byte that cannot go.
+	 *
+	 * Before the peer arrives a refusal is expected and only means "try again shortly"; once a write has landed, a refusal means
+	 * the socket is gone — the same event a dying child's stdin error is on a desktop, so the pipe closes and whoever is waiting
+	 * hears why rather than timing out in silence.
+	 */
+	private flush(): void {
+		if (this.closed || this.flushing || this.outbox.length === 0) {
+			return;
+		}
+		this.flushing = true;
+		try {
+			while (this.outbox.length > 0 && !this.closed) {
+				const head = this.outbox[0];
+				if (!head) {
+					break;
+				}
+				const encoded = toBase64(head.bytes);
+				if (!encoded && head.bytes.byteLength > 0) {
+					this.failAll(`${this.id}: no base64 encoder is available in this runtime`);
+					return;
+				}
+				const failure = this.native.writeMcpPipe?.(this.id, encoded);
+				if (failure) {
+					if (this.connected) {
+						this.failAll(`${this.id}: ${failure}`);
+						this.finish(failure);
+						return;
+					}
+					this.scheduleFlush();
+					return;
+				}
+				this.connected = true;
+				this.outbox.shift();
+				head.resolve();
+			}
+		} finally {
+			this.flushing = false;
+		}
+	}
+
+	/** Retry a queued write shortly, until the launch has had every chance it was given. */
+	private scheduleFlush(): void {
+		if (this.retryTimer !== undefined || this.closed) {
+			return;
+		}
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = undefined;
+			if (this.closed) {
+				return;
+			}
+			if (Date.now() - this.openedAt >= WRITE_WAIT_MS) {
+				const why = `the server never connected back to Cline within ${Math.round(WRITE_WAIT_MS / 1000)}s`;
+				this.failAll(`${this.id}: ${why}`);
+				this.finish(why);
+				return;
+			}
+			this.flush();
+		}, WRITE_RETRY_MS);
+		(this.retryTimer as unknown as { unref?: () => void }).unref?.();
+	}
+
+	/** Reject everything still queued. The caller that found the failure closes the pipe itself. */
+	private failAll(message: string): void {
+		const waiting = this.outbox;
+		this.outbox = [];
+		for (const write of waiting) {
+			write.reject(new Error(message));
+		}
+	}
+}
+

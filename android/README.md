@@ -207,37 +207,65 @@ server added on a desktop therefore appears on the phone after the next `probe=m
 (`AddRemoteServerForm` → `addRemoteMcpServer`) is written in the same shape. Read it with
 `adb shell run-as ai.cline.host cat files/.cline/data/settings/cline_mcp_settings.json`.
 
-**Only remote transports connect.** An entry with `command` (stdio) is listed, never connected, and its row says why: a
-stdio server is a child process whose stdin/stdout this runtime can neither create nor pump — the app cannot spawn into
-Termux's UID (a different user, no shared fd), and libuv never runs to move bytes even if it could. `sse` and
-`streamableHttp` both go through the same HTTP bridge as provider traffic, which needed one addition for them: a response
-the caller accepts as `text/event-stream` is marked `"stream": true`, and Kotlin then reads with **no** read timeout — an
-idle SSE channel between server-initiated messages is normal, and the 180 s default was killing it. Those streams are
-capped at 4 concurrent (`HTTP_MAX_STREAMS`) because each parks a thread forever; over the limit fails with a message the
-panel shows instead of accumulating readers silently.
+**A stdio server runs on Termux and dials back to the app.** The app cannot fork a child into Termux's UID and libuv never
+runs here, so the process is not spawned *from* the isolate — it is launched with `RUN_COMMAND` and pointed **inward**:
+`McpPipeServer.kt` binds a `ServerSocket(0)` on `127.0.0.1` per server, and `exec/pipe.ts` generates the script that dials it
+(`exec 3<>/dev/tcp/127.0.0.1/<port>`, token on the first line, then `exec <runtime> <&3 >&3`). Bash's `/dev/tcp` is why the
+dial happens in native Termux; a proot guest needs none of it, because `proot-distro login <distro> -- node server.js <&3 >&3`
+inherits the connected socket as stdin/stdout. Closing the socket is the kill: EOF exits a well-behaved server. Stderr goes to
+`~/.cline/mcp/<server>.log` in Termux's home, because stdout belongs to the protocol. Three things are load-bearing and tested
+in `test/pipe-transport.test.ts`: the port comes from the kernel (`ServerSocket(0)` + `localPort`), nothing is honored until the
+token line matches (any app can dial another app's loopback port), and the runtime is reached through `exec` so no wrapper is
+left holding the socket. `src/mcp/stdio-process.ts` then presents that pipe as the handful of `ChildProcess` members the SDK's
+client uses, injected through the launcher seam (`McpStdioLauncher`) added to `sdk/packages/core/src/extensions/mcp/client.ts`.
+**Which members those are is load-bearing and unchecked**: `request()` gates every JSON-RPC call on `child.stdin.writable`, so a
+handle that omits it fails `initialize` before a byte is written — and the client then respawns for its framed-protocol retry,
+which on device looked like two servers dialing in plus an instant *"not connected"* over a healthy socket. `@cline/core` is
+external in both bundles, so nothing compares this object to `ChildProcessWithoutNullStreams`;
+[`test/mcp-stdio-process.test.ts`](host/test/mcp-stdio-process.test.ts) (fake socket, no SDK needed) is what pins it, including
+that `stdin.end()` really closes the socket — `disconnect()` ends stdin and waits 250 ms for a `close` that never comes otherwise.
 
-**Why stdio stays a limitation, deliberately.** Two workarounds were worked through and neither holds:
+**An SSH workspace cannot have stdio servers**, and that is the transport's shape rather than a missing feature: nothing on a
+remote host can dial the phone. Those entries stay listed with `STDIO_UNSUPPORTED`, and `addLocalMcpServer` refuses with the
+same sentence before writing anything. The other route to a remote server is http(s), like everything else.
 
-- *Redirecting the server's stdin/stdout into files.* `RUN_COMMAND` returns output only when the command exits, inside a
-  Binder bundle capped at 96 KiB (`TERMUX_MAX_OUTPUT_BYTES`) — there is nothing to pump mid-session, and no fd on our side of
-  the intent to redirect. Even inside Termux, `server < in.jsonl` dies immediately: stdin is a regular file, Node sees EOF,
-  the MCP stdio transport closes, and appending later does not revive an ended stream. A named FIFO would fix the EOF
-  semantics but cannot be shared — Termux's `$HOME`/`$TMPDIR` belong to another UID under 0700, and sdcardfs/FUSE has no FIFO
-  support at all.
-- *An SSH execution target.* This is the shape that genuinely works, and it is already modelled here:
-  `RemoteEnvironmentService` (`sdk/packages/core/src/remote`) plus `ClineCore.create({ backendMode: "remote" })`, proven by
-  `apps/examples/desktop-app/scripts/verify-ssh-poc.ts`. A real Linux box spawns stdio servers natively, and the phone's
-  spawn/UID/libuv constraints stop applying to tools, terminals and files too. **Declined for now**: connecting uploads a
-  helper binary into `~/.cline/remote` on the target, and installing binaries on someone else's machine is not this app's
-  call. It would also need a Kotlin SSH transport (there is no `ssh` to exec here — `RemoteEnvironmentDependencies` is
-  injectable for exactly that) and a `globalThis.WebSocket` shim backed by OkHttp, without which `hub/client/index.ts`
-  throws "Global WebSocket is not available in this runtime".
+**What was ruled out first, and why it stayed ruled out.** *Redirecting stdio through files* cannot work: `RUN_COMMAND` returns
+output only when the command exits, inside a Binder bundle capped at 96 KiB (`TERMUX_MAX_OUTPUT_BYTES`), there is no fd on our
+side of the intent to redirect, and a regular-file stdin gives EOF immediately — the MCP transport closes and appending later
+does not revive it. A FIFO would fix the EOF semantics but cannot be shared: Termux's `$HOME`/`$TMPDIR` belong to another UID
+under 0700 and sdcardfs/FUSE has no FIFO support. *An SSH execution target* (`RemoteEnvironmentService` +
+`backendMode: "remote"`, proven by `apps/examples/desktop-app/scripts/verify-ssh-poc.ts`) still genuinely works and is still
+declined for the same reason — connecting uploads a helper binary into `~/.cline/remote` on someone else's machine.
 
-So the supported surface is **http(s) MCP servers only**, and `STDIO_UNSUPPORTED` says exactly that. Someone who needs a
-stdio server today can wrap it on a machine that has node — `npx -y supergateway --stdio "npx -y <server>" --outputTransport
-streamableHttp --port 9321` — and reach it as `http://10.0.2.2:9321/mcp` from an emulator, or over USB with
-`adb reverse tcp:9321 tcp:9321` then `http://127.0.0.1:9321/mcp`. Cleartext to `localhost`, `127.0.0.1` and `10.0.2.2` is
-already permitted (`res/xml/network_security_config.xml`); a LAN address is refused by that policy on purpose.
+http(s) servers are unchanged: `sse` and `streamableHttp` go through the same HTTP bridge as provider traffic, where a response
+accepted as `text/event-stream` is marked `"stream": true` so Kotlin reads with **no** read timeout (an idle SSE channel between
+server-initiated messages is normal, and the 180 s default was killing it), capped at 4 concurrent (`HTTP_MAX_STREAMS`) because
+each parks a thread forever. Someone who would rather keep a server on a laptop can still wrap it there — `npx -y supergateway
+--stdio "npx -y <server>" --outputTransport streamableHttp --port 9321` — and reach it as `http://10.0.2.2:9321/mcp` from an
+emulator, or over USB with `adb reverse tcp:9321 tcp:9321` then `http://127.0.0.1:9321/mcp`.
+
+> **Connection lifecycle** (Phase 0 of [`docs/background-execution.md`](docs/background-execution.md), now done): remote servers
+> connect at boot; **stdio bridges are deliberately not started then** — each one costs a Termux launch, and most conversations
+> never touch MCP. They come up when something asks for them: opening an MCP screen (`getLatestMcpServers` → `wakeForUi`, so the
+> rows report what a server can do instead of sitting on "not connected") or sending a message (`verifyBeforeTurn`, capped at 5 s,
+> with a 60 s backoff per server that failed). Both mark the runtime busy, and the sweep then closes a bridge that has carried
+> nothing for **five minutes** provided nothing has used MCP for **45 s** — so the next message of one conversation reuses it,
+> and an abandoned one does not hold a process (and, inside a distro, a mount) for the rest of the battery. Five minutes rather
+> than one because this sweep is the *only* teardown: nothing closes bridges when the app leaves the foreground — a turn keeps
+> running minimized (`ClineForegroundService`), and cutting its sockets to save battery would just fail the request — while
+> reading the panel produces no activity at all, so at 60 s the sweep closed a bridge in front of the user reading its row. An
+> entry that is expensive to start sets `"persistent": true` in the settings file to sit out the sweep.
+
+**The MCP screen on a phone is `MarketplaceView`, not `McpConfigurationView`**: `navigateToMcp()` sets `showMarketplace`
+(`apps/vscode/webview-ui/src/context/ExtensionStateContext.tsx:182`), and that view fetched its catalog on mount from
+`MarketplaceService`, which has no handler here — so the screen opened with a red *"No handler for
+MarketplaceService/getMarketplaceCatalog"* above a server list that was working fine. It now skips those calls and the
+"Marketplace" sub-tab when `PLATFORM_CONFIG.type === STANDALONE` (the same shape as the existing enterprise
+`mcpMarketplaceEnabled === false` handling), because installing an entry unpacks into a directory the desktop owns. Adding a
+server is covered: **Add Remote Server**, and on this platform **Add Local Server**, which opens `AddRemoteServerForm` preset to
+stdio (command, args, `KEY=value;…` env) and writes through `McpService/addLocalMcpServer` into the same
+`cline_mcp_settings.json` shape desktop uses. The parity test listing a method as unavailable does **not** make it unreachable;
+the webview still calls it unless something like this gate says otherwise.
 
 **Tools reach the model through the per-turn config**, not create options: `createMcpTools` output is cached by the runtime
 and appended as `config.extraTools` at turn start, because `buildConfig()` runs synchronously inside `startTask` and cannot
@@ -321,7 +349,7 @@ Two details there matter to anyone writing another SSE server for this client:
 
 Three things this does not do yet, each stated where the user would otherwise guess:
 
-- **stdio servers** — see above; they show as disconnected with the reason.
+- **stdio servers** — see above: they run on Termux with their stdin/stdout dialled back to a loopback socket, and stay refused (with the reason) when the workspace is a remote host.
 - **OAuth sign-in** (`authenticateMcpServer`) throws a sentence instead of failing silently: the redirect needs a local
   listener to receive the code, and this runtime cannot serve a socket. Put an access token in the server's `headers` and it
   works today.
@@ -700,6 +728,11 @@ Nothing that changes the device runs from inside Cline. `pkg install -y proot-di
 Termux** (`Fix.COPY_COMMAND`, `RequirementFixes.copyAndOpenTermux`): the line goes on the clipboard, Termux comes to the
 front, and the user pastes it. The same rule covers the `allow-external-apps` setup line, which always worked this way.
 
+The rule's real reason is not caution about writing — it is that `RUN_COMMAND` reports output only when the process exits, so
+a ten-minute install shows the user nothing at all. That constraint has a documented way out (detached jobs with a log to
+poll), and [`docs/background-execution.md`](docs/background-execution.md) decides case by case what may run in-app once it
+exists; `proot-distro install` is meant to stay manual either way.
+
 `pkg install -y openssh` used to be on that list, with a card under the picker saying *the OpenSSH client is not installed*.
 Remote workspaces have not needed it since `NativeSsh` took those connections over — its own socket, its own keys — so the
 probe stopped asking for a binary nobody called and the warning went with it.
@@ -785,7 +818,7 @@ than a missing feature. What varies with the target is only what is installed at
 | rules / skills / workflow discovery | boot.js's project-command reader, wrapped like everything else | yes — a guest's or a remote repo's `.clinerules` are read where they live |
 | `fetch_web_content` | the app's HTTP bridge (`ClineNative.requestHttp`) | target-independent: it uses the phone's network, never the far side's |
 | `ask_question`, approval cards | a row in the webview | target-independent |
-| MCP tools | HTTP / SSE through the same bridge; stdio servers are refused outright | target-independent |
+| MCP tools | HTTP / SSE through the same bridge; stdio over a loopback socket that Termux dials into | target-independent (stdio needs Termux, so a remote workspace is refused) |
 
 Gaps, none of which depends on the target:
 
@@ -1318,7 +1351,7 @@ that from adb needs the approval probes in the table earlier, since every tool a
   quiet. **A real handshake on a device is now proven** — `initialize` → `notifications/initialized` → `tools/list`, the panel
   reaching `connected` with two tools, and an approved model turn whose `tools/call` returned a value the model could not have
   invented (`LOOPBACK_OK marker=EMBER-7391`). That run is also what found the empty-URL fetch bug and the SDK's second MCP
-  client stalling every turn for 30 s; both are fixed here. stdio servers stay listed-but-refused (no process to spawn), OAuth
+  client stalling every turn for 30 s; both are fixed here. stdio servers run on Termux over a loopback dial-in, OAuth
   sign-in refuses with a reason (no local listener for the redirect), and per-tool auto-approve persists without changing
   Android's ask-every-time behaviour.
 - **Both remote transports are proven on a device**: streamable HTTP and legacy SSE, each through a full model turn, plus an idle

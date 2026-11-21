@@ -12,7 +12,7 @@ import { RpcRouter } from "../src/rpc/router";
 import type { HostInbound, HostOutbound } from "../src/protocol";
 import type { McpPort, McpServerView } from "../src/mcp/types";
 
-function fakePort(initial: McpServerView[] = []) {
+function fakePort(initial: McpServerView[] = [], options: { canRunStdio?: boolean; hangWake?: boolean } = {}) {
 	const servers: McpServerView[] = initial.map((server) => ({ ...server, tools: [...server.tools] }));
 	const listeners = new Set<() => void>();
 	const calls: string[] = [];
@@ -25,16 +25,23 @@ function fakePort(initial: McpServerView[] = []) {
 
 	const port: McpPort = {
 		servers: () => servers,
+		canRunStdio: () => options.canRunStdio !== false,
 		onChanged(listener) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
 		async addServer(input) {
-			calls.push(`add ${input.name} ${input.transport ?? "?"} ${input.url}`);
+			calls.push(
+				input.command
+					? `add ${input.name} stdio ${[input.command, ...(input.args ?? [])].join(" ")}`
+					: `add ${input.name} ${input.transport ?? "?"} ${input.url}`,
+			);
 			servers.push({
 				name: input.name,
 				transport: (input.transport ?? "streamableHttp") as McpServerView["transport"],
 				url: input.url,
+				command: input.command,
+				args: input.args ? [...input.args] : undefined,
 				disabled: false,
 				state: "connecting",
 				tools: [],
@@ -80,6 +87,13 @@ function fakePort(initial: McpServerView[] = []) {
 			notify();
 		},
 		extraTools: () => [],
+		async wakeForUi() {
+			calls.push("wake");
+			if (options.hangWake) {
+				// Stands in for a connect that is still waiting on a server: the panel's reply must not wait with it.
+				await new Promise(() => undefined);
+			}
+		},
 		async dispose() {},
 	};
 
@@ -130,6 +144,18 @@ describe("reading MCP state", () => {
 		const message = frame.grpc_response.message as { mcpServers: Record<string, unknown>[] };
 		expect(message.mcpServers[0]?.name).toBe("weather");
 		expect(message.mcpServers[0]?.status).toBe(1);
+	});
+
+	test("asking for the list also wakes the servers, without delaying the reply", async () => {
+		// Stdio bridges are not launched at boot, so a panel that only reported boot's work would say "not connected" until
+		// the user sent a message. Asking for the list is the signal that someone is looking; `hangWake` is a connect that
+		// has not answered yet, which must not hold up the frame the page is waiting on.
+		const { port, calls } = fakePort([weather()], { hangWake: true });
+		const { call } = harness({ port, log: () => {} });
+
+		const frame = await call("getLatestMcpServers");
+		expect(frame.grpc_response.error).toBeUndefined();
+		expect(calls).toContain("wake");
 	});
 
 	test("a subscription pushes the current list at once, then every change", async () => {
@@ -220,7 +246,40 @@ describe("adding a server", () => {
 		expect(
 			(await call("addRemoteMcpServer", { serverName: "a", serverUrl: "https://x.test/mcp", transportType: "stdio" }))
 				.grpc_response.error,
-		).toContain("process this app cannot start");
+		).toContain("give its command instead of a URL");
+		expect(calls).toEqual([]);
+	});
+
+	test("adds a local server by its command and args", async () => {
+		const { port, calls } = fakePort([]);
+		const { call } = harness({ port, log: () => {} });
+
+		const frame = await call("addLocalMcpServer", {
+			serverName: "Echo",
+			command: " node ",
+			args: ["/data/data/com.termux/files/home/server.js"],
+			env: { LOG_LEVEL: "debug" },
+		});
+
+		expect(calls).toEqual(["add Echo stdio node /data/data/com.termux/files/home/server.js"]);
+		const message = frame.grpc_response.message as { mcpServers: { name: string; transport: number }[] };
+		expect(message.mcpServers.map((server) => server.name)).toEqual(["Echo"]);
+	});
+
+	test("refuses a local server this host cannot run, or cannot launch", async () => {
+		const noTermux = fakePort([], { canRunStdio: false });
+		const first = harness({ port: noTermux.port, log: () => {} });
+		expect((await first.call("addLocalMcpServer", { serverName: "Echo", command: "node" })).grpc_response.error).toContain(
+			"workspace on this phone",
+		);
+		expect(noTermux.calls).toEqual([]);
+
+		const { port, calls } = fakePort([]);
+		const second = harness({ port, log: () => {} });
+		expect((await second.call("addLocalMcpServer", { serverName: "Echo" })).grpc_response.error).toContain(
+			"needs a command",
+		);
+		expect((await second.call("addLocalMcpServer", { serverName: "", command: "node" })).grpc_response.error).toBeTruthy();
 		expect(calls).toEqual([]);
 	});
 });

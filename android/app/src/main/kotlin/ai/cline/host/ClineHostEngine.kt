@@ -16,10 +16,13 @@ import com.caoccao.javet.exceptions.JavetException
 import com.caoccao.javet.interop.V8Host
 import com.caoccao.javet.interop.V8Runtime
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import org.json.JSONObject
@@ -34,7 +37,7 @@ import org.json.JSONObject
  * `evaluateJavascript`.
  *
  * The bundle lives in `filesDir`, not in assets: Node's `require()` needs a real path, and assets
- * have none. It is re-staged whenever the size differs, so a rebuilt host cannot silently keep
+ * have none. It is re-staged on a content hash of the asset, so a rebuilt host cannot silently keep
  * running from a stale copy.
  */
 class ClineHostEngine(private val context: Context) {
@@ -188,6 +191,12 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	private val transfers = LoopbackTransferServer()
 
+	/**
+	 * Loopback sockets for stdio MCP servers: the app binds, the execution target dials in (see [McpPipeServer]). One per
+	 * configured server, and the socket being closed is what stops it.
+	 */
+	private val mcpPipes = McpPipeServer()
+
 	/** In-flight requests by correlation id, so [cancelHttpRequest] can pull the plug. */
 	private val httpConnections = ConcurrentHashMap<String, HttpURLConnection>()
 	private val cancelledHttp = ConcurrentHashMap.newKeySet<String>()
@@ -292,6 +301,9 @@ class ClineHostEngine(private val context: Context) {
 			}
 			val newRuntime: V8Runtime = V8Host.getNodeInstance().createV8Runtime()
 			runtime = newRuntime
+			// Bytes from a dialled-in stdio MCP server go back into JS on the host thread, like every other evaluation.
+			mcpPipes.sink = { id, base64 -> settleOnHostThread("__clineMcpPipeData", id, base64, null) }
+			mcpPipes.closer = { id, reason -> settleOnHostThread("__clineMcpPipeClosed", id, reason, null) }
 
 			val bridge = ClineNativeBridge(
 				onFrame = { json -> frameSink?.let { sink -> mainHandler.post { sink(json) } } },
@@ -328,6 +340,11 @@ class ClineHostEngine(private val context: Context) {
 						client.beginSftp(id, requestJson)
 					}
 				},
+				// stdio MCP: the app binds a loopback socket and the target dials in (see [McpPipeServer]). Binding is
+				// synchronous because the port and token have to ride into the launch command, which JS builds next.
+				onOpenMcpPipe = { id -> mcpPipes.open(id) },
+				onWriteMcpPipe = { id, base64 -> mcpPipes.write(id, base64) },
+				onCloseMcpPipe = { id -> mcpPipes.close(id) },
 				runtimeProvider = { runtime },
 			)
 
@@ -1033,6 +1050,9 @@ class ClineHostEngine(private val context: Context) {
 		// Nobody is left to fetch what is staged, and a listener outliving its engine would hold a port and whatever
 		// bytes a slot still carried. The target's curl is long gone: its command ended when the runtime did.
 		transfers.stop()
+		// Every stdio MCP server is killed by its socket closing, so this is the whole teardown — and it must happen, or a
+		// relaunched host finds listeners it never opened holding ports.
+		mcpPipes.shutdown()
 		sshConnectionId?.let { NativeSsh.close(it) }
 		sshConnectionId = null
 		hostHandler.post {
@@ -1071,9 +1091,14 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/**
-	 * Copy a bun-built bundle out of assets into `filesDir` — Node's `require()` needs a real path and
-	 * assets have none — and return it, or null when the APK does not carry it. Re-staged whenever the size
-	 * differs, so a rebuilt bundle cannot silently keep running from a stale copy.
+	 * Copy a bun-built bundle out of assets into `filesDir` — Node's `require()` needs a real path and assets have none —
+	 * and return it, or null when the APK does not carry it.
+	 *
+	 * Re-staged on a content hash kept in a sidecar next to the copy. **Length is not enough:** esbuild writes 300000 as
+	 * `3e5` and 60000 as `6e4`, so changing a constant like an idle timeout produces an asset of exactly the same size. The
+	 * old size check kept the stale copy, and the previous build kept running on device while the installed APK demonstrably
+	 * contained the fix. Hashing both streams at startup costs a fraction of evaluating the bundle, which is the only thing
+	 * this can be compared against.
 	 */
 	private fun stageAsset(assetPath: String): String? {
 		val name = assetPath.substringAfterLast('/')
@@ -1087,15 +1112,39 @@ class ClineHostEngine(private val context: Context) {
 			return null
 		}
 		val target = File(context.filesDir, "host/$name")
+		val marker = File(target.parentFile, "$name.sha256")
 		target.parentFile?.mkdirs()
-		context.assets.open(assetPath).use { input ->
-			val assetLength = input.available().toLong()
-			if (!target.isFile || target.length() != assetLength) {
-				target.outputStream().use { output -> input.copyTo(output) }
-				Log.i(TAG, "staged ${target.name} (${target.length()} bytes)")
-			}
+		val assetDigest = runCatching { digestAsset(assetPath) }.getOrNull()
+		if (assetDigest == null) {
+			// Could not read the asset. Serve the staged copy if there is one and drop the marker, so the next
+			// launch compares again instead of trusting a copy of unknown provenance.
+			runCatching { marker.delete() }
+			return if (target.isFile) target.absolutePath else null
 		}
+		if (target.isFile && digestFile(target) == assetDigest) {
+			return target.absolutePath
+		}
+		context.assets.open(assetPath).use { input ->
+			target.outputStream().use { output -> input.copyTo(output) }
+		}
+		runCatching { marker.writeText(assetDigest) }
+		Log.i(TAG, "staged ${target.name} (${target.length()} bytes)")
 		return target.absolutePath
+	}
+
+	private fun digestAsset(assetPath: String): String = context.assets.open(assetPath).use { sha256(it) }
+
+	private fun digestFile(file: File): String? = runCatching { FileInputStream(file).use { sha256(it) } }.getOrNull()
+
+	private fun sha256(input: InputStream): String {
+		val digest = MessageDigest.getInstance("SHA-256")
+		val buffer = ByteArray(128 * 1024)
+		while (true) {
+			val read = input.read(buffer)
+			if (read < 0) break
+			digest.update(buffer, 0, read)
+		}
+		return digest.digest().joinToString("") { "%02x".format(it) }
 	}
 
 	private fun readAsset(path: String): String =

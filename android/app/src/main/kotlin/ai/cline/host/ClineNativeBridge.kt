@@ -75,6 +75,16 @@ class ClineNativeBridge(
 	 * [ClineHostEngine.settleSftp]). Nothing returns here but the fact that it was accepted.
 	 */
 	private val onBeginSftp: (id: String, requestJson: String) -> Unit,
+	/**
+	 * The three halves of a stdio MCP pipe, backed by [McpPipeServer].
+	 *
+	 * `openMcpPipe` answers **inside** the callback — binding a loopback socket is instant, and the port and token have to
+	 * ride into the command that dials in, which JS builds from this answer. Bytes then flow the other way on
+	 * `__clineMcpPipeData` / `__clineMcpPipeClosed`, like a command result, because the server may not connect at all.
+	 */
+	private val onOpenMcpPipe: (id: String) -> String,
+	private val onWriteMcpPipe: (id: String, base64: String) -> String,
+	private val onCloseMcpPipe: (id: String) -> Unit,
 	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
 	private val runtimeProvider: () -> V8Runtime?,
 ) : IJavetDirectCallable {
@@ -205,6 +215,16 @@ class ClineNativeBridge(
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args ->
 					onBeginSftp(args.stringAt(0), args.stringAt(1))
 				},
+			),
+			// stdio MCP pipes. The names must match `exec/pipe.ts` exactly: an unbound one reads as "this app cannot
+			// start a local server", which is what the panel says rather than what is wrong.
+			stringResult("openMcpPipe") { args -> onOpenMcpPipe(args.stringAt(0)) },
+			stringResult("writeMcpPipe") { args -> onWriteMcpPipe(args.stringAt(0), args.stringAt(1)) },
+			JavetCallbackContext(
+				"closeMcpPipe",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onCloseMcpPipe(args.stringAt(0)) },
 			),
 		)
 		callbackContexts = contexts

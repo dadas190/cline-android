@@ -10,6 +10,8 @@ export {
 } from "./apps";
 export type {
 	DefaultMcpServerClientFactoryOptions,
+	McpStdioLauncher,
+	McpStdioProcess,
 	ProbeMcpServerConnectionOptions,
 	ProbeMcpServerConnectionResult,
 } from "./client";

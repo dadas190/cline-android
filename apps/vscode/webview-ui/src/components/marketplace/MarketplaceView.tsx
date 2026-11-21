@@ -20,6 +20,7 @@ import {
 } from "lucide-react"
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react"
 import { Switch } from "@/components/ui/switch"
+import { PLATFORM_CONFIG, PlatformType } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { MarketplaceServiceClient, McpServiceClient } from "@/services/grpc-client"
 import { Tab, TabContent, TabList, TabTrigger } from "../common/Tab"
@@ -762,8 +763,13 @@ const McpManagementPanel = ({
 	showServerList?: boolean
 }) => {
 	const { mcpServers, navigateToSettings, remoteConfigSettings } = useExtensionState()
-	const [showAddRemote, setShowAddRemote] = useState(false)
+	// Which add-server form is open. A stdio server has no other entry point on a phone — desktop adds one by editing JSON, and
+	// `openMcpSettings` here only says there is no editor to open — so it gets a button of its own rather than being the third
+	// radio inside a form titled "Remote Server". Both stay behind the same policy: blocking personal MCP servers means no
+	// personally-added server at all, however it was reached.
+	const [addForm, setAddForm] = useState<"" | "remote" | "local">("")
 	const showRemoteServers = remoteConfigSettings?.blockPersonalRemoteMCPServers !== true
+	const isStandalone = PLATFORM_CONFIG.type === PlatformType.STANDALONE
 	const hasRemoteMCPServers = remoteConfigSettings?.remoteMCPServers && remoteConfigSettings.remoteMCPServers.length > 0
 
 	return (
@@ -793,17 +799,24 @@ const McpManagementPanel = ({
 				</div>
 			)}
 			<div className="marketplace-mcp-settings">
-				{showRemoteServers && !showAddRemote && (
-					<VSCodeButton appearance="primary" onClick={() => setShowAddRemote(true)}>
+				{showRemoteServers && addForm !== "local" && (
+					<VSCodeButton appearance={isStandalone ? "secondary" : "primary"} onClick={() => setAddForm("remote")}>
 						<span className="codicon codicon-add" style={{ marginRight: "6px" }} />
 						Add Remote Server
 					</VSCodeButton>
 				)}
-				{showRemoteServers && showAddRemote && (
+				{showRemoteServers && isStandalone && addForm !== "local" && (
+					<VSCodeButton appearance="primary" onClick={() => setAddForm("local")} style={{ marginTop: 6 }}>
+						<span className="codicon codicon-add" style={{ marginRight: "6px" }} />
+						Add Local Server
+					</VSCodeButton>
+				)}
+				{showRemoteServers && addForm !== "" && (
 					<div className="marketplace-mcp-form">
 						<AddRemoteServerForm
-							onCancel={() => setShowAddRemote(false)}
-							onServerAdded={() => setShowAddRemote(false)}
+							initialTransport={addForm === "local" ? "stdio" : "streamableHttp"}
+							onCancel={() => setAddForm("")}
+							onServerAdded={() => setAddForm("")}
 							showEditConfiguration={false}
 						/>
 					</div>
@@ -996,6 +1009,14 @@ const CatalogEntryRow = ({
 
 const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps) => {
 	const { environment, remoteConfigSettings } = useExtensionState()
+	/**
+	 * The catalog is a desktop service. `MarketplaceService` has no handler on a phone, so fetching it put a red
+	 * *"No handler for MarketplaceService/getMarketplaceCatalog"* across the top of a screen whose own content works fine — the
+	 * MCP server list comes from `McpService`, and installing from a catalog is something this host cannot do anyway (an entry
+	 * unpacks into a directory the desktop owns). On standalone the view therefore shows what this host can actually serve:
+	 * installed items, and the buttons that add one.
+	 */
+	const marketplaceUnavailable = PLATFORM_CONFIG.type === PlatformType.STANDALONE
 	const [activeType, setActiveType] = useState<PrimitiveType>(initialType)
 	const [activeSection, setActiveSection] = useState<MarketplaceSectionType>("installed")
 	const [catalogEntries, setCatalogEntries] = useState<MarketplaceEntry[]>([])
@@ -1010,6 +1031,12 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 	const [error, setError] = useState<string | null>(null)
 
 	const refresh = useCallback(async () => {
+		if (marketplaceUnavailable) {
+			// Nothing to fetch, and nothing to complain about: see `marketplaceUnavailable`. The installed view reads its own
+			// state (MCP servers come down `McpService/subscribeToMcpServers`), so the panel is complete without this.
+			setLoading(false)
+			return
+		}
 		setLoading(true)
 		setError(null)
 		try {
@@ -1043,13 +1070,19 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 	}, [initialType])
 
 	const mcpMarketplaceDisabled = activeType === "mcp" && remoteConfigSettings?.mcpMarketplaceEnabled === false
-	const currentSection = mcpMarketplaceDisabled ? "installed" : activeSection
+	// A host with no catalog at all gets the same treatment as an enterprise policy that switches it off, except that there is
+	// no reason to show a tab the user can never use: on a phone the section list is just "Installed".
+	const marketplaceSectionDisabled = mcpMarketplaceDisabled || marketplaceUnavailable
+	const visibleSections = marketplaceUnavailable
+		? MARKETPLACE_SECTIONS.filter((section) => section.type === "installed")
+		: MARKETPLACE_SECTIONS
+	const currentSection = marketplaceSectionDisabled ? "installed" : activeSection
 
 	useEffect(() => {
-		if (mcpMarketplaceDisabled && activeSection === "marketplace") {
+		if (marketplaceSectionDisabled && activeSection === "marketplace") {
 			setActiveSection("installed")
 		}
-	}, [activeSection, mcpMarketplaceDisabled])
+	}, [activeSection, marketplaceSectionDisabled])
 
 	const primitive = getPrimitive(activeType)
 	const searchedCatalogEntries = useMemo(() => {
@@ -1215,10 +1248,10 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 
 	const handleSectionTabChange = useCallback(
 		(value: string) => {
-			if (mcpMarketplaceDisabled && value === "marketplace") return
+			if (marketplaceSectionDisabled && value === "marketplace") return
 			setActiveSection(value as MarketplaceSectionType)
 		},
-		[mcpMarketplaceDisabled],
+		[marketplaceSectionDisabled],
 	)
 
 	return (
@@ -1243,10 +1276,10 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 							className="marketplace-subnav"
 							onValueChange={handleSectionTabChange}
 							value={currentSection}>
-							{MARKETPLACE_SECTIONS.map((section) => (
+							{visibleSections.map((section) => (
 								<TabTrigger
 									className="marketplace-subtab"
-									disabled={mcpMarketplaceDisabled && section.type === "marketplace"}
+									disabled={marketplaceSectionDisabled && section.type === "marketplace"}
 									key={section.type}
 									value={section.type}>
 									{section.label}

@@ -15,7 +15,7 @@
  *   the provider key ("a length, never the key").
  */
 
-import type { McpConnectionState, McpServerView } from "./types";
+import type { McpConnectionState, McpServerView, McpTransportKind } from "./types";
 
 /** `McpServerStatus` from `proto/cline/mcp.proto`, kept as numbers so nothing depends on enum naming. */
 export const MCP_STATUS = {
@@ -154,7 +154,7 @@ export function normalizeRemoteUrl(raw: string | undefined): string {
  * entry to `sse`, so this writes the type explicitly rather than leaving it to that default. `http` is accepted as the
  * legacy spelling the desktop settings file uses for streamable HTTP.
  */
-export function normalizeTransportType(raw: string | undefined): "sse" | "streamableHttp" {
+export function normalizeTransportType(raw: string | undefined): McpTransportKind {
 	const value = (raw ?? "").trim();
 	if (!value) {
 		return "streamableHttp";
@@ -167,11 +167,59 @@ export function normalizeTransportType(raw: string | undefined): "sse" | "stream
 		return "streamableHttp";
 	}
 	if (lowered === "stdio") {
-		throw new Error(
-			"A stdio MCP server needs a process this app cannot start. Run the server behind an http(s) URL and add that instead.",
-		);
+		return "stdio";
 	}
-	throw new Error(`"${value}" is not a transport this host supports — use sse or streamableHttp.`);
+	throw new Error(`"${value}" is not a transport this host supports — use sse, streamableHttp or stdio.`);
+}
+
+/** A server to run as a process on the workspace target, as validated as it can be before anything is written. */
+export interface StdioLaunch {
+	command: string;
+	args: string[];
+	env: Record<string, string>;
+	persistent: boolean;
+}
+
+/**
+ * Validates the command half of `McpService/addLocalMcpServer`.
+ *
+ * Every piece goes into a shell command line later (`exec/pipe.ts`), quoted as one argument, so no metacharacter can break
+ * out of it — but a newline still ends the line the launcher is written on, and an env name that is not an identifier would
+ * be read as part of the command. Both are refused here rather than producing a server that fails to start.
+ */
+export function normalizeStdioLaunch(input: {
+	command?: string;
+	args?: readonly string[];
+	env?: Record<string, string>;
+	persistent?: boolean;
+}): StdioLaunch {
+	const command = (input.command ?? "").trim();
+	if (!command) {
+		throw new Error("A local MCP server needs a command to run, such as `node` or an absolute path to the server.");
+	}
+	if (/[\r\n\0]/.test(command)) {
+		throw new Error("The command cannot contain a newline: put each argument in its own field below it.");
+	}
+	const args = (input.args ?? []).map((arg, index) => {
+		if (typeof arg !== "string") {
+			throw new Error(`Argument ${index + 1} is not text.`);
+		}
+		if (/[\r\n\0]/.test(arg)) {
+			throw new Error(`Argument ${index + 1} cannot contain a newline.`);
+		}
+		return arg;
+	});
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(input.env ?? {})) {
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+			throw new Error(`"${key}" is not a name an environment variable can have — use letters, digits and underscores.`);
+		}
+		if (typeof value !== "string" || /[\r\n\0]/.test(value)) {
+			throw new Error(`The value of ${key} must be text without newlines.`);
+		}
+		env[key] = value;
+	}
+	return { command, args, env, persistent: input.persistent === true };
 }
 
 /**

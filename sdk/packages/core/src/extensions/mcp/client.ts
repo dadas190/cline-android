@@ -228,10 +228,21 @@ class StdioMcpClient implements McpServerClient {
 	private readonly requestTimeoutMs: number;
 	private readonly connectAttemptTimeoutMs: number;
 	private readonly mcpApps: boolean;
+	private readonly launchStdioServer?: McpStdioLauncher;
 
-	constructor(registration: McpServerRegistration, mcpApps = false) {
+	constructor(
+		registration: McpServerRegistration,
+		mcpApps = false,
+		/**
+		 * Replaces `node:child_process.spawn` for hosts that cannot fork (the Android app starts a
+		 * stdio server on the execution target and pipes it over a socket instead). The returned
+		 * handle must behave like a spawned child's streams; see `McpStdioLauncher`.
+		 */
+		launchStdioServer?: McpStdioLauncher,
+	) {
 		this.registration = registration;
 		this.mcpApps = mcpApps;
+		this.launchStdioServer = launchStdioServer;
 		this.requestTimeoutMs = resolveMcpRequestTimeoutMs(
 			registration.timeoutSeconds,
 		);
@@ -454,15 +465,26 @@ class StdioMcpClient implements McpServerClient {
 						shell: true,
 					}
 				: {};
-		const child = spawn(transport.command, transport.args ?? [], {
-			cwd: transport.cwd,
-			env: {
-				...process.env,
-				...(transport.env ?? {}),
-			},
-			stdio: ["pipe", "pipe", "pipe"],
-			...platformOptions,
-		});
+		const child = this.launchStdioServer
+			? this.launchStdioServer({
+					serverName: this.registration.name,
+					command: transport.command,
+					args: transport.args ?? [],
+					cwd: transport.cwd,
+					env: {
+						...process.env,
+						...(transport.env ?? {}),
+					},
+				})
+			: spawn(transport.command, transport.args ?? [], {
+					cwd: transport.cwd,
+					env: {
+						...process.env,
+						...(transport.env ?? {}),
+					},
+					stdio: ["pipe", "pipe", "pipe"],
+					...platformOptions,
+				});
 
 		this.process = child;
 		this.processClose = new Promise((resolve) => {
@@ -727,6 +749,25 @@ class StdioMcpClient implements McpServerClient {
 	}
 }
 
+/**
+ * What a host that cannot fork must provide in place of `node:child_process.spawn`.
+ *
+ * The handle only has to be as capable as `StdioMcpClient` uses: writable `stdin`, readable
+ * `stdout`/`stderr`, an `exit`/`close`/`error` event each, and `kill()`. The Android app returns a
+ * pipe to a process running on its execution target (Termux, a proot guest) over a loopback socket
+ * — see `android/host/src/exec/pipe.ts` — where the sandbox forbids spawning anything directly.
+ */
+export type McpStdioProcess = ChildProcessWithoutNullStreams;
+
+/** Launch `command` with `args`, or throw with the reason it could not start. */
+export type McpStdioLauncher = (spec: {
+	serverName: string;
+	command: string;
+	args: string[];
+	cwd?: string;
+	env: Record<string, string | undefined>;
+}) => McpStdioProcess;
+
 export interface DefaultMcpServerClientFactoryOptions {
 	settingsPath?: string;
 	clientName?: string;
@@ -735,6 +776,8 @@ export interface DefaultMcpServerClientFactoryOptions {
 	/** Keep literal configured headers on the declared MCP origin only. */
 	restrictConfiguredHeadersToOrigin?: boolean;
 	mcpApps?: boolean;
+	/** Replace stdio process spawning; see {@link McpStdioLauncher}. */
+	launchStdioServer?: McpStdioLauncher;
 }
 
 export interface ProbeMcpServerConnectionOptions
@@ -1023,7 +1066,11 @@ export function createDefaultMcpServerClientFactory(
 ): McpServerClientFactory {
 	return (registration) =>
 		registration.transport.type === "stdio"
-			? new StdioMcpClient(registration, options.mcpApps)
+			? new StdioMcpClient(
+					registration,
+					options.mcpApps,
+					options.launchStdioServer,
+				)
 			: new SdkUrlMcpClient(registration, options);
 }
 

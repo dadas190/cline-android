@@ -168,7 +168,10 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 		],
 	},
 	{
-		reason: "The MCP marketplace installs into a directory the desktop owns; there is no equivalent on device.",
+		reason:
+			"The MCP marketplace installs into a directory the desktop owns; there is no equivalent on device. " +
+			"`MarketplaceView` skips these calls when PLATFORM_CONFIG is standalone, so the phone's MCP screen shows its own " +
+			"server list rather than an error banner — re-register one of these without adding that gate back.",
 		methods: [
 			"MarketplaceService.getMarketplaceCatalog",
 			"MarketplaceService.listMarketplaceLocalInstalledEntries",

@@ -14,6 +14,7 @@ import {
 	mcpServersPayload,
 	normalizeRemoteUrl,
 	normalizeServerName,
+	normalizeStdioLaunch,
 	normalizeTimeoutSeconds,
 	normalizeTransportType,
 } from "./payload";
@@ -57,7 +58,14 @@ export function registerMcpService(router: RpcRouter, deps: McpServiceDeps): voi
 		return name;
 	};
 
-	router.registerUnary("McpService", "getLatestMcpServers", () => currentPayload());
+	router.registerUnary("McpService", "getLatestMcpServers", () => {
+		// Both MCP surfaces ask for the list on mount, so this doubles as "the user is looking at MCP". Answer with the
+		// current state immediately — the page is waiting on this reply — and start whatever is down in the background:
+		// stdio bridges are not launched at boot, and a panel that says "not connected" until the next message is a panel
+		// that looks broken. The updates arrive over `subscribeToMcpServers` as each server comes up.
+		void Promise.resolve(port?.wakeForUi?.()).catch(() => undefined);
+		return currentPayload();
+	});
 
 	router.registerStream("McpService", "subscribeToMcpServers", async (_message, emit, context) => {
 		// The page seeds its `mcpServers` state from the first frame, so a subscriber must be told the current list at once —
@@ -82,11 +90,57 @@ export function registerMcpService(router: RpcRouter, deps: McpServiceDeps): voi
 			const name = normalizeServerName(message?.serverName);
 			const url = normalizeRemoteUrl(message?.serverUrl);
 			const transport = normalizeTransportType(message?.transportType);
+			if (transport === "stdio") {
+				// Not a contradiction: the page has one transport list, but a process is added by its command, so it goes to
+				// `addLocalMcpServer`. Answering here with a URL-shaped entry would write a server that can never connect.
+				throw new Error("A stdio server runs as a process — give its command instead of a URL.");
+			}
 			if ((port?.servers() ?? []).some((server) => server.name === name)) {
 				throw new Error(`An MCP server named "${name}" already exists. Pick another name or delete that one first.`);
 			}
 			await requirePort().addServer({ name, url, transport });
 			deps.log(`[mcp] added ${name} (${transport}) ${url}`);
+			return currentPayload();
+		},
+	);
+
+	router.registerUnary(
+		"McpService",
+		"addLocalMcpServer",
+		async (message: {
+			serverName?: string;
+			command?: string;
+			args?: string[];
+			env?: Record<string, string>;
+			cwd?: string;
+			persistent?: boolean;
+		}) => {
+			const name = normalizeServerName(message?.serverName);
+			const launch = normalizeStdioLaunch({
+				command: message?.command,
+				args: message?.args,
+				env: message?.env,
+				persistent: message?.persistent,
+			});
+			if ((port?.servers() ?? []).some((server) => server.name === name)) {
+				throw new Error(`An MCP server named "${name}" already exists. Pick another name or delete that one first.`);
+			}
+			const runtime = requirePort();
+			if (runtime.canRunStdio && !runtime.canRunStdio()) {
+				throw new Error(
+					"A local MCP server needs a workspace on this phone: the process runs in Termux and dials back to the app. A remote workspace cannot reach it — expose the server over http(s) instead.",
+				);
+			}
+			await runtime.addServer({
+				name,
+				transport: "stdio",
+				command: launch.command,
+				args: launch.args,
+				env: launch.env,
+				...(message?.cwd ? { cwd: message.cwd } : {}),
+				persistent: launch.persistent,
+			});
+			deps.log(`[mcp] added local ${name}: ${launch.command} ${launch.args.join(" ")}`.trim());
 			return currentPayload();
 		},
 	);

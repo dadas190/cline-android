@@ -1008,17 +1008,54 @@
 	 *
 	 * It gets `clineFetch`, not the runtime's own: an MCP server is reached over HTTP, and only the app can open a socket.
 	 * The servers themselves come from `<CLINE_DIR>/data/settings/cline_mcp_settings.json` — the same file VS Code and the
-	 * CLI read — and only the remote ones (`sse`, `streamableHttp`) are ever connected; see `android/README.md` for why a
-	 * stdio server cannot run here.
+	 * CLI read. Remote ones (`sse`, `streamableHttp`) are connected through `clineFetch`; a stdio one is started on Termux
+	 * with its stdin/stdout dialled back to a loopback socket the app owns (see `exec/pipe.ts` and `McpPipeServer.kt`),
+	 * which is why an SSH workspace cannot have any: nothing out there can dial the phone.
 	 */
 	let mcpRuntime = null;
 	function createMcpRuntime(core) {
 		if (mcpRuntime !== null || !core || typeof core.createMcpRuntime !== "function") {
 			return mcpRuntime;
 		}
+		// Where a stdio server would run: native Termux, or the guest the project lives in (that is where `node` and `npx`
+		// usually are). Read from the same target descriptor `createWorkspaceTransport` was built from.
+		let stdioTarget = { distroAlias: undefined, remote: false };
+		try {
+			const target = paths.targetJson ? JSON.parse(paths.targetJson) : null;
+			if (target && target.kind === "termux-proot") {
+				stdioTarget.distroAlias = target.prootDistro || undefined;
+			} else if (target && target.kind === "ssh") {
+				stdioTarget.remote = true;
+			}
+		} catch (error) {
+			native.log("warn", "[mcp] workspace target unreadable, stdio servers will not start: " + String(error));
+			stdioTarget.remote = true;
+		}
 		try {
 			mcpRuntime = core.createMcpRuntime({
 				fetch: clineFetch,
+				// A stdio server cannot be forked here, so the app binds a loopback socket and the server is launched on
+				// Termux with its stdin/stdout dialled back to it (exec/pipe.ts + McpPipeServer.kt). The launch goes
+				// through the raw command path, not runProjectCommand: the dial-in script does its own `proot-distro login`
+				// around the runtime only, so that the socket redirection happens in native bash where /dev/tcp exists.
+				pipe:
+					!stdioTarget.remote && typeof native.openMcpPipe === "function" && typeof native.beginCommand === "function"
+						? {
+								openMcpPipe: function (id, json) {
+									return native.openMcpPipe(id, json);
+								},
+								writeMcpPipe: function (id, base64) {
+									return native.writeMcpPipe(id, base64);
+								},
+								closeMcpPipe: function (id) {
+									native.closeMcpPipe(id);
+								},
+								runCommand: function (json) {
+									runCommand(JSON.parse(json)).catch(function () {});
+								},
+							}
+						: undefined,
+				distroAlias: stdioTarget.distroAlias,
 				log: function (message) {
 					native.log("info", message);
 				},

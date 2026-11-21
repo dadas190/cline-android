@@ -148,6 +148,90 @@ suite("MCP runtime against the real settings file", () => {
 		await runtime.dispose();
 	});
 
+	test("a stdio launch carries only the entry's own env, never the app's Android environment", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				mcpServers: {
+					ddgs: { type: "stdio", command: "ddgs", args: ["mcp"], env: { DDGS_REGION: "eu" } },
+				},
+			}),
+		);
+
+		const launched: string[] = [];
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			distroAlias: "alpine",
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41234, token: "tok-1" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(String((JSON.parse(json) as { command?: unknown }).command ?? ""));
+				},
+			},
+		});
+
+		// The launch happens before the handshake, so wait for the command rather than for the connect to settle — nothing
+		// answers this pipe, so the connect never settles.
+		const pending = runtime.restartServer("ddgs") as Promise<void>;
+		pending.catch(() => undefined);
+		for (let attempt = 0; attempt < 100 && launched.length === 0; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+
+		const script = launched[0] ?? "";
+		expect(script).toContain("exec 3<>/dev/tcp/127.0.0.1/41234");
+		// The SDK merges `process.env` into every stdio launch, and on a phone that is Android's environment. Replaying it
+		// with `env VAR=…` replaces the target's own PATH, which is how `ddgs mcp` died on device with
+		// "env: can't execute 'ddgs': No such file or directory" while every unit test stayed green.
+		// (Each part is shell-quoted by `shq`, so match the quoted form — an unquoted expectation here fails forever.)
+		expect(script).toContain("proot-distro login 'alpine' -- env 'DDGS_REGION=eu' 'ddgs' 'mcp'");
+		expect(script).not.toContain("PATH=");
+		// Bash opens the stderr redirect before exec'ing, so the directory has to exist or the launch dies silently.
+		expect(script).toContain("mkdir -p ");
+
+		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
+	});
+
+	test("opening the MCP screen starts a stdio server instead of leaving it not connected", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ mcpServers: { ddgs: { type: "stdio", command: "ddgs", args: ["mcp"] } } }),
+		);
+
+		const launched: string[] = [];
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			distroAlias: "alpine",
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41234, token: "tok-1" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(String((JSON.parse(json) as { command?: unknown }).command ?? ""));
+				},
+			},
+		});
+
+		// Boot starts nothing (a bridge costs a Termux launch), so the panel would sit on "not connected" until a message
+		// forced it up. Opening the screen is intent enough.
+		await runtime.wakeForUi(50);
+		expect(launched.length).toBe(1);
+
+		// The settings view and the chat's servers popover both ask within a frame of each other, and the server is still
+		// mid-connect when the second asks — without the debounce that is a second bridge to the same entry.
+		await runtime.wakeForUi(50);
+		expect(launched.length).toBe(1);
+		expect(launched[0]).toContain("exec 3<>/dev/tcp/127.0.0.1/");
+
+		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
+	});
+
 	test("edits land in the file in the shape VS Code and the CLI read", async () => {
 		writeFileSync(settingsPath, JSON.stringify({ mcpServers: {} }, null, 2));
 		const runtime = createMcpRuntime!({ fetch: refusingFetch(), settingsPath, autoConnect: false });

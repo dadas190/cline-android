@@ -12,6 +12,9 @@ service McpService {
   rpc toggleMcpServer(ToggleMcpServerRequest) returns (McpServers);
   rpc updateMcpTimeout(UpdateMcpTimeoutRequest) returns (McpServers);
   rpc addRemoteMcpServer(AddRemoteMcpServerRequest) returns (McpServers);
+  // Adds a server that runs as a process on the workspace target (Termux, a distro, or an SSH host) rather than one this
+  // client connects to over http. Hosts that cannot start a local process reject it with the reason.
+  rpc addLocalMcpServer(AddLocalMcpServerRequest) returns (McpServers);
   rpc restartMcpServer(StringRequest) returns (McpServers);
   rpc deleteMcpServer(StringRequest) returns (McpServers);
   rpc toggleToolAutoApprove(ToggleToolAutoApproveRequest) returns (McpServers);
@@ -40,6 +43,17 @@ message AddRemoteMcpServerRequest {
   string server_name = 2;
   string server_url = 3;
   optional string transport_type = 4;
+}
+
+message AddLocalMcpServerRequest {
+  Metadata metadata = 1;
+  string server_name = 2;
+  // The program to run, resolved on the workspace target — an absolute path or a name on its PATH (`node`, `npx`).
+  string command = 3;
+  repeated string args = 4;
+  map<string, string> env = 5;
+  // Keep this server up while the app is idle instead of closing it when the last turn's grace period ends.
+  optional bool persistent = 6;
 }
 
 message ToggleToolAutoApproveRequest {
