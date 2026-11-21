@@ -190,11 +190,53 @@ suite("MCP runtime against the real settings file", () => {
 		// (Each part is shell-quoted by `shq`, so match the quoted form — an unquoted expectation here fails forever.)
 		expect(script).toContain("proot-distro login 'alpine' -- env 'DDGS_REGION=eu' 'ddgs' 'mcp'");
 		expect(script).not.toContain("PATH=");
-		// Bash opens the stderr redirect before exec'ing, so the directory has to exist or the launch dies silently.
-		expect(script).toContain("mkdir -p ");
+		// Nothing reads a server's stderr — not the panel, not a turn — so by default it goes to /dev/null rather
+		// than an append with no cap or rotation on a phone's storage. The next test covers flipping it back on.
+		expect(script).toContain("2>>/dev/null");
+		expect(script).not.toContain("mkdir -p ");
 
 		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
 	});
+
+	test("logStdioOutput puts stderr back in a file, and makes the directory first", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				logStdioOutput: true,
+				mcpServers: { ddgs: { type: "stdio", command: "ddgs", args: ["mcp"] } },
+			}),
+		);
+
+		const launched: string[] = [];
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41234, token: "tok-1" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(String((JSON.parse(json) as { command?: unknown }).command ?? ""));
+				},
+			},
+		});
+
+		const pending = runtime.restartServer("ddgs") as Promise<void>;
+		pending.catch(() => undefined);
+		for (let attempt = 0; attempt < 100 && launched.length === 0; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+
+		const script = launched[0] ?? "";
+		expect(script).toContain("2>>'/data/data/com.termux/files/home/.cline/mcp/ddgs.log'");
+		// Bash opens the redirect before exec'ing anything, so a directory that does not exist kills the launch with
+		// nothing written anywhere to explain it — which is why the mkdir rides along when logging is on.
+		expect(script).toContain("mkdir -p '/data/data/com.termux/files/home/.cline/mcp'");
+
+		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
+	});
+
 
 	test("opening the MCP screen starts a stdio server instead of leaving it not connected", async () => {
 		writeFileSync(
@@ -286,4 +328,139 @@ suite("MCP runtime against the real settings file", () => {
 
 		expect(runtime.servers()).toEqual([]);
 	});
+
+	test("an idle bridge closes without telling the user the server broke", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				mcpServers: {
+					search: { type: "stdio", command: "ddgs", args: ["mcp"] },
+					kept: { type: "stdio", command: "stateful", args: [], persistent: true },
+				},
+			}),
+		);
+
+		const launched: string[] = [];
+		const logged: string[] = [];
+		// The runtime's clock is injectable while the pipe registry stamps activity with the real one, so advancing this
+		// offset past both budgets is what "this bridge has been quiet for five minutes" looks like from here.
+		let extra = 0;
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			log: (message: string) => logged.push(message),
+			idleTimeoutMs: 5_000,
+			now: () => Date.now() + extra,
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41234, token: "tok-1" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(String((JSON.parse(json) as { command?: unknown }).command ?? ""));
+				},
+			},
+		});
+
+		await runtime.wakeForUi(50);
+		expect(launched.length).toBe(2);
+
+		// Opening the panel is activity. Without this window the sweep lands between two messages of one conversation, or
+		// while someone is looking at the list.
+		expect(runtime.sweepIdleBridges()).toBe(0);
+
+		// Quiet past both the bridge budget and the activity grace — and only the non-persistent one goes. A
+		// server that keeps state in memory, or costs seconds to start, asked to stay up and the sweep honours it.
+		extra += 60_000;
+		expect(runtime.sweepIdleBridges()).toBe(1);
+		const closedSoFar = logged.filter((line) => line.startsWith("closing the bridge to "));
+		expect(closedSoFar.length).toBe(1);
+		expect(closedSoFar[0]).toContain("to search:");
+
+		// The teardown goes through the manager rather than by yanking the socket, so what this can observe is the
+		// count the sweep reports and the row it leaves behind. A client that holds a live connection hangs up on
+		// stdin (EOF is what kills the process); these stubs never answer the handshake, so there is no client.
+
+		const row = (runtime.servers() as AnyRuntime[]).find((server) => server.name === "search");
+		// The process is gone and the next turn or panel open brings it back, so the row keeps saying connected. Marking it
+		// red sends the user to Retry, which costs a Termux launch to arrive at the place they already were.
+		expect(row?.state).toBe("connected");
+		expect(row?.error).toBeUndefined();
+
+		// Much later, the persistent one has still never been named. A bridge whose handshake never completes
+		// stays in the registry until the client's own initialize timeout closes it — these stubs never answer, so
+		// `search` may well be reported again; what must never appear is `kept`.
+		extra += 60 * 60_000;
+		runtime.sweepIdleBridges();
+		expect(logged.filter((line) => line.includes("to kept:"))).toEqual([]);
+
+		// Not disposed for the same reason as the other pipe tests: an unanswered initialize keeps `dispose` waiting.
+	});
+
+
+	test("idleTimeoutMs: 0 turns the sweep off entirely", async () => {
+		writeFileSync(settingsPath, JSON.stringify({ mcpServers: { search: { type: "stdio", command: "ddgs", args: [] } } }));
+
+		const closed: string[] = [];
+		let extra = 0;
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			idleTimeoutMs: 0,
+			now: () => Date.now() + extra,
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41235, token: "tok-2" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: (id: string) => {
+					closed.push(id);
+				},
+				runCommand: () => undefined,
+			},
+		});
+
+		await runtime.wakeForUi(50);
+		extra += 60 * 60_000;
+		expect(runtime.sweepIdleBridges()).toBe(0);
+		expect(closed).toEqual([]);
+	});
+
+	test("a server that will not start is not retried on every message", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ mcpServers: { flaky: { type: "streamableHttp", url: "https://flaky.test/mcp" } } }),
+		);
+
+		let attempts = 0;
+		let extra = 0;
+		const runtime = createMcpRuntime!({
+			fetch: (async () => {
+				attempts += 1;
+				throw new Error("no route to the host");
+			}) as AnyRuntime,
+			settingsPath,
+			autoConnect: false,
+			now: () => Date.now() + extra,
+		});
+
+		await runtime.wakeForUi(500);
+		expect(attempts).toBeGreaterThan(0);
+
+		// Opening the screen is intent, so it ignores the backoff. A message is not: without this every one of them pays
+		// for a server that is not coming up — an offline entry used to slow down the whole chat.
+		const afterWake = attempts;
+		await runtime.verifyBeforeTurn(500);
+		expect(attempts).toBe(afterWake);
+
+		// Once the backoff has run out it is worth another try: the laptop may have started the server, or the phone found
+		// a network. The advance is comfortably past `RETRY_BACKOFF_MS` rather than exact — that constant belongs to the
+		// runtime, and a test pinned to its value would fail on a tuning change that breaks nothing.
+		extra += 10 * 60_000;
+		await runtime.verifyBeforeTurn(500);
+		expect(attempts).toBeGreaterThan(afterWake);
+
+		await runtime.dispose();
+	});
+
+
 });

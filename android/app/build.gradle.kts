@@ -100,6 +100,17 @@ android {
 		viewBinding = false
 	}
 
+	/**
+	 * Plain JVM unit tests (`src/test/java`), which is where the loopback pipe server is covered.
+	 *
+	 * `returnDefaultValues` because the classes under test still call `android.util.Log`, and the stub android.jar would
+	 * otherwise throw "not mocked" on every log line. That is safe for logging and *not* safe for codecs — which is why
+	 * `McpPipeServer` uses `java.util.Base64` rather than `android.util.Base64`, whose stub answers null.
+	 */
+	testOptions {
+		unitTests.isReturnDefaultValues = true
+	}
+
 	sourceSets {
 		getByName("main") {
 			// Where the bun-built bundle and webview are staged (see stageHostBundle / stageWebview).
@@ -155,4 +166,14 @@ dependencies {
 	 */
 	implementation("com.github.mwiede:jsch:2.28.8")
 	implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+
+	/**
+	 * Unit tests for the loopback pipe server (`McpPipeServerTest`).
+	 *
+	 * `org.json` is here because `McpPipeServer` builds its `{port, token}` answer with `JSONObject`, and the copy in the
+	 * test android.jar is a stub whose `put` returns null. The real artifact is 30 KB and never ships: this is
+	 * `testImplementation`, and Android provides `org.json` at runtime.
+	 */
+	testImplementation("junit:junit:4.13.2")
+	testImplementation("org.json:json:20240303")
 }

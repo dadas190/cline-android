@@ -1,6 +1,5 @@
 package ai.cline.host
 
-import android.util.Base64
 import android.util.Log
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -8,6 +7,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 
@@ -92,7 +92,7 @@ class McpPipeServer {
 		val pipe = pipes[id] ?: return "no pipe named $id"
 		val connection = pipe.socket ?: return "nothing has connected to $id yet"
 		return try {
-			connection.getOutputStream().write(Base64.decode(base64, Base64.NO_WRAP))
+			connection.getOutputStream().write(DECODER.decode(base64))
 			connection.getOutputStream().flush()
 			""
 		} catch (error: IOException) {
@@ -118,7 +118,12 @@ class McpPipeServer {
 			pipe.listening.accept()
 		} catch (error: IOException) {
 			if (!pipe.stopping) Log.d(TAG, "${pipe.id}: nobody dialled in (${error.message})")
-			pipes.remove(pipe.id)
+			// Only this pipe's own slot. Re-opening an id closes the previous listener, whose accept thread wakes here a beat
+			// later — removing by name at that point would drop the *new* pipe that is now registered under it, and the host
+			// would be told "no pipe named x" for a socket that is listening fine.
+			if (pipes[pipe.id] === pipe) {
+				pipes.remove(pipe.id)
+			}
 			return
 		}
 		try {
@@ -164,7 +169,7 @@ class McpPipeServer {
 				return
 			}
 			if (read > 0) {
-				sink?.invoke(pipe.id, Base64.encodeToString(chunk, 0, read, Base64.NO_WRAP))
+				sink?.invoke(pipe.id, ENCODER.encodeToString(chunk.copyOfRange(0, read)))
 			}
 		}
 	}
@@ -200,6 +205,15 @@ class McpPipeServer {
 	private companion object {
 		private const val TAG = "ClineMcpPipe"
 		private const val LOOPBACK = "127.0.0.1"
+
+		/**
+		 * The JDK codec rather than `android.util.Base64`. Both exist on device (`minSdk` 26), but only this one works in a
+		 * JVM unit test: `android.util.Base64` is a stub in the test android.jar and answers null, which would make every
+		 * assertion about bytes travelling through a pipe vacuous. The encoder does not wrap lines, which is what
+		 * `Base64.NO_WRAP` meant; the decoder is the tolerant MIME variant so a peer that pads or wraps still lands.
+		 */
+		private val ENCODER: Base64.Encoder = Base64.getEncoder()
+		private val DECODER: Base64.Decoder = Base64.getMimeDecoder()
 
 		/** A dial-in that has not offered the token this fast is not our server. */
 		private const val HANDSHAKE_TIMEOUT_MS = 15_000

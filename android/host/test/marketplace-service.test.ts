@@ -2,12 +2,16 @@
  * `MarketplaceService` over a fake fetch and a fake port: what the phone's Customize screen can browse, install, and remove.
  *
  * Two shapes matter here. The catalog is somebody else's JSON — its rows spell URLs `repo`/`homepage`, mix an
- * `--transport http <url>` remote with a `-- npx -y pkg` stdio launch, and carry skill and plugin rows that this host
- * must not pretend to install. And every mutation goes through the same `McpPort` the "Add MCP Server" form uses, so an
- * entry that installs cleanly here has to look exactly like one typed into that form: same name, same transport, same
- * settings file.
+ * `--transport http <url>` remote with a `-- npx -y pkg` stdio launch, and carry a plugin row this host must not
+ * pretend to install. And every MCP mutation goes through the same `McpPort` the "Add MCP Server" form uses, so an entry
+ * that installs cleanly here has to look exactly like one typed into that form: same name, same transport, and the same
+ * settings file. Skills are the exception: they never touch the port (see `marketplace-skills.test.ts`), which is also
+ * why a build with no core bundle can still install one.
  */
 
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { catalogRows, parseMarketplaceMcpInstall, registerMarketplaceService } from "../src/mcp/marketplace";
 import { RpcRouter } from "../src/rpc/router";
@@ -119,8 +123,37 @@ function harness(deps: Parameters<typeof registerMarketplaceService>[1]) {
 
 const bridgeReturning = (payload: unknown) => async () => ({ ok: true, status: 200, json: async () => payload });
 
+/**
+ * GitHub as `skills.ts` sees it: one tree call naming a skill directory and its files, then raw bytes per file. Bodies
+ * are recognisable per path, so an assertion can tell a file that arrived from the URL it should have.
+ */
+function skillFetch() {
+	return async (input: unknown) => {
+		const url = String(input);
+		if (url.includes("/git/trees/")) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					sha: "0f5780d57f58efaf18ee82707bd19c7d2deb78ae",
+					truncated: false,
+					tree: [
+						{ path: "README.md", type: "blob", size: 12 },
+						{ path: "skills", type: "tree" },
+						{ path: "skills/pdf-tools", type: "tree" },
+						{ path: "skills/pdf-tools/SKILL.md", type: "blob", size: 21 },
+						{ path: "skills/pdf-tools/references/format.md", type: "blob", size: 15 },
+					],
+				}),
+			};
+		}
+		const text = url.endsWith("SKILL.md") ? "# PDF Tools\n\nDo the thing.\n" : "# Reference\n";
+		return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(text).buffer };
+	};
+}
+
 describe("browsing the catalog", () => {
-	test("the MCP rows come back with their URLs, and nothing else", async () => {
+	test("MCP and skill rows come back with their URLs, and plugins do not", async () => {
 		const { port } = fakePort();
 		const { call } = harness({ port, log: () => {}, fetch: bridgeReturning(CATALOG) });
 
@@ -128,7 +161,8 @@ describe("browsing the catalog", () => {
 		expect(frame.grpc_response.error).toBeUndefined();
 
 		const entries = (frame.grpc_response.message as { entries: Record<string, unknown>[] }).entries;
-		expect(entries.map((entry) => entry.id)).toEqual(["airtable", "aikido"]);
+		// The skill row belongs here — the phone downloads it from GitHub rather than running an installer. Plugins stay out.
+		expect(entries.map((entry) => entry.id)).toEqual(["airtable", "aikido", "pdf-tools"]);
 		// The published file's `repo`/`homepage` are what the page shows and what an allowlist id matches against.
 		expect(entries[0]?.sourceUrl).toBe("https://github.com/airtable/mcp");
 		expect(entries[1]?.homepageUrl).toBe("https://help.aikido.dev/ide-plugins/aikido-mcp");
@@ -244,19 +278,65 @@ describe("installing and removing", () => {
 		expect(message.output).toContain("AIRTABLE_TOKEN");
 	});
 
-	test("a skill or a plugin is refused with the reason, not a stack trace", async () => {
+	test("a plugin is refused with the reason, not a stack trace", async () => {
 		const { port, calls } = fakePort();
 		const { failure } = harness({ port, log: () => {} });
 
-		const skill = await failure("installMarketplaceEntry", {
-			entry: { id: "pdf-tools", type: "skill", name: "PDF Tools", install: { args: ["cline/pdf-skills"] } },
-		});
-		expect(skill).toContain("A skill cannot be installed from here on Android");
-		expect(skill).toContain("workspace");
+		const install = await failure("installMarketplaceEntry", { entry: { id: "p", type: "plugin", name: "P" } });
+		expect(install).toContain("A plugin cannot be installed from here on Android");
+		const remove = await failure("uninstallMarketplaceEntry", { entry: { id: "p", type: "plugin", name: "P" } });
+		expect(remove).toContain("process model");
+		// Refusing is not the same as half-doing: nothing reached the MCP runtime.
 		expect(calls).toEqual([]);
+	});
 
-		const plugin = await failure("uninstallMarketplaceEntry", { entry: { id: "p", type: "plugin", name: "P" } });
-		expect(plugin).toContain("A plugin cannot be installed from here on Android");
+	test("a skill installs, lists, and uninstalls without ever touching the MCP runtime", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "cline-marketplace-skill-"));
+		const { port, calls } = fakePort();
+		const { call } = harness({ port, log: () => {}, skillRoots: () => [dir], fetch: skillFetch() });
+
+		const frame = await call("installMarketplaceEntry", {
+			entry: {
+				id: "pdf-tools",
+				type: "skill",
+				name: "PDF Tools",
+				repo: "https://github.com/cline/skills",
+				install: { args: ["cline/skills", "--skill", "pdf-tools"] },
+			},
+		});
+		expect(frame.grpc_response.error).toBeUndefined();
+		expect((frame.grpc_response.message as { message?: string }).message).toContain("Installed pdf-tools");
+		// The point of routing skills away from `requirePort()`: writing files needs neither the SDK bundle nor a trip
+		// through the MCP settings file.
+		expect(calls).toEqual([]);
+		expect(existsSync(join(dir, "pdf-tools", "SKILL.md"))).toBe(true);
+
+		const installed = await call("listMarketplaceInstalledEntries", {
+			entries: [{ id: "pdf-tools", type: "skill", name: "PDF Tools" }],
+		});
+		expect((installed.grpc_response.message as { installedKeys?: string[] }).installedKeys).toEqual(["skill:pdf-tools"]);
+
+		const rows = await call("listMarketplaceLocalInstalledEntries");
+		const skills = (rows.grpc_response.message as { entries: Record<string, unknown>[] }).entries.filter(
+			(entry) => entry.type === "skill",
+		);
+		expect(skills.map((entry) => [entry.id, entry.source, entry.enabled])).toEqual([["pdf-tools", "global", true]]);
+
+		const off = await call("toggleMarketplaceLocalInstalledEntry", {
+			entry: { id: "pdf-tools", type: "skill", name: "pdf-tools" },
+			enabled: false,
+		});
+		expect(
+			(off.grpc_response.message as { entries: Record<string, unknown>[] }).entries
+				.filter((entry) => entry.id === "pdf-tools")
+				.map((entry) => entry.enabled),
+		).toEqual([false]);
+
+		const removed = await call("uninstallMarketplaceLocalInstalledEntry", {
+			entry: { id: "pdf-tools", type: "skill", name: "pdf-tools" },
+		});
+		expect((removed.grpc_response.message as { status?: string }).status).toBe("uninstalled");
+		expect(existsSync(join(dir, "pdf-tools"))).toBe(false);
 	});
 
 	test("installing what is already there is refused instead of duplicating the row", async () => {

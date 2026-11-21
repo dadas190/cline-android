@@ -32,7 +32,7 @@ import {
 	type McpStdioProcess,
 } from "@cline/core";
 import { readFileSyncStrippingUtf8Bom } from "@cline/shared/node";
-import { PipeRegistry, type PipeNative } from "../exec/pipe";
+import { PipeRegistry, STDIO_LOGGING_SETTING, type PipeNative } from "../exec/pipe";
 import { createPipeChildProcess } from "./stdio-process";
 import type { McpPort, McpServerView, McpToolView, McpTransportKind } from "./types";
 
@@ -184,6 +184,27 @@ function readRawEntries(filePath: string, log: (message: string) => void): Recor
 }
 
 /**
+ * Whether stdio servers should keep their stderr in a file (`logStdioOutput` in the settings file, off unless `true`).
+ *
+ * Read from the same raw JSON rather than the SDK's parsed settings because the SDK drops what it does not model, and this
+ * key is ours. It lives at the top level of the shared file — not per server — because it is a diagnostic switch about how
+ * this host launches things, not a property of a server: a laptop user debugging a phone's server flips one line in a file
+ * that syncs, and every stdio launch after that carries its stderr.
+ */
+function readStdioLogging(filePath: string): boolean {
+	if (!existsSync(filePath)) {
+		return false;
+	}
+	try {
+		const parsed = JSON.parse(readFileSyncStrippingUtf8Bom(filePath)) as Record<string, unknown> | null;
+		return parsed?.[STDIO_LOGGING_SETTING] === true;
+	} catch {
+		// A file that will not parse has already been reported by `readRawEntries`; a launch should not fail twice over it.
+		return false;
+	}
+}
+
+/**
  * Which transport an entry asks for, matching the SDK's parser so the panel cannot disagree with the connection.
  *
  * A `command` with no URL is stdio whatever `type` says — that is how desktop files look, and it is the case that must not be
@@ -279,6 +300,9 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 									cwd: spec.cwd,
 									distroAlias: options.distroAlias,
 									persistent: wantsPersistent(spec.serverName),
+									// Off unless the settings file asks for it: nothing reads these files, and an append with no cap or
+									// rotation is a poor trade for the bytes nobody looks at. See STDIO_LOGGING_SETTING.
+									logPath: readStdioLogging(filePath) ? undefined : null,
 								}),
 								spec.serverName,
 							) as unknown as McpStdioProcess,
@@ -290,6 +314,18 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 	const listeners = new Set<() => void>();
 	/** Tool descriptors per server, for the settings screen. */
 	const toolViews = new Map<string, readonly McpToolView[]>();
+
+	/**
+	 * Stdio bridges the idle sweep closed, whose row therefore keeps saying "connected".
+	 *
+	 * The sweep is a resource decision, not a fault: the server is still configured, enabled, and known-good —
+	 * it simply has no process behind it for the moment, and the next turn or the next open of this screen brings
+	 * it back (that is what `verifyBeforeTurn` and `wakeForUi` are for). Rendering it red tells the user something
+	 * is broken when nothing is, and pushes them at Retry, which costs a Termux launch to arrive at the same place.
+	 * A row that genuinely fails clears this the moment a connect attempt runs, so a server that has actually died
+	 * still reports itself as dead — the claim only covers the gap between two uses.
+	 */
+	const sweptBridges = new Set<string>();
 	/** Agent tools for `config.extraTools`; rebuilt on connect/restart/edit because a turn reads it synchronously. */
 	let agentTools: readonly unknown[] = [];
 
@@ -359,8 +395,10 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 				const transport = transportOf(entry);
 				const snapshot = snapshots.get(name);
 				const approved = autoApproved(entry);
+				// A bridge the sweep closed is not an error, and its row should not wear one. See `sweptBridges`.
+				const swept = transport === "stdio" && entry.disabled !== true && sweptBridges.has(name);
 				const error =
-				transport === "stdio" && !canRunStdio ? STDIO_UNSUPPORTED : snapshot?.lastError;
+					transport === "stdio" && !canRunStdio ? STDIO_UNSUPPORTED : swept ? undefined : snapshot?.lastError;
 				return {
 					name,
 					transport,
@@ -372,7 +410,12 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 					...(stringRecord(entry.headers) ? { headers: stringRecord(entry.headers) } : {}),
 					disabled: entry.disabled === true,
 					...(typeof entry.timeout === "number" ? { timeoutSeconds: entry.timeout } : {}),
-					state: transport === "stdio" && !canRunStdio ? "disconnected" : (snapshot?.status ?? "disconnected"),
+					state:
+						transport === "stdio" && !canRunStdio
+							? "disconnected"
+							: swept
+								? "connected"
+								: (snapshot?.status ?? "disconnected"),
 					...(error ? { error } : {}),
 					oauthRequired: authorizationRequired.get(name) ?? false,
 					tools: (toolViews.get(name) ?? []).map((tool) =>
@@ -427,6 +470,9 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 	const connecting = new Map<string, Promise<void>>();
 
 	const connect = async (name: string): Promise<void> => {
+		// Whatever the sweep decided about this server is now superseded by an actual attempt: it either comes back
+		// connected on its own merits, or it fails and the row shows the error.
+		sweptBridges.delete(name);
 		const inFlight = connecting.get(name);
 		if (inFlight) {
 			await inFlight;
@@ -549,11 +595,15 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 		const quiet = pipes.idleNames({ timeoutMs: idleTimeoutMs, now: at });
 		for (const name of quiet) {
 			log(`closing the bridge to ${name}: nothing over it for ${Math.round(idleTimeoutMs / 1000)}s`);
+			sweptBridges.add(name);
 			void manager
 				.disconnectServer(name)
 				.catch(() => undefined)
 				.then(async () => {
-					toolViews.delete(name);
+					// The cached tool list deliberately stays. `rebuildAgentTools` works off the manager, so this turn's
+					// tools lose the server either way; what the cache feeds is the panel, and a row that claims to be
+					// connected while listing no tools is a stranger story than one that still lists what it offered a
+					// minute ago — which is also exactly what it will offer when the bridge comes back up.
 					await rebuildAgentTools();
 					notify();
 				});
@@ -669,6 +719,7 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 				delete servers[name];
 			});
 			await manager.unregisterServer(name).catch((error) => log(`disconnecting ${name} failed: ${reason(error)}`));
+			sweptBridges.delete(name);
 			toolViews.delete(name);
 			await rebuildAgentTools();
 			notify();
@@ -686,6 +737,7 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 			});
 			await manager.setServerDisabled(name, disabled);
 			if (disabled) {
+				sweptBridges.delete(name);
 				toolViews.delete(name);
 				await rebuildAgentTools();
 			} else {

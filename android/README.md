@@ -260,11 +260,26 @@ emulator, or over USB with `adb reverse tcp:9321 tcp:9321` then `http://127.0.0.
 (`apps/vscode/webview-ui/src/context/ExtensionStateContext.tsx:182`), so the phone gets the redesigned screen — including its
 catalog browser. That browser is served here now (`host/src/mcp/marketplace.ts`, registered next to `McpService` in
 `javet-entry.ts`): reading the catalog is one HTTPS GET through the app's bridge, and installing an entry is a settings-file
-write this host already performs, so **MCP entries browse, install, toggle, and uninstall on device**. Skills and plugins do
-not: a skill installs with `npx -y skills-cli add … -g` into a global directory (nowhere a Termux turn would read it back) and
-a plugin clones a repository into `~/.cline` plus a process model this runtime does not run. Hence three consistent edges: the
-host's catalog is **filtered to `type === "mcp"`**, those two mutations throw a sentence saying what to do instead, and
-`MarketplaceView`'s `mcpOnlyHost` gate hides the Skills tab so nobody has to hit the refusal to learn it. Install args are
+write this host already performs, so **MCP entries browse, install, toggle, and uninstall on device**. **Skills do too** — but
+not the way desktop does it. Desktop runs `npx -y skills-cli add … -g`, which needs npm and lands in a prefix a Termux turn would
+never read back; a catalog skill is markdown in a GitHub repository, so `host/src/mcp/skills.ts` asks
+`git/trees/HEAD?recursive=1` for the layout (one call, and it carries every blob's size, so the byte budget is settled before
+anything downloads) and pulls the files by raw path **at that commit sha** into `<CLINE_DIR>/skills/<name>/` — a directory
+Cline's skill loader reads on every host, app-private so this process may write it directly (the workspace belongs to the
+execution target's UID), and global so changing workspaces keeps what was installed. Nothing is executed, which matters because
+a skill is somebody else's text. The panel lists **both** app-global directories the loader searches — that one and
+`$HOME/.agents/skills`, which boot.js points into app storage — with `<CLINE_DIR>/skills` first, so an install lands there and a
+switch acts on the copy that would win; workspace skill directories stay out because reading them means a transport round trip
+per panel open (`defaultSkillRoots`). The Installed tab's switch rewrites the skill's own **top-level** `disabled:` frontmatter —
+the flag the loader reads, so it takes effect on the next turn with no reload — following core's
+`updateSkillMarkdownEnabledState` (an author's `enabled: true` stays; an indented `metadata.disabled` is not this switch) while
+keeping the comments and line endings a YAML re-serialization would lose, and its trash removes the directory. An install holds one
+attempt at a time per skill and races a 90 s deadline built on the global `setTimeout`, because the bridge's own read timeout is
+per request rather than per skill. A **plugin** stays
+refused: it clones a repository into `~/.cline` and brings a process model this runtime does not run. Hence three consistent
+edges: the host's catalog carries **`mcp` and `skill` rows** and drops plugins, a plugin mutation throws a sentence saying what
+to do instead, and `MarketplaceView`'s `standaloneHost` gate hides only the Plugins tab (opening the phone on MCP, since that is
+the screen it is reached from). Install args are
 parsed by `parseMarketplaceMcpInstall`, which mirrors `@cline/core`'s `parseMcpInstallArgs` rather than importing it — `@cline/*`
 is external in this bundle, and an RPC service file that pulled the SDK in would fail on device while typechecking on a laptop.
 
@@ -274,7 +289,7 @@ on this platform only, **Local process (stdio)**: command, args, and `KEY=value;
 Configuration** button on a phone: it existed to open that file in an editor, which this host has no way to do (the RPC answers
 with the path plus an adb hint), and every field the file can hold now has either a form control or a marketplace row. Desktop
 keeps it. The parity test listing a method as unavailable does **not** make it unreachable; the webview still calls it unless a
-gate like `mcpOnlyHost` says otherwise.
+gate like `standaloneHost` says otherwise.
 
 **Tools reach the model through the per-turn config**, not create options: `createMcpTools` output is cached by the runtime
 and appended as `config.extraTools` at turn start, because `buildConfig()` runs synchronously inside `startTask` and cannot

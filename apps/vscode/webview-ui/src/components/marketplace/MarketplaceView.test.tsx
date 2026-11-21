@@ -7,7 +7,7 @@
  * "Edit Configuration" (`openMcpSettings` there can only answer with a path and an adb hint). Desktop keeps both.
  */
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MarketplaceView from "./MarketplaceView"
 
@@ -75,14 +75,41 @@ describe("the phone's Customize screen", () => {
 		expect(mocks.localEntries).toHaveBeenCalledTimes(1)
 	})
 
-	it("lands on MCP with no Skills tab to install from", async () => {
+	it("offers MCP and Skills but no Plugins, and opens on MCP", async () => {
 		mocks.standalone = true
 		render(<MarketplaceView onDone={vi.fn()} />)
 		await waitFor(() => expect(mocks.catalog).toHaveBeenCalled())
 
 		const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent ?? "")
 		expect(tabs.some((label) => label.includes("MCP"))).toBe(true)
-		expect(tabs.filter((label) => label.includes("Skills"))).toHaveLength(0)
+		// A skill is a download this host does itself, so the tab it installs from is here too.
+		expect(tabs.filter((label) => label.includes("Skills"))).toHaveLength(1)
+		expect(tabs.filter((label) => label.includes("Plugin"))).toHaveLength(0)
+		// It opens on MCP because that is the screen the phone reaches this from — Skills is a tap away, not a surprise.
+		expect(screen.getByRole("tab", { name: /MCP/ })).toHaveAttribute("aria-selected", "true")
+	})
+
+	it("lists a skill row so that it can be installed here", async () => {
+		mocks.standalone = true
+		mocks.catalog.mockResolvedValue({
+			entries: [
+				{
+					id: "pdf-tools",
+					type: "skill",
+					name: "PDF Tools",
+					tagline: "Read and write PDFs",
+					tags: [],
+					sourceUrl: "https://github.com/cline/skills",
+				},
+			],
+		})
+		render(<MarketplaceView onDone={vi.fn()} />)
+		await waitFor(() => expect(screen.getByRole("tab", { name: /Skills/ })).toBeInTheDocument())
+
+		fireEvent.click(screen.getByRole("tab", { name: /Skills/ }))
+		fireEvent.click(screen.getByRole("tab", { name: "Marketplace" }))
+		// Not filtered out on the way through: the host downloads this row, so the page has to show it.
+		await waitFor(() => expect(screen.getAllByText("PDF Tools").length).toBeGreaterThan(0))
 	})
 
 	it("adds a server through one button, whatever its transport", async () => {

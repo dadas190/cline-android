@@ -1011,15 +1011,17 @@ const CatalogEntryRow = ({
 const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps) => {
 	const { environment, remoteConfigSettings } = useExtensionState()
 	/**
-	 * A phone serves the MCP catalog and nothing else from this screen. Browsing is only a public JSON file, and installing
-	 * an MCP entry is a settings-file write this host already does — so the marketplace works here. What does not: a
-	 * **skill** installs with `npx -g` into a global directory (not where a Termux turn would look) and a **plugin** clones
-	 * a repository into `~/.cline` and brings a process model this runtime does not run. So the phone lands on MCP with one
-	 * tab; its host filters the catalog to MCP entries as well, and refuses the other two types if an older page asks.
+	 * A phone serves the two primitives its host can install. Browsing is a public JSON file; an MCP entry is the same
+	 * settings-file write the Add Server form makes; and a **skill** is markdown in a GitHub repository that this host
+	 * downloads into `<CLINE_DIR>/skills` — the directory Cline's skill loader reads on every host, so it is picked up by the
+	 * next turn with nothing to reload. What stays hidden is a **plugin**: it clones a repository into `~/.cline` and brings
+	 * a process model this runtime does not run, so its host refuses one if an older page asks.
 	 */
-	const mcpOnlyHost = PLATFORM_CONFIG.type === PlatformType.STANDALONE
-	const hostPrimitives = mcpOnlyHost ? VISIBLE_PRIMITIVES.filter((item) => item.type === "mcp") : VISIBLE_PRIMITIVES
-	const [activeType, setActiveType] = useState<PrimitiveType>(mcpOnlyHost ? "mcp" : initialType)
+	const standaloneHost = PLATFORM_CONFIG.type === PlatformType.STANDALONE
+	const hostPrimitives = standaloneHost ? VISIBLE_PRIMITIVES.filter((item) => item.type !== "plugin") : VISIBLE_PRIMITIVES
+	// The phone reaches this screen from the MCP panel, so it opens there; Skills is one tap away rather than the default
+	// the desktop uses.
+	const [activeType, setActiveType] = useState<PrimitiveType>(standaloneHost ? "mcp" : initialType)
 	const [activeSection, setActiveSection] = useState<MarketplaceSectionType>("installed")
 	const [catalogEntries, setCatalogEntries] = useState<MarketplaceEntry[]>([])
 	const [localEntries, setLocalEntries] = useState<MarketplaceLocalInstalledEntry[]>([])
@@ -1059,14 +1061,14 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 	}, [refresh])
 
 	useEffect(() => {
-		setActiveType(mcpOnlyHost ? "mcp" : initialType)
+		setActiveType(standaloneHost ? "mcp" : initialType)
 		setQuery("")
 		setSelectedTag(null)
 		setActiveSection("installed")
-	}, [initialType, mcpOnlyHost])
+	}, [initialType, standaloneHost])
 
 	const mcpMarketplaceDisabled = activeType === "mcp" && remoteConfigSettings?.mcpMarketplaceEnabled === false
-	// Only an enterprise policy switches the catalog off now: a phone serves it too (see `mcpOnlyHost`), so there is no
+	// Only an enterprise policy switches the catalog off now: a phone serves it too (see `standaloneHost`), so there is
 	// host-shaped reason left to hide the section.
 	const marketplaceSectionDisabled = mcpMarketplaceDisabled
 	const visibleSections = MARKETPLACE_SECTIONS

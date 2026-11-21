@@ -46,8 +46,10 @@ This file is the secret sauce for working effectively in this codebase. It captu
   shared webview still calls those methods, so an unanswered one reads on the phone as *"No handler for XService/y"* above content
   that works fine — and the suite stays green. Gate entries on `PlatformType.STANDALONE` — idiom in `chat-view/utils/deviceFiles.ts`
   — or handle them. Both MCP gaps are closed now: `McpService.addLocalMcpServer` exists because a stdio entry has no URL to send,
-  and `MarketplaceService` is served by `host/src/mcp/marketplace.ts` (catalog over the HTTP bridge, **MCP rows only**, with the
-  phone's `mcpOnlyHost` gate in `MarketplaceView` hiding the Skills tab to match).
+  and `MarketplaceService` is served by `host/src/mcp/marketplace.ts` (catalog over the HTTP bridge,
+  **MCP + skill rows** — a skill is a GitHub directory downloaded into `<CLINE_DIR>/skills` by
+  `host/src/mcp/skills.ts`, no npm and nothing executed — with the phone's `standaloneHost` gate in `MarketplaceView`
+  hiding only Plugins).
   Related MCP facts: phones kill connections, so reconnect at turn start
   (`McpRuntime.refresh()`, core `manager.connectServer`) rather than trusting boot state; and stdio disconnect is budgeted at
   250 ms graceful / 2 s forced (`extensions/mcp/client.ts:78-79`), so never wait on a polite round trip into Termux. A stdio
@@ -77,7 +79,39 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `--transport` / `--header` are options, a bare `--` ends option parsing so everything after it is the verbatim stdio command, and
   a remote row is exactly one http(s) URL. Change the catalog handling in one and you must change the other; the Android half is
   pinned by `android/host/test/marketplace-service.test.ts` against real published rows (`repo`/`homepage`, `--transport http`,
-  `-- npx -y pkg`). Skills and plugins are refused on device rather than parsed — see `android/README.md`.
+  `-- npx -y pkg`). A **skill** needs no install-command parsing at all — its row's repository is fetched and unpacked by
+  `host/src/mcp/skills.ts` — so only **plugins** are refused; see `android/README.md`.
+
+- **A skill installs on a phone by download, and its switch is the file's own frontmatter.** Installs land in
+  `<CLINE_DIR>/skills/<name>/`, which is what `resolveSkillsConfigSearchPaths` reads
+  (`sdk/packages/shared/src/storage/paths.ts`); the panel lists and manages that directory **and** `$HOME/.agents/skills` (the loader
+  searches both and boot.js points `HOME` into app storage), index 0 first so an install and a switch act on the copy that would win.
+  Workspace skill directories are deliberately out: four spellings times a directory read across the transport per panel open is the
+  `@`-mention-search cost again. It is app-private so the host writes it directly with sync `node:fs`, and toggling rewrites
+  `disabled:` in that `SKILL.md` — no settings file, no reload. Verified end to
+  end on device with `android/tmp/cdp/eval_page.py <step.js>` (one RPC per call through `window.standalonePostMessage` + a
+  `__clineDeliverFrame` wrapper): the catalog answers MCP + skill rows, install pulled 7 files from `cline/skills@<sha>`, the switch
+  put `disabled: true` on disk and took it back off, uninstall removed the directory. **Trap: entries in one `run_commands` call run
+  concurrently**, so a toggle probe and an `adb exec-out cat` of the file it just wrote race — the cat returned pre-write bytes and a
+  working toggle looked like a silent no-op. Chain them with `;` in one string, and confirm with logcat
+  (`ClineHost: [skills] disabled amazon-location-service`) plus the file's byte count.
+- **The skill switch is pinned to core's, and an install is bounded.** `setSkillDisabled` has to land in the state
+  `updateSkillMarkdownEnabledState` (`sdk/packages/core/src/extensions/config/skill-frontmatter-toggle.ts`) would write, or a skill
+  toggled on a desktop reads wrong here: write `disabled`, delete it when enabling, delete an `enabled` line **only when it said**
+  false (an author's `enabled: true` survives in core's output too), and touch **column 0 only** — an indented `metadata.disabled` is
+  the publisher's field, which core's YAML parse ignores and a `^\s*disabled:` regex reports as "off" while rewriting somebody's
+  metadata. Core cannot be imported from `android/host` in CI (its own install has no `yaml`, and a static import drags all of core
+  into `bun run typecheck`), so `test/marketplace-skills.test.ts` checks in core's real outputs as goldens with the snippet that
+  regenerates them. Everything else about the file stays put on purpose — comments, CRLF, key order — which is where the bytes
+  legitimately differ from core's `YAML.stringify`. An install also holds **one attempt per skill** (`reserveInstall`, keyed on repo
+  plus candidate names because the destination is unknown until the tree returns) and races a 90 s budget built on the global
+  `setTimeout` — never `AbortSignal.timeout()`, which does not fire in Javet — and swallows the abandoned fetch's rejection, because
+  a lost race still has a live request that can re-create `<name>.installing`: that is why the lister filters that suffix instead of
+  trusting cleanup.
+- **CI runs the Kotlin suite now:** `:app:testDebugUnitTest` in `.github/workflows/android-host-test.yml`. Before it, `assembleDebug`
+  compiled `McpPipeServerTest.kt` and never ran it, so the stdio bridge contract (token line before any JSON-RPC, one writer per
+  socket, closing the socket is the kill) had no gate. Locally: `JAVA_HOME="<Android Studio jbr>" android/gradlew.bat -p android
+  :app:testDebugUnitTest`, detached into a log and confirmed by the XML report under `app/build/test-results/`, not by a log tail.
 
 - **A `*/` inside a KDoc comment breaks the Kotlin build with a cascade of unrelated errors.** A doc line reading
   `` `filesDir/host/*.json` `` closes the comment early: `compileDebugKotlin` reports `Syntax error: Unclosed comment` at

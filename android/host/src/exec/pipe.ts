@@ -70,22 +70,38 @@ export interface TargetPipe {
 	close(reason?: string): void;
 }
 
-/** Where the server's stderr goes. Stdout is the protocol channel, so stderr has nowhere else to go. */
+/** Where a server's stderr goes when logging is on. Stdout is the protocol channel, so stderr has nowhere else to go. */
 export function pipeLogPath(name: string, home = "/data/data/com.termux/files/home"): string {
 	// Slashes are already gone, but a name of ".." would otherwise produce "...log" — a hidden file that no one would ever
 	// open looking for a server's stderr. Leading dots become a dash so every log is visible with its server's name.
 	const safe = name.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^\.+/, "-");
 	return `${home}/.cline/mcp/${safe}.log`;
 }
+
+/**
+ * How a server's stderr is handled when nothing was decided for it: **discarded**.
+ *
+ * Nothing reads these files — not the panel, not the runtime, not a turn. They exist because bash needs somewhere to point
+ * stderr, and they are the only evidence of a server that dies before it dials in. That made them worth writing while the
+ * bridge was being built; left on forever they are an unbounded, uncapped append per server lifetime on a phone's storage,
+ * for bytes nobody looks at. So the default is off and `logStdioOutput: true` in the MCP settings file turns it back on —
+ * from a laptop too, since that file syncs, which is what makes "reproduce it with logging on" a sentence you can act on
+ * remotely.
+ */
+export const STDIO_LOGGING_SETTING = "logStdioOutput";
+
 /**
  * The script that starts a server and hands it this app's socket as its stdin/stdout.
  *
  * Written for `bash -lc` (Termux's shell), not `sh`, because `/dev/tcp` is a bash feature. Order matters: dial, prove the
  * token, then `exec` the runtime with `<&3 >&3` so it *becomes* the process on that socket — a wrapper left in between
  * would be the thing handed SIGPIPE when we close, and the server would keep running behind it.
+ *
+ * `logPath: null` sends stderr to `/dev/null`; a string writes there; omitting it uses {@link pipeLogPath}. The three cases
+ * are separate on purpose: "discard" is a decision, while an omitted path is just the default location.
  */
-export function dialInScript(spec: PipeProcessSpec & { port: number; token: string; logPath?: string }): string {
-	const log = spec.logPath ?? pipeLogPath(spec.name);
+export function dialInScript(spec: PipeProcessSpec & { port: number; token: string; logPath?: string | null }): string {
+	const log = spec.logPath === null ? null : (spec.logPath ?? pipeLogPath(spec.name));
 	const runtime = [spec.command, ...(spec.args ?? [])].map((part) => shq(part)).join(" ");
 	// `env` only when there is something to set, so a server with no variables resolves its command the plain way.
 	const envPrefix =
@@ -103,8 +119,8 @@ export function dialInScript(spec: PipeProcessSpec & { port: number; token: stri
 		spec.cwd ? `cd ${shq(spec.cwd)} 2>/dev/null || true` : "",
 		// Bash opens `2>><log>` before exec'ing anything, so a directory that does not exist kills the launch with nothing
 		// written anywhere to explain it — which is how a server that was failing at startup looked like a dead socket.
-		`mkdir -p ${shq(log.slice(0, Math.max(log.lastIndexOf("/"), 1)))} 2>/dev/null || true`,
-		`exec ${inGuest} <&3 >&3 2>>${shq(log)}`,
+		log ? `mkdir -p ${shq(log.slice(0, Math.max(log.lastIndexOf("/"), 1)))} 2>/dev/null || true` : "",
+		`exec ${inGuest} <&3 >&3 2>>${log ? shq(log) : "/dev/null"}`,
 	]
 		.filter((line) => line.length > 0)
 		.join("; ");

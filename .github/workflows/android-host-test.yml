@@ -160,3 +160,11 @@ jobs:
             - name: Assemble debug APK
               working-directory: android
               run: ./gradlew :app:assembleDebug --no-daemon
+
+            # `assembleDebug` compiles the unit tests and never runs them, which would make the Kotlin suite decoration:
+            # `McpPipeServerTest` pins what the stdio MCP bridge promises (the token line arrives before any JSON-RPC, one
+            # writer per socket, closing the socket is the kill) and nothing on the TypeScript side can see a regression in
+            # it — a broken byte pump just reads as an MCP server that never connects, on a phone.
+            - name: Run Kotlin unit tests
+              working-directory: android
+              run: ./gradlew :app:testDebugUnitTest --no-daemon
