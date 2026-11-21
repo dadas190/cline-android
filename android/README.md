@@ -270,7 +270,16 @@ execution target's UID), and global so changing workspaces keeps what was instal
 a skill is somebody else's text. The panel lists **both** app-global directories the loader searches — that one and
 `$HOME/.agents/skills`, which boot.js points into app storage — with `<CLINE_DIR>/skills` first, so an install lands there and a
 switch acts on the copy that would win; workspace skill directories stay out because reading them means a transport round trip
-per panel open (`defaultSkillRoots`). The Installed tab's switch rewrites the skill's own **top-level** `disabled:` frontmatter —
+per panel open (`defaultSkillRoots`). Because installs only ever land in the first root, a name that already exists in the second
+one — a skill the user wrote by hand or synced from a desktop — is **refused**: once before any download, and again once the tree
+names the destination, since a deep link can pick a directory the row's own names never mention. Installing there would load ahead
+of their file and leave it with no row to switch off; its row's trash button is the way through. A copy this host put in the first
+root is not that file: re-installing replaces it wholesale, so what the new version deleted does not linger. Rows then act on
+**their own `path`** instead of a name lookup, which is what lets two same-named copies in different roots switch and delete
+independently. That path is the `SKILL.md` file the lister read rather than its directory, so `claimedSkillDirectory` normalizes it
+through the `SKILL_FILE` constant — getting that wrong reads as every row answering "no skill named …", which is exactly what a
+device run caught after unit tests passed. A path outside the managed roots, or one naming a root itself, is refused outright rather
+than falling back to the name, because this module is the only place the host deletes files. The Installed tab's switch rewrites the skill's own **top-level** `disabled:` frontmatter —
 the flag the loader reads, so it takes effect on the next turn with no reload — following core's
 `updateSkillMarkdownEnabledState` (an author's `enabled: true` stays; an indented `metadata.disabled` is not this switch) while
 keeping the comments and line endings a YAML re-serialization would lose, and its trash removes the directory. An install holds one

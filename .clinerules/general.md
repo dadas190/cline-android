@@ -95,6 +95,22 @@ This file is the secret sauce for working effectively in this codebase. It captu
   concurrently**, so a toggle probe and an `adb exec-out cat` of the file it just wrote race — the cat returned pre-write bytes and a
   working toggle looked like a silent no-op. Chain them with `;` in one string, and confirm with logcat
   (`ClineHost: [skills] disabled amazon-location-service`) plus the file's byte count.
+- **A skill install refuses to cover a file it did not write, and a row acts on its own path.** Installs only land in root 0
+  (`<CLINE_DIR>/skills`), so a name already present in `$HOME/.agents/skills` — the user's own draft, or one synced from a desktop —
+  is refused twice: from `skillNameCandidates` before any fetch, and again on the directory name the tree yields, because a
+  `/tree/<ref>/<dir>` deep link decides the destination and the row's names never mention it. The loader reads root 0 first, so
+  installing anyway would hide their file *and* leave it with no row to switch off; that row's trash is the way through. Replacing a
+  copy already in root 0 stays allowed — that is how an update lands, and the wholesale swap is what keeps deleted files from
+  lingering. `installedSkillDirectory` prefers `entry.path` over a name search so two same-named copies switch and delete
+  independently — and **a row's `path` is the `SKILL.md` file, not its directory**, which is the one thing unit tests could not get
+  wrong in my favour: hand-written fixtures passed directories, every real tap from the phone passed `<root>/<name>/SKILL.md`, and a
+  resolver that appended `SKILL.md` again answered "no skill named …" for every row. `SKILL_FILE` is one constant for that reason and
+  the round-trip test (`listInstalledSkills` → toggle → trash, no hand-written path anywhere) is the gate. The claim must land inside a
+  managed root and must not *be* one (`managedChild` rejects the boundary — otherwise a row could trash every skill in it), and a stale
+  or outside claim answers "no skill named …" rather than falling back, because `uninstallMarketplaceSkill` is an `rm -rf` and this is
+  the only place the host deletes files. Pinned by `test/marketplace-skills.test.ts`. Fixture trap there: never spell a shadowed name
+  in a different case in the same test — Windows' case-insensitive filesystem matches `PDF-Tools` against `pdf-tools`, so the cheap
+  pre-check fires and the tree-name path passes for the wrong reason.
 - **The skill switch is pinned to core's, and an install is bounded.** `setSkillDisabled` has to land in the state
   `updateSkillMarkdownEnabledState` (`sdk/packages/core/src/extensions/config/skill-frontmatter-toggle.ts`) would write, or a skill
   toggled on a desktop reads wrong here: write `disabled`, delete it when enabling, delete an `enabled` line **only when it said**

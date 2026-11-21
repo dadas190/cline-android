@@ -29,6 +29,7 @@ import {
 	parseSkillSource,
 	setSkillDisabled,
 	skillNameCandidates,
+	SKILL_FILE,
 	uninstallMarketplaceSkill,
 	type SkillFetch,
 } from "../src/mcp/skills";
@@ -514,6 +515,183 @@ describe("the two app-global skill directories", () => {
 		expect(rows.find((row) => row.name === "folded")?.description).toBe("Summarises a repository in two lines.");
 		// A nested `description` belongs to the publisher's own metadata, and no description means no line on the page.
 		expect(rows.find((row) => row.name === "silent")?.description).toBeUndefined();
+	});
+});
+
+describe("a skill that is already there, but not ours to overwrite", () => {
+	/** `$HOME/.agents/skills` on a device: searched by the loader, managed here, and **not** where installs land. */
+	const otherRoot = (): string => {
+		const dir = join(tempRoot(), "agents-skills");
+		mkdirSync(dir, { recursive: true });
+		return dir;
+	};
+
+	test("installing over a hand-written copy in the other root is refused before anything is fetched", async () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(secondary, "pdf-tools");
+		const source = github({ "skills/pdf-tools/SKILL.md": SKILL_MD });
+
+		await expect(installMarketplaceSkill(entry(), { ...multiStore(primary, secondary), fetch: source.fetch })).rejects.toThrow(
+			join(secondary, "pdf-tools"),
+		);
+		// The row's `--skill` name is the directory it would install as, so this costs no network at all — and nothing moved.
+		expect(source.urls).toEqual([]);
+		expect(existsSync(join(primary, "pdf-tools"))).toBe(false);
+		expect(readFileSync(join(secondary, "pdf-tools", "SKILL.md"), "utf8")).not.toContain("disabled:");
+	});
+
+	test("the directory the tree names gets the same refusal, and no file is downloaded", async () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(secondary, "pdf-tools");
+		// A deep link decides the destination, not the row's `id`, so the cheap pre-check above cannot see this one coming. The
+		// row's own names are deliberately nothing like `pdf-tools`: on a case-insensitive filesystem a candidate spelled
+		// `PDF-Tools` would match that directory and trip the earlier check, which is not what this test is about.
+		const row = entry({
+			sourceUrl: "https://github.com/cline/skills/tree/main/skills/pdf-tools",
+			install: { args: [] },
+			id: "unrelated-row",
+			name: "Unrelated Row",
+		});
+		const source = github({ "skills/pdf-tools/SKILL.md": SKILL_MD });
+
+		await expect(installMarketplaceSkill(row, { ...multiStore(primary, secondary), fetch: source.fetch })).rejects.toThrow(
+			join(secondary, "pdf-tools"),
+		);
+		expect(source.urls.filter((url) => url.includes("/git/trees/")).length).toBe(1);
+		expect(source.urls.filter((url) => url.includes("raw.githubusercontent.com"))).toEqual([]);
+		expect(existsSync(join(primary, "pdf-tools"))).toBe(false);
+	});
+
+	test("a copy this host installed itself is still replaced in place", async () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		// An update must not leave files the new version deleted, and the refusal above must not reach into our own root.
+		writeFileSync(join(primary, "pdf-tools", "stale-notes.md"), "from the old version\n");
+		const source = github({ "skills/pdf-tools/SKILL.md": SKILL_MD });
+
+		const installed = await installMarketplaceSkill(entry(), { ...multiStore(primary, secondary), fetch: source.fetch });
+
+		expect(installed.path).toBe(join(primary, "pdf-tools"));
+		expect(existsSync(join(primary, "pdf-tools", "stale-notes.md"))).toBe(false);
+		expect(readFileSync(join(primary, "pdf-tools", "SKILL.md"), "utf8")).toContain("Work with PDF files");
+	});
+
+	test("two same-named copies switch independently when the row carries its path", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		writeSkillInto(secondary, "pdf-tools");
+		const deps = multiStore(primary, secondary);
+
+		// The device sends the file the lister read — `<root>/<name>/SKILL.md` — not its directory.
+		setSkillDisabled({ id: "pdf-tools", path: join(secondary, "pdf-tools", "SKILL.md") }, true, deps);
+
+		expect(readFileSync(join(secondary, "pdf-tools", "SKILL.md"), "utf8")).toContain("disabled: true");
+		expect(readFileSync(join(primary, "pdf-tools", "SKILL.md"), "utf8")).not.toContain("disabled:");
+	});
+
+	test("a directory means the same skill as its SKILL.md path", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		writeSkillInto(secondary, "pdf-tools");
+		const deps = multiStore(primary, secondary);
+
+		expect(installedSkillDirectory({ id: "pdf-tools", path: join(secondary, "pdf-tools") }, deps)).toBe(join(secondary, "pdf-tools"));
+		expect(installedSkillDirectory({ id: "pdf-tools", path: join(secondary, "pdf-tools", "SKILL.md") }, deps)).toBe(
+			join(secondary, "pdf-tools"),
+		);
+	});
+
+	test("a row as the lister emitted it round-trips into a switch and a trash", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		writeSkillInto(secondary, "pdf-tools");
+		writeSkillInto(secondary, "user-notes");
+		const deps = multiStore(primary, secondary);
+
+		// Nothing here hand-writes a path: whatever `listInstalledSkills` puts on a row is what the page sends back when that row
+		// is tapped, and the host has to act on exactly that. This is the test the device run forced into existence — rows carried
+		// `<root>/<name>/SKILL.md` while the resolver appended `SKILL.md` to it again, so every real tap answered "not installed".
+		const agentsRow = listInstalledSkills(deps).filter((row) => row.path === join(secondary, "pdf-tools", SKILL_FILE))[0];
+		if (!agentsRow) {
+			throw new Error(`the second root's skill was not listed at all: ${JSON.stringify(listInstalledSkills(deps))}`);
+		}
+
+		setSkillDisabled({ id: agentsRow.name, path: agentsRow.path }, false, deps);
+		expect(readFileSync(join(secondary, "pdf-tools", "SKILL.md"), "utf8")).not.toContain("disabled:");
+
+		const removed = uninstallMarketplaceSkill({ id: agentsRow.name, path: agentsRow.path }, deps);
+		expect(removed.path).toBe(join(secondary, "pdf-tools"));
+		expect(existsSync(join(primary, "pdf-tools", "SKILL.md"))).toBe(true);
+		expect(existsSync(join(secondary, "user-notes", "SKILL.md"))).toBe(true);
+
+		const left = listInstalledSkills(deps).map((row) => row.path);
+		expect(left).toContain(join(primary, "pdf-tools", SKILL_FILE));
+		expect(left).not.toContain(join(secondary, "pdf-tools", SKILL_FILE));
+	});
+
+	test("a path at the top of a root is not a skill and deletes nothing", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		const deps = multiStore(primary, secondary);
+
+		expect(() => uninstallMarketplaceSkill({ id: "pdf-tools", path: join(primary, "SKILL.md") }, deps)).toThrow(/No skill named/);
+		expect(existsSync(join(primary, "pdf-tools", "SKILL.md"))).toBe(true);
+	});
+
+	test("trashing one row deletes only the directory that row came from", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		writeSkillInto(secondary, "pdf-tools");
+		const deps = multiStore(primary, secondary);
+
+		expect(uninstallMarketplaceSkill({ id: "pdf-tools", path: join(secondary, "pdf-tools") }, deps).path).toBe(
+			join(secondary, "pdf-tools"),
+		);
+
+		expect(existsSync(join(secondary, "pdf-tools"))).toBe(false);
+		expect(existsSync(join(primary, "pdf-tools", "SKILL.md"))).toBe(true);
+	});
+
+	test("a row claiming the skills directory itself is not allowed to delete it", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		const deps = multiStore(primary, secondary);
+
+		expect(() => uninstallMarketplaceSkill({ id: "pdf-tools", path: primary }, deps)).toThrow(/No skill named/);
+		expect(existsSync(join(primary, "pdf-tools", "SKILL.md"))).toBe(true);
+	});
+
+	test("a row whose directory vanished under it acts on nothing, not on a same-named copy", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		writeSkillInto(primary, "pdf-tools");
+		const ghost = join(secondary, "pdf-tools");
+		mkdirSync(ghost, { recursive: true }); // no SKILL.md: deleted between listing this row and tapping it
+		const deps = multiStore(primary, secondary);
+
+		expect(() => uninstallMarketplaceSkill({ id: "pdf-tools", path: ghost }, deps)).toThrow(/No skill named/);
+		expect(existsSync(join(primary, "pdf-tools", "SKILL.md"))).toBe(true);
+	});
+
+	test("a path outside the managed roots is refused and falls back to the name alone", () => {
+		const primary = tempRoot();
+		const secondary = otherRoot();
+		const elsewhere = join(tempRoot(), "somewhere-else", "pdf-tools");
+		mkdirSync(elsewhere, { recursive: true });
+		writeFileSync(join(elsewhere, "SKILL.md"), SKILL_MD);
+		const deps = multiStore(primary, secondary);
+
+		expect(() => uninstallMarketplaceSkill({ id: "nothing-here", path: elsewhere }, deps)).toThrow(/No skill named/);
+		expect(existsSync(join(elsewhere, "SKILL.md"))).toBe(true);
 	});
 });
 

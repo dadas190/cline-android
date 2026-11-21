@@ -46,6 +46,14 @@ export const SKILL_INSTALL_DEADLINE_MS = 90_000;
 /** What a directory an install is staging into is called — and what must never read as an installed skill. */
 const STAGING_SUFFIX = ".installing";
 
+/**
+ * The file that makes a directory a skill, and the name the loader reads. One constant because rows carry **this path** while
+ * resolvers work in **directories**: on device a row's `path` came back as `<root>/<name>/SKILL.md`, and code that compared it
+ * against `<root>/<name>/SKILL.md/SKILL.md` read every real row as "not installed". Keeping the spelling in one place is what
+ * stops the two halves disagreeing again.
+ */
+export const SKILL_FILE = "SKILL.md";
+
 /** The part of a bridged `Response` these helpers read. */
 interface SkillResponse {
 	ok?: boolean;
@@ -229,19 +237,19 @@ export function findSkillDirectory(
 	directoryHint?: string,
 ): string | undefined {
 	const files = new Set(tree.filter((entry) => entry.type === "blob").map((entry) => entry.path));
-	if (directoryHint && files.has(`${directoryHint}/SKILL.md`)) {
+	if (directoryHint && files.has(`${directoryHint}/${SKILL_FILE}`)) {
 		return directoryHint;
 	}
 	const wanted = new Set(candidates.map((candidate) => candidate.toLowerCase()));
 	const matches = tree
-		.filter((entry) => entry.type === "tree" && wanted.has(basename(entry.path).toLowerCase()) && files.has(`${entry.path}/SKILL.md`))
+		.filter((entry) => entry.type === "tree" && wanted.has(basename(entry.path).toLowerCase()) && files.has(`${entry.path}/${SKILL_FILE}`))
 		.sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path));
 	const first = matches[0];
 	if (first) {
 		return first.path;
 	}
 	// A repository that *is* one skill keeps `SKILL.md` at the root.
-	return candidates.length > 0 && files.has("SKILL.md") ? "" : undefined;
+	return candidates.length > 0 && files.has(SKILL_FILE) ? "" : undefined;
 }
 
 async function fetchCommitTree(deps: SkillDeps, repo: string, ref: string): Promise<{ sha: string; tree: TreeEntry[] }> {
@@ -362,6 +370,14 @@ export async function installMarketplaceSkill(entry: Record<string, unknown>, de
 		throw new Error("This skill has no GitHub source in the catalog, so there is nothing to download.");
 	}
 	const candidates = skillNameCandidates(entry);
+	// Checked before a byte is fetched: the common case is a row whose `--skill` name is the directory it installs as, and a
+	// user's own skill in `$HOME/.agents/skills` should cost them nothing to be told about, not a round trip to GitHub.
+	for (const candidate of candidates) {
+		const shadowed = shadowedBy(deps, candidate);
+		if (shadowed) {
+			refuseShadowing(candidate, shadowed);
+		}
+	}
 	const release = reserveInstall(`${source.repo}::${source.directory ?? ""}::${candidates.join(",")}`);
 	if (!release) {
 		throw new Error(`"${candidates[0] ?? source.repo}" is already being installed on this device — wait for that to finish.`);
@@ -407,6 +423,12 @@ async function writeSkillFromTree(deps: SkillDeps, ctx: InstallTarget): Promise<
 	const target = safeJoin(root, name);
 	if (!target) {
 		throw new Error(`Refusing to install a skill outside ${root}.`);
+	}
+	// The tree gets the last word: what lands in `<CLINE_DIR>/skills/<name>` is what the loader will find first, whatever the
+	// row's own names looked like when the cheap check above ran.
+	const shadowed = shadowedBy(deps, name);
+	if (shadowed) {
+		refuseShadowing(name, shadowed);
 	}
 
 	// The tree already carries sizes, so the budget settles before a byte moves: a 40 MB "skill" must cost one API call to
@@ -480,20 +502,116 @@ async function writeSkillFromTree(deps: SkillDeps, ctx: InstallTarget): Promise<
 }
 
 /**
- * The directory a catalog skill is installed in, or nothing when it is not. Roots are searched in loader order, so a skill in
- * `<CLINE_DIR>/skills` shadows a same-named one in `$HOME/.agents/skills`, and uninstall or switching then acts on the copy
- * that actually loads.
+ * A path inside `root`, never `root` itself. `safeJoin` allows the boundary (it is what a write into the root wants); a row
+ * claiming the root as its own skill directory must not resolve, or trashing that row would delete every skill in it.
+ */
+function managedChild(root: string, candidate: string): string | undefined {
+	const boundary = resolve(root);
+	const target = resolve(boundary, candidate);
+	const within = relative(boundary, target);
+	if (within === "" || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
+		return undefined;
+	}
+	return target;
+}
+
+/**
+ * The directory a row points at by its own `path`, when that path belongs to one of the managed roots.
+ *
+ * Both app-global directories get rows, so two rows can carry one skill name out of two different files, and the copy the user
+ * tapped is the copy the switch or the trash belongs to. A row's `path` is what the lister read — **the `SKILL.md` file**, not
+ * its directory — so that spelling is normalized here; a caller that built the entry by hand may pass either, and both mean the
+ * same skill.
+ *
+ * `refuse` means the claim was specific enough to outrank a search by name but does not point at an installed skill: the row
+ * named a managed root itself (or a `SKILL.md` sitting directly in one), or a directory inside one that no longer holds a
+ * `SKILL.md`. Such a row gets "not installed" instead of quietly resolving to a same-named copy elsewhere, because an entry comes
+ * back from the webview and this module is the only place the host deletes files. A claim outside every managed root is simply not
+ * ours to touch and falls back.
+ */
+function claimedSkillDirectory(
+	entry: Record<string, unknown>,
+	deps: SkillStore,
+): { directory?: string; refuse: boolean } {
+	const claimed = text(entry?.path);
+	if (!claimed) {
+		return { refuse: false };
+	}
+	let insideAManagedRoot = false;
+	for (const root of skillRootsOf(deps)) {
+		const boundary = resolve(root);
+		if (resolve(claimed) === boundary) {
+			deps.log?.(`[skills] a row claimed the skills directory itself, which is not a skill: ${claimed}`);
+			return { refuse: true };
+		}
+		const direct = managedChild(root, claimed);
+		if (!direct) {
+			continue;
+		}
+		insideAManagedRoot = true;
+		const directory = basename(direct).toLowerCase() === SKILL_FILE.toLowerCase() ? dirname(direct) : direct;
+		// `<root>/SKILL.md` would make the root itself the skill directory, which is every skill at once.
+		if (resolve(directory) === boundary) {
+			continue;
+		}
+		if (existsSync(join(directory, SKILL_FILE))) {
+			return { directory, refuse: false };
+		}
+	}
+	if (insideAManagedRoot) {
+		deps.log?.(`[skills] a row's path is inside a managed root but holds no skill any more: ${claimed}`);
+		return { refuse: true };
+	}
+	deps.log?.(`[skills] ignored a skill path outside the managed directories: ${claimed}`);
+	return { refuse: false };
+}
+
+/**
+ * The directory a catalog skill is installed in, or nothing when it is not.
+ *
+ * A row that carries its own path is authoritative (see `claimedSkillDirectory`), which is what makes two same-named copies
+ * in different roots switch and delete independently. Without a path — a row built from a name alone — roots are searched in
+ * loader order, so `<CLINE_DIR>/skills` shadows `$HOME/.agents/skills` and the operation lands on the copy that loads.
  */
 export function installedSkillDirectory(entry: Record<string, unknown>, deps: SkillStore): string | undefined {
+	const claim = claimedSkillDirectory(entry, deps);
+	if (claim.refuse) {
+		return undefined;
+	}
+	if (claim.directory) {
+		return claim.directory;
+	}
 	for (const root of skillRootsOf(deps)) {
 		for (const candidate of skillNameCandidates(entry)) {
 			const dir = safeJoin(root, candidate);
-			if (dir && existsSync(join(dir, "SKILL.md"))) {
+			if (dir && existsSync(join(dir, SKILL_FILE))) {
 				return dir;
 			}
 		}
 	}
 	return undefined;
+}
+
+/**
+ * An existing copy of `name` in a managed root this host does not install into — `$HOME/.agents/skills`, where a hand-written
+ * or desktop-synced skill lives. Nothing here may overwrite or hide that: it is the user's own file, not something Cline put
+ * there, and it has no row of its own once a same-named copy lands in front of it in loader order.
+ */
+function shadowedBy(deps: SkillStore, name: string): string | undefined {
+	for (const root of skillRootsOf(deps).slice(1)) {
+		const directory = safeJoin(root, name);
+		if (directory && existsSync(join(directory, SKILL_FILE))) {
+			return directory;
+		}
+	}
+	return undefined;
+}
+
+/** Why an install stops when it would cover someone else's skill, and what to do about it. */
+function refuseShadowing(name: string, shadowed: string): never {
+	throw new Error(
+		`"${name}" is already installed at ${shadowed}. A copy installed here would load instead of that one, so remove it first — its row in the Installed list has a trash button — then install again.`,
+	);
 }
 
 export function uninstallMarketplaceSkill(entry: Record<string, unknown>, deps: SkillStore): { name: string; path: string } {
@@ -630,7 +748,7 @@ export function setSkillDisabled(entry: Record<string, unknown>, disabled: boole
 	if (!directory) {
 		throw new Error(`No skill named ${skillNameCandidates(entry)[0] ?? text(entry?.id) ?? "that"} is installed on this device.`);
 	}
-	const path = join(directory, "SKILL.md");
+	const path = join(directory, SKILL_FILE);
 	let content: string;
 	try {
 		content = readFileSync(path, "utf8");
@@ -699,7 +817,7 @@ export function listInstalledSkills(deps: SkillStore): InstalledSkill[] {
 				// `.installing` is where an install stages. One that died between creating the directory and renaming it leaves a
 				// `SKILL.md` behind, and without this filter the loader would go on offering `my-skill.installing` as a skill.
 				.filter(
-					(entry) => entry.isDirectory() && !entry.name.endsWith(STAGING_SUFFIX) && existsSync(join(root, entry.name, "SKILL.md")),
+					(entry) => entry.isDirectory() && !entry.name.endsWith(STAGING_SUFFIX) && existsSync(join(root, entry.name, SKILL_FILE)),
 				)
 				.map((entry) => entry.name);
 		} catch (error) {
@@ -707,7 +825,7 @@ export function listInstalledSkills(deps: SkillStore): InstalledSkill[] {
 			continue;
 		}
 		for (const name of names) {
-			const path = join(root, name, "SKILL.md");
+			const path = join(root, name, SKILL_FILE);
 			let disabled = false;
 			let description: string | undefined;
 			try {
