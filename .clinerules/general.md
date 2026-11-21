@@ -20,7 +20,7 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - When creating PRs, contributors should not create changelog-entry files. Maintainers handle release versioning and changelog curation during the release process.
 - When adding new feature flags, see this PR as a reference https://github.com/cline/cline/pull/7566
 - Additional instructions about making requests: @.clinerules/network.md
-- Android MCP scope is **http(s) servers only** (SSE / streamable HTTP over the app's bridged fetch). stdio servers are listed but refused, and OAuth sign-in refuses — both by decision, not oversight. Do not re-propose file-redirection workarounds or an SSH execution target (`RemoteEnvironmentService` + `backendMode: "remote"`, which uploads a helper binary to the target — declined: no installing binaries on the user's machine); the worked-through reasons are in `android/README.md` under "MCP on a phone".
+- Android MCP scope is **http(s) servers plus a local process**: SSE / streamable HTTP go over the app's bridged fetch, and stdio runs on the workspace target through the loopback dial-in bridge (`McpPipeServer.kt` ↔ `host/src/exec/pipe.ts`). Still refused by decision: **stdio onto an SSH workspace** (nothing out there can dial the phone back) and **MCP OAuth sign-in**. Do not re-propose file-redirection workarounds or an SSH execution target (`RemoteEnvironmentService` + `backendMode: "remote"`, which uploads a helper binary to the target — declined: no installing binaries on the user's machine); the worked-through reasons are in `android/README.md` under "MCP on a phone".
 - **A green suite can be a skipped suite.** `android/host/test/mcp-core-runtime.test.ts` imports `@cline/core` through a computed specifier and calls `describe.skip` when that import throws — so on Windows it skipped silently (an `EACCES` reading the `node_modules/nanoid` junction bun's isolated store creates), and three of its tests had never run: they wrote into temp subdirectories they never created. Check the skip count, not just "0 fail", when a suite is meant to cover your change; if it skips, repair the link (`rm node_modules/nanoid && cp -r node_modules/.bun/nanoid@*/node_modules/nanoid node_modules/nanoid`) and run it again. Device-only behavior is the other half: the MCP transport bugs that suite was written for were invisible until something ran on an emulator against a real server (`android/host/scripts/mcp-loopback-server.ts`).
 
 ## Android app (`android/`): building, emulator, WebView debugging
@@ -43,11 +43,12 @@ This file is the secret sauce for working effectively in this codebase. It captu
   remotely. Do **not** design an HTTP face in the app or SSH port forwarding for this; both are dead ends next to the pipe.
 
 - **"Declared unavailable" in `rpc-surface-parity.test.ts` is not "unreachable".** That list only guarantees a gap is *named*; the
-  shared webview still calls those methods, so `MarketplaceView` (rendered with no platform gate, `webview-ui/src/App.tsx:98`,
-  calling `getMarketplaceCatalog` on mount) shows *"No handler for MarketplaceService/getMarketplaceCatalog"* on the phone while
-  the suite stays green. Gate entries on `PlatformType.STANDALONE` — idiom in `chat-view/utils/deviceFiles.ts` — or handle them.
-  Related MCP facts: **no proto RPC creates a local/stdio server** (desktop edits JSON; `openMcpSettings` throws here with the
-  path), so an Android form needs a new `McpService.addLocalMcpServer`; phones kill connections, so reconnect at turn start
+  shared webview still calls those methods, so an unanswered one reads on the phone as *"No handler for XService/y"* above content
+  that works fine — and the suite stays green. Gate entries on `PlatformType.STANDALONE` — idiom in `chat-view/utils/deviceFiles.ts`
+  — or handle them. Both MCP gaps are closed now: `McpService.addLocalMcpServer` exists because a stdio entry has no URL to send,
+  and `MarketplaceService` is served by `host/src/mcp/marketplace.ts` (catalog over the HTTP bridge, **MCP rows only**, with the
+  phone's `mcpOnlyHost` gate in `MarketplaceView` hiding the Skills tab to match).
+  Related MCP facts: phones kill connections, so reconnect at turn start
   (`McpRuntime.refresh()`, core `manager.connectServer`) rather than trusting boot state; and stdio disconnect is budgeted at
   250 ms graceful / 2 s forced (`extensions/mcp/client.ts:78-79`), so never wait on a polite round trip into Termux. A stdio
   server always runs on the **workspace target** (Termux, its distro, or the SSH host) — no `target` field in the config. And MCP
@@ -69,6 +70,14 @@ This file is the secret sauce for working effectively in this codebase. It captu
   everything else on the device, and a deterministic port is DoS-able by any app that binds it first. Bind *before* launching so
   port+token ride into the command line, and one listener per server so `close()` is the whole teardown. SSH targets get no socket —
   a dedicated exec channel *is* the pipe there.
+
+- **A marketplace install command is parsed twice, on purpose.** Desktop uses `@cline/core`'s `parseMcpInstallArgs`; the phone has
+  `parseMarketplaceMcpInstall` (`android/host/src/mcp/marketplace.ts`) because `@cline/*` is external in the host bundle and no RPC
+  service file there pulls the SDK in. Both implement the catalog's own format: args[0] is the settings-file server name,
+  `--transport` / `--header` are options, a bare `--` ends option parsing so everything after it is the verbatim stdio command, and
+  a remote row is exactly one http(s) URL. Change the catalog handling in one and you must change the other; the Android half is
+  pinned by `android/host/test/marketplace-service.test.ts` against real published rows (`repo`/`homepage`, `--transport http`,
+  `-- npx -y pkg`). Skills and plugins are refused on device rather than parsed — see `android/README.md`.
 
 - **A `*/` inside a KDoc comment breaks the Kotlin build with a cascade of unrelated errors.** A doc line reading
   `` `filesDir/host/*.json` `` closes the comment early: `compileDebugKotlin` reports `Syntax error: Unclosed comment` at

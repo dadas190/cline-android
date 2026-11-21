@@ -763,11 +763,14 @@ const McpManagementPanel = ({
 	showServerList?: boolean
 }) => {
 	const { mcpServers, navigateToSettings, remoteConfigSettings } = useExtensionState()
-	// Which add-server form is open. A stdio server has no other entry point on a phone — desktop adds one by editing JSON, and
-	// `openMcpSettings` here only says there is no editor to open — so it gets a button of its own rather than being the third
-	// radio inside a form titled "Remote Server". Both stay behind the same policy: blocking personal MCP servers means no
-	// personally-added server at all, however it was reached.
-	const [addForm, setAddForm] = useState<"" | "remote" | "local">("")
+	/**
+	 * Whether the add-server form is open. One button, one form: a remote URL and a local process are two transports of
+	 * the same thing, and the form already switches between them (a phone gets the "Local process (stdio)" radio, which
+	 * is where a server that runs in Termux belongs). Two buttons for one form only made it look like there were two
+	 * kinds of server to understand. Both stay behind the same policy: blocking personal MCP servers means no
+	 * personally-added server at all, however it was reached.
+	 */
+	const [addForm, setAddForm] = useState<"" | "open">("")
 	const showRemoteServers = remoteConfigSettings?.blockPersonalRemoteMCPServers !== true
 	const isStandalone = PLATFORM_CONFIG.type === PlatformType.STANDALONE
 	const hasRemoteMCPServers = remoteConfigSettings?.remoteMCPServers && remoteConfigSettings.remoteMCPServers.length > 0
@@ -799,38 +802,36 @@ const McpManagementPanel = ({
 				</div>
 			)}
 			<div className="marketplace-mcp-settings">
-				{showRemoteServers && addForm !== "local" && (
-					<VSCodeButton appearance={isStandalone ? "secondary" : "primary"} onClick={() => setAddForm("remote")}>
+				{showRemoteServers && addForm === "" && (
+					<VSCodeButton appearance="primary" onClick={() => setAddForm("open")}>
 						<span className="codicon codicon-add" style={{ marginRight: "6px" }} />
-						Add Remote Server
-					</VSCodeButton>
-				)}
-				{showRemoteServers && isStandalone && addForm !== "local" && (
-					<VSCodeButton appearance="primary" onClick={() => setAddForm("local")} style={{ marginTop: 6 }}>
-						<span className="codicon codicon-add" style={{ marginRight: "6px" }} />
-						Add Local Server
+						Add MCP Server
 					</VSCodeButton>
 				)}
 				{showRemoteServers && addForm !== "" && (
 					<div className="marketplace-mcp-form">
 						<AddRemoteServerForm
-							initialTransport={addForm === "local" ? "stdio" : "streamableHttp"}
 							onCancel={() => setAddForm("")}
 							onServerAdded={() => setAddForm("")}
 							showEditConfiguration={false}
 						/>
 					</div>
 				)}
-				<VSCodeButton
-					appearance="secondary"
-					onClick={() => {
-						McpServiceClient.openMcpSettings(EmptyRequest.create({})).catch((error) => {
-							console.error("Error opening MCP settings:", error)
-						})
-					}}>
-					<span className="codicon codicon-server" style={{ marginRight: "6px" }} />
-					Edit Configuration
-				</VSCodeButton>
+				{/* Desktop only. It opens `cline_mcp_settings.json` in an editor, which is how a local server used to be
+				    configured there; the form above now covers both transports, and on a phone this RPC can only answer with
+				    the file's path plus an adb hint, since there is no editor to open. */}
+				{!isStandalone && (
+					<VSCodeButton
+						appearance="secondary"
+						onClick={() => {
+							McpServiceClient.openMcpSettings(EmptyRequest.create({})).catch((error) => {
+								console.error("Error opening MCP settings:", error)
+							})
+						}}>
+						<span className="codicon codicon-server" style={{ marginRight: "6px" }} />
+						Edit Configuration
+					</VSCodeButton>
+				)}
 				<div className="marketplace-mcp-advanced">
 					<VSCodeLink onClick={() => navigateToSettings("features")}>Advanced MCP Settings</VSCodeLink>
 				</div>
@@ -1010,14 +1011,15 @@ const CatalogEntryRow = ({
 const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps) => {
 	const { environment, remoteConfigSettings } = useExtensionState()
 	/**
-	 * The catalog is a desktop service. `MarketplaceService` has no handler on a phone, so fetching it put a red
-	 * *"No handler for MarketplaceService/getMarketplaceCatalog"* across the top of a screen whose own content works fine — the
-	 * MCP server list comes from `McpService`, and installing from a catalog is something this host cannot do anyway (an entry
-	 * unpacks into a directory the desktop owns). On standalone the view therefore shows what this host can actually serve:
-	 * installed items, and the buttons that add one.
+	 * A phone serves the MCP catalog and nothing else from this screen. Browsing is only a public JSON file, and installing
+	 * an MCP entry is a settings-file write this host already does — so the marketplace works here. What does not: a
+	 * **skill** installs with `npx -g` into a global directory (not where a Termux turn would look) and a **plugin** clones
+	 * a repository into `~/.cline` and brings a process model this runtime does not run. So the phone lands on MCP with one
+	 * tab; its host filters the catalog to MCP entries as well, and refuses the other two types if an older page asks.
 	 */
-	const marketplaceUnavailable = PLATFORM_CONFIG.type === PlatformType.STANDALONE
-	const [activeType, setActiveType] = useState<PrimitiveType>(initialType)
+	const mcpOnlyHost = PLATFORM_CONFIG.type === PlatformType.STANDALONE
+	const hostPrimitives = mcpOnlyHost ? VISIBLE_PRIMITIVES.filter((item) => item.type === "mcp") : VISIBLE_PRIMITIVES
+	const [activeType, setActiveType] = useState<PrimitiveType>(mcpOnlyHost ? "mcp" : initialType)
 	const [activeSection, setActiveSection] = useState<MarketplaceSectionType>("installed")
 	const [catalogEntries, setCatalogEntries] = useState<MarketplaceEntry[]>([])
 	const [localEntries, setLocalEntries] = useState<MarketplaceLocalInstalledEntry[]>([])
@@ -1031,12 +1033,6 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 	const [error, setError] = useState<string | null>(null)
 
 	const refresh = useCallback(async () => {
-		if (marketplaceUnavailable) {
-			// Nothing to fetch, and nothing to complain about: see `marketplaceUnavailable`. The installed view reads its own
-			// state (MCP servers come down `McpService/subscribeToMcpServers`), so the panel is complete without this.
-			setLoading(false)
-			return
-		}
 		setLoading(true)
 		setError(null)
 		try {
@@ -1063,19 +1059,17 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 	}, [refresh])
 
 	useEffect(() => {
-		setActiveType(initialType)
+		setActiveType(mcpOnlyHost ? "mcp" : initialType)
 		setQuery("")
 		setSelectedTag(null)
 		setActiveSection("installed")
-	}, [initialType])
+	}, [initialType, mcpOnlyHost])
 
 	const mcpMarketplaceDisabled = activeType === "mcp" && remoteConfigSettings?.mcpMarketplaceEnabled === false
-	// A host with no catalog at all gets the same treatment as an enterprise policy that switches it off, except that there is
-	// no reason to show a tab the user can never use: on a phone the section list is just "Installed".
-	const marketplaceSectionDisabled = mcpMarketplaceDisabled || marketplaceUnavailable
-	const visibleSections = marketplaceUnavailable
-		? MARKETPLACE_SECTIONS.filter((section) => section.type === "installed")
-		: MARKETPLACE_SECTIONS
+	// Only an enterprise policy switches the catalog off now: a phone serves it too (see `mcpOnlyHost`), so there is no
+	// host-shaped reason left to hide the section.
+	const marketplaceSectionDisabled = mcpMarketplaceDisabled
+	const visibleSections = MARKETPLACE_SECTIONS
 	const currentSection = marketplaceSectionDisabled ? "installed" : activeSection
 
 	useEffect(() => {
@@ -1261,7 +1255,7 @@ const MarketplaceView = ({ initialType = "skill", onDone }: MarketplaceViewProps
 
 			<div className="marketplace-shell">
 				<TabList className="marketplace-nav" onValueChange={handleTabChange} value={activeType}>
-					{VISIBLE_PRIMITIVES.map((item) => (
+					{hostPrimitives.map((item) => (
 						<TabTrigger className="marketplace-tab" key={item.type} value={item.type}>
 							<item.icon aria-hidden className="h-4 w-4 shrink-0" />
 							<span className="marketplace-tab-label">{item.label}</span>

@@ -39,26 +39,15 @@ type AddRemoteServerFormProps = {
 	onServerAdded: () => void
 	onCancel?: () => void
 	showEditConfiguration?: boolean
-	/**
-	 * Open the form already on one transport. A phone has a separate "Add Local Server" entry point, and making someone pick
-	 * the third radio button in a form titled "Remote Server" to reach the command fields they came for is how an option ends
-	 * up invisible.
-	 */
-	initialTransport?: TransportType
 }
 
-const AddRemoteServerForm = ({
-	onCancel,
-	onServerAdded,
-	showEditConfiguration = true,
-	initialTransport = "streamableHttp",
-}: AddRemoteServerFormProps) => {
+const AddRemoteServerForm = ({ onCancel, onServerAdded, showEditConfiguration = true }: AddRemoteServerFormProps) => {
 	const [serverName, setServerName] = useState("")
 	const [serverUrl, setServerUrl] = useState("")
 	const [command, setCommand] = useState("")
 	const [argsText, setArgsText] = useState("")
 	const [envText, setEnvText] = useState("")
-	const [transportType, setTransportType] = useState<TransportType>(initialTransport)
+	const [transportType, setTransportType] = useState<TransportType>("streamableHttp")
 	const [isSubmitting, setIsSubmitting] = useState(false)
 	const [error, setError] = useState("")
 	const { setMcpServers } = useExtensionState()
@@ -238,7 +227,7 @@ const AddRemoteServerForm = ({
 								}}
 								placeholder="/data/data/com.termux/files/home/server.js"
 								value={argsText}>
-								Arguments, one per line
+								Arguments, separated by ; or new lines
 							</VSCodeTextField>
 						</div>
 

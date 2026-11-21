@@ -21,6 +21,7 @@ import { RpcRouter } from "../src/rpc/router";
 const here = dirname(fileURLToPath(import.meta.url));
 const WEBVIEW_CLIENT = join(here, "../../../apps/vscode/webview-ui/src/services/grpc-client.ts");
 const MCP_SERVICE = join(here, "../src/mcp/service.ts");
+const MARKETPLACE_SERVICE = join(here, "../src/mcp/marketplace.ts");
 
 /**
  * Every `XService.method` the generated webview client declares.
@@ -54,14 +55,15 @@ function declaredMethods(): string[] {
 }
 
 /**
- * `McpService` registers when the MCP runtime attaches (`javet-entry.ts`), after boot, so its handlers are not on
- * a freshly built router. Read them off the source instead of standing up a runtime to observe them.
+ * `McpService` and `MarketplaceService` register when the MCP runtime attaches (`javet-entry.ts`), after boot, so their
+ * handlers are not on a freshly built router. Read them off the source instead of standing up a runtime to observe them.
  */
 function lateRegisteredMethods(): Set<string> {
 	const found = new Set<string>();
-	const source = readFileSync(MCP_SERVICE, "utf8");
-	for (const match of source.matchAll(/register(?:Unary|Stream)\(\s*"([A-Za-z]+)",\s*"([a-zA-Z]+)"/g)) {
-		found.add(`${match[1]}.${match[2]}`);
+	for (const file of [MCP_SERVICE, MARKETPLACE_SERVICE]) {
+		for (const match of readFileSync(file, "utf8").matchAll(/register(?:Unary|Stream)\(\s*"([A-Za-z]+)",\s*"([a-zA-Z]+)"/g)) {
+			found.add(`${match[1]}.${match[2]}`);
+		}
 	}
 	return found;
 }
@@ -165,21 +167,6 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 			"WorktreeService.createWorktreeInclude",
 			"WorktreeService.mergeWorktree",
 			"WorktreeService.trackWorktreeViewOpened",
-		],
-	},
-	{
-		reason:
-			"The MCP marketplace installs into a directory the desktop owns; there is no equivalent on device. " +
-			"`MarketplaceView` skips these calls when PLATFORM_CONFIG is standalone, so the phone's MCP screen shows its own " +
-			"server list rather than an error banner — re-register one of these without adding that gate back.",
-		methods: [
-			"MarketplaceService.getMarketplaceCatalog",
-			"MarketplaceService.listMarketplaceLocalInstalledEntries",
-			"MarketplaceService.listMarketplaceInstalledEntries",
-			"MarketplaceService.installMarketplaceEntry",
-			"MarketplaceService.uninstallMarketplaceEntry",
-			"MarketplaceService.toggleMarketplaceLocalInstalledEntry",
-			"MarketplaceService.uninstallMarketplaceLocalInstalledEntry",
 		],
 	},
 	{

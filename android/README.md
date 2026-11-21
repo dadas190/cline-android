@@ -257,15 +257,24 @@ emulator, or over USB with `adb reverse tcp:9321 tcp:9321` then `http://127.0.0.
 > entry that is expensive to start sets `"persistent": true` in the settings file to sit out the sweep.
 
 **The MCP screen on a phone is `MarketplaceView`, not `McpConfigurationView`**: `navigateToMcp()` sets `showMarketplace`
-(`apps/vscode/webview-ui/src/context/ExtensionStateContext.tsx:182`), and that view fetched its catalog on mount from
-`MarketplaceService`, which has no handler here — so the screen opened with a red *"No handler for
-MarketplaceService/getMarketplaceCatalog"* above a server list that was working fine. It now skips those calls and the
-"Marketplace" sub-tab when `PLATFORM_CONFIG.type === STANDALONE` (the same shape as the existing enterprise
-`mcpMarketplaceEnabled === false` handling), because installing an entry unpacks into a directory the desktop owns. Adding a
-server is covered: **Add Remote Server**, and on this platform **Add Local Server**, which opens `AddRemoteServerForm` preset to
-stdio (command, args, `KEY=value;…` env) and writes through `McpService/addLocalMcpServer` into the same
-`cline_mcp_settings.json` shape desktop uses. The parity test listing a method as unavailable does **not** make it unreachable;
-the webview still calls it unless something like this gate says otherwise.
+(`apps/vscode/webview-ui/src/context/ExtensionStateContext.tsx:182`), so the phone gets the redesigned screen — including its
+catalog browser. That browser is served here now (`host/src/mcp/marketplace.ts`, registered next to `McpService` in
+`javet-entry.ts`): reading the catalog is one HTTPS GET through the app's bridge, and installing an entry is a settings-file
+write this host already performs, so **MCP entries browse, install, toggle, and uninstall on device**. Skills and plugins do
+not: a skill installs with `npx -y skills-cli add … -g` into a global directory (nowhere a Termux turn would read it back) and
+a plugin clones a repository into `~/.cline` plus a process model this runtime does not run. Hence three consistent edges: the
+host's catalog is **filtered to `type === "mcp"`**, those two mutations throw a sentence saying what to do instead, and
+`MarketplaceView`'s `mcpOnlyHost` gate hides the Skills tab so nobody has to hit the refusal to learn it. Install args are
+parsed by `parseMarketplaceMcpInstall`, which mirrors `@cline/core`'s `parseMcpInstallArgs` rather than importing it — `@cline/*`
+is external in this bundle, and an RPC service file that pulled the SDK in would fail on device while typechecking on a laptop.
+
+Adding a server by hand is one button — **Add MCP Server** — whose transport radios cover a URL (streamable HTTP / SSE) and,
+on this platform only, **Local process (stdio)**: command, args, and `KEY=value;…` env, written through
+`McpService/addLocalMcpServer` into the same `cline_mcp_settings.json` shape desktop and CLI read. There is no **Edit
+Configuration** button on a phone: it existed to open that file in an editor, which this host has no way to do (the RPC answers
+with the path plus an adb hint), and every field the file can hold now has either a form control or a marketplace row. Desktop
+keeps it. The parity test listing a method as unavailable does **not** make it unreachable; the webview still calls it unless a
+gate like `mcpOnlyHost` says otherwise.
 
 **Tools reach the model through the per-turn config**, not create options: `createMcpTools` output is cached by the runtime
 and appended as `config.extraTools` at turn start, because `buildConfig()` runs synchronously inside `startTask` and cannot

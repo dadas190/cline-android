@@ -50,6 +50,7 @@ import { createBulkMover, describeBulkRoute } from "./exec/bulk-route";
 import type { SftpBridge } from "./exec/sftp";
 import type { UploadTarget } from "./rpc/services/file-upload";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
+import { registerMarketplaceService } from "./mcp/marketplace";
 import { registerMcpService } from "./mcp/service";
 import type { McpPort } from "./mcp/types";
 import type {
@@ -442,6 +443,17 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.mcp ? { port: options.mcp } : {}),
 		log: (message) => log("info", message),
 		...(options.mcpSettingsPath ? { settingsPath: () => options.mcpSettingsPath as string } : {}),
+	});
+
+	/**
+	 * The catalog browser in the same screen, over the same port. Browsing is only HTTP — which is why it works here at
+	 * all, and why it is served even when no runtime attached (the list then comes back empty rather than erroring).
+	 * Installing needs the port, so that RPC explains the missing bundle instead of failing on a null.
+	 */
+	registerMarketplaceService(host.router, {
+		...(options.mcp ? { port: options.mcp } : {}),
+		log: (message) => log("info", message),
+		...(options.provider?.fetch ? { fetch: options.provider.fetch } : {}),
 	});
 
 	// Resolve the transport before anything else about the target: a workspace that names a kind it cannot run (a proot
