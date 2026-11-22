@@ -1,13 +1,16 @@
 package ai.cline.host
 
+import android.content.Context
 import android.graphics.Color
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
@@ -32,6 +35,11 @@ import androidx.core.widget.addTextChangedListener
  * phone connection that is a bill rather than a typo. So the choices are tiles, the fields behind them are collapsed behind
  * *Use another image*, and the command preview with its copy control appears only once a distro has been picked ([DistroInstallModel]
  * answers null until then). The preview is the same string that gets copied, because a preview of something else is decoration.
+ *
+ * Search covers the images no curated tile can name. `proot-distro search` is the tool's own Docker Hub lookup and it only
+ * reads, so — unlike installing — it runs through Cline exactly like the distro listing does. [DistroSearchModel] builds the
+ * command and parses the names; a result becomes a choice through the same [choose] as a tile does, with the same preview and
+ * the same copy-and-run-in-Termux handover afterwards. Searching never installs: it only fills in what the next command names.
  */
 class DistroManagerActivity : AppCompatActivity() {
 
@@ -57,6 +65,25 @@ class DistroManagerActivity : AppCompatActivity() {
 
 	/** The four offered images; rebuilt on selection so the chosen one carries its accent edge. */
 	private lateinit var suggestionContainer: LinearLayout
+
+	/** The Docker Hub search: the term, the control that starts it, and the tiles its answers turn into. */
+	private lateinit var searchInput: EditText
+	private lateinit var searchButton: Button
+	private lateinit var searchResults: LinearLayout
+
+	/** The term [searchResults] belong to. Repeating it must not spend another Termux round trip and another Hub request. */
+	private var searchedQuery = ""
+
+	/** The names on screen, so a repaint can rebuild the tiles without asking Docker Hub again. */
+	private var images: List<String> = emptyList()
+
+	/**
+	 * The detail sheet currently open, if any.
+	 *
+	 * Held for the same two reasons [WorkspaceSelectorActivity] holds one: Android throws when a popup outlives its window,
+	 * and rendering a new set of results removes the view a sheet is anchored to.
+	 */
+	private var openSheet: PopupWindow? = null
 
 	/** The command preview and its copy control. `GONE` until a distro has actually been picked. */
 	private lateinit var installPanel: LinearLayout
@@ -96,6 +123,13 @@ class DistroManagerActivity : AppCompatActivity() {
 			returnNote = null
 			loadInstalled(statusAfter = note)
 		}
+	}
+
+	/** A popup whose window goes away does not vanish quietly, it throws — the same rule the picker follows. */
+	override fun onPause() {
+		super.onPause()
+		DetailSheet.dismiss(openSheet)
+		openSheet = null
 	}
 
 	override fun onDestroy() {
@@ -140,6 +174,50 @@ class DistroManagerActivity : AppCompatActivity() {
 		suggestionContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 		column.addView(suggestionContainer)
 		renderSuggestions()
+
+		/*
+		 * Docker Hub search. The four tiles above cover the distros someone usually wants; this covers everything else the
+		 * same `install` command accepts, which is the difference between "a Linux distro" and "the box I actually need".
+		 * Searching only reads, so it runs through Cline like the listing does — what gets copied afterwards is still a
+		 * command for the user to run.
+		 */
+		column.addView(searchHeader(context))
+		searchInput = ScreenUi.field(context, "Search images — rust, postgres, archlinux").apply {
+			imeOptions = EditorInfo.IME_ACTION_SEARCH
+			setOnEditorActionListener { _, actionId, _ ->
+				if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+					runSearch()
+					true
+				} else {
+					false
+				}
+			}
+		}
+		searchButton = Button(context).apply {
+			text = "Search"
+			isAllCaps = false
+			setTextColor(ScreenUi.LINK)
+			background = ScreenUi.boxedSurface(context, 12)
+			setPadding(ScreenUi.dp(context, 16), 0, ScreenUi.dp(context, 16), 0)
+			minHeight = ScreenUi.dp(context, 48)
+			setOnClickListener { runSearch() }
+		}
+		actionViews.add(searchButton)
+		column.addView(
+			LinearLayout(context).apply {
+				orientation = LinearLayout.HORIZONTAL
+				gravity = Gravity.CENTER_VERTICAL
+				setPadding(0, ScreenUi.dp(context, 6), 0, 0)
+				addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+				addView(
+					searchButton,
+					LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+						.apply { leftMargin = ScreenUi.dp(context, 8) },
+				)
+			},
+		)
+		searchResults = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+		column.addView(searchResults)
 
 		// Hidden until something is chosen. This screen used to open with `ubuntu:24.04` already in the field and a copy
 		// button under it, so the first tap on entry handed over the largest download on the list — and on a metered phone
@@ -288,6 +366,197 @@ class DistroManagerActivity : AppCompatActivity() {
 	}
 
 	/**
+	 * The search group's label line, with the caveats behind an info glyph.
+	 *
+	 * Same shape as the picker's group headers: one white label, and the paragraph it used to need lives one tap away. Here
+	 * the paragraph matters more than usual — Docker Hub answers with images for CPUs this phone may not have, and that has
+	 * to be said before someone downloads 400 MB rather than after.
+	 */
+	private fun searchHeader(context: Context): View {
+		val header = LinearLayout(context).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+			setPadding(0, ScreenUi.dp(context, 22), 0, ScreenUi.dp(context, 2))
+		}
+		header.addView(
+			TextView(context).apply {
+				text = "Search Docker Hub"
+				setTextColor(Color.WHITE)
+				setTypeface(typeface, android.graphics.Typeface.BOLD)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+			},
+			LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+		)
+		header.addView(
+			ScreenUi.iconButton(
+				context,
+				R.drawable.ic_info,
+				"How searching for images works",
+				tint = ScreenUi.MUTED,
+				glyphDp = 16,
+				targetDp = 34,
+			) { anchor ->
+				openSheet?.takeIf { it.isShowing }?.dismiss()
+				openSheet = DetailSheet.show(
+					anchor = anchor,
+					title = "Searching Docker Hub",
+					body = SEARCH_HELP,
+					tone = ScreenUi.MUTED,
+					onDismiss = { openSheet = null },
+				)
+			},
+		)
+		return header
+	}
+
+	/**
+	 * Ask Docker Hub for image names matching the field.
+	 *
+	 * Submit-driven rather than per keystroke, and that is not a shortcut: Termux answers one `RUN_COMMAND` at a time and
+	 * each one costs a round trip before it does anything, so a search fired on every character would queue behind the
+	 * distro listing — and behind whatever the agent is running mid-turn. The keyboard's search action and the button are
+	 * the trigger, and repeating the term that is already up does not ask again at all.
+	 */
+	private fun runSearch() {
+		val query = searchInput.text.toString().trim()
+		DistroSearchModel.problem(query)?.let {
+			setStatus(it, ScreenUi.MUTED)
+			return
+		}
+		if (!runner.ready()) {
+			setStatus(unavailableMessage(), ScreenUi.ERROR)
+			return
+		}
+		if (working) {
+			setStatus(ONE_AT_A_TIME, ScreenUi.MUTED)
+			return
+		}
+		val command = DistroSearchModel.commandFor(query) ?: return
+		if (query == searchedQuery && images.isNotEmpty()) {
+			DetailSheet.revealAndEmphasize(scroll, column, searchResults)
+			return
+		}
+		beginWork("Searching Docker Hub for \"$query\"…")
+		runner.run(command, DistroSearchModel.SEARCH_TIMEOUT_MS) { output -> renderOutcome(query, output) }
+	}
+
+	/** Show what a search answered: tiles, an honest nothing-matched line, or the tool's own reason. */
+	private fun renderOutcome(query: String, output: TermuxUiRunner.Output) {
+		endWork()
+		when (val outcome = DistroSearchModel.classify(query, output.stdout, output.stderr, output.exitCode, output.failure)) {
+			is DistroSearchOutcome.Found -> {
+				searchedQuery = query
+				images = outcome.images
+				renderSearchResults()
+				setStatus(
+					if (outcome.atLimit) {
+						"Top ${outcome.images.size} images for \"$query\" — a narrower term finds a specific one."
+					} else {
+						"${outcome.images.size} image(s) for \"$query\". Pick one to see the command."
+					},
+					ScreenUi.MUTED,
+				)
+				DetailSheet.revealAndEmphasize(scroll, column, searchResults)
+			}
+			is DistroSearchOutcome.NoMatches -> {
+				images = emptyList()
+				renderSearchResults(
+					"Docker Hub has nothing for \"${outcome.query}\". Check the spelling, or try one broader word — " +
+						"\"rust\" finds more than \"rust build container\".",
+				)
+				setStatus("", ScreenUi.MUTED)
+			}
+			is DistroSearchOutcome.Failed -> {
+				images = emptyList()
+				renderSearchResults(outcome.message)
+				setStatus("", ScreenUi.MUTED)
+			}
+		}
+	}
+
+	/**
+	 * Rebuild the result tiles, with [note] underneath them when there is something to say about the list — a nothing-found
+	 * sentence, or the reason there is no list at all.
+	 *
+	 * Any open detail sheet goes first: it is anchored to one of the views about to be removed, and Android throws rather
+	 * than let a popup point at a detached view.
+	 */
+	private fun renderSearchResults(note: String = "") {
+		val context = this
+		DetailSheet.dismiss(openSheet)
+		openSheet = null
+		searchResults.removeAllViews()
+		for (image in images) {
+			searchResults.addView(resultTile(image))
+		}
+		if (note.isNotBlank()) {
+			searchResults.addView(
+				ScreenUi.body(context, note).apply {
+					setPadding(ScreenUi.dp(context, 4), ScreenUi.dp(context, 8), 0, 0)
+				},
+			)
+		}
+	}
+
+	/**
+	 * One image from Docker Hub as a tile.
+	 *
+	 * The name is monospace because it is a repository reference and will appear verbatim in the command below; the line
+	 * under it says where it came from, since "postgres" from Hub and "postgres" from a private registry are different
+	 * promises. Choosing one is the same [choose] the curated tiles use — there is no second path to a command preview.
+	 */
+	private fun resultTile(image: String): View {
+		val context = this
+		val chosen = image == selectedImage
+		val tile = LinearLayout(context).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+			isClickable = true
+			isFocusable = true
+			background = ScreenUi.tileBackground(context, chosen)
+			setPadding(
+				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 12),
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 12),
+			)
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply { topMargin = ScreenUi.dp(context, 8) }
+			setOnClickListener { choose(image) }
+		}
+		tile.addView(
+			ScreenUi.statusIcon(context, R.drawable.ic_search, if (chosen) ScreenUi.LINK else ScreenUi.MUTED, "", sizeDp = 22),
+		)
+		tile.addView(
+			LinearLayout(context).apply {
+				orientation = LinearLayout.VERTICAL
+				setPadding(ScreenUi.dp(context, 12), 0, ScreenUi.dp(context, 6), 0)
+				addView(
+					ScreenUi.body(context, image).apply {
+						setTextColor(Color.WHITE)
+						typeface = android.graphics.Typeface.MONOSPACE
+						setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+						maxLines = 2
+						ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+					},
+				)
+				addView(
+					ScreenUi.body(
+						context,
+						if (chosen) "Chosen — copy the command below and run it in Termux" else "From Docker Hub",
+					),
+				)
+			},
+			LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+		)
+		tile.contentDescription =
+			listOfNotNull(image, "from Docker Hub", "chosen".takeIf { chosen }).joinToString(", ")
+		return tile
+	}
+
+	/**
 	 * Choose an offered image: fill the field behind the scenes and reveal the line it would run.
 	 *
 	 * The reveal goes through [DetailSheet.revealAndEmphasize] rather than a scroll beside the visibility change, because a
@@ -299,6 +568,9 @@ class DistroManagerActivity : AppCompatActivity() {
 		imageInput.setText(image)
 		nameInput.setText("")
 		renderSuggestions()
+		// The chosen edge has to move here too, or picking a search result leaves the accent on a curated tile that is no
+		// longer what was picked. Cheap: at most twenty rows.
+		renderSearchResults()
 		refreshPanel(emphasize = true)
 	}
 
@@ -494,6 +766,26 @@ class DistroManagerActivity : AppCompatActivity() {
 
 		/** The install button's label: nothing here runs on its own, so the label says where the command goes. */
 		private const val COPY_INSTALL_LABEL = "Copy the install command and open Termux"
+
+		/** A tap that arrived while another command owns Termux's one-at-a-time runner. Nothing is lost; it just waits. */
+		private const val ONE_AT_A_TIME = "One command at a time in Termux — try again once the current one finishes."
+
+		/**
+		 * What the search group's info glyph says.
+		 *
+		 * The architecture caveat is the reason the sheet exists: a Docker Hub result does not say whether the image runs on
+		 * this phone, and someone who finds that out after 400 MB has paid for the surprise twice. Prose rather than markdown
+		 * — these native screens render a TextView verbatim.
+		 */
+		private const val SEARCH_HELP =
+			"proot-distro installs any OCI image, not only the distros listed above. This box asks Docker Hub for names, " +
+				"the same lookup the command line does.\n\n" +
+				"A result is a repository name with no description attached — that is all Hub's search returns — and anything " +
+				"on the list can be installed by reference. Searching downloads nothing: picking a row only fills in the " +
+				"command below, which you still run in Termux.\n\n" +
+				"Two things a result cannot tell you: which CPU architectures an image was built for, and whether it holds a " +
+				"usable root filesystem. Both become clear only when the download runs, so for a distro stick to a well-known " +
+				"name. Installing needs proot-distro in Termux — pkg install -y proot-distro."
 
 		// What can be installed, what counts as a valid image or container name, and how the line is quoted all live in
 		// [DistroInstallModel] — they decide what reaches a shell, and that belongs where a unit test can reach it.

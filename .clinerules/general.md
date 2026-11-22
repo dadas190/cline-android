@@ -725,6 +725,16 @@ This file is the secret sauce for working effectively in this codebase. It captu
   preview of something the user did not pick. `primaryButton()` dims itself via `alpha` when disabled (custom drawables need no disabled
   state list). *Use another image* scrolls to **the typed fields**, not to the preview, since whoever tapped it came to type, and neither
   direction takes focus or a keyboard lands on a list someone is still reading.
+- **`proot-distro search --quiet` is the only parseable output, and exit 127 is the only version-free signal.** The distro screen's
+  image search runs `proot-distro search --quiet --limit 20 -- <term>` through `TermuxUiRunner`. Measured on emulator-5554 against
+  real Docker Hub: exactly one repository name per line, no info line, exit 0 — and **no matches also exits 0 with empty stdout**, so
+  "nothing found" must never be routed through the failure path. The human-readable form is a column table whose description column
+  ellipsises and which collapses into stacked blocks on a narrow terminal, i.e. unparseable; `-q` costs the description and buys a
+  parser that cannot guess. A missing proot-distro reads as **exit 127** from bash (`command not found`), also measured — which is why
+  `DistroSearchModel.classify` branches on the code instead of matching wording that differs between the 4.x bash and 5.x Python
+  releases. Two runtime rules ride along: search is **submit-driven only** (Termux serializes `RUN_COMMAND`, so per-keystroke searching
+  queues behind the distro listing and the agent's own commands), and results are **untrusted input** — they become the argument of an
+  install command later, so `parse()` keeps only lines that pass `DistroInstallModel.IMAGE` and drops anything containing a space.
 - **A plain webview build silently ships the wrong platform to the APK.** The app needs `PLATFORM=standalone`
   (`android/build-assets.sh` sets it); `bun run build:webview` or a bare `vite build` produces a `vscode` bundle in the same
   output directory, and everything gated on `PlatformType.STANDALONE` — including the Back handler — then does nothing at all

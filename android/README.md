@@ -709,6 +709,32 @@ rather than refusing silently; quoting, the image/name regexes and both messages
 whitelist) and scrolls to **the fields**, not to the preview: whoever tapped it came to type. Only typing then reveals the preview,
 which is when it becomes the news. Neither direction takes focus, so no keyboard lands on a list someone is still reading.
 
+### Searching Docker Hub covers the rest of the catalogue
+
+Four tiles cannot name every image `proot-distro install` accepts, so the screen asks the tool's own discovery command:
+`proot-distro search --quiet --limit 20 -- <term>`. It only reads, which is why it runs through Cline like `list -q` does while
+installing still goes out as a copied command. A result is chosen through the same `choose()` as a curated tile — one path to the
+preview, one path to the clipboard.
+
+- **`--quiet` because it is the only parseable output.** The human-readable form is a column table whose description column
+  truncates with an ellipsis and which stops being a table at all on a terminal too narrow for its columns; `-q` prints exactly one
+  repository name per line and drops the trailing info line. The cost is that no description comes back, so the tile says where the
+  name came from instead of inventing one.
+- **Submit-driven, never per keystroke.** Termux answers one `RUN_COMMAND` at a time and each costs a round trip before it does
+  anything, so searching on every character would queue behind the distro listing and behind whatever the agent is running mid-turn.
+  The keyboard's search action and the *Search* button are the trigger, and repeating the term already on screen does not ask again.
+- **The three answers are different states.** `DistroSearchModel.classify` returns found / no-matches / failed rather than a list
+  plus a boolean: nothing-found is an answer about a typo, not an error, while a failure keeps the tool's own stderr next to "needs a
+  network connection". A missing proot-distro is recognised from **exit 127** — bash's "command not found" — rather than by matching
+  wording that changes between releases, and its message names `pkg install -y proot-distro`.
+- **Results are untrusted input.** They arrive from a network service and later become the argument of an install command, so
+  `parse()` keeps only lines that pass `DistroInstallModel.IMAGE` and drops anything with a space (which also removes stray info
+  lines like "Showing 3 of 291103 matches."). Quoting, the parser and every message are pinned by `DistroSearchModelTest`.
+
+What searching cannot know goes behind the group's info glyph rather than into a paragraph: Hub does not say which CPU architectures
+an image was built for, nor whether it holds a usable root filesystem — both surface when the download runs, and learning that after
+400 MB charges someone twice.
+
 ### How loud each Termux problem is
 
 The picker is the first screen a fresh device sees, and on that device Termux is simply not there. Saying so in a red card pushed the SSH rows — the workspaces that actually work with no Termux at all — off the screen, so the reporting is tiered by whether the phone itself can do anything about it:
