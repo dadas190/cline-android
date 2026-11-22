@@ -2,6 +2,7 @@
  * Utility functions for message filtering, grouping, and manipulation
  */
 
+import { COMMAND_OUTPUT_STRING } from "@shared/combineCommandSequences"
 import type {
 	ClineAskQuestion,
 	ClineMessage,
@@ -42,6 +43,27 @@ export function isLowStakesTool(message: ClineMessage): boolean {
  */
 export function isToolGroup(item: ClineMessage | ClineMessage[]): item is ClineMessage[] & { _isToolGroup: true } {
 	return Array.isArray(item) && (item as ClineMessage[] & { _isToolGroup?: boolean })._isToolGroup === true
+}
+
+/**
+ * A shell command whose result has not come back yet.
+ *
+ * The same derivation `ChatRow.tsx` uses for its status label, minus position: no inline output
+ * (`COMMAND_OUTPUT_STRING`) and no `commandCompleted`. Hosts that stream terminal output make this
+ * false as soon as the first chunk lands — the row then reads "Running". Hosts that cannot stream
+ * (Android's shell runner delivers output only when the process exits) hold it for the whole
+ * execution, which is why the row needs a state of its own rather than a generic activity indicator
+ * drawn underneath it.
+ */
+export function isPendingCommandRow(message: ClineMessage | undefined): boolean {
+	if (!message) {
+		return false
+	}
+	const kind = message.type === "ask" ? message.ask : message.say
+	if (kind !== "command") {
+		return false
+	}
+	return message.commandCompleted !== true && !(message.text ?? "").includes(COMMAND_OUTPUT_STRING)
 }
 
 function isDuplicateAskOptionEcho(message: ClineMessage, previousMessage: ClineMessage | undefined): boolean {

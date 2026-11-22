@@ -145,33 +145,85 @@ export function useScrollBehavior(
 
 	// Stop following the stream when the reader scrolls back for older messages.
 	//
-	// `disableAutoScrollRef` is the gate every bottom-pinning path checks: a new row, a growing
-	// row, the 500 ms layout-settle timer, and MessagesArea's turn-start pin. Until now the only
-	// thing that could set it was a `wheel` event with a negative delta — an event a touchscreen
-	// never fires. On Android therefore no gesture meant "stay here": every row that arrived while
-	// the user read history re-pinned the transcript to the bottom, and old messages were
-	// unreadable for the length of a turn.
+	// `disableAutoScrollRef` is the gate every bottom-pinning path checks: a new row, a growing row,
+	// the 500 ms layout-settle timer, and MessagesArea's turn-start pin. The only other thing that
+	// could set it was a `wheel` event with a negative delta — an event a touchscreen never fires.
 	//
-	// The scroll position is the platform-independent signal, but it also moves up on its own when
-	// content above the viewport shrinks (a row collapsing, virtuoso re-measuring). So upward
-	// movement counts as reading backwards only while the user is driving the scroller — a touch, a
-	// wheel, or a press on it. Reaching the bottom clears the opt-out again (`atBottomStateChange`
-	// in MessagesArea), so one flick up does not silently stop following for the rest of the task.
+	// Those listeners used to bind once (`[]` deps) to the scroller found at mount time, which is
+	// wrong twice over, and both ways produced the device report "couldn't scroll up, it auto-scrolled
+	// down" after reopening the app and opening the chat:
+	//
+	//  - The container ref belongs to `MessagesArea`, a child of the component that owns this hook,
+	//    and it is only rendered once a conversation exists. Bound at mount it found nothing (no
+	//    conversation yet — and with `[]` deps the effect never ran again, so a touchscreen could not
+	//    opt out for the life of the page), or it found a scroller that was replaced later:
+	//    `MessagesArea` keys Virtuoso on `task.ts`, so opening another conversation builds a brand
+	//    new scrolling element and listeners left on the old one hear nothing.
+	//  - `scroll` does not bubble, so an ancestor in the bubble phase would never see it anyway.
+	//
+	// So they go on the window in the capture phase, and the scroller is resolved per event from the
+	// container ref — which also means upward movement is attributed only to the element the reader
+	// is driving. Upward movement still has to follow a touch, wheel, or press on that scroller,
+	// because it also happens on its own when content above the viewport shrinks (a row collapsing,
+	// virtuoso re-measuring). Reaching the bottom clears the opt-out again (`atBottomStateChange` in
+	// MessagesArea), so one flick up does not silently stop following for the rest of the task.
 	useEffect(() => {
-		const scrollContainer = scrollContainerRef.current
-		if (!scrollContainer) {
-			return
-		}
-
-		const scroller = findScrollableElement(scrollContainer)
-		let lastScrollTop = scroller.scrollTop
+		/** The element whose position we are tracking; re-resolved per event, since it is not stable. */
+		let trackedScroller: HTMLElement | null = null
+		/** Memoized `findScrollableElement` result, invalidated whenever it leaves the container. */
+		let cachedScroller: HTMLElement | null = null
+		let lastScrollTop = 0
 		let lastInteractionAt = 0
 
-		const markInteraction = () => {
-			lastInteractionAt = Date.now()
+		/**
+		 * The scroller an event belongs to, or null when it came from somewhere else (the composer,
+		 * the navbar, another chat panel sharing this document).
+		 */
+		const resolveScroller = (target: EventTarget | null): HTMLElement | null => {
+			const container = scrollContainerRef.current
+			if (!container) {
+				return null
+			}
+			const node = target instanceof Element ? target : null
+			if (!node || !container.contains(node)) {
+				return null
+			}
+			// Scroll events arrive at frame rate, so the lookup is cached and only redone when the list
+			// was replaced underneath us (a task swap rebuilds it).
+			if (!cachedScroller || !container.contains(cachedScroller)) {
+				cachedScroller = findScrollableElement(container)
+			}
+			const scroller = cachedScroller
+			return scroller === node || scroller.contains(node) ? scroller : null
 		}
 
-		const handleUserScroll = () => {
+		const markInteraction = (event: Event) => {
+			const scroller = resolveScroller(event.target)
+			if (!scroller) {
+				return
+			}
+			lastInteractionAt = Date.now()
+			if (scroller !== trackedScroller) {
+				// The touch is the first thing seen from this element: where it sits at that moment is
+				// what the drag moves away from, so record it now rather than treating the next scroll
+				// event as a baseline (a short flick produces only a handful of them).
+				trackedScroller = scroller
+				lastScrollTop = scroller.scrollTop
+			}
+		}
+
+		const handleUserScroll = (event: Event) => {
+			const scroller = resolveScroller(event.target)
+			if (!scroller) {
+				return
+			}
+			if (scroller !== trackedScroller) {
+				// First event from this element (or a replacement after a task swap): where it sits
+				// now is a starting point, not a movement the reader made.
+				trackedScroller = scroller
+				lastScrollTop = scroller.scrollTop
+				return
+			}
 			const { scrollTop } = scroller
 			const movedUp = scrollTop < lastScrollTop - UPWARD_SCROLL_EPSILON
 			lastScrollTop = scrollTop
@@ -186,16 +238,19 @@ export function useScrollBehavior(
 			"pointerdown",
 			"wheel",
 		]
+		const listenerOptions: AddEventListenerOptions = { passive: true, capture: true }
 		for (const event of interactionEvents) {
-			scroller.addEventListener(event, markInteraction, { passive: true })
+			window.addEventListener(event, markInteraction, listenerOptions)
 		}
-		scroller.addEventListener("scroll", handleUserScroll, { passive: true })
+		window.addEventListener("scroll", handleUserScroll, listenerOptions)
 
 		return () => {
+			// The removals must match the capture flag, or the listener outlives this component and every
+			// remount adds another one.
 			for (const event of interactionEvents) {
-				scroller.removeEventListener(event, markInteraction)
+				window.removeEventListener(event, markInteraction, listenerOptions)
 			}
-			scroller.removeEventListener("scroll", handleUserScroll)
+			window.removeEventListener("scroll", handleUserScroll, listenerOptions)
 		}
 	}, [])
 
@@ -413,6 +468,8 @@ export function useScrollBehavior(
 		toggleRowExpansion,
 		handleRowHeightChange,
 		handleLastRowContentChange,
+		/** Re-pin to the bottom once the current layout settles (see `keepPinnedToBottomAfterLayout`). */
+		settleAtBottom: keepPinnedToBottomAfterLayout,
 		isAtBottom,
 		setIsAtBottom,
 		pendingScrollToMessage,

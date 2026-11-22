@@ -9,20 +9,8 @@ import { cn } from "@/lib/utils"
 import { useThinkingLoaderRow } from "../../hooks/useThinkingLoaderRow"
 import type { ChatState, MessageHandlers, ScrollBehavior } from "../../types/chatTypes"
 import { isPendingResponseUnconfirmed } from "../../utils/pendingResponse"
+import { WAITING_ROW, WAITING_ROW_TS } from "../../utils/waitingRow"
 import { createMessageRenderer } from "../messages/MessageRenderer"
-
-// Sentinel ts for the synthetic "Thinking..." placeholder row. Not a real message; ignored when
-// deriving scroll triggers from the tail of the rendered list.
-const WAITING_ROW_TS = Number.MIN_SAFE_INTEGER
-
-// Synthetic placeholder rendered while waiting for the model with no visible rows streaming.
-const WAITING_ROW: ClineMessage = {
-	ts: WAITING_ROW_TS,
-	type: "say",
-	say: "reasoning",
-	partial: true,
-	text: "",
-}
 
 interface MessagesAreaProps {
 	task: ClineMessage
@@ -61,6 +49,7 @@ export const MessagesArea: React.FC<MessagesAreaProps> = ({
 		scrollToBottomSmooth,
 		scrollToBottomAuto,
 		handleLastRowContentChange,
+		settleAtBottom,
 	} = scrollBehavior
 
 	// Find the index of the scrolled past user message for scrolling
@@ -151,16 +140,21 @@ export const MessagesArea: React.FC<MessagesAreaProps> = ({
 	}, [displayedGroupedMessages.length, lastTailTs, scrollToBottomSmooth, scrollToBottomAuto, disableAutoScrollRef])
 
 	// A fresh conversation always starts pinned: a reader's opt-out belongs to the transcript they
-	// were reading, and Virtuoso remounts on `key={task.ts}` anyway. Declared before the turn-phase
-	// effect so a task swap that also starts a turn pins instead of honoring the stale opt-out.
+	// were reading, and Virtuoso remounts on `key={task.ts}` anyway. It also has to be re-pinned once
+	// the layout settles — `initialTopMostItemIndex` only applies to Virtuoso's first commit, while
+	// rows keep arriving in later snapshots with virtuoso still estimating the height of everything
+	// above. Opening a long stored conversation on a phone landed roughly 2500px short of its last
+	// message, which reads as a chat that will not show you where you left off. `settleAtBottom` is
+	// a no-op when the reader has opted out, so this never overrides someone reading backwards.
 	const prevTaskTsRef = useRef(task.ts)
 	useEffect(() => {
-		if (prevTaskTsRef.current === task.ts) {
-			return
-		}
+		const switchedConversation = prevTaskTsRef.current !== task.ts
 		prevTaskTsRef.current = task.ts
-		disableAutoScrollRef.current = false
-	}, [task.ts, disableAutoScrollRef])
+		if (switchedConversation) {
+			disableAutoScrollRef.current = false
+		}
+		settleAtBottom()
+	}, [task.ts, disableAutoScrollRef, settleAtBottom])
 
 	// Pin to bottom when a new turn starts streaming — unless the reader has scrolled up. In the
 	// old extension every turn start came from a webview action (send, approve, resume) whose

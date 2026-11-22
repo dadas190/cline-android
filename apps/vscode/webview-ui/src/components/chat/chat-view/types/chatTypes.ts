@@ -110,6 +110,8 @@ export interface ScrollBehavior {
 	toggleRowExpansion: (ts: number, options?: { preserveAutoScroll?: boolean }) => void
 	handleRowHeightChange: (isTaller: boolean) => void
 	handleLastRowContentChange: () => void
+	/** Pin to the bottom once the layout settles, unless the reader has opted out. */
+	settleAtBottom: () => void
 	isAtBottom: boolean
 	setIsAtBottom: React.Dispatch<React.SetStateAction<boolean>>
 	pendingScrollToMessage: number | null

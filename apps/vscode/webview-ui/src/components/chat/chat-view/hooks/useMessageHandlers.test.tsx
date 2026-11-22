@@ -546,6 +546,31 @@ describe("useMessageHandlers — send routing", () => {
 		})
 	})
 
+	it("phase idle over a stored transcript sends the follow-up instead of dropping it", async () => {
+		// Opening a saved conversation leaves some hosts at "idle" with rows on screen. The send must still go
+		// out: swallowing it here means the button appears dead — no RPC, and the draft stays in the composer.
+		mockTurnState = { phase: "idle", seq: 5 }
+		const setPendingResponse = vi.fn()
+		const { result } = renderHook(() =>
+			useMessageHandlers(completedConversation, makeChatState(completedConversation, { setPendingResponse })),
+		)
+
+		await act(async () => {
+			await result.current.handleSendMessage("continue please", [], [])
+		})
+
+		expect(newTask).not.toHaveBeenCalled()
+		expect(askResponse).toHaveBeenCalledTimes(1)
+		expect(askResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ responseType: "messageResponse", text: "continue please" }),
+		)
+		expect(setPendingResponse).toHaveBeenCalledWith({
+			id: 1,
+			turnStateSeq: 5,
+			messageCount: completedConversation.length,
+		})
+	})
+
 	it("disables recovery for an unconfirmed cloud creation but still clears it for New Task", async () => {
 		mockTurnState = { phase: "error", anchorTs: 2, seq: 4 }
 		const conversation: ClineMessage[] = [

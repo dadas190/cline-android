@@ -1,10 +1,17 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { COMMAND_OUTPUT_STRING } from "@shared/combineCommandSequences"
 import type { ClineMessage } from "@shared/ExtensionMessage"
 import { describe, expect, it } from "vitest"
 import { readUiMessages } from "../../../../../../src/sdk/legacy-state-reader"
-import { canRestoreWorkspaceFromMessage, filterVisibleMessages, groupLowStakesTools, isToolGroup } from "./messageUtils"
+import {
+	canRestoreWorkspaceFromMessage,
+	filterVisibleMessages,
+	groupLowStakesTools,
+	isPendingCommandRow,
+	isToolGroup,
+} from "./messageUtils"
 
 const createTextMessage = (ts: number, text: string): ClineMessage => ({
 	type: "say",
@@ -192,5 +199,39 @@ describe("groupLowStakesTools", () => {
 		expect(grouped).toHaveLength(2)
 		expect(grouped[0]).toMatchObject({ type: "say", say: "reasoning", text: "Planning next read" })
 		expect(isToolGroup(grouped[1])).toBe(true)
+	})
+})
+
+describe("isPendingCommandRow", () => {
+	const command = (overrides: Partial<ClineMessage> = {}): ClineMessage => ({
+		type: "say",
+		say: "command",
+		text: "sleep 8 && echo PROBE_OK",
+		ts: 1,
+		partial: false,
+		...overrides,
+	})
+
+	it("holds for a shell row whose result has not arrived", () => {
+		expect(isPendingCommandRow(command())).toBe(true)
+	})
+
+	it("holds for the approval form of the same row", () => {
+		expect(isPendingCommandRow({ ...command(), type: "ask", ask: "command", say: undefined })).toBe(true)
+	})
+
+	// A host that streams terminal output flips the row to "Running" on its first chunk, and this must
+	// follow it there — otherwise the loader would disappear mid-command on desktop too.
+	it("releases once output is attached to the row", () => {
+		expect(isPendingCommandRow(command({ text: `sleep 8 && echo PROBE_OK\n${COMMAND_OUTPUT_STRING}\nPROBE_OK` }))).toBe(false)
+	})
+
+	it("releases once the command reports completion", () => {
+		expect(isPendingCommandRow(command({ commandCompleted: true }))).toBe(false)
+	})
+
+	it("ignores every other row", () => {
+		expect(isPendingCommandRow(createTextMessage(1, "done"))).toBe(false)
+		expect(isPendingCommandRow(undefined)).toBe(false)
 	})
 })

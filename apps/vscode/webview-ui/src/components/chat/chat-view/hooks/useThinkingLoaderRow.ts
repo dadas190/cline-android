@@ -1,6 +1,6 @@
 import type { ClineMessage, TurnState } from "@shared/ExtensionMessage"
 import { useEffect, useMemo, useRef, useState } from "react"
-import { isToolGroup } from "../utils/messageUtils"
+import { isPendingCommandRow, isToolGroup } from "../utils/messageUtils"
 
 /**
  * Grace period before showing the "Thinking..." loader row when its trigger is the tail
@@ -81,6 +81,14 @@ export function computeIsWaitingForResponse({
 		if (lastVisibleRow && isToolGroup(lastVisibleRow)) {
 			return true
 		}
+		// A shell command still waiting on its result carries its own state ("Pending" on the row), and
+		// it is the process that is busy, not the model. Claiming "Thinking..." underneath it is wrong in
+		// both directions: it hides what is running and advertises work that is not happening. Hosts that
+		// stream terminal output leave this false from the first chunk onward (the row says "Running"),
+		// so this only ever fires where output genuinely cannot arrive early.
+		if (isPendingCommandRow(lastVisibleMessage)) {
+			return false
+		}
 		return lastVisibleMessage.partial !== true
 	}
 
@@ -130,6 +138,10 @@ export function computeIsWaitingForResponse({
 	// User-requested behavior:
 	// if the last visible row is not actively partial, always show Thinking in the footer.
 	// (some rows like checkpoint_created don't set `partial`, and should be treated as non-partial)
+	// A running command excepts itself for the reason above: its row already says "Pending".
+	if (isPendingCommandRow(lastVisibleMessage)) {
+		return false
+	}
 	if (lastVisibleMessage.partial !== true) {
 		return true
 	}
@@ -244,8 +256,9 @@ export function useThinkingLoaderRow(inputs: ThinkingLoaderInputs): boolean {
 		lastVisibleMessage?.say !== "reasoning"
 
 	// See ThinkingLoaderInputs.forceShow: show right away for a turn this webview just
-	// started, unless a visible content row is already streaming.
-	const optimisticShow = forceShow === true && lastVisibleMessage?.partial !== true
+	// started, unless a visible content row is already streaming or a command is running — the same
+	// two states `computeIsWaitingForResponse` refuses to talk over.
+	const optimisticShow = forceShow === true && lastVisibleMessage?.partial !== true && !isPendingCommandRow(lastVisibleMessage)
 
 	// A provisioning cloud sandbox shows its own progress card.
 	const cloudProvisioning = lastRawMessage?.type === "say" && lastRawMessage.say === "cloud_provisioning"

@@ -41,6 +41,19 @@ describe("computeIsWaitingForResponse (turnState path)", () => {
 		expect(computeIsWaitingForResponse(inputsFor([say(1, "text", false)], streaming()))).toBe(true)
 	})
 
+	// The command row carries its own state ("Pending"), and it is a process that is busy, not the
+	// model. Hosts that cannot stream terminal output hold this shape for the whole execution, so a
+	// loader drawn under it shimmers through every command.
+	it("does not claim Thinking while a command is still running", () => {
+		const cmd: ClineMessage = { ts: 1, type: "say", say: "command", text: "sleep 8 && echo PROBE_OK", partial: false }
+		expect(computeIsWaitingForResponse(inputsFor([cmd], streaming()))).toBe(false)
+	})
+
+	it("waits again once the command's output lands", () => {
+		const out: ClineMessage = { ts: 2, type: "say", say: "command_output", text: "PROBE_OK", partial: false }
+		expect(computeIsWaitingForResponse(inputsFor([out], streaming()))).toBe(true)
+	})
+
 	it("never waits outside the streaming phase", () => {
 		expect(computeIsWaitingForResponse(inputsFor([say(1, "text", false)], { phase: "awaiting_followup", seq: 2 }))).toBe(
 			false,

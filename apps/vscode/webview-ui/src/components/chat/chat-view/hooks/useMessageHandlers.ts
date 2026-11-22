@@ -369,7 +369,7 @@ export function useMessageHandlers(messages: ClineMessage[], chatState: ChatStat
 					}
 				} else if (messages.length > 0) {
 					// No clineAsk set, but there is an existing conversation. Route this to the
-					// active session as a follow-up when either:
+					// active session as a follow-up when any of:
 					//
 					//   1. The authoritative turnState says the conversation is continuable —
 					//      phases "completed" / "awaiting_followup" (the agent finished or is
@@ -382,10 +382,16 @@ export function useMessageHandlers(messages: ClineMessage[], chatState: ChatStat
 					const lastMessage = messages[messages.length - 1]
 					const isTaskRunning =
 						lastMessage.partial === true || (lastMessage.type === "say" && lastMessage.say === "api_req_started")
+					//   3. A host may rest at "idle" while a finished conversation is on screen — opening a
+					//      task from history does exactly that, since reading a stored transcript starts
+					//      nothing. The message still belongs to this conversation, and the alternative was
+					//      silence: no RPC went out, the draft stayed in the composer, and the send button
+					//      looked dead on every old chat.
 					const turnAllowsFollowup =
 						turnState?.phase === "completed" ||
 						turnState?.phase === "awaiting_followup" ||
-						turnState?.phase === "streaming"
+						turnState?.phase === "streaming" ||
+						turnState?.phase === "idle"
 
 					if (turnAllowsFollowup || isTaskRunning) {
 						// Continue the conversation / interrupt with feedback.
@@ -397,7 +403,12 @@ export function useMessageHandlers(messages: ClineMessage[], chatState: ChatStat
 								files,
 							}),
 							{
-								showPendingMessage: turnState?.phase === "completed" || turnState?.phase === "awaiting_followup",
+								showPendingMessage:
+									turnState?.phase === "completed" ||
+									turnState?.phase === "awaiting_followup" ||
+									// Idle + a stored transcript means nothing is streaming, so the bubble is the
+									// only sign the send left the composer while the host reopens the session.
+									turnState?.phase === "idle",
 							},
 						)
 						messageSent = true

@@ -7,6 +7,7 @@ import { useExtensionState } from "@/context/ExtensionStateContext"
 import { cn } from "@/lib/utils"
 import type { MessageHandlers } from "../../types/chatTypes"
 import { findReasoningForApiReq, isToolGroup } from "../../utils/messageUtils"
+import { lastRealMessageIndex } from "../../utils/waitingRow"
 import { ToolGroupRenderer } from "./ToolGroupRenderer"
 
 interface MessageRendererProps {
@@ -44,7 +45,11 @@ const MessageRenderer: React.FC<MessageRendererProps> = ({
 }) => {
 	const { mode } = useExtensionState()
 
-	const isLastMessage = useMemo(() => index === groupedMessages?.length - 1, [groupedMessages, index])
+	// The rendered list can end with the synthetic "Thinking..." placeholder, and that row is not an
+	// event in the conversation. Counting it would strip `isLast` from every real tail message for as
+	// long as the loader is up — enough to make a running command label itself "Skipped", since its
+	// pending state is defined as "the newest thing that happened" (`ChatRow.tsx`).
+	const isLastMessage = useMemo(() => index === lastRealMessageIndex(groupedMessages), [groupedMessages, index])
 
 	// Get reasoning content and response status for api_req_started messages
 	const reasoningData = useMemo(() => {

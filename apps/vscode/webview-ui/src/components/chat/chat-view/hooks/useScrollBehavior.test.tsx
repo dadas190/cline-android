@@ -224,4 +224,136 @@ describe("useScrollBehavior", () => {
 
 		expect(behavior.disableAutoScrollRef.current).toBe(true)
 	})
+
+	// --- the scroller is not the element that existed at mount -------------------------------
+	// `MessagesArea` (which owns the container ref) only renders once a conversation exists, and it
+	// keys Virtuoso on `task.ts`, so the scrolling element appears after mount and is replaced when
+	// another conversation opens. Listeners bound to whatever was there at mount hear nothing after
+	// that, which is how "couldn't scroll up, it auto-scrolled down" reached us: reopening the app
+	// and opening a chat left every bottom-pinning path unopposed for the rest of the page's life.
+
+	/** Give an element a scroll position jsdom can move (it computes no layout, so the setter sticks at 0). */
+	function makeScrollable(el: HTMLElement, initial = 0): void {
+		let scrollTop = initial
+		Object.defineProperty(el, "scrollTop", {
+			configurable: true,
+			get: () => scrollTop,
+			set: (value: number) => {
+				scrollTop = value
+			},
+		})
+	}
+
+	function renderConversationLess() {
+		let behavior!: ReturnType<typeof useScrollBehavior>
+		const Harness = () => {
+			const scrollBehavior = useScrollBehavior([], [], [], {}, vi.fn())
+			behavior = scrollBehavior
+			return <div ref={scrollBehavior.scrollContainerRef} />
+		}
+		const { rerender, unmount: teardown } = render(<Harness />)
+		return {
+			behavior,
+			rerender: () => rerender(<Harness />),
+			unmount: teardown,
+			/** Attach a virtuoso scroller to the container, as opening a conversation does. */
+			attachScroller: (position = 500): HTMLElement => {
+				const scroller = document.createElement("div")
+				scroller.setAttribute("data-virtuoso-scroller", "true")
+				makeScrollable(scroller, position)
+				document.querySelector("[data-virtuoso-scroller]")?.remove()
+				behavior.scrollContainerRef.current?.appendChild(scroller)
+				return scroller
+			},
+		}
+	}
+
+	it("notices an upward drag on a scroller that mounted after this hook", () => {
+		const { behavior, attachScroller } = renderConversationLess()
+		const scroller = attachScroller(500)
+
+		act(() => {
+			scroller.dispatchEvent(new Event("touchstart"))
+			scroller.scrollTop = 400
+			scroller.dispatchEvent(new Event("scroll"))
+		})
+
+		expect(behavior.disableAutoScrollRef.current).toBe(true)
+	})
+
+	it("notices an upward drag after the list remounts for another conversation", () => {
+		const { behavior, attachScroller } = renderConversationLess()
+		const first = attachScroller(500)
+
+		act(() => {
+			first.dispatchEvent(new Event("touchstart"))
+			first.scrollTop = 400
+			first.dispatchEvent(new Event("scroll"))
+		})
+		expect(behavior.disableAutoScrollRef.current).toBe(true)
+
+		// Opening a stored conversation swaps the element (Virtuoso is keyed on the task row). The
+		// reader's opt-out belongs to the transcript they were reading, so start from following...
+		act(() => {
+			behavior.disableAutoScrollRef.current = false
+		})
+		const second = attachScroller(900)
+
+		act(() => {
+			second.dispatchEvent(new Event("touchstart"))
+			second.scrollTop = 700
+			second.dispatchEvent(new Event("scroll"))
+		})
+
+		expect(behavior.disableAutoScrollRef.current).toBe(true)
+	})
+
+	it("does not read a remounted list's position as the reader scrolling up", () => {
+		const { behavior, attachScroller } = renderConversationLess()
+		const first = attachScroller(500)
+
+		// The intent window is open from a touch on the old element...
+		act(() => {
+			first.dispatchEvent(new Event("touchstart"))
+		})
+		// ...and the list is then replaced further up the transcript (opening a stored conversation,
+		// or virtuoso clamping after a re-measure). That drop belongs to the new element, not to the
+		// reader, so it must not opt them out of following.
+		const second = attachScroller(100)
+
+		act(() => {
+			second.dispatchEvent(new Event("scroll"))
+		})
+
+		expect(behavior.disableAutoScrollRef.current).toBe(false)
+	})
+
+	it("ignores touches outside the messages list", () => {
+		const { behavior, attachScroller } = renderConversationLess()
+		const scroller = attachScroller(500)
+		const composer = document.createElement("div")
+		document.body.appendChild(composer)
+
+		act(() => {
+			composer.dispatchEvent(new Event("touchstart", { bubbles: true }))
+			scroller.scrollTop = 400
+			scroller.dispatchEvent(new Event("scroll"))
+		})
+
+		expect(behavior.disableAutoScrollRef.current).toBe(false)
+	})
+
+	it("stops tracking once the chat unmounts", () => {
+		const { behavior, attachScroller, unmount } = renderConversationLess()
+		const scroller = attachScroller(500)
+		unmount()
+
+		act(() => {
+			scroller.dispatchEvent(new Event("touchstart"))
+			scroller.scrollTop = 300
+			scroller.dispatchEvent(new Event("scroll"))
+		})
+
+		expect(behavior.disableAutoScrollRef.current).toBe(false)
+	})
 })
