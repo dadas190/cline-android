@@ -20,10 +20,32 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - When creating PRs, contributors should not create changelog-entry files. Maintainers handle release versioning and changelog curation during the release process.
 - When adding new feature flags, see this PR as a reference https://github.com/cline/cline/pull/7566
 - Additional instructions about making requests: @.clinerules/network.md
-- Android MCP scope is **http(s) servers plus a local process**: SSE / streamable HTTP go over the app's bridged fetch, and stdio runs on the workspace target through the loopback dial-in bridge (`McpPipeServer.kt` ↔ `host/src/exec/pipe.ts`). Still refused by decision: **stdio onto an SSH workspace** (nothing out there can dial the phone back) and **MCP OAuth sign-in**. Do not re-propose file-redirection workarounds or an SSH execution target (`RemoteEnvironmentService` + `backendMode: "remote"`, which uploads a helper binary to the target — declined: no installing binaries on the user's machine); the worked-through reasons are in `android/README.md` under "MCP on a phone".
+- Android MCP scope is **http(s) servers plus a local process**: SSE / streamable HTTP go over the app's bridged fetch, and stdio runs on the workspace target through the loopback dial-in bridge (`McpPipeServer.kt` ↔ `host/src/exec/pipe.ts`). Still refused by decision: **stdio onto an SSH workspace** (nothing out there can dial the phone back). **MCP OAuth sign-in** used to sit on that list and shipped 2026-11-22 — the isolate can neither hold a socket nor settle `crypto.subtle.digest`, so Kotlin binds the loopback listener (`McpOAuthListener.kt`) and boot.js installs a node:crypto-backed digest; see the two entries below. Do not re-propose file-redirection workarounds or an SSH execution target (`RemoteEnvironmentService` + `backendMode: "remote"`, which uploads a helper binary to the target — declined: no installing binaries on the user's machine); the worked-through reasons are in `android/README.md` under "MCP on a phone".
 - **A green suite can be a skipped suite.** `android/host/test/mcp-core-runtime.test.ts` imports `@cline/core` through a computed specifier and calls `describe.skip` when that import throws — so on Windows it skipped silently (an `EACCES` reading the `node_modules/nanoid` junction bun's isolated store creates), and three of its tests had never run: they wrote into temp subdirectories they never created. Check the skip count, not just "0 fail", when a suite is meant to cover your change; if it skips, repair the link (`rm node_modules/nanoid && cp -r node_modules/.bun/nanoid@*/node_modules/nanoid node_modules/nanoid`) and run it again. Device-only behavior is the other half: the MCP transport bugs that suite was written for were invisible until something ran on an emulator against a real server (`android/host/scripts/mcp-loopback-server.ts`).
 
 ## Android app (`android/`): building, emulator, WebView debugging
+
+- **A backgrounded `run_commands` job survives only if launched the way stdio MCP servers are** — shipped 2026-11-22 in
+  `host/src/exec/detach.ts`. Measured on emulator-5554 with an Alpine workspace: a child of the command is alive for every
+  second its launcher runs and **gone in the snapshot taken the instant after**, because `proot-distro login` starts
+  `proot --kill-on-exit`, which ptraces everything below it and kills the tree when its main program exits. That is why
+  `&`, `nohup`, `setsid` and `disown` all failed identically for the agent: they dodge SIGHUP and process-group signals,
+  not a ptrace reaper. The shape that works — the one `exec/pipe.ts` already used for dial-ins — is to dispatch the launch
+  as **its own `RUN_COMMAND` task at native level** (`launchDetachedOn` in `exec/channel.ts`, non-awaited `runCommand` in
+  `boot.js`): `printf %s $$ > <pid>` then `exec <job>` with all three fds redirected, and the tool's answer comes from a
+  second quick command that reads that pid file. While the task runs, Termux keeps a foreground notification, so the cgroup
+  stays `cpuset:/foreground` rather than `/background` — verified: `sleep 400` still alive ~45 s after its tool call returned.
+  Four traps, each hit for real: **bash opens a group's redirections before executing its body**, so `mkdir -p` must sit
+  *outside* `{ …; } >>log 2>&1 < /dev/null` (inside it every launch died at once with "No such file or directory" and left no
+  jobs dir, invisibly — nothing reads a background task's stderr); the `&`/`nohup` must be stripped **before**
+  `transport.wrap`, or the guest backgrounds the job and exits and proot reaps it anyway (the tool said "running", pid dead
+  two seconds later); a detached launch must skip `withTimeout` or the job inherits a kill; and `kill <recorded pid>` on a
+  distro workspace kills the proot and **leaves the guest's job running**, reparented to init — which is why the tool result
+  tells the model to kill it *and its children* (`pkill -f` reaches it but matches the killer's own argv, so it can shoot
+  the tool call). Verify with `ps -A -o pid,ppid,args | grep '[s]leep'`, never `kill -0`: a `run-as com.termux` process is
+  blocked by SELinux from signalling app-domain processes and reports a live job as dead. SSH deliberately keeps the old
+  behaviour — nothing on a real server reaps an orphan, so `cmd >log 2>&1 &` already survives there; only our early answer is
+  missing, and `capabilities.backgroundCommands` says so per channel.
 
 - **`RUN_COMMAND` has no timeout extra, cannot stream, and `background=true` does not detach** — it only selects the headless
   `AppShell` runner (`RunCommandService.java:107-109`). The 45 s ceiling is entirely ours (`DEFAULT_TIMEOUT_MS` 30 s +
@@ -81,6 +103,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   pinned by `android/host/test/marketplace-service.test.ts` against real published rows (`repo`/`homepage`, `--transport http`,
   `-- npx -y pkg`). A **skill** needs no install-command parsing at all — its row's repository is fetched and unpacked by
   `host/src/mcp/skills.ts` — so only **plugins** are refused; see `android/README.md`.
+- **Marketplace MCP install works end to end on device — what fails is the runtime behind a row, not the install.** Measured
+  2026-11-22 over CDP: catalog answers 187 rows through the app's HTTP bridge, an install writes the shared
+  `files/.cline/data/settings/cline_mcp_settings.json`, the card appears under **Installed** with live status, disable drops its
+  tools and re-enable restores them (6 tools for `ddgs`), and uninstall removes it from the file. A stdio row installed through
+  `installMarketplaceEntry` reached *connected* when pointed at a command the guest has. Two things looked like install bugs and
+  were not: **`npx`/`uvx` rows** (37 + 8 published) die instantly with `MCP process exited for "x" (code=null, signal=null)` because
+  Termux ships no Node — that sentence never says *command not found*, and the stdio probe now says it for them — and **remote rows
+  needing OAuth** reported core's *"Run authorizeMcpServerOAuth"*, an SDK function nothing on Android called when that was measured.
+  Sign-in has since been wired up (the WebCrypto and scripted-OAuth entries below), so a 401 row opens a browser rather than naming a
+  function the user cannot run.
+  Driving it: the Install control is **icon-only**, so find it by `[aria-label="Install <name>"]` (a text search finds nothing), and
+  `run_commands` entries execute **concurrently** — an `adb cat` of the settings file batched with the uninstall RPC read pre-write
+  bytes and made a working delete look broken.
 
 - **A skill installs on a phone by download, and its switch is the file's own frontmatter.** Installs land in
   `<CLINE_DIR>/skills/<name>/`, which is what `resolveSkillsConfigSearchPaths` reads
@@ -228,6 +263,33 @@ This file is the secret sauce for working effectively in this codebase. It captu
   behind the `timerPromiseShim` plugin in `esbuild.mjs`; verify with `grep -c "timers/promises" dist/cline-core.cjs` = 0 (the
   fs shim has the same shape, for the thread-pool half of the same problem). Grep any new SDK dependency for
   `node:timers/promises`, `node:fs/promises` and `AbortSignal.timeout` before trusting a device run.
+- **WebCrypto exists in the Javet isolate and its `digest` never settles — MCP OAuth was dead until it was shimmed.** Measured
+  2026-11-22 with `adb shell am start -n ai.cline.host/.MainActivity --es cline_host_probe '<js>'` (the `else` arm of
+  `ClineHostEngine.debugProbe` runs arbitrary JS in the isolate — no rebuild to answer "does X complete here?"; from git-bash the
+  quoting that survives is `adb shell "am start … --es cline_host_probe '(function(){…})()'"`, and quote any string with
+  `String.fromCharCode(…)` if you need neither quotes nor spaces): `crypto`, `crypto.subtle`, `subtle.digest`,
+  `getRandomValues`, `randomUUID` and `btoa` are all present, but a digest kicked off there was **still pending eight seconds
+  later** — its completion comes from Node's crypto threadpool via libuv, which Javet never pumps. So tapping *Authenticate* on a
+  remote MCP server did nothing at all: discovery ran (401, both `/.well-known` documents), then the flow stopped inside
+  `pkce-challenge` between discovery and the browser — no tab, no error, nothing on the row but a spinner until core's five-minute
+  wait expired. Fix: `android/host/src/shims/webcrypto-digest.ts`, installed by boot.js through `hostModule.installWebCryptoShim()`
+  before it loads the core bundle (pinned by `test/boot-host-options.test.ts`; behaviour by `test/webcrypto-digest-shim.test.ts`).
+  Two traps, both hit for real: **`crypto.subtle` is getter-only** on Javet's `Crypto` instance (`Cannot set property subtle of
+  #<Crypto> which has only a getter`), so patch `digest` onto the SubtleCrypto object itself — which also reaches code that
+  captured `crypto.subtle` first; and **do not wrap a builtin in a `Proxy`** to delegate its other members: V8 throws
+  "Proxy handler's 'get' result of a non-configurable and non-writable property should be the same value as the target's property"
+  on *every* read once any target member is frozen, so the fallback copies members walking the prototype chain. Note `subtle.digest`
+  being a function proves nothing — only that something awaits it tells you whether it settles.
+- **End-to-end MCP OAuth on a device, scripted.** `bun src/dev/mcp-oauth-test-server/server.ts --port 7777 --auto-approve` in
+  `apps/vscode` (WSL; kill the old one with `pkill -f "[m]cp-oauth-test-server/server.ts"` — a plain pattern matches the killing
+  shell and answers exit 15), `adb reverse tcp:7777 tcp:7777`, then push an MCP settings file whose remote server has **no cached
+  `oauth` block**: registrations live in the test server's memory, so a `client_id` left from an earlier run fails the token
+  exchange. Trigger over CDP with `McpService/authenticateMcpServer` and `{ value: "<name>" }` — it is a `StringRequest`, and
+  `{ serverName }` answers "An MCP server needs a name to be listed under." A green run reads, in order: `ClineMcpOAuth: mcp-oauth-1:
+  listening on http://127.0.0.1:1456/mcp/oauth/callback`, `[mcp] opening the sign-in page at …/authorize`, `ClineMcpOAuth: … got the
+  redirect; handing it to the runtime`, `[mcp] signed in to <name>`, `connected MCP server <name>`, with tokens landing in
+  `files/.cline/data/settings/cline_mcp_settings.json`. Chrome replays the callback, so *"already finished; ignoring another
+  callback"* is expected, not a bug.
 - **The auth-status payload is `AuthState.user` = `UserInfo`, and the field names are the webview's.** `UserInfo.fromJSON` reads
   `displayName` / `photoUrl` / `appBaseUrl` — publishing `{ name }` drops the name silently, and `AccountView` plus the
   entitlement error build their links from `appBaseUrl`, so omit it and those buttons go nowhere. Publish it from
@@ -627,6 +689,42 @@ This file is the secret sauce for working effectively in this codebase. It captu
   picker's 2 s poll logs `Termux changed (poll): PERMISSION -> nothing missing` and re-runs the check on its own. Deny the
   system dialog once and the permission becomes `USER_FIXED`: later in-app requests return denied with no dialog, so only adb
   can restore it.
+- **Every launch goes through the workspace picker, and that decision is a pure function.** `WorkspaceLaunch.decide` plus
+  `WorkspaceReadiness.problem` (`android/app/src/main/kotlin/ai/cline/host/WorkspaceLaunch.kt`) answer it before any host is
+  built: ask, unless this instance exists because the picker just answered or because a session running in *this process* is
+  being recreated by a configuration change Android does not deliver in place. The two flags live on `MainActivity`'s
+  companion **on purpose** — they must survive `recreate()` and die with the process, so a restore after the process was
+  killed asks again instead of trusting a workspace that may have gone away (`answeredByPicker` is what stops the picker
+  answering itself in a loop). Readiness rules: a TERMUX or PROOT profile needs `com.termux` installed (uninstalling Termux
+  used to leave the app booting straight into a workspace where every command failed — the report that started this), and an
+  SSH profile needs its `sshConnectionId` still in `SshConnectionStore`; a profile with no connection id is left alone, since
+  its keys are Termux's own `~/.ssh`. Keep it pure — booleans in, no Context — or it stops being testable, which is how the
+  old `stillConfigured()` SSH-only check survived: only an emulator could disprove it. Two edges to keep: a picker closed with
+  no answer **re-asks once** and then finishes (Android destroys the activities above `singleTask` MainActivity whenever the app
+  is relaunched, so a launcher tap or an `am start` probe cancels the picker — finishing on the first cancel closed the app out
+  from under the user), and cold-started automation needs `am start -n ai.cline.host/.MainActivity --ez
+  cline_skip_workspace_picker true` because a probe has no finger to tap with (the flag is read as boolean *or* string, since
+  `--es … 1` is what a shell one-liner types) — debug-gated and readiness-gated, so a shipped build always asks. The reason
+  MainActivity opens the picker travels as `WorkspaceSelectorActivity.EXTRA_REASON` and shows on its status line, where it
+  **survives a probe's `setStatus("")`** (that clear wiped it on device until `setStatus` learned to fall back to the launch
+  reason — uiautomator prints such a node with `text='…'` in single quotes, so grep for it accordingly).
+- **A greyed picker row dims its text column only, and stays tappable.** `DISABLED_TEXT_ALPHA` (0.55) is applied to the text column,
+  not `ScreenUi.setEnabled`'s whole-view alpha, because a tile that cannot be chosen still has to open the sheet that explains why and
+  offers the fix — and at 0.4 the alert glyph and the border dimmed along with the words, which is what made the old rows read as a dead
+  app rather than a step to take. The row's `contentDescription` is one assembled sentence (title, subtitle, "current workspace", "not
+  available") for the same reason the pill and glyphs are decoration: otherwise a screen reader makes someone assemble "alpine",
+  "Current", "Linux user-space inside Termux" from three stops to reach the fact a sighted glance gives at once. Tiers live in
+  `PickerStatus`: `BLOCKER` (red) means phone work cannot start, `NOTICE` (muted) means one option is short of something while the rest
+  of the screen works. Do not collapse them — that equivalence is what made "proot-distro is missing" read as urgent as "Termux cannot
+  run commands", and people uninstall a working install to fix the second. A blocker's `summary` has to survive ellipsising at ~30
+  characters, and its sheet is built from the same record, which is what stops a screen rendering a blocker with no way out.
+- **An install action must not exist before something is chosen.** `DistroManagerActivity` opened with `ubuntu:24.04` already in the
+  field and a copy button under it, so one stray tap handed over the largest download on the list on a metered connection. That state is
+  no longer representable: `DistroInstallModel.commandFor` answers nothing until an image is present *and* valid, and the panel holding
+  the preview and the copy control only exists once a suggestion tile or typed input produces one — so a dimmed action can never be a
+  preview of something the user did not pick. `primaryButton()` dims itself via `alpha` when disabled (custom drawables need no disabled
+  state list). *Use another image* scrolls to **the typed fields**, not to the preview, since whoever tapped it came to type, and neither
+  direction takes focus or a keyboard lands on a list someone is still reading.
 - **A plain webview build silently ships the wrong platform to the APK.** The app needs `PLATFORM=standalone`
   (`android/build-assets.sh` sets it); `bun run build:webview` or a bare `vite build` produces a `vscode` bundle in the same
   output directory, and everything gated on `PlatformType.STANDALONE` — including the Back handler — then does nothing at all
@@ -710,6 +808,15 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `commandCompleted` / output-present / is-last (`ChatRow.tsx`), and this host set none of them, so every finished shell command
   showed "Skipped". Read the flag's derivation before blaming the renderer — and note `commandCompleted` has no field in
   `proto/cline/ui.proto`, so it only travels on hosts that post rows as plain JSON (Android) rather than through proto.
+- **Position-derived state must skip the synthetic "Thinking…" row.** `MessagesArea` appends `WAITING_ROW`
+  (`chat-view/utils/waitingRow.ts`, `ts = Number.MIN_SAFE_INTEGER`) to the *rendered* list while the agent waits with
+  nothing streaming, so anything asking "is this the last item?" over that list silently answers wrong for every real
+  tail row. That is how each Android command read "Skipped" for its entire execution: `ChatRow`'s `isCommandPending`
+  requires `isLast`, and a shell row here can never reach "Running", because inline `COMMAND_OUTPUT_STRING` is the
+  desktop's streamed-output path and Termux delivers output only when the process exits — "Pending" is the only
+  in-flight state an Android command has. Derive position with `lastRealMessageIndex()`, and use
+  `isPendingCommandRow()` to decide whether the loader should show at all (a running command is its own indicator, and
+  "Thinking…" under it advertises model work while a process is what is busy).
 - **Cards cannot be deleted, only retagged or adopted.** The webview replica merges by `ts` and never truncates within an epoch,
   so an answered approval card that the host simply stopped publishing stays on screen forever. Two mechanisms fix it
   (`approvals.ts` `toolRowLifecycle` + `cline-core-adapter.ts`): when the runtime projects a row for the same tool call, hand
@@ -739,6 +846,59 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - **A rejected RPC is invisible.** The webview swallows `askResponse` rejections (unhandled promise rejection in the page,
   draft restored, nothing said), so any host-side failure path must also move the turn phase (`tracker.turnFailed()`) —
   that is the only thing the user can see. Grep logcat for `Uncaught (in promise)` before concluding "the tap did nothing".
+- **"Send does nothing" in an old chat is a phase the composer's whitelist rejects, not a dead RPC.** `handleSendMessage`
+  continues a conversation only when `turnState.phase` is completed / awaiting_followup / streaming (or the tail row looks
+  live), and opening a stored task publishes `idle` — so every typed message was dropped *inside the webview*: no frame left
+  the page, the draft stayed in the box, nothing was logged. Diagnose by hooking `standalonePostMessage` to count
+  `grpc_request` frames next to a `console.log` hook: if `[ChatView] handleSendMessage` fires with no frame behind it, the
+  send died before the RPC and host code is not where to look. `idle` is accepted now (`turnAllowsFollowup`), and the
+  follow-up reaches the runtime through `TaskService.askResponse` → `continueStoredSession`. Do **not** "fix" it host-side by
+  publishing `awaiting_followup` in `showTaskWithId`: that phase maps to `KeepAlive.WAITING_FOR_USER`, so merely browsing
+  history would start the foreground service and pin "Waiting for your answer" over a task that is not running. The host's
+  `continueStoredSession` tests stayed green through this bug because they call `bridge.tasks.askResponse` directly and never
+  cross the webview's gate — a UI-routing bug needs a UI-side test (`useMessageHandlers.test.tsx`).
+- **Cancel has three windows, and each needs its own guard** (`agent/cline-core-adapter.ts`). Pressing Cancel used to leave
+  the footer on **Start New Task**, and it took three separate fixes because the run is not abortable in two of them:
+  1. *During `startTask`'s warm-up* (`beforeStart`, which snapshots the MCP tool cache — seconds on a cold boot). There is no
+     session id yet (`core.start()` resolves only when the turn ends), so `abortTask("")` aborts nothing, and starting anyway
+     made Cancel look ignored: the run began seconds later and its own events walked the footer off Resume Task. Matched by
+     `startGeneration` / `cancelledStartGeneration` — that start declines to run, returns `""`, and goes idle;
+     `TaskService.newTask` then notes "Cancelled before the task started — nothing was sent." (Nothing reached the runtime, so
+     there is nothing to resume either — do not publish `resumable` here.)
+  2. *After the runtime started but before an envelope revealed its id*: `pendingStartAbort`, fired when the id is adopted.
+  3. *A live turn*: teardown keeps talking — a trailing `status: running`, then `idle`, and `ended` with reason `"aborted"`.
+     Following any of them put Thinking… back over a stopped turn and then ended it on Start New Task. `awaitingResume` holds
+     the phase until something genuinely starts work (`startTask` / `sendFollowUp` / `retireActiveSession` / `stopTask` clear
+     it). The desktop host guards the same straggler in `sdk-session-event-coordinator.ts`.
+- **"Start New Task" means the completion tool; the green box does not.** These are two separate desktop rules and
+  conflating them caused a wrong fix. (1) *Phase*: `sdk-session-event-coordinator.ts` sets `completed` (→ Start New
+  Task) **only** when the turn used the completion tool, else `awaiting_followup`. (2) *The green "Completed" box*:
+  the SDK agent normally answers with a plain text block and stops — there is no `submit_and_exit` call to render — so
+  `message-translator.ts`'s `done` handler **infers** the final message: on a clean end it retags the turn's last text
+  row *in place* (same `ts`, so the store/webview upsert it) to `completion_result`, or `plan_completion_result` in plan
+  mode. Every clean reply therefore shows the box on desktop; `enableSubmitAndExit` is off by default and that changes
+  only rule (1), never the box. Android had neither, so a normal reply ended with no final-message visual at all while
+  the same reply in VS Code showed green. Now: `turnFinalTextTs` + `retagCompletionRows` (`display-mapping.ts`) applied
+  by `cline-core-adapter.ts` when `turnEndedQuietly()`. Three traps: promote **only** when the turn is genuinely over
+  (mid-stream, cancelled, blocked on an ask, or completion-tool turns must not — the tool already drew its own box);
+  re-apply the retag to **every** snapshot via a `ts → say` map, because the runtime transcript still calls the row
+  `text` and a projection that forgot it silently strips boxes off earlier answers as the conversation grows (capture
+  the mode at promotion time so switching plan/act cannot restyle history); and reopening a stored task must infer
+  again — desktop *persists* the retag, Android re-derives rows from core's transcript, so `readSessionTranscript`
+  promotes the saved tail or the box disappears the moment the user navigates away and back. Plain stops still land on
+  **idle**, not desktop's `awaiting_followup`: identical composer (`buttonConfig.ts` gives neither a primary button), but
+  on Android `awaiting_followup` also keeps the foreground service up and posts "Cline has a question" after every
+  message. An `ended` envelope means the session is over → completed, except `aborted`/`cancelled` → resumable
+  (`phaseForEndReason`) — a dead session must not offer a composer it cannot serve.
+- **To find who moved the phase, log a stack from boot.js.** `adb logcat | grep "turn phase"` gives the sequence; to name the
+  caller, temporarily log `new Error().stack` inside boot.js's `onTurnState` — the host bundle is unminified, so frames read
+  `handleEvent` / `TaskService.newTask` / `TurnTracker.turnStarted`. `frame <- webview` lines rule out the page sending a second
+  RPC. Gradle packages `app/src/main/assets` directly, so a boot.js-only change needs no esbuild rerun.
+- **A CDP probe's `Runtime.evaluate` must be an IIFE.** A bare top-level `return` fails with `exceptionDetails`, not `error`, so
+  a helper that only checks `message.error` reports success while the RPC never went out — one "the button does nothing" report
+  was the probe, not the app. Python for these probes is `/c/Python313/python.exe` (has `websocket-client`); the old
+  `~/tools/python312` no longer exists.
+
 - **JSch hands back nothing once an exec channel has closed — collect remote output by push, not by pull.** In
   `NativeSsh.exec` the sinks must be attached with `channel.setOutputStream(sink)` / `channel.setErrStream(sink)` *before*
   `connect()`; readers started after `connect()` lose every byte for a short command (`pwd`, `test -d …`), because the
