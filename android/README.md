@@ -840,11 +840,14 @@ pieces these screens share — the app has no layout XML or Material dependency)
 screen), and four activities: `WorkspaceSelectorActivity`, `FolderPickerActivity`, `DistroManagerActivity`,
 `SshConnectionsActivity`.
 
-Two guards keep a stored workspace from pointing at something that is gone. `MainActivity.stillConfigured()` drops an SSH
-workspace whose `sshConnectionId` no longer resolves in the store — cheap, checkable before any runtime exists, so the app
-goes to the picker instead of booting and failing every command. The other cases (a distro removed since the choice was
-made, a host that stopped resolving) can only be seen by trying, so the host reports them at boot and `onHostWarn` matches
-`WORKSPACE_UNUSABLE` to reopen the picker. To switch deliberately:
+Two guards keep a stored workspace from pointing at something that is gone. `WorkspaceReadiness.problem` is the first: it
+refuses a Termux or distro workspace when `com.termux` is no longer installed, and an SSH workspace whose `sshConnectionId`
+no longer resolves in `SshConnectionStore`. Both are PackageManager / SharedPreferences reads, so they can decide before any
+runtime exists, and whatever they find is handed to the picker as `EXTRA_REASON` and shown on its status line rather than
+swallowed. The second guard is the host itself: a distro removed since the choice was made or a host that stopped resolving
+can only be seen by trying, so `onHostWarn` matches `WORKSPACE_UNUSABLE` and reopens the picker with what the host said.
+Rule and readiness are pure functions over booleans for exactly that reason — `WorkspaceLaunchTest` covers them on the JVM,
+where an emulator used to be the only way to find out. To switch deliberately:
 
 ```bash
 adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity

@@ -72,6 +72,32 @@ class MainActivity : AppCompatActivity() {
 		const val EXTRA_CLOSE = "ai.cline.host.extra.CLOSE"
 
 		/**
+		 * Debug-only escape hatch for the launch gate: boot straight into the stored workspace instead of opening the
+		 * picker. It exists for automation — `am start -n ai.cline.host/.MainActivity --es cline_host_probe …` cold-starts
+		 * the app when it is not running, and a probe has no finger to tap the picker with. Named like the other probe
+		 * extras (`cline_probe`, `cline_host_probe`) because it is typed into a shell, unlike [EXTRA_CLOSE], which only
+		 * crosses between this app's own Activities. Gated on `FLAG_DEBUGGABLE`, so a release build cannot be talked out of
+		 * asking where to work.
+		 */
+		private const val EXTRA_SKIP_WORKSPACE_PICKER = "cline_skip_workspace_picker"
+
+		/**
+		 * Whether this *process* has already booted a host for a chosen workspace.
+		 *
+		 * The launch gate asks for a workspace every time, and this is what keeps that from interrupting work in progress:
+		 * when Android recreates the Activity for a configuration change it does not deliver in place, the session was only
+		 * paused, so the same workspace boots again. It is process-scoped on purpose — after the process is killed there is
+		 * no session to protect, and coming back should be a fresh launch that asks.
+		 */
+		private var sessionBootedHere = false
+
+		/**
+		 * Set immediately before the `recreate()` that follows a picker answer, and consumed by the `onCreate` that
+		 * recreate triggers. Without it the gate would open the picker again, get the same answer, and recreate again.
+		 */
+		private var answeredByPicker = false
+
+		/**
 		 * Request code for the notification grant. Deliberately different from [RunCommandPermission.REQUEST_CODE], which
 		 * that object owns: `onRequestPermissionsResult` hands every code to it and expects null for anything else.
 		 */
@@ -111,14 +137,39 @@ class MainActivity : AppCompatActivity() {
 	private var engine: ClineHostEngine? = null
 
 	/**
+	 * Whether the picker has already been re-opened after this instance found it closed without an answer. Instance state,
+	 * not process state: `recreate()` for a real choice starts clean, and within one instance two cancels in a row mean the
+	 * screen genuinely cannot stay open. See the [workspacePicker] callback.
+	 */
+	private var pickerReasked = false
+
+	/**
 	 * The workspace picker: it runs before the engine on a first launch (nothing can execute without a target) and
 	 * again whenever the host reports the stored one is unusable.
 	 */
 	private val workspacePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
 		// The engine fixes its execution target at boot, so a new choice means rebuilding it; `recreate()` also gives
-		// the webview a fresh seed with the new workspaceRoot instead of a half-updated one.
+		// the webview a fresh seed with the new workspaceRoot instead of a half-updated one. `answeredByPicker` is what
+		// tells the recreated Activity that this is the answer it asked for and not a launch to gate again.
 		if (result.resultCode == RESULT_OK) {
+			answeredByPicker = true
 			recreate()
+			return@registerForActivityResult
+		}
+		// Closed without an answer. The picker's own Back press ends the task through [EXTRA_CLOSE], so a plain cancel means
+		// something else took it away — Android destroys the activities stacked above `singleTask` MainActivity whenever the
+		// app is relaunched, which is what a launcher tap or an `am start` probe does while this screen is up. So ask again:
+		// the alternative is a chat whose every RPC is dropped. Once only — a picker that cannot stay open must not turn into
+		// a loop — and never over a running session, because backing out of the picker mid-turn still returns to that turn.
+		if (engine == null && !isFinishing) {
+			if (pickerReasked) {
+				Log.w(TAG, "the workspace picker closed twice with no choice; finishing rather than asking again")
+				finish()
+			} else {
+				pickerReasked = true
+				Log.i(TAG, "workspace picker went away with no choice and nothing running; asking again")
+				openWorkspacePicker()
+			}
 		}
 	}
 
@@ -261,33 +312,29 @@ class MainActivity : AppCompatActivity() {
 			setOf(HOST_ORIGIN),
 		)
 
-		val host = ClineHostEngine(applicationContext)
-		engine = host
-		val workspace = WorkspaceStore(this).active()?.takeIf { stillConfigured(it) }
-		if (workspace == null) {
-			// No workspace chosen yet means nothing can execute, and booting anyway would leave every tool call answered
-			// "no execution target" with nothing in the chat to fix it. Ask first; `recreate()` boots once there is an answer.
-			//
-			// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
-			// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
-			// first-run "Grant permission" button ends up looking like it does nothing.
-			Log.i(TAG, "no workspace chosen yet; opening the picker before starting the host")
-			openWorkspacePicker()
-		} else {
-			requestRunCommandPermissionIfNeeded()
-			// A stored workspace can be unrunnable — a distro that has since been removed, a host that no longer
-			// resolves. The host says so at boot; rather than leave the app where every command fails, ask for another.
-			host.onHostWarn = { message ->
-				if (message.contains(WORKSPACE_UNUSABLE)) {
-					Log.w(TAG, "the chosen workspace failed to start; asking for another one")
-					openWorkspacePicker()
-				}
+		when (val gate = launchGate(savedInstanceState)) {
+			is LaunchGate.AskWorkspace -> {
+				// Nothing can execute without a target, and booting anyway would leave every tool call answered "no
+				// execution target" with nothing in the chat to fix it — so the host stays unbuilt until there is an answer,
+				// and `recreate()` builds it once there is one. This is every launch now, not just the first: the stored
+				// workspace is a choice about where commands run, and people need to see it change when the thing it depends
+				// on changes (Termux uninstalled, an SSH connection forgotten).
+				//
+				// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
+				// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
+				// first-run "Grant permission" button ends up looking like it does nothing.
+				Log.i(TAG, "asking where to work before starting the host (${gate.reason ?: "every launch asks"})")
+				openWorkspacePicker(gate.reason)
 			}
-			host.start(seedJson(workspace), targetJson(workspace)) { json -> deliverFrame(json) }
-		}
 
-		// Last, so it can never race the Run Command request above for Android's single pending permission dialog.
-		requestNotificationPermissionIfNeeded()
+			is LaunchGate.BootWorkspace -> {
+				Log.i(TAG, "booting workspace ${gate.profile.id} — ${gate.reason}")
+				bootHost(gate.profile)
+				// Last, so it can never race the Run Command request inside [bootHost] for Android's one pending dialog.
+				// While the picker is up instead, this waits: that screen may be holding the request itself.
+				requestNotificationPermissionIfNeeded()
+			}
+		}
 
 		view.loadUrl(ENTRY_URL)
 		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -345,24 +392,76 @@ class MainActivity : AppCompatActivity() {
 		onBackPressedDispatcher.addCallback(this, callback)
 	}
 
-	/** Ask which workspace to run in; [workspacePicker] rebuilds the engine when an answer arrives. */
-	private fun openWorkspacePicker() {
-		workspacePicker.launch(Intent(this, WorkspaceSelectorActivity::class.java))
+	/**
+	 * Ask which workspace to run in; [workspacePicker] rebuilds the engine when an answer arrives.
+	 *
+	 * [reason] is shown on that screen when there is something to explain — a Termux that went away, an SSH connection
+	 * that was forgotten — so the picker does not read as a random detour on the way into a chat the user expected.
+	 */
+	private fun openWorkspacePicker(reason: String? = null) {
+		val request = Intent(this, WorkspaceSelectorActivity::class.java)
+		if (!reason.isNullOrBlank()) {
+			request.putExtra(WorkspaceSelectorActivity.EXTRA_REASON, reason)
+		}
+		workspacePicker.launch(request)
 	}
 
 	/**
-	 * Whether a stored workspace can still be run as written.
+	 * What to do now that Android has created this Activity: see [WorkspaceLaunch] for the rule and why a launch asks.
 	 *
-	 * A workspace outlives the settings it was built from: the SSH connection behind it can be forgotten in
-	 * [SshConnectionsActivity] while the profile keeps its host, port and user. Booting that anyway gives a session where
-	 * every command dies on authentication, and nothing on screen says why — so treat it as no workspace at all and let
-	 * the picker ask again. A profile with no connection id (an older build, or one hand-written) is left alone: its
-	 * credentials are Termux's own `~/.ssh`, which this app cannot inspect.
+	 * The stored profile is read here rather than passed in because both branches may need it, and the readiness facts are
+	 * three PackageManager / SharedPreferences reads — cheap enough to run on every create and honest enough to be worth
+	 * logging, which is how "it went straight into a dead workspace" gets answered from logcat.
 	 */
-	private fun stillConfigured(profile: WorkspaceProfile): Boolean =
-		profile.kind != WorkspaceKind.SSH ||
-			profile.sshConnectionId.isNullOrBlank() ||
-			SshConnectionStore(this).get(profile.sshConnectionId) != null
+	private fun launchGate(savedInstanceState: Bundle?): LaunchGate {
+		val stored = WorkspaceStore(this).active()
+		val blocker = WorkspaceReadiness.problemFor(this, stored)
+		if (stored != null && blocker == null && skipsWorkspacePicker()) {
+			return LaunchGate.BootWorkspace(stored, "a debug intent asked for the picker to be skipped")
+		}
+		val answered = answeredByPicker
+		answeredByPicker = false
+		return WorkspaceLaunch.decide(
+			profile = stored,
+			readinessProblem = blocker,
+			restored = savedInstanceState != null,
+			answeredByPicker = answered,
+			sessionBootedHere = sessionBootedHere,
+		)
+	}
+
+	/** See [EXTRA_SKIP_WORKSPACE_PICKER]: debug builds only, so a shipped app always asks. */
+	private fun skipsWorkspacePicker(): Boolean {
+		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {
+			return false
+		}
+		if (intent.getBooleanExtra(EXTRA_SKIP_WORKSPACE_PICKER, false)) {
+			return true
+		}
+		// `--ez cline_skip_workspace_picker true` is the documented form; `--es … 1` is what a shell one-liner reaches for,
+		// and a flag that silently does nothing because of an adb type is worse than one with two spellings.
+		return when (intent.getStringExtra(EXTRA_SKIP_WORKSPACE_PICKER)?.trim()?.lowercase()) {
+			"1", "true", "yes" -> true
+			else -> false
+		}
+	}
+
+	/** Build the host for [workspace] and wire its frames to the page. */
+	private fun bootHost(workspace: WorkspaceProfile) {
+		val host = engine ?: ClineHostEngine(applicationContext).also { engine = it }
+		requestRunCommandPermissionIfNeeded()
+		// A stored workspace can still be unrunnable in ways the launch checks cannot see — a distro removed in Termux,
+		// a host that no longer resolves. The host says so at boot; rather than leave the app where every command fails,
+		// take the user back to the picker with what the host actually said.
+		host.onHostWarn = { message ->
+			if (message.contains(WORKSPACE_UNUSABLE)) {
+				Log.w(TAG, "the chosen workspace failed to start; asking for another one")
+				openWorkspacePicker("${workspace.name} could not be started: ${message.take(240)}")
+			}
+		}
+		host.start(seedJson(workspace), targetJson(workspace)) { json -> deliverFrame(json) }
+		sessionBootedHere = true
+	}
 
 	/** `HostStateSeed` in android/host: what the reused webview paints its first screen from. */
 	private fun seedJson(workspace: WorkspaceProfile): String = JSONObject().apply {
