@@ -17,6 +17,7 @@
 
 import { randomBytes } from "node:crypto";
 import type { ShellChannel } from "./channel";
+import { wantsDetachedRun } from "./detach";
 import { DIRECT_TRANSFER_LIMIT_BYTES, preconditionLines, preserveModeLines } from "./transfer";
 import {
 	chunkCount,
@@ -101,7 +102,12 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			// RUN_COMMAND returns one result at the end of execution.
 			streaming: false,
 			persistentSession: false,
-			backgroundCommands: false,
+			/**
+			 * A command that asks to be backgrounded (`make &`, `nohup npm run dev`) really does outlive its tool call —
+			 * but only where the channel can hold a task open past that call. An SSH channel cannot (see
+			 * `createTargetChannel`), and advertising it there would promise a job that dies with the connection.
+			 */
+			backgroundCommands: typeof options.channel.launchDetached === "function",
 			maxOutputBytes,
 			maxInputBytes,
 			coreutils: true,
@@ -111,6 +117,12 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 	async exec(request: ExecRequest): Promise<ExecResult> {
 		const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
 		const startedAt = Date.now();
+		// "Start it and give me control back" is a different transport contract from "run this and wait", so it branches
+		// before the `timeout` wrapper: a detached job must not inherit a budget that kills it, and the launch task is
+		// never waited on anyway. See `exec/detach.ts` for what makes a backgrounded command survive on this device.
+		if (this.channel.launchDetached && wantsDetachedRun(request.command)) {
+			return this.execDetached(request, startedAt);
+		}
 		const response = await this.channel.run({
 			command: withTimeout(request.command, timeoutMs, this.capabilities.coreutils),
 			...(request.cwd ? { cwd: request.cwd } : {}),
@@ -132,6 +144,73 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			stderr: response.stderr,
 			exitCode: response.exitCode,
 			truncated: Boolean(response.truncated),
+			durationMs: Date.now() - startedAt,
+		};
+	}
+
+	/**
+	 * Run a command meant to outlive this call, and say what came of the launch.
+	 *
+	 * The answer is deliberately operational rather than cheerful: the pid, the log path, and the two commands that read
+	 * them. Nothing else on this device tells the model where its dev server went, and a bare "started" leaves it
+	 * guessing — which is how one backgrounded command turns into five more tool calls.
+	 */
+	private async execDetached(request: ExecRequest, startedAt: number): Promise<ExecResult> {
+		const outcome = await this.channel.launchDetached!({
+			command: request.command,
+			...(request.cwd ? { cwd: request.cwd } : {}),
+			...(request.env ? { env: request.env } : {}),
+		});
+		if (outcome.unavailable) {
+			throw new ExecutionTargetError(
+				"channel_unavailable",
+				outcome.output?.trim() ||
+					"Termux refused the background launch. Is Termux installed, and did you allow this app in its prompt?",
+				this.profile.id,
+			);
+		}
+		const base = { stderr: "", truncated: false, durationMs: Date.now() - startedAt };
+		const pid = outcome.pid ?? 0;
+		if (outcome.state === "running") {
+			return {
+				...base,
+				exitCode: 0,
+				stdout: [
+					`Started in the background as pid ${pid}; it keeps running after this call returns.`,
+					`Output is being appended to ${outcome.logPath}.`,
+					`To check on it later: kill -0 ${pid} && echo running || echo exited; tail -n 100 ${shq(outcome.logPath)}`,
+					// Measured on device: killing the recorded pid on a distro workspace kills the proot and leaves the
+					// job inside it running, reparented to init — so say that rather than let a "stopped" server keep
+					// holding the port. (`pkill -f` reaches it, but matches the killer's own command line too.)
+					`To stop it, kill ${pid} **and its children**: on a distro workspace the job runs inside proot under that pid, so killing the pid alone can leave the job running.`,
+				].join("\n"),
+			};
+		}
+		if (outcome.state === "exited") {
+			return {
+				...base,
+				exitCode: 0,
+				stdout: [
+					`Started in the background as pid ${pid}, then exited before this call finished checking (~5 s).`,
+					// A detached process cannot report its own status. `exec` is what makes the recorded pid the job —
+					// worth the lost exit code, because a later `kill` reaches what the user actually meant.
+					"A detached command's exit code is not captured; read its output.",
+					`Output: ${outcome.logPath}`,
+					"",
+					outcome.output?.trim() ? outcome.output.trim() : "(it wrote nothing to that log)",
+				].join("\n"),
+			};
+		}
+		return {
+			stderr: [
+				`The background command never confirmed that it started: no pid file appeared within the launch window`,
+				outcome.output?.trim() ? `Termux said: ${outcome.output.trim()}` : "",
+			]
+				.filter((line) => line.length > 0)
+				.join("\n"),
+			stdout: "",
+			exitCode: 1,
+			truncated: false,
 			durationMs: Date.now() - startedAt,
 		};
 	}

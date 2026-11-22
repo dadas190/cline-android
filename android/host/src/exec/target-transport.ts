@@ -23,7 +23,8 @@
  *     corrupt a framed stdout. Both transports therefore hand the script to an explicit `sh -c`.
  */
 
-import type { ShellChannel, ShellChannelRequest, ShellChannelResponse } from "./channel";
+import { detachedJobBody } from "./detach";
+import { launchDetachedOn, type ShellChannel, type ShellChannelRequest, type ShellChannelResponse } from "./channel";
 import { shq } from "./shell";
 import { ExecutionTargetError, type ExecutionTargetKind } from "./types";
 
@@ -468,6 +469,29 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
 			);
 			return result;
 		},
+		/**
+		 * Start a job that outlives this call — on a distro workspace, **outside** the guest, because proot's
+		 * `--kill-on-exit` takes down everything below it when the command that started the job returns (measured: the
+		 * child is alive for every second its launcher runs and gone the moment after). So the wrapped line —
+		 * `proot-distro login <distro> -- sh -c …` — goes to Termux's own shell as a task of its own, exactly as a stdio
+		 * MCP dial-in does, and the probe asks that same level how it went, since that is where the pid file lives.
+		 *
+		 * SSH workspaces deliberately do not get this. Nothing on a real server reaps an orphaned job, so a command that
+		 * redirects its own output (`make > build.log 2>&1 &`) already survives there; what it lacks is only our answer
+		 * before the job ends, and inventing a second delivery path for that is not this change's job.
+		 */
+		launchDetached:
+			transport.kind === "ssh"
+				? undefined
+				: (request) =>
+						launchDetachedOn(
+							(runRequest) => channel.run(runRequest),
+							// Strip the `&` / `nohup` **before** wrapping, not after. Left in, the guest shell backgrounds
+							// the job and exits at once — and a proot that exits kills everything it traced, which is the
+							// very reaper this whole path exists to get above. Verified on device: with the `&` inside the
+							// guest script, the launched pid was dead within two seconds of the tool answering "running".
+							transport.wrap({ ...request, command: detachedJobBody(request.command) }).command,
+						),
 		dispose: () => channel.dispose?.(),
 	};
 }

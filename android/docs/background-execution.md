@@ -1,8 +1,16 @@
 # Background execution on Android
 
-**Status: design, not implemented.** Nothing here is wired up; every claim about Termux's own behaviour was read out of
-termux-app `master` (cited by file and line) or measured on `emulator-5554` (API 35) on 2026-11-20. Where something is still
-unverified it says so, because the failure mode of this design is "worked on my emulator".
+**Status (2026-11-22): the primitive shipped; the features around it are still design.** `run_commands` now honours a
+trailing `&`, or a leading `nohup` / `setsid`, by launching the job the way stdio MCP dial-ins are — its own native-level
+`RUN_COMMAND` task, pid file written before `exec`, all three fds redirected, never waited on
+(`host/src/exec/detach.ts`, `launchDetachedOn` in `exec/channel.ts`, wired from `exec/target-transport.ts` and
+`exec/termux.ts`). What remains unbuilt is everything above that: the job registry, `JobBackend.status/output/cancel`,
+the RPCs, and any UI — so today a detached job's output is read with `tail` and stopped with `kill`, and its exit code is
+not captured. **One correction to this document from that work:** for a distro workspace the reaper is not Android's
+cached-app freeze but `proot --kill-on-exit`, which kills every traced descendant the moment the command that started the
+job returns (see "(d)" under [Why backgrounding failed last time](#why-backgrounding-failed-last-time)). Everything below
+keeps its original 2026-11-20 framing, where unverified it says so; the failure mode of this design is "worked on my
+emulator".
 
 This is the plan for running a shell command **without waiting for it to finish** on every execution target Cline Android
 supports, and for the two features that need it: dev servers / daemons the agent starts and leaves running, and stdio MCP
@@ -113,6 +121,14 @@ if (mWakeLock == null && mShellManager.mTermuxSessions.isEmpty() && mShellManage
 No foreground notification → Termux drops to cached → on Android 12+ its cgroup is frozen and the phantom-process killer can
 reap descendants. **Our own `ClineForegroundService` does not help**: those processes run under Termux's UID, and the freezer
 works per-app importance, not "is the CPU awake".
+
+**(d) On a distro workspace, proot is the reaper — and it was the one users actually hit.** Added after measuring on
+2026-11-22: `proot-distro login` starts `proot --kill-on-exit` (read out of `/proc/<pid>/args`, not from upstream docs),
+which ptraces everything below it and kills the whole tree when its main program exits. Nothing a command does to itself
+escapes that — `&`, `nohup`, `disown` avoid SIGHUP and process-group signals, and `setsid` gets the child reparented to
+init (`Ss`, ppid 1) *and still killed* — so all four attempts died identically and instantly, which no amount of shell
+cleverness on the user's side could fix. The escape is positional, not syntactic: launch from **outside** the dying proot,
+as its own `RUN_COMMAND` task (verified alive minutes later as a sibling proot, dead as a descendant).
 
 ## The recipe
 
