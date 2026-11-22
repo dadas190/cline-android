@@ -62,6 +62,20 @@
 		throw new Error("boot.js: " + paths.bundle + " does not export createTargetTransport(); rebuild android/host");
 	}
 
+	/* ---------------------------------------------------------------- WebCrypto digest
+
+	 * `crypto.subtle.digest` exists in this isolate and never settles: its completion comes from libuv, which Javet does not
+	 * pump. That is what stopped an MCP sign-in dead between server discovery and the browser — no tab, no error, nothing but a
+	 * spinner on the row until core's five-minute wait ran out. Install the node:crypto-backed replacement before anything async
+	 * can ask for a hash; it only replaces `digest`, so random values and UUIDs stay whatever this runtime already does well. */
+	if (typeof hostModule.installWebCryptoShim === "function") {
+		native.log("info", "[boot] digest shim: " + hostModule.installWebCryptoShim());
+	} else {
+		// Not fatal: an app build without it just cannot sign in to a remote MCP server, and everything else still runs. The
+		// line is here so that reads as a fact in logcat rather than as another unexplained hang.
+		native.log("warn", "[boot] host bundle has no installWebCryptoShim(); an MCP sign-in will hang before it opens a browser");
+	}
+
 	/* ---------------------------------------------------------------- workspace transport
 
 	 * The workspace the user picked may live inside a proot distro or on an SSH box, so "run this" and "run this where
@@ -1056,6 +1070,48 @@
 							}
 						: undefined,
 				distroAlias: stdioTarget.distroAlias,
+				// Before a stdio server is launched, ask the target whether its command exists. Stock Termux ships no Node and
+				// a distro has only what was installed into it, so an `npx`/`uvx` row used to start and die in the same instant
+				// with "process exited (code=null)" — a sentence that never says *command not found*, because no process existed
+				// to print it. The answer becomes "MCP command \"npx\" is not installed… install Node.js", which is why this is
+				// worth one ~400 ms command per server (cached; see StdioCommandProbe).
+				//
+				// Raw `runCommand`, not `runProjectCommand`: for a distro the script does its own `proot-distro login` around the
+				// check, exactly like the dial-in script does around the server, so wrapping it here would nest one guest inside
+				// another. An SSH workspace has no stdio servers at all, so this never runs there.
+				stdioProbe:
+					typeof native.beginCommand === "function"
+						? function (script) {
+								return runCommand({ command: script, timeoutMs: 12000 });
+							}
+						: undefined,
+				// A remote server that answers 401 needs two things this isolate cannot do: open a browser, and hold the loopback
+				// socket its redirect lands on (`node:http` binds nothing here — libuv never runs). Kotlin does both:
+				// `openMcpOAuthListener` binds synchronously so the port can go into the authorization URL, and the redirect comes
+				// back on `__clineSettleMcpOAuth`. Without a listener the row still says a sign-in is needed and Authenticate
+				// explains itself rather than opening a tab that has nothing to connect to.
+				oauth:
+					typeof native.openMcpOAuthListener === "function" && typeof native.openUrl === "function"
+						? {
+								listener: {
+									open: function (id, json) {
+										return native.openMcpOAuthListener(id, json);
+									},
+									close: function (id) {
+										if (typeof native.closeMcpOAuthListener === "function") {
+											native.closeMcpOAuthListener(id);
+										}
+									},
+								},
+								openUrl: function (url) {
+									// The query carries the PKCE state, so only the endpoint goes to logcat. This line is what
+									// separates "core never got this far" from "the browser refused to open" when a sign-in does
+									// nothing — both look identical on screen.
+									native.log("info", "[mcp] opening the sign-in page at " + String(url).split("?")[0]);
+									native.openUrl(url);
+								},
+							}
+						: undefined,
 				log: function (message) {
 					native.log("info", message);
 				},
@@ -1067,6 +1123,29 @@
 			return null;
 		}
 	}
+	/**
+	 * Kotlin's delivery of an MCP OAuth redirect: the query parameters Chrome was sent back with, for the flow that bound the
+	 * listener under `id` (see `McpOAuthListener.kt`). Routed to the runtime, which hands them to core's authorize flow.
+	 *
+	 * A missing runtime or an unknown id is logged rather than thrown: the wait may have timed out, or been cancelled, in the
+	 * moment between Chrome following the redirect and Kotlin parsing it — and a throw inside a Javet callback surfaces as an
+	 * unhandled error that nobody can act on.
+	 */
+	globalThis.__clineSettleMcpOAuth = function (id, payloadJson, errorMessage) {
+		if (!mcpRuntime || typeof mcpRuntime.settleOAuthCallback !== "function") {
+			native.log("warn", "[mcp] sign-in callback for " + id + ", but no MCP runtime is running");
+			return;
+		}
+		if (errorMessage) {
+			// The listener itself failed rather than the provider refusing. Forward it as an error payload so the waiting flow
+			// ends with a sentence instead of its five-minute timeout.
+			mcpRuntime.settleOAuthCallback(id, JSON.stringify({ error: String(errorMessage) }));
+			return;
+		}
+		mcpRuntime.settleOAuthCallback(id, payloadJson);
+	};
+
+
 
 	/* ---------------------------------------------------------------- frame tee (debug)
 

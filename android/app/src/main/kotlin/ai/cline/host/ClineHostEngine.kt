@@ -197,6 +197,13 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	private val mcpPipes = McpPipeServer()
 
+	/**
+	 * Loopback listeners for MCP OAuth redirects (see [McpOAuthListener]). The isolate cannot hold a socket — libuv does not
+	 * run here, so `node:http` binds nothing — which means the redirect that a browser posts to 127.0.0.1 has to be caught by
+	 * Kotlin and handed back in.
+	 */
+	private val mcpOAuth = McpOAuthListener()
+
 	/** In-flight requests by correlation id, so [cancelHttpRequest] can pull the plug. */
 	private val httpConnections = ConcurrentHashMap<String, HttpURLConnection>()
 	private val cancelledHttp = ConcurrentHashMap.newKeySet<String>()
@@ -304,6 +311,9 @@ class ClineHostEngine(private val context: Context) {
 			// Bytes from a dialled-in stdio MCP server go back into JS on the host thread, like every other evaluation.
 			mcpPipes.sink = { id, base64 -> settleOnHostThread("__clineMcpPipeData", id, base64, null) }
 			mcpPipes.closer = { id, reason -> settleOnHostThread("__clineMcpPipeClosed", id, reason, null) }
+			// The redirect a browser posted to our loopback port goes back into JS the same way: on the host thread, because
+			// the accept happens on Kotlin's own socket thread and an evaluate must not race the command queue.
+			mcpOAuth.deliver = { id, payloadJson -> settleOnHostThread("__clineSettleMcpOAuth", id, payloadJson, null) }
 
 			val bridge = ClineNativeBridge(
 				onFrame = { json -> frameSink?.let { sink -> mainHandler.post { sink(json) } } },
@@ -345,6 +355,11 @@ class ClineHostEngine(private val context: Context) {
 				onOpenMcpPipe = { id -> mcpPipes.open(id) },
 				onWriteMcpPipe = { id, base64 -> mcpPipes.write(id, base64) },
 				onCloseMcpPipe = { id -> mcpPipes.close(id) },
+				// An MCP sign-in: the app holds the loopback socket the provider redirects to (see [McpOAuthListener]), and the
+				// browser is opened through [openExternalUrl] by boot.js. Binding is synchronous because the port has to ride
+				// into the authorization URL, which JS builds from this answer.
+				onOpenMcpOAuthListener = { id, requestJson -> mcpOAuth.open(id, requestJson) },
+				onCloseMcpOAuthListener = { id -> mcpOAuth.close(id) },
 				runtimeProvider = { runtime },
 			)
 
@@ -840,6 +855,12 @@ class ClineHostEngine(private val context: Context) {
 									fetch: check(function () { return typeof fetch; }),
 									websocket: check(function () { return typeof WebSocket; }),
 									cryptoRandomUUID: check(function () { return typeof crypto.randomUUID; }),
+								// An MCP sign-in needs PKCE, which is `crypto.subtle.digest("SHA-256", …)`. When that half is
+								// missing the flow dies between discovery and opening the browser with no error anywhere, so
+								// "I tapped Authenticate and nothing happened" is only answerable from this line.
+								cryptoSubtle: check(function () { return typeof crypto.subtle; }),
+								cryptoSubtleDigest: check(function () { return typeof crypto.subtle.digest; }),
+								getRandomValues: check(function () { return typeof crypto.getRandomValues; }),
 									structuredClone: check(function () { return typeof structuredClone; }),
 									sqliteBuiltin: check(function () { require("node:sqlite"); return "present"; }),
 									fs: check(function () { return typeof require("node:fs").readFileSync; }),
@@ -1053,6 +1074,9 @@ class ClineHostEngine(private val context: Context) {
 		// Every stdio MCP server is killed by its socket closing, so this is the whole teardown — and it must happen, or a
 		// relaunched host finds listeners it never opened holding ports.
 		mcpPipes.shutdown()
+		// A sign-in page left open in Chrome must not keep a port bound past this runtime, and a pending flow has nobody left
+		// to hand its code to.
+		mcpOAuth.shutdown()
 		sshConnectionId?.let { NativeSsh.close(it) }
 		sshConnectionId = null
 		hostHandler.post {

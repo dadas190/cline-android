@@ -82,6 +82,9 @@ function serverPayload(server: McpServerView): Record<string, unknown> {
 	if (server.oauthRequired !== undefined) {
 		payload.oauthRequired = server.oauthRequired;
 	}
+	if (server.oauthAuthStatus) {
+		payload.oauthAuthStatus = server.oauthAuthStatus;
+	}
 	return payload;
 }
 

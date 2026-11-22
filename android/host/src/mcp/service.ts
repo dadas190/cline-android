@@ -200,12 +200,25 @@ export function registerMcpService(router: RpcRouter, deps: McpServiceDeps): voi
 		);
 	});
 
-	// OAuth needs a browser round trip and a local listener for the redirect, and that listener is a socket this runtime
-	// cannot serve. Header-token servers work today, so name the workaround rather than failing silently.
+	// A remote server that answers 401 wants a browser sign-in, and the webview's "Authenticate" button calls this. The flow
+	// is core's (discovery, dynamic registration, PKCE, the token exchange, writing tokens to the shared settings file); what
+	// the app adds is opening the page and holding a loopback socket for the redirect.
+	//
+	// Deliberately not awaited: someone typing credentials into Chrome takes minutes, and no request should be held open that
+	// long on a runtime whose queue also carries webview frames. The row goes to "pending" as the flow starts and reports how
+	// it ended over `subscribeToMcpServers` — which is what makes a failure visible, since a rejected RPC is invisible here.
 	router.registerUnary("McpService", "authenticateMcpServer", (message: { value?: string }) => {
-		throw new Error(
-			`Signing in to "${message?.value ?? "that server"}" is not supported on Android yet: the OAuth redirect needs a ` +
-				`local listener this runtime cannot serve. Put an access token in that server's headers instead.`,
-		);
+		const name = knownName(message?.value);
+		const active = requirePort();
+		if (!active.authorize) {
+			throw new Error(
+				`Signing in to "${name}" needs a loopback listener for the provider's redirect, which this app build does not provide. Put an access token in that server's headers instead.`,
+			);
+		}
+		deps.log(`[mcp] opening the sign-in page for ${name}`);
+		void active.authorize(name).catch((error: unknown) => {
+			deps.log(`[mcp] sign-in for ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+		});
+		return {};
 	});
 }

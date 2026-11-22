@@ -292,6 +292,24 @@ the screen it is reached from). Install args are
 parsed by `parseMarketplaceMcpInstall`, which mirrors `@cline/core`'s `parseMcpInstallArgs` rather than importing it — `@cline/*`
 is external in this bundle, and an RPC service file that pulled the SDK in would fail on device while typechecking on a laptop.
 
+**What installing a marketplace row does on a phone, measured 2026-11-22.** The catalog arrives over the app's HTTP bridge
+(187 rows published: 149 `mcp`, 38 `skill`), an install lands in the shared `cline_mcp_settings.json` in the shape desktop reads,
+the card shows up under **Installed** with its live status, and both switches work — disable drops its tools, re-enable brings
+them back, and uninstall (the card's *Delete Server* or the RPC) removes it from the file. A stdio row installed this way is a
+working server: pointed at a command the workspace actually has, it reached *connected* with its six tools listed. **Whether a
+row can run depends on what the workspace target carries**, and two thirds of the catalog cannot run on a phone as shipped:
+
+- **Rows that need sign-in have no path here.** A remote server answering 401 reports core's sentence — `MCP server "x" requires
+  OAuth authorization. Run authorizeMcpServerOAuth for this server.` — and that is `@cline/core`'s SDK function
+  (`sdk/packages/core/src/extensions/mcp/oauth.ts`), not an RPC: nothing on Android calls it, because MCP OAuth is out of scope
+  (see the scope note above). The row installs, retries fail the same way forever, and the instruction cannot be followed. Treat
+  "needs sign-in" as a platform gap to fix in one place — a status flag from core that the page can render honestly — rather than
+  rewriting core's prose here by string match.
+- **Rows that need a package runner have no runtime.** Stock Termux ships no `node`/`npm`/`npx`, and an Alpine guest has only what
+  was installed into it, so the catalog's 37 `npx` rows and 8 `uvx` rows start and die at once with
+  `MCP process exited for "x" (code=null, signal=null)` — which never says *command not found*. Improving that means distinguishing
+  a missing executable from a crashing server before the message is written, not matching on it afterwards.
+
 Adding a server by hand is one button — **Add MCP Server** — whose transport radios cover a URL (streamable HTTP / SSE) and,
 on this platform only, **Local process (stdio)**: command, args, and `KEY=value;…` env, written through
 `McpService/addLocalMcpServer` into the same `cline_mcp_settings.json` shape desktop and CLI read. There is no **Edit

@@ -9,7 +9,16 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { PipeRegistry, type PipeNative, dialInRequest, dialInScript, pipeLogPath } from "../src/exec/pipe";
+import {
+	PipeRegistry,
+	StdioCommandProbe,
+	dialInRequest,
+	dialInScript,
+	interpretProbe,
+	pipeLogPath,
+	probeCommandScript,
+	type PipeNative,
+} from "../src/exec/pipe";
 import { findShellGroupErrors } from "./support/shell-syntax";
 
 interface FakeOptions {
@@ -357,6 +366,157 @@ describe("writing before the server dials in", () => {
 		);
 		expect(failure).toContain("nothing has connected");
 		expect(closed).toContain("nothing has connected");
+	});
+});
+
+/**
+ * The pre-flight check for a stdio server's executable.
+ *
+ * A marketplace row whose command is `npx` used to fail with core's `MCP process exited for "x" (code=null, signal=null)`, which
+ * never says the thing that is true: Termux has no Node. These tests hold the two halves of the fix — the script that asks (it
+ * must ask **inside the guest** when the server would run there, or it answers about the wrong filesystem) and the rule that an
+ * inconclusive answer must never cost a user a working server.
+ */
+describe("checking for a server's command before launching it", () => {
+	/** A target whose replies are scripted; `calls` is what the probe actually ran. */
+	function fakeTarget(reply: (script: string) => { stdout?: string; exitCode?: number | null } | Error) {
+		const calls: string[] = [];
+		return {
+			calls,
+			runner: async (script: string) => {
+				calls.push(script);
+				const result = reply(script);
+				if (result instanceof Error) {
+					throw result;
+				}
+				return result;
+			},
+		};
+	}
+
+	test("asks the target with `command -v`, and prints a sentinel rather than relying on the exit code", () => {
+		const script = probeCommandScript("ddgs");
+
+		expect(script).toContain("command -v 'ddgs'");
+		expect(script).toContain("cline-present");
+		expect(script).toContain("cline-missing");
+	});
+
+	test("asks inside the guest when the server would run there", () => {
+		const script = probeCommandScript("npx", "alpine");
+
+		expect(script).toContain("proot-distro login 'alpine'");
+		// One quoted `sh -c` argument: three loose words after `login --` would be the guest's argv, not a shell command.
+		expect(script).toMatch(/sh -c 'command -v/);
+	});
+
+	test("quotes a command that could otherwise run something here", () => {
+		const script = probeCommandScript("x; rm -rf /");
+
+		// The whole thing is one argument to `command -v`, so the semicolon is data.
+		expect(script).toContain("'x; rm -rf /'");
+		expect(findShellGroupErrors(script)).toEqual([]);
+	});
+
+	test("reads both sentinels, and calls anything else unknown", () => {
+		expect(interpretProbe({ stdout: "cline-present\n" }).state).toBe("present");
+		expect(interpretProbe({ stdout: "cline-missing\n" }).state).toBe("missing");
+		expect(interpretProbe({ stdout: "" , exitCode: 127 }).state).toBe("unknown");
+		expect(interpretProbe({ stdout: "proot info: nothing mounted" }).state).toBe("unknown");
+	});
+
+	test("a missing `npx` names Node.js, because that is what Termux is missing", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		expect(await probe.check("npx")).toMatch(/"npx" is not installed.*Node\.js/);
+	});
+
+	test("a missing `uvx` says uv, not Node", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		expect(await probe.check("uvx")).toMatch(/uv — `uvx` ships with it/);
+	});
+
+	test("names the distro when that is where the command would have run, with a command that works inside it", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		const message = await probe.check("npx", "debian");
+		expect(message).toContain('the "debian" distro');
+		expect(message).toContain("proot-distro login debian");
+		expect(message).toContain("apk add nodejs npm");
+		expect(message).toContain("apt install nodejs npm");
+		// Termux's `pkg` does not exist inside a guest; this was the advice, and it sent people to a command that wasn't there.
+		expect(message).not.toContain("pkg install");
+	});
+
+	test("on native Termux the advice is Termux's own", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		expect(await probe.check("npx")).toContain("pkg install nodejs-lts");
+	});
+
+	test("an inconclusive answer launches anyway — this may only sharpen a message", async () => {
+		const target = fakeTarget(() => ({ stdout: "proot-distro: command not found", exitCode: 127 }));
+		const logs: string[] = [];
+		const probe = new StdioCommandProbe(target.runner, (message) => logs.push(message));
+
+		expect(await probe.check("npx")).toBeNull();
+		expect(logs.join("\n")).toContain("inconclusive");
+	});
+
+	test("a channel that fails does not block a server that might work", async () => {
+		const target = fakeTarget(() => new Error("Termux requires allow-external-apps"));
+		const probe = new StdioCommandProbe(target.runner);
+
+		expect(await probe.check("npx")).toBeNull();
+	});
+
+	test("answers are cached, so a turn verifying five servers does not run five checks for one command", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-present\n", exitCode: 0 }));
+		let clock = 1_000;
+		const probe = new StdioCommandProbe(target.runner, () => {}, () => clock);
+
+		await probe.check("npx");
+		await probe.check("npx");
+		expect(target.calls).toHaveLength(1);
+
+		// The same command in another guest is a different question.
+		await probe.check("npx", "alpine");
+		expect(target.calls).toHaveLength(2);
+
+		clock += 6 * 60_000;
+		await probe.check("npx");
+		expect(target.calls).toHaveLength(3);
+	});
+
+	test("a missing answer goes stale fast, because installing the package is the point of the message", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		let clock = 0;
+		const probe = new StdioCommandProbe(target.runner, () => {}, () => clock);
+
+		expect(await probe.check("npx")).not.toBeNull();
+		clock += 90_000;
+		target.calls.length = 0;
+		// Still reported missing (the target said so again), but only because it was asked again.
+		expect(await probe.check("npx")).not.toBeNull();
+		expect(target.calls).toHaveLength(1);
+	});
+
+	test("invalidate makes the next check re-ask, which is what Retry is for", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		await probe.check("npx");
+		expect(await probe.check("npx")).not.toBeNull();
+		expect(target.calls).toHaveLength(1);
+
+		probe.invalidate();
+		expect(await probe.check("npx")).not.toBeNull();
+		expect(target.calls).toHaveLength(2);
 	});
 });
 

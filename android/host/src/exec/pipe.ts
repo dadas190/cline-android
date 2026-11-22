@@ -56,6 +56,13 @@ export interface PipeProcessSpec {
 	 * launch to get it back. Set when a server is expensive to start or keeps state in memory.
 	 */
 	persistent?: boolean;
+	/**
+	 * Where this server's stderr goes: a path to append to, or `null` to discard it. Omitting it uses {@link pipeLogPath}.
+	 *
+	 * Part of the spec rather than a dial-in-script detail because the caller decides it per server from the settings file
+	 * (`logStdioOutput`) — and the launch's log location is what a "why did this server die" question gets answered from.
+	 */
+	logPath?: string | null;
 }
 
 /** A live pipe. Bytes go out with {@link write}; incoming bytes and the close arrive on the callbacks. */
@@ -478,5 +485,211 @@ class PipeRecord implements TargetPipe {
 			write.reject(new Error(message));
 		}
 	}
+}
+
+/**
+ * Does a stdio server's executable exist where it would run?
+ *
+ * **Why this is worth a round trip.** A marketplace row whose command is `npx` or `uvx` starts and dies in the same instant on
+ * stock Termux, which ships no Node, and what reaches the row is core's `MCP process exited for "x" (code=null, signal=null)`.
+ * That sentence is true and useless: it never says *command not found*, because the launcher's stderr goes to a log file nobody
+ * opens, and the process that would have printed it was never created. Asking `command -v` first turns that into the thing the
+ * user can actually do.
+ *
+ * **An inconclusive answer never blocks a launch.** The probe runs through the same Termux channel as everything else, so it can
+ * fail for reasons that say nothing about the command: permission revoked, `allow-external-apps` off, the watchdog firing, a
+ * distro that is not mounted. Only an explicit "missing" counts as missing; anything unexpected means "unknown" and the server
+ * is launched anyway, so this can only ever improve a message, never break a working server.
+ */
+
+/** Runs one shell script on the workspace target and reports what came back. Supplied by boot.js. */
+export type StdioProbeRunner = (script: string) => Promise<{ stdout?: string; exitCode?: number | null }>;
+
+/** What a probe decided, and how it knows. */
+export interface StdioProbeVerdict {
+	state: "present" | "missing" | "unknown";
+	/** The raw answer, kept for the log line when the verdict is `unknown`. */
+	detail?: string;
+}
+
+/** A "present" answer is trusted this long; a "missing" one only this long, so installing Node takes effect without a restart. */
+const PRESENT_TTL_MS = 5 * 60_000;
+const MISSING_TTL_MS = 60_000;
+
+/** How long the target may take to answer `command -v`. Generous for a cold `proot-distro login`, which alone can take seconds. */
+export const STDIO_PROBE_TIMEOUT_MS = 12_000;
+
+/**
+ * The script that answers the question, on the same side of the wall the server would run behind.
+ *
+ * For a distro this is its own `proot-distro login`, exactly as {@link dialInScript} does: the check only means something inside
+ * the guest whose `PATH` the server will get, and boot.js runs it on the raw command channel so nothing wraps it twice.
+ */
+export function probeCommandScript(command: string, distroAlias?: string): string {
+	const check = `command -v ${shq(command)} >/dev/null 2>&1 && echo cline-present || echo cline-missing`;
+	if (!distroAlias) {
+		return check;
+	}
+	// The guest's shell is whatever `login` hands over, so the check travels as one quoted `sh -c` argument, not as three.
+	return `proot-distro login ${shq(distroAlias)} -- sh -c ${shq(check)}`;
+}
+
+/** Read a probe's answer. Only the two sentinels count; everything else is `unknown`. */
+export function interpretProbe(answer: { stdout?: string; exitCode?: number | null }): StdioProbeVerdict {
+	const stdout = typeof answer?.stdout === "string" ? answer.stdout : "";
+	if (stdout.includes("cline-present")) {
+		return { state: "present" };
+	}
+	if (stdout.includes("cline-missing")) {
+		return { state: "missing" };
+	}
+	return { state: "unknown", detail: stdout.trim() || `exit ${answer?.exitCode ?? "null"}` };
+}
+
+/**
+ * What to install, by the name the row asked for, on **native Termux**.
+ *
+ * These are Termux package names on purpose: that is where a stdio server runs when the workspace is Termux itself. A proot
+ * guest has its own package manager and its own names, so {@link GUEST_PACKAGES} covers that case — telling someone inside an
+ * Alpine guest to run `pkg install nodejs-lts` sends them to a command that does not exist there.
+ */
+const RUNTIME_HINTS: Record<string, string> = {
+	node: "Install Node.js (open Termux and run `pkg install nodejs`).",
+	npm: "Install Node.js with npm (open Termux and run `pkg install nodejs-lts`).",
+	npx: "Install Node.js — `npx` ships with it (open Termux and run `pkg install nodejs-lts`).",
+	pnpm: "Install pnpm (`pkg install nodejs-lts`, then `npm install -g pnpm`).",
+	yarn: "Install yarn (`pkg install nodejs-lts`, then `npm install -g yarn`).",
+	bun: "Install Bun (open Termux and run `curl -fsSL https://bun.sh/install | bash`).",
+	bunx: "Install Bun — `bunx` ships with it (`curl -fsSL https://bun.sh/install | bash`).",
+	deno: "Install Deno (open Termux and run `pkg install deno`).",
+	python: "Install Python (open Termux and run `pkg install python`).",
+	python3: "Install Python 3 (open Termux and run `pkg install python`).",
+	pip: "Install pip, which comes with Python (`pkg install python`).",
+	pipx: "Install pipx (open Termux and run `pkg install pipx`).",
+	uv: "Install uv (`pip install uv`, or `pkg install uv` in Termux).",
+	uvx: "Install uv — `uvx` ships with it (`pip install uv`).",
+	go: "Install Go (open Termux and run `pkg install golang`).",
+	php: "Install PHP (open Termux and run `pkg install php`).",
+	docker: "Install Docker on that target, or run this server without a container.",
+};
+
+/**
+ * The package to install **inside a proot guest**, by the command the row asked for.
+ *
+ * Only the two families that ship nearly every distro are named — Alpine's `apk` and Debian/Ubuntu's `apt` — because the guest's
+ * flavour cannot be read from here without another round trip per server, and a wrong single command is worse than two right ones.
+ */
+const GUEST_PACKAGES: Record<string, string> = {
+	node: "nodejs",
+	npm: "nodejs npm",
+	npx: "nodejs npm",
+	pnpm: "nodejs npm",
+	yarn: "nodejs npm",
+	bun: "bun",
+	deno: "deno",
+	python: "python3",
+	python3: "python3",
+	pip: "python3-pip",
+	pipx: "pipx",
+	uv: "uv",
+	uvx: "uv",
+	go: "go",
+	php: "php",
+};
+
+/**
+ * The row text for a command that is not there.
+ *
+ * It names the command, says where it looked, and gives one concrete thing to run — because "exited with code null" sent people
+ * to reinstall Cline, while this sends them to Termux with the right package name.
+ */
+export function missingRuntimeMessage(command: string, distroAlias?: string): string {
+	if (distroAlias) {
+		const pkg = GUEST_PACKAGES[command];
+		const how = pkg
+			? `Open Termux, run \`proot-distro login ${distroAlias}\`, and install it inside the guest with that distro's package ` +
+				`manager — Alpine: \`apk add ${pkg}\`; Debian or Ubuntu: \`apt install ${pkg}\`.`
+			: `Open Termux, run \`proot-distro login ${distroAlias}\`, and install ${command} inside the guest.`;
+		return (
+			`MCP command "${command}" is not installed on ${targetLabel(distroAlias)}. ${how} ` +
+			`Or change this server's command to one that distro does have.`
+		);
+	}
+	const hint = RUNTIME_HINTS[command] ?? `Install ${command} on ${targetLabel(distroAlias)}.`;
+	return (
+		`MCP command "${command}" is not installed on ${targetLabel(distroAlias)}. ${hint} ` +
+		`Or change this server's command to one that target does have.`
+	);
+}
+
+/**
+ * Cached "is the command there" answers, keyed by command and the wall it would run behind.
+ *
+ * The cache is what makes the probe affordable: a turn verifies its servers and the MCP panel gets opened more than once, and
+ * each of those would otherwise pay ~400 ms per stdio server for a question whose answer almost never changes. A missing answer
+ * expires faster than a present one — installing the package is the whole point of the message, so Retry should work immediately
+ * rather than after five minutes.
+ */
+export class StdioCommandProbe {
+	private readonly cache = new Map<string, { state: StdioProbeVerdict["state"]; at: number }>();
+
+	constructor(
+		private readonly runner: StdioProbeRunner,
+		private readonly log: (message: string) => void = () => {},
+		private readonly now: () => number = Date.now,
+	) {}
+
+	/**
+	 * `null` when the server may be launched, or the sentence explaining why it cannot.
+	 *
+	 * Only a `missing` verdict produces text; a probe that could not run logs and returns `null`, because refusing to start a
+	 * server on the strength of a broken channel is worse than the vague message this replaces.
+	 */
+	async check(command: string, distroAlias?: string): Promise<string | null> {
+		const key = `${distroAlias ?? "native"}\u0000${command}`;
+		const cached = this.cache.get(key);
+		if (cached) {
+			const budget = cached.state === "missing" ? MISSING_TTL_MS : PRESENT_TTL_MS;
+			if (this.now() - cached.at < budget) {
+				return cached.state === "missing" ? missingRuntimeMessage(command, distroAlias) : null;
+			}
+			this.cache.delete(key);
+		}
+
+		let verdict: StdioProbeVerdict;
+		try {
+			verdict = interpretProbe(await this.runner(probeCommandScript(command, distroAlias)));
+		} catch (error) {
+			// The channel failed, not the command. Say so in the log and let the launch report its own trouble.
+			this.log(`[mcp] could not check for "${command}": ${error instanceof Error ? error.message : String(error)}`);
+			return null;
+		}
+		if (verdict.state === "unknown") {
+			this.log(`[mcp] the check for "${command}" was inconclusive (${verdict.detail}); launching anyway`);
+			return null;
+		}
+		this.cache.set(key, { state: verdict.state, at: this.now() });
+		return verdict.state === "missing" ? missingRuntimeMessage(command, distroAlias) : null;
+	}
+
+	/**
+	 * Forget cached verdicts so the next connect re-asks. Called on Retry and when a server's entry is edited — the two moments
+	 * where the user has plausibly just installed something or changed which command to run.
+	 */
+	invalidate(command?: string): void {
+		if (!command) {
+			this.cache.clear();
+			return;
+		}
+		for (const key of [...this.cache.keys()]) {
+			if (key.endsWith(`\u0000${command}`)) {
+				this.cache.delete(key);
+			}
+		}
+	}
+}
+
+function targetLabel(distroAlias?: string): string {
+	return distroAlias ? `the "${distroAlias}" distro this workspace uses` : "Termux, where this server would run";
 }
 

@@ -17,6 +17,8 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
+	type LocalOAuthServer,
+	type LocalOAuthServerOptions,
 	type OAuthServerCloseInfo,
 	type OAuthServerListeningInfo,
 	startLocalOAuthServer,
@@ -192,6 +194,20 @@ export interface AuthorizeMcpServerOAuthOptions {
 	successHtml?: string;
 	onServerListening?: (info: OAuthServerListeningInfo) => void | Promise<void>;
 	onServerClose?: (info: OAuthServerCloseInfo) => void | Promise<void>;
+	/**
+	 * The loopback receiver for the redirect. Defaults to core's own `node:http`
+	 * server, which is right for every host that runs on Node — and unavailable
+	 * to one that does not: an embedded JS engine (a Javet isolate on Android)
+	 * has no libuv event loop, so `http.createServer().listen()` never accepts a
+	 * connection. Such a host binds the socket with its own platform code and
+	 * hands the resulting payload back through this factory, which must satisfy
+	 * the same `LocalOAuthServer` contract: `callbackUrl` is what gets registered
+	 * as the redirect URI, and `waitForCallback()` resolves with the query
+	 * parameters the browser was sent (or `null` on timeout).
+	 */
+	startCallbackServer?: (
+		options: LocalOAuthServerOptions,
+	) => Promise<LocalOAuthServer>;
 	signal?: AbortSignal;
 }
 
@@ -673,7 +689,10 @@ export async function authorizeMcpServerOAuth(
 				});
 			}
 		: options.fetch;
-	const callbackServer = await startLocalOAuthServer({
+	// A host that cannot bind a socket from JS (an embedded engine with no libuv) brings its own receiver; every other
+	// host gets core's `node:http` server, which is what the ports below are sized for.
+	const startCallbackServer = options.startCallbackServer ?? startLocalOAuthServer;
+	const callbackServer = await startCallbackServer({
 		host: options.callbackHost,
 		ports: options.callbackPorts?.length
 			? options.callbackPorts

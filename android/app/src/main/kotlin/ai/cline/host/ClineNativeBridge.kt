@@ -85,6 +85,15 @@ class ClineNativeBridge(
 	private val onOpenMcpPipe: (id: String) -> String,
 	private val onWriteMcpPipe: (id: String, base64: String) -> String,
 	private val onCloseMcpPipe: (id: String) -> Unit,
+	/**
+	 * The loopback listener for one MCP OAuth redirect, backed by [McpOAuthListener].
+	 *
+	 * `openMcpOAuthListener` answers **inside** the callback — binding a socket is instant, and JS needs the port to build the
+	 * redirect URI before it opens the browser. The redirect itself arrives later on `__clineSettleMcpOAuth`, because the
+	 * person signing in may take minutes in Chrome and this queue also carries webview frames.
+	 */
+	private val onOpenMcpOAuthListener: (id: String, requestJson: String) -> String,
+	private val onCloseMcpOAuthListener: (id: String) -> Unit,
 	/** This bridge's own runtime: a result-returning callback has to build its return value with it. */
 	private val runtimeProvider: () -> V8Runtime?,
 ) : IJavetDirectCallable {
@@ -225,6 +234,17 @@ class ClineNativeBridge(
 				this,
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onCloseMcpPipe(args.stringAt(0)) },
+			),
+			// The loopback listener for an MCP sign-in. Names must match `mcp/oauth-listener.ts` exactly: an unbound
+			// `openMcpOAuthListener` reads as "this app cannot receive a sign-in", which is a real answer but not the interesting
+			// one — and an unbound `__clineSettleMcpOAuth` would leave a flow waiting out its five-minute timeout on a redirect
+			// that Kotlin already received and answered.
+			stringResult("openMcpOAuthListener") { args -> onOpenMcpOAuthListener(args.stringAt(0), args.stringAt(1)) },
+			JavetCallbackContext(
+				"closeMcpOAuthListener",
+				this,
+				JavetCallbackType.DirectCallNoThisAndNoResult,
+				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onCloseMcpOAuthListener(args.stringAt(0)) },
 			),
 		)
 		callbackContexts = contexts

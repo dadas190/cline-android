@@ -198,6 +198,82 @@ suite("MCP runtime against the real settings file", () => {
 		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
 	});
 
+	test("a stdio command that is not on the target reports what to install instead of dying silently", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ mcpServers: { search: { type: "stdio", command: "npx", args: ["-y", "some-server"] } } }),
+		);
+
+		const launched: string[] = [];
+		const probes: string[] = [];
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			stdioProbe: async (script: string) => {
+				probes.push(script);
+				return { stdout: "cline-missing\n", exitCode: 0 };
+			},
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41234, token: "tok-1" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(json);
+				},
+			},
+		});
+
+		await runtime.restartServer("search");
+
+		expect(probes).toHaveLength(1);
+		expect(probes[0]).toContain("command -v 'npx'");
+		// The point of asking first: no Termux launch, so nothing can exit with a code that explains nothing.
+		expect(launched).toEqual([]);
+		const blocked = (runtime.servers() as AnyRuntime[]).find((server) => server.name === "search");
+		expect(blocked.state).toBe("disconnected");
+		expect(blocked.error).toMatch(/"npx" is not installed/);
+
+		await runtime.dispose();
+	});
+
+	test("an inconclusive command check launches the server anyway — it may sharpen a message, not withhold a tool", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ mcpServers: { search: { type: "stdio", command: "ddgs", args: ["mcp"] } } }),
+		);
+
+		const launched: string[] = [];
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			// Termux answering something unrelated (permission revoked, guest not mounted) says nothing about `ddgs`.
+			stdioProbe: async () => ({ stdout: "proot-distro: no such distro", exitCode: 1 }),
+			pipe: {
+				openMcpPipe: () => JSON.stringify({ port: 41234, token: "tok-1" }),
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(json);
+				},
+			},
+		});
+
+		const pending = runtime.restartServer("search") as Promise<void>;
+		pending.catch(() => undefined);
+		for (let attempt = 0; attempt < 100 && launched.length === 0; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+
+		expect(launched).toHaveLength(1);
+		const row = (runtime.servers() as AnyRuntime[]).find((server) => server.name === "search");
+		expect(row?.error ?? "").not.toMatch(/is not installed/);
+
+		// Not disposed: nothing answers this pipe, so `dispose` would wait out the initialize timeout.
+	});
+
+
 	test("logStdioOutput puts stderr back in a file, and makes the directory first", async () => {
 		writeFileSync(
 			settingsPath,

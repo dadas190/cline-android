@@ -12,7 +12,7 @@ import { RpcRouter } from "../src/rpc/router";
 import type { HostInbound, HostOutbound } from "../src/protocol";
 import type { McpPort, McpServerView } from "../src/mcp/types";
 
-function fakePort(initial: McpServerView[] = [], options: { canRunStdio?: boolean; hangWake?: boolean } = {}) {
+function fakePort(initial: McpServerView[] = [], options: { canRunStdio?: boolean; hangWake?: boolean; authorize?: (name: string) => Promise<void> } = {}) {
 	const servers: McpServerView[] = initial.map((server) => ({ ...server, tools: [...server.tools] }));
 	const listeners = new Set<() => void>();
 	const calls: string[] = [];
@@ -86,6 +86,16 @@ function fakePort(initial: McpServerView[] = [], options: { canRunStdio?: boolea
 			calls.push(`restart ${name}`);
 			notify();
 		},
+		// Only present when the test says this app build can hold a loopback listener for a provider's redirect; without it
+		// the service must explain why Authenticate cannot run rather than opening a dead browser tab.
+		...(options.authorize
+			? {
+					async authorize(name: string) {
+						calls.push(`authorize ${name}`);
+						await options.authorize?.(name);
+					},
+				}
+			: {}),
 		extraTools: () => [],
 		async wakeForUi() {
 			calls.push("wake");
@@ -347,14 +357,40 @@ describe("what this host cannot honour", () => {
 		expect(frame.grpc_response.error).toContain("cline_mcp_settings.json");
 	});
 
-	test("OAuth sign-in explains the missing local listener", async () => {
+	test("Authenticate with no loopback listener says why, instead of opening a tab with nothing to connect back to", async () => {
 		const { port } = fakePort([weather()]);
 		const { call } = harness({ port, log: () => {} });
 
 		const frame = await call("authenticateMcpServer", { value: "weather" });
 
-		expect(frame.grpc_response.error).toContain("not supported on Android yet");
-		expect(frame.grpc_response.error).toContain("local listener");
+		expect(frame.grpc_response.error).toContain("loopback listener");
+		// The alternative that works today: a token in the entry's headers.
+		expect(frame.grpc_response.error).toContain("headers");
+	});
+
+	test("Authenticate starts the flow and answers now — nobody is held open through someone else's browser", async () => {
+		const { port, calls } = fakePort([weather()], {
+			// Stands in for core's flow: it only settles once the redirect has come back minutes later.
+			authorize: () => new Promise<void>(() => undefined),
+		});
+		const { call } = harness({ port, log: () => {} });
+
+		const frame = await call("authenticateMcpServer", { value: "weather" });
+
+		expect(frame.grpc_response.error).toBeUndefined();
+		expect(calls).toContain("authorize weather");
+	});
+
+	test("a sign-in that dies later is logged, not thrown at a page that already moved on", async () => {
+		const logs: string[] = [];
+		const { port } = fakePort([weather()], { authorize: () => Promise.reject(new Error("user closed the tab")) });
+		const { call } = harness({ port, log: (message) => logs.push(message) });
+
+		const frame = await call("authenticateMcpServer", { value: "weather" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(frame.grpc_response.error).toBeUndefined();
+		expect(logs.join("\n")).toContain("user closed the tab");
 	});
 
 	test("with no runtime attached, reads stay empty and edits explain the missing bundle", async () => {

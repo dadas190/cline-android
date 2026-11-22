@@ -40,6 +40,12 @@ export interface McpServerView {
 	state: McpConnectionState;
 	error?: string;
 	oauthRequired?: boolean;
+	/**
+	 * Where a sign-in stands, for the row's button. The spelling is the desktop's `McpOAuthAuthStatus` on purpose: the shared
+	 * webview renders "Authenticate" only when this reads `"unauthenticated"` (with `oauthRequired`) and treats `"pending"` as
+	 * "the user is off in the browser". Anything else shows the plain Retry button.
+	 */
+	oauthAuthStatus?: "pending" | "authenticated" | "unauthenticated";
 	tools: readonly McpToolView[];
 }
 
@@ -78,6 +84,25 @@ export interface McpPort {
 	setTimeoutSeconds(name: string, seconds: number): Promise<void>;
 	setToolAutoApprove(name: string, toolNames: readonly string[], autoApprove: boolean): Promise<void>;
 	restartServer(name: string): Promise<void>;
+
+	/**
+	 * Run the browser sign-in for a remote server that answered `401`.
+	 *
+	 * The flow is core's (discovery, dynamic registration, PKCE, token exchange, and writing the tokens into the shared
+	 * settings file); this host supplies the two things only the app can do — open a browser tab and receive the redirect on
+	 * a loopback socket. Callers should not await it: a person typing a password into Chrome takes longer than any RPC
+	 * budget, so the handler starts the flow and returns, and the row flips over `onChanged` when it lands.
+	 *
+	 * Absent on an app build with no loopback listener, which is why it is optional — the RPC then says so rather than
+	 * pretending a sign-in started.
+	 */
+	authorize?(name: string): Promise<void>;
+
+	/**
+	 * Deliver a redirect Kotlin caught (`{code, state, provider?, error?}`) to the flow listening under `id`. Wired by
+	 * boot.js from `globalThis.__clineSettleMcpOAuth`; no other caller.
+	 */
+	settleOAuthCallback?(id: string, payloadJson: string): void;
 
 	/**
 	 * `AgentTool[]` for the session's `config.extraTools`.

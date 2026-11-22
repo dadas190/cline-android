@@ -21,6 +21,7 @@
 
 import { existsSync } from "node:fs";
 import {
+	authorizeMcpServerOAuth,
 	createDefaultMcpServerClientFactory,
 	createMcpTools,
 	InMemoryMcpManager,
@@ -32,7 +33,8 @@ import {
 	type McpStdioProcess,
 } from "@cline/core";
 import { readFileSyncStrippingUtf8Bom } from "@cline/shared/node";
-import { PipeRegistry, STDIO_LOGGING_SETTING, type PipeNative } from "../exec/pipe";
+import { PipeRegistry, STDIO_LOGGING_SETTING, StdioCommandProbe, type PipeNative, type StdioProbeRunner } from "../exec/pipe";
+import { OAuthCallbackListeners, type OAuthListenerNative } from "./oauth-listener";
 import { createPipeChildProcess } from "./stdio-process";
 import type { McpPort, McpServerView, McpToolView, McpTransportKind } from "./types";
 
@@ -40,7 +42,24 @@ import type { McpPort, McpServerView, McpToolView, McpTransportKind } from "./ty
 export const STDIO_UNSUPPORTED =
 	"A stdio MCP server needs a process this app cannot start. Expose it over http(s) and add that URL instead.";
 
+/**
+ * The row text for a remote server waiting on a sign-in.
+ *
+ * Core's own message for this state tells the reader to "Run authorizeMcpServerOAuth", which is an instruction for whoever
+ * writes host code, not for the person looking at a phone screen. The row has an Authenticate button under this sentence, so
+ * what it needs is the thing that button does.
+ */
+export const SIGN_IN_REQUIRED = "This MCP server needs you to sign in.";
+
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+/** What the app supplies so a remote server can ask the user to sign in. */
+export interface McpOAuthOptions {
+	/** Binds the loopback receiver for the provider's redirect (`McpOAuthListener.kt`, through boot.js). */
+	listener: OAuthListenerNative;
+	/** Opens the provider's authorization page in the user's browser. */
+	openUrl(url: string): void | Promise<void>;
+}
 
 export interface McpRuntimeOptions {
 	/** The app's bridged fetch — the only transport that can open a socket here. */
@@ -59,6 +78,12 @@ export interface McpRuntimeOptions {
 	/** Run a stdio server inside this proot-distro guest instead of native Termux — where `node`/`npx` usually live. */
 	distroAlias?: string;
 	/**
+	 * Runs one shell script on the workspace target and answers with its stdout and exit code, so a stdio server's command can
+	 * be checked for before it is launched (see {@link StdioCommandProbe}). Without it a missing `npx` still fails — it just
+	 * fails with core's generic "process exited" sentence instead of one that says what to install.
+	 */
+	stdioProbe?: StdioProbeRunner;
+	/**
 	 * Close a stdio bridge after this long with nothing moving over it, unless its entry sets `persistent`. Default five
 	 * minutes; 0 turns the sweep off. A server is a real process (and inside a distro, a mount), so leaving one running
 	 * because someone might search again in an hour is not free on a phone.
@@ -70,6 +95,12 @@ export interface McpRuntimeOptions {
 	 * looking at its row — which is exactly what 60 s did on device.
 	 */
 	idleTimeoutMs?: number;
+	/**
+	 * The browser sign-in path for a remote server that answers 401. Without it (an app build with no loopback listener) the
+	 * row still reports that a sign-in is needed, and pressing Authenticate says why it cannot run here rather than failing
+	 * in a browser tab that has nothing to connect back to.
+	 */
+	oauth?: McpOAuthOptions;
 	/** Injectable clock for the idle sweep's tests. Defaults to `Date.now`. */
 	now?: () => number;
 }
@@ -326,6 +357,25 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 	 * still reports itself as dead — the claim only covers the gap between two uses.
 	 */
 	const sweptBridges = new Set<string>();
+	/**
+	 * The loopback receiver for a provider's redirect, when this app build can bind one. Everything else about a sign-in —
+	 * discovery, dynamic registration, PKCE, the token exchange, and writing tokens into the shared settings file — is core's.
+	 */
+	const oauthListeners = options.oauth ? new OAuthCallbackListeners(options.oauth.listener, log) : undefined;
+	/** Servers with a sign-in in flight: the row reads "pending", and a second tap does not start a second flow. */
+	const authenticating = new Set<string>();
+	/** Why a sign-in ended badly, shown on the row until the next attempt or a connect that works. */
+	const authErrors = new Map<string, string>();
+	/** Cached "is this command on the target" answers, so a turn does not pay a Termux round trip per stdio server. */
+	const stdioProbe = options.stdioProbe ? new StdioCommandProbe(options.stdioProbe, log) : undefined;
+	/**
+	 * Stdio servers deliberately not launched because their executable is missing, with the sentence that says what to install.
+	 *
+	 * Without this the row shows core's `MCP process exited for "x" (code=null, signal=null)` — true, and useless: no process was
+	 * ever created, so nothing could report *command not found*. The claim lives here rather than in the manager because the
+	 * manager never learns about a server we refused to start. Retry or any settings edit clears it.
+	 */
+	const stdioBlockers = new Map<string, string>();
 	/** Agent tools for `config.extraTools`; rebuilt on connect/restart/edit because a turn reads it synchronously. */
 	let agentTools: readonly unknown[] = [];
 
@@ -378,10 +428,13 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 	const servers = (): readonly McpServerView[] => {
 		const entries = readRawEntries(filePath, log);
 		const snapshots = new Map(manager.listServers().map((snapshot) => [snapshot.name, snapshot]));
-		let authorizationRequired = new Map<string, boolean>();
+		let signInStates = new Map<string, { configured: boolean; required: boolean }>();
 		try {
-			authorizationRequired = new Map(
-				listMcpServerOAuthStatuses({ filePath }).map((status) => [status.serverName, status.authorizationRequired]),
+			signInStates = new Map(
+				listMcpServerOAuthStatuses({ filePath }).map((status) => [
+					status.serverName,
+					{ configured: status.oauthConfigured, required: status.authorizationRequired },
+				]),
 			);
 		} catch (error) {
 			// A file the SDK's stricter parser rejects still has the raw read above; show that rather than nothing.
@@ -397,8 +450,29 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 				const approved = autoApproved(entry);
 				// A bridge the sweep closed is not an error, and its row should not wear one. See `sweptBridges`.
 				const swept = transport === "stdio" && entry.disabled !== true && sweptBridges.has(name);
+				const signIn = signInStates.get(name);
+				// A server that wants a sign-in gets the sentence that matches what its row offers next. Core's own text —
+				// "Run authorizeMcpServerOAuth for this server" — names an SDK function nobody can call from a phone, and it
+				// reads as a dead end under a button that now does exactly that. A failed flow keeps its own reason: "you
+				// declined" is not the same advice as "sign in".
+				const wantsSignIn = transport !== "stdio" && signIn?.required === true && signIn.configured !== true;
+				// A command we refused to launch outranks everything else on the row: it is the freshest and most specific
+				// thing known about this server, and a stale snapshot error underneath it would only muddle the advice.
+				const blocked = transport === "stdio" ? stdioBlockers.get(name) : undefined;
 				const error =
-					transport === "stdio" && !canRunStdio ? STDIO_UNSUPPORTED : swept ? undefined : snapshot?.lastError;
+					transport === "stdio" && !canRunStdio
+						? STDIO_UNSUPPORTED
+						: blocked ??
+							(swept
+								? undefined
+								: (authErrors.get(name) ?? (wantsSignIn ? SIGN_IN_REQUIRED : snapshot?.lastError)));
+				const authStatus = authenticating.has(name)
+					? "pending"
+					: signIn?.configured
+						? "authenticated"
+						: wantsSignIn
+							? "unauthenticated"
+							: undefined;
 				return {
 					name,
 					transport,
@@ -413,11 +487,14 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 					state:
 						transport === "stdio" && !canRunStdio
 							? "disconnected"
-							: swept
-								? "connected"
-								: (snapshot?.status ?? "disconnected"),
+							: blocked
+								? "disconnected"
+								: swept
+									? "connected"
+									: (snapshot?.status ?? "disconnected"),
 					...(error ? { error } : {}),
-					oauthRequired: authorizationRequired.get(name) ?? false,
+					oauthRequired: signIn?.required ?? false,
+					...(authStatus ? { oauthAuthStatus: authStatus } : {}),
 					tools: (toolViews.get(name) ?? []).map((tool) =>
 						approved.has(tool.name) ? { ...tool, autoApprove: true } : tool,
 					),
@@ -480,6 +557,22 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 		}
 		const attempt = (async (): Promise<void> => {
 			try {
+				// A command that is not on the target never becomes a process, so nothing downstream can say *command not
+				// found* — core only sees a socket whose peer hung up. Asking `command -v` first turns that into advice. An
+				// inconclusive probe (Termux blocked, watchdog fired) launches anyway: this may only sharpen a message, never
+				// withhold a server.
+				if (stdioProbe) {
+					const entry = readRawEntries(filePath, log)[name] as RawEntry | undefined;
+					if (entry && transportOf(entry) === "stdio" && typeof entry.command === "string") {
+						const blocker = await stdioProbe.check(entry.command, options.distroAlias);
+						if (blocker) {
+							stdioBlockers.set(name, blocker);
+							log(`[mcp] not starting ${name}: ${blocker}`);
+							return;
+						}
+						stdioBlockers.delete(name);
+					}
+				}
 				await manager.connectServer(name);
 				await refreshToolViews(name);
 				log(`connected MCP server ${name}`);
@@ -655,6 +748,9 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 		} catch (error) {
 			throw new Error(`Could not ${describe}: ${reason(error)}`);
 		}
+		// An edit can change which command a server runs (or add one whose runtime the user just installed), so nothing
+		// previously learned about any server's command still applies. The next connect re-asks.
+		stdioBlockers.clear();
 	};
 
 	const runtime: McpRuntime = {
@@ -787,11 +883,73 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 			// Retry means *now*: a turn that failed to start this server a moment ago would otherwise make the button do
 			// nothing until {@link RETRY_BACKOFF_MS} had elapsed, which reads as a dead control.
 			lastConnectAttempt.delete(name);
+			// And it re-asks the target whether the command exists — "I installed Node, now what" is precisely what this
+			// button is for, and a cached "missing" would answer it with yesterday's news for a minute.
+			stdioProbe?.invalidate();
+			stdioBlockers.delete(name);
 			lastActivityAt = now();
 			await manager.disconnectServer(name).catch(() => undefined);
 			toolViews.delete(name);
 			await connect(name);
 			lastActivityAt = now();
+		},
+
+		/**
+		 * Sign in to a remote server through the user's browser.
+		 *
+		 * Core drives the protocol — discovery, dynamic client registration, PKCE, the code exchange, and writing tokens into
+		 * `cline_mcp_settings.json` so a desktop sees them too. Two steps belong to the app because nothing in this isolate can
+		 * do them: opening the authorization page, and holding a loopback socket for the redirect. The row shows "pending" while
+		 * the person is in Chrome; on success this reconnects so the transport picks up the new bearer token, and either way the
+		 * outcome lands on the row through `notify()`.
+		 */
+		async authorize(name) {
+			if (!oauthListeners || !options.oauth) {
+				throw new Error(
+					`Signing in to "${name}" needs a loopback listener for the provider's redirect, and this app build has none. Put an access token in that server's headers instead.`,
+				);
+			}
+			const entry = readRawEntries(filePath, log)[name] as RawEntry | undefined;
+			if (!entry) {
+				throw new Error(`MCP server "${name}" is not configured.`);
+			}
+			if (transportOf(entry) === "stdio") {
+				throw new Error(
+					`"${name}" runs as a command on the workspace target, and those servers do not take an OAuth sign-in.`,
+				);
+			}
+			if (authenticating.has(name)) {
+				log(`a sign-in for ${name} is already open in the browser; ignoring this one`);
+				return;
+			}
+			authenticating.add(name);
+			authErrors.delete(name);
+			lastActivityAt = now();
+			notify();
+			try {
+				const result = await authorizeMcpServerOAuth({
+					serverName: name,
+					filePath,
+					fetch: options.fetch as never,
+					openUrl: (url) => options.oauth?.openUrl(url),
+					startCallbackServer: oauthListeners.startCallbackServer,
+				});
+				log(`[mcp] signed in to ${name}: ${result.message}`);
+				lastConnectAttempt.delete(name);
+				await connect(name);
+			} catch (error) {
+				authErrors.set(name, reason(error));
+				log(`[mcp] sign-in for ${name} failed: ${reason(error)}`);
+				throw error;
+			} finally {
+				authenticating.delete(name);
+				lastActivityAt = now();
+				notify();
+			}
+		},
+
+		settleOAuthCallback(id, payloadJson) {
+			oauthListeners?.settle(id, payloadJson);
 		},
 
 		async refresh() {
@@ -817,6 +975,7 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 				sweepTimer = undefined;
 			}
 			pipes?.closeAll("the MCP runtime was disposed");
+			oauthListeners?.dispose();
 			await manager.dispose();
 		},
 	};

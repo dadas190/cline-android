@@ -94,6 +94,11 @@ export type { HttpBridge, HttpBridgeNative, HttpBridgeOptions } from "./net/http
 export { createTargetTransport } from "./exec/target-transport";
 export type { TargetDescriptor, TargetTransport } from "./exec/target-transport";
 
+// An MCP sign-in hashes its PKCE verifier with `crypto.subtle.digest`, and that promise never settles in this isolate — its
+// completion comes from libuv, which Javet does not pump. boot.js installs the node:crypto-backed replacement before it loads
+// anything else, so a name here is load-bearing (see `shims/webcrypto-digest.ts` and test/boot-host-options.test.ts).
+export { installWebCryptoDigestShim as installWebCryptoShim } from "./shims/webcrypto-digest";
+
 /** What Kotlin provides: a way to reach the WebView and Logcat. */
 export interface NativeBridge {
 	/** One JSON-serialized host frame, ready for `webView.evaluateJavascript`. */
