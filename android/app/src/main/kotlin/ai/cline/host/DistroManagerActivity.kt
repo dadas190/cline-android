@@ -12,6 +12,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.addTextChangedListener
 
 /**
  * Install and remove the Linux distros that appear in [WorkspaceSelectorActivity].
@@ -25,6 +26,12 @@ import androidx.appcompat.app.AppCompatActivity
  * here is a silent screen for minutes, while the same line pasted into Termux shows its progress and answers anything it
  * wants confirmed. Removal additionally destroys the distro's data, so it keeps a confirmation dialog before the command
  * is even copied.
+ *
+ * Nothing can be copied before something has been chosen. This screen used to open with `ubuntu:24.04` already in the image
+ * field and a copy button under it, which meant one tap on entry handed over the largest download on the list — on a metered
+ * phone connection that is a bill rather than a typo. So the choices are tiles, the fields behind them are collapsed behind
+ * *Use another image*, and the command preview with its copy control appears only once a distro has been picked ([DistroInstallModel]
+ * answers null until then). The preview is the same string that gets copied, because a preview of something else is decoration.
  */
 class DistroManagerActivity : AppCompatActivity() {
 
@@ -47,8 +54,27 @@ class DistroManagerActivity : AppCompatActivity() {
 
 	private lateinit var statusView: TextView
 	private lateinit var installedList: LinearLayout
+
+	/** The four offered images; rebuilt on selection so the chosen one carries its accent edge. */
+	private lateinit var suggestionContainer: LinearLayout
+
+	/** The command preview and its copy control. `GONE` until a distro has actually been picked. */
+	private lateinit var installPanel: LinearLayout
+	private lateinit var commandView: TextView
+	private lateinit var copyButton: Button
+
+	/** The typed-image half of the form, hidden behind *Use another image*. */
+	private lateinit var advancedContainer: LinearLayout
+	private lateinit var advancedToggle: Button
 	private lateinit var imageInput: EditText
 	private lateinit var nameInput: EditText
+
+	/** Needed to convert a panel's position when it is revealed; see [DetailSheet.revealAndEmphasize]. */
+	private lateinit var scroll: ScrollView
+	private lateinit var column: LinearLayout
+
+	/** The image the list currently marks as chosen, or empty for "nothing picked yet". */
+	private var selectedImage = ""
 
 	/** Every button that starts work, so one running command can disable the rest of the screen. */
 	private val actionViews = mutableListOf<View>()
@@ -81,15 +107,22 @@ class DistroManagerActivity : AppCompatActivity() {
 
 	private fun buildView(): View {
 		val context = this
-		val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+		column = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(
+				ScreenUi.dp(context, 24),
+				ScreenUi.dp(context, 24),
+				ScreenUi.dp(context, 24),
+				ScreenUi.dp(context, 32),
+			)
+		}
 
 		column.addView(ScreenUi.backButton(context) { finish() })
 		column.addView(ScreenUi.heading(context, "Linux distros"))
 		column.addView(
 			ScreenUi.lede(
 				context,
-				"Distros run inside Termux through proot-distro. Every distro installed here appears in the workspace " +
-					"list as a place to work.",
+				"Distros run inside Termux through proot-distro, and each one installed here becomes a place to work.",
 			),
 		)
 
@@ -99,50 +132,221 @@ class DistroManagerActivity : AppCompatActivity() {
 
 		column.addView(ScreenUi.sectionLabel(context, "Install a distro"))
 		column.addView(
-			ScreenUi.body(
-				context,
-				"Cline copies the command and opens Termux; you press Enter there. A download shows its progress in " +
-					"Termux, which is more than this screen could tell you. Size depends on the image — Alpine is tens of " +
-					"megabytes, a full Ubuntu image is hundreds — so check your connection first.",
-			).apply { setPadding(0, 0, 0, ScreenUi.dp(context, 10)) },
+			ScreenUi.body(context, "Pick one. Cline copies the command and opens Termux; you press Enter there.").apply {
+				setPadding(0, 0, 0, ScreenUi.dp(context, 4))
+			},
 		)
 
-		for ((image, label) in SUGGESTIONS) {
-			val button = Button(context).apply {
-				text = label
-				isAllCaps = false
-				background = null
-				gravity = Gravity.START
-				setTextColor(ScreenUi.LINK)
-				setOnClickListener {
-					imageInput.setText(image)
-					nameInput.setText("")
-					setStatus("Ready to install $image. Press “$COPY_INSTALL_LABEL” and run it in Termux.", ScreenUi.MUTED)
-				}
-			}
-			actionViews.add(button)
-			column.addView(button)
-		}
+		suggestionContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+		column.addView(suggestionContainer)
+		renderSuggestions()
 
-		imageInput = ScreenUi.field(context, "Image, e.g. ubuntu:24.04").apply { setText("ubuntu:24.04") }
+		// Hidden until something is chosen. This screen used to open with `ubuntu:24.04` already in the field and a copy
+		// button under it, so the first tap on entry handed over the largest download on the list — and on a metered phone
+		// connection that is a bill, not a typo.
+		installPanel = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			background = ScreenUi.roundedSurface(context, 12, ScreenUi.CARD, ScreenUi.BORDER)
+			setPadding(
+				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 12),
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 12),
+			)
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply { topMargin = ScreenUi.dp(context, 12) }
+			visibility = View.GONE
+		}
+		installPanel.addView(
+			ScreenUi.body(context, "Run this in Termux").apply {
+				setTextColor(Color.WHITE)
+				setTypeface(typeface, android.graphics.Typeface.BOLD)
+			},
+		)
+		commandView = TextView(context).apply {
+			setTextColor(Color.WHITE)
+			typeface = android.graphics.Typeface.MONOSPACE
+			setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+			setTextIsSelectable(true)
+			setPadding(
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 8),
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 8),
+			)
+			background = ScreenUi.roundedSurface(context, 8, ScreenUi.CODE_SURFACE, ScreenUi.BORDER)
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply { topMargin = ScreenUi.dp(context, 8) }
+		}
+		installPanel.addView(commandView)
+		copyButton = ScreenUi.primaryButton(context, COPY_INSTALL_LABEL) { copyInstall() }
+		copyButton.layoutParams = LinearLayout.LayoutParams(
+			LinearLayout.LayoutParams.MATCH_PARENT,
+			LinearLayout.LayoutParams.WRAP_CONTENT,
+		).apply { topMargin = ScreenUi.dp(context, 10) }
+		actionViews.add(copyButton)
+		installPanel.addView(copyButton)
+		installPanel.addView(
+			ScreenUi.body(context, "The download runs there, where its progress shows. Come back and this list refreshes.").apply {
+				setPadding(0, ScreenUi.dp(context, 8), 0, 0)
+			},
+		)
+		column.addView(installPanel)
+
+		// The escape hatch for anyone who knows the image they want: a private registry, a rootfs URL, a different tag. Kept
+		// off-screen by default because two text fields above four perfectly good choices is what made this screen look like
+		// work. Revealing it never takes focus, so the keyboard does not pop over the list someone is still reading.
+		advancedToggle = ScreenUi.linkButton(context, "Use another image") { toggleAdvanced() }
+		column.addView(advancedToggle)
+		advancedContainer = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			visibility = View.GONE
+		}
+		imageInput = ScreenUi.field(context, "Image, e.g. ubuntu:24.04 or ghcr.io/org/image:tag")
 		nameInput = ScreenUi.field(context, "Container name (optional — defaults to the image name)")
-		column.addView(imageInput)
-		column.addView(nameInput)
-
-		val installButton = Button(context).apply {
-			text = COPY_INSTALL_LABEL
-			setOnClickListener { copyInstall() }
-		}
-		actionViews.add(installButton)
-		column.addView(installButton)
+		// The preview has to move with the typing, or it is a photograph of an earlier intent rather than a preview.
+		imageInput.addTextChangedListener { refreshPanel() }
+		nameInput.addTextChangedListener { refreshPanel() }
+		advancedContainer.addView(imageInput)
+		advancedContainer.addView(nameInput)
+		column.addView(advancedContainer)
 
 		statusView = ScreenUi.body(context, "").apply { setPadding(0, ScreenUi.dp(context, 16), 0, 0) }
 		column.addView(statusView)
 
-		return ScrollView(context).apply {
+		scroll = ScrollView(context).apply {
 			addView(column)
+			isVerticalScrollBarEnabled = true
+			layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+		}
+		return LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
 			setBackgroundColor(ScreenUi.SURFACE)
-			setPadding(ScreenUi.dp(context, 24), ScreenUi.dp(context, 24), ScreenUi.dp(context, 24), ScreenUi.dp(context, 32))
+			addView(scroll)
+		}
+	}
+
+	/** Rebuild the offered images so the chosen one carries its accent edge. Four views; cheap on every selection. */
+	private fun renderSuggestions() {
+		val context = this
+		suggestionContainer.removeAllViews()
+		for (suggestion in DistroInstallModel.SUGGESTIONS) {
+			suggestionContainer.addView(suggestionTile(suggestion))
+		}
+	}
+
+	/** One offered image as a tile: its name, and the one qualitative line that says why to pick it. */
+	private fun suggestionTile(suggestion: DistroSuggestion): View {
+		val context = this
+		val chosen = suggestion.image == selectedImage
+		val tile = LinearLayout(context).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+			isClickable = true
+			isFocusable = true
+			background = ScreenUi.tileBackground(context, chosen)
+			setPadding(
+				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 12),
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 12),
+			)
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply { topMargin = ScreenUi.dp(context, 8) }
+			setOnClickListener { choose(suggestion.image) }
+		}
+		tile.addView(ScreenUi.statusIcon(context, R.drawable.ic_terminal, ScreenUi.LINK, "", sizeDp = 22))
+		val text = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(ScreenUi.dp(context, 12), 0, ScreenUi.dp(context, 6), 0)
+			addView(
+				ScreenUi.body(context, suggestion.label).apply {
+					setTextColor(Color.WHITE)
+					setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+				},
+			)
+			addView(ScreenUi.body(context, suggestion.tag))
+		}
+		tile.addView(text, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+		tile.addView(
+			ScreenUi.statusIcon(
+				context,
+				R.drawable.ic_chevron_right,
+				if (chosen) ScreenUi.LINK else ScreenUi.MUTED,
+				"",
+				sizeDp = 18,
+			),
+		)
+		tile.contentDescription = "${suggestion.label}, ${suggestion.tag}"
+		return tile
+	}
+
+	/**
+	 * Choose an offered image: fill the field behind the scenes and reveal the line it would run.
+	 *
+	 * The reveal goes through [DetailSheet.revealAndEmphasize] rather than a scroll beside the visibility change, because a
+	 * panel that just left `GONE` still measures at the top of its parent until layout runs — scrolling next to the change
+	 * aims at zero and looks like nothing happened. That was the first cut of this screen.
+	 */
+	private fun choose(image: String) {
+		selectedImage = image
+		imageInput.setText(image)
+		nameInput.setText("")
+		renderSuggestions()
+		refreshPanel(emphasize = true)
+	}
+
+	/**
+	 * Show or hide the typed-image fields. Neither direction takes focus, so no keyboard lands on a list being read.
+	 *
+	 * Opening scrolls to the *fields*, not to the command panel: someone who tapped *Use another image* came here to type,
+	 * and revealing them below the fold while highlighting the preview sends them scrolling to find what they asked for.
+	 * The preview still updates as they type, and [refreshPanel] reveals it then — which is when it becomes the news.
+	 */
+	private fun toggleAdvanced() {
+		val open = advancedContainer.visibility != View.VISIBLE
+		advancedContainer.visibility = if (open) View.VISIBLE else View.GONE
+		advancedToggle.text = if (open) "Choose from the list" else "Use another image"
+		refreshPanel()
+		if (open) {
+			DetailSheet.revealAndEmphasize(scroll, column, advancedContainer)
+		}
+	}
+
+	/**
+	 * Keep the preview honest: whatever the fields say is the line that will be copied — or the reason there is not one.
+	 *
+	 * Hidden while nothing has been chosen (no selection, therefore no copy control); shown with the command when the pair is
+	 * valid; shown with the validation sentence in red when someone has typed something proot-distro cannot install. The last
+	 * case matters: a copy button that merely refuses looks broken, and the reason belongs next to it rather than in a status
+	 * line below the fold.
+	 */
+	private fun refreshPanel(emphasize: Boolean = false) {
+		val image = imageInput.text.toString().trim()
+		if (image.isEmpty()) {
+			installPanel.visibility = View.GONE
+			return
+		}
+		val name = nameInput.text.toString()
+		installPanel.visibility = View.VISIBLE
+		val command = DistroInstallModel.commandFor(image, name)
+		if (command == null) {
+			commandView.text = DistroInstallModel.problem(image, name).orEmpty()
+			commandView.setTextColor(ScreenUi.ERROR)
+			copyButton.isEnabled = false
+		} else {
+			commandView.text = command
+			commandView.setTextColor(Color.WHITE)
+			copyButton.isEnabled = !working
+		}
+		if (emphasize) {
+			DetailSheet.revealAndEmphasize(scroll, column, installPanel)
 		}
 	}
 
@@ -167,42 +371,23 @@ class DistroManagerActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * Validate the image and name, then put `proot-distro install …` on the clipboard and open Termux.
+	 * Put the previewed command on the clipboard and open Termux.
 	 *
-	 * Validation still happens here, before anything is copied: a bad image reference should fail on this screen where it
-	 * can be corrected, not three minutes later in a Termux scrollback the user has to read.
+	 * What is copied is the exact string in the panel above: [DistroInstallModel.commandFor] is the only place that line is
+	 * built, so what a person read is what they paste. Validation lives there too — a bad image reference fails on this screen
+	 * where it can be corrected rather than three minutes later in a Termux scrollback — and by the time this button is
+	 * reachable that reason is already on screen, which is why the status line stays short.
 	 */
 	private fun copyInstall() {
-		val image = imageInput.text.toString().trim()
-		val name = nameInput.text.toString().trim()
-		when {
-			!IMAGE.matches(image) -> {
-				setStatus(
-					"That is not something proot-distro can install. Use an image reference like ubuntu:24.04, " +
-						"ghcr.io/org/image:tag, or a URL to a rootfs archive — no spaces.",
-					ScreenUi.ERROR,
-				)
-				return
-			}
-			name.isNotEmpty() && !CONTAINER_NAME.matches(name) -> {
-				setStatus(
-					"A container name must start with a letter or digit, and then contain only letters, digits, dot, " +
-						"dash and underscore.",
-					ScreenUi.ERROR,
-				)
-				return
-			}
+		val image = imageInput.text.toString()
+		val name = nameInput.text.toString()
+		val command = DistroInstallModel.commandFor(image, name)
+		if (command == null) {
+			setStatus(DistroInstallModel.problem(image, name).orEmpty(), ScreenUi.ERROR)
+			refreshPanel()
+			return
 		}
-		handOver(installCommand(image, name), "Copied. Run it in Termux — the download shows there, not here.")
-	}
-
-	/** The line proot-distro needs for one image, quoted the way [TermuxRunCommandClient] would run it. */
-	private fun installCommand(image: String, name: String): String = buildString {
-		append("proot-distro install ")
-		if (name.isNotEmpty()) {
-			append("-n ").append(TermuxRunCommandClient.shq(name)).append(' ')
-		}
-		append(TermuxRunCommandClient.shq(image))
+		handOver(command, "Copied. Run it in Termux — the download shows there, not here.")
 	}
 
 	private fun confirmRemove(distro: String) {
@@ -300,32 +485,18 @@ class DistroManagerActivity : AppCompatActivity() {
 	private fun parseInstalled(stdout: String): List<String> =
 		stdout.lineSequence()
 			.map { it.trim() }
-			.filter { CONTAINER_NAME.matches(it) }
+			.filter { DistroInstallModel.CONTAINER_NAME.matches(it) }
 			.distinct()
 			.toList()
 
 	companion object {
-		/**
-		 * Images that exist for this device's architecture and are small enough to be worth offering. Anything the user
-		 * types instead goes to proot-distro unchanged, including a private registry reference or a rootfs URL.
-		 */
-		private val SUGGESTIONS = listOf(
-			"ubuntu:24.04" to "Ubuntu 24.04",
-			"debian:stable" to "Debian (stable)",
-			"alpine:latest" to "Alpine Linux (smallest)",
-			"opensuse/leap:15.6" to "openSUSE Leap 15.6",
-		)
-
 		private const val NO_DISTROS = "No distros installed yet."
 
 		/** The install button's label: nothing here runs on its own, so the label says where the command goes. */
 		private const val COPY_INSTALL_LABEL = "Copy the install command and open Termux"
 
-		/** proot-distro's own rule for container names, enforced here so a bad name fails before a download starts. */
-		private val CONTAINER_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-
-		/** Image references and rootfs URLs: no spaces, no shell metacharacters. Values are quoted regardless. */
-		private val IMAGE = Regex("^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
+		// What can be installed, what counts as a valid image or container name, and how the line is quoted all live in
+		// [DistroInstallModel] — they decide what reaches a shell, and that belongs where a unit test can reach it.
 	}
 }
 

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A remote machine over SSH: two rack units, each with its status light. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+	android:width="24dp"
+	android:height="24dp"
+	android:viewportWidth="24"
+	android:viewportHeight="24">
+	<path
+		android:fillColor="#FFFFFFFF"
+		android:fillType="evenOdd"
+		android:pathData="M2,4h20v6H2z M4,6v2h16V6z M2,14h20v6H2z M4,16v2h16v-2z" />
+	<path
+		android:fillColor="#FFFFFFFF"
+		android:pathData="M6,7 m-1,0 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0" />
+	<path
+		android:fillColor="#FFFFFFFF"
+		android:pathData="M6,17 m-1,0 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0" />
+</vector>

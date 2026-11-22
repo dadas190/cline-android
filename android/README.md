@@ -662,32 +662,83 @@ keeps exactly the call path it had before this existed.
 
 ### The picker lists what actually exists
 
-`WorkspaceSelectorActivity` ("Where do you want to work?") offers three groups: **On this phone** (Termux, always),
-**Linux distro inside Termux** and **Remote machine over SSH**. The latter two are not free-text forms — they list what
-is really there, read at `onResume` through Termux (`proot-distro list -q`) or from `SshConnectionStore`, so a name that
-cannot work is not selectable. Each group has a **Manage …** button that opens the screen which changes it:
-`DistroManagerActivity` and `SshConnectionsActivity`. Both are `exported="false"` (they install packages and rewrite
-saved connections); the picker stays exported because starting it from a shell is the documented way to recover a device
-whose stored workspace has gone bad.
+**Every launch goes through it.** `MainActivity` used to boot straight into the stored workspace and show this screen only
+when nothing had ever been chosen, which made an unusable workspace a silent trap: uninstall Termux and the app still
+opened into the Termux workspace, with every command failing and nothing on screen to explain. `WorkspaceLaunch.decide` now
+answers the question at create time — ask, unless this instance exists because the picker just answered (the `recreate()`
+that rebuilds the engine around a new choice) or because a session running in *this process* is being recreated by a
+configuration change Android does not deliver in place. A restore after the process was killed asks again: nothing is
+running any more, and the workspace may have gone away in the meantime. Covered by `WorkspaceLaunchTest`, which is the
+first time this rule could be tested without a device.
+
+A picker closed without an answer asks again rather than leaving a chat with no host behind it (once only, so a screen that
+cannot stay open does not loop) — unless a session is already running, in which case Back out of the picker returns to that
+turn. For automation there is one debug-only escape hatch, `am start -n ai.cline.host/.MainActivity --ez
+cline_skip_workspace_picker true` (`--es cline_skip_workspace_picker 1` works too), because a cold-started
+`--es cline_host_probe` has no finger to tap with; it is gated on `FLAG_DEBUGGABLE` and on readiness, so a shipped build — or
+a workspace whose Termux is gone — always asks.
+
+`WorkspaceSelectorActivity` ("Where do you want to work?") offers two groups: **Remote machine over SSH** first, because it
+installs nothing, and **On this phone** — Termux, with the distros `proot-distro list -q` reports as choices inside it. Neither
+is a free-text form: rows come from what is really there, read at `onResume` through Termux or from `SshConnectionStore`, so a
+name that cannot work is not selectable. Each option is a tile (`ScreenUi.tileBackground`) — kind glyph, name, one line of
+substance, status mark on the right — and there is no radio button: the tile is the tap target, and a greyed one must stay
+tappable so it can open its own explanation. The action that changes a group rides on its header (`ScreenUi.headerAction`:
+*+ Add* / *Manage* for SSH; *+ Manage Linux distros* under the distro rows) instead of a full-height button per group, which is
+both clearer about what the next tap is when nothing is saved and shorter — two 48dp buttons were part of why this screen ran off
+the bottom. They open `DistroManagerActivity` and `SshConnectionsActivity`. Both are `exported="false"` (they install packages
+and rewrite saved connections); the picker stays exported because starting it from a shell is the documented way to recover a
+device whose stored workspace has gone bad.
+
+The chosen workspace carries a **Current** pill on its own row rather than a sentence above the list saying which one is in use,
+and the confirm action sits in a sticky footer with a one-line destination summary (`Alpine · /root/code`): the folder row scrolls
+away behind chips and distro rows, and committing a path you cannot currently see is not a decision worth asking for.
+
+### Installing a distro cannot start from a stray tap
+
+`DistroManagerActivity` used to open with `ubuntu:24.04` already in the image field and a copy button under it — one tap on entry
+handed over the largest download on the list, on a metered connection. That state is no longer representable: offered images are
+tiles (`DistroInstallModel.SUGGESTIONS`, smallest first so the cheap option is under the thumb), and `commandFor` answers `null`
+until an image is both present and valid, so **there is no preview or copy control to tap before something is chosen**. Choosing a
+tile fills the hidden field, reveals the panel, and shows the exact line — the same string `copyInstall()` puts on the clipboard,
+because a preview of something else is decoration. Invalid input shows `problem()` in the panel in red with the copy button dimmed
+rather than refusing silently; quoting, the image/name regexes and both messages live in `DistroInstallModel` where
+`DistroInstallModelTest` can reach them, since they decide what reaches a shell.
+
+*Use another image* reveals the two fields behind the tiles (a private registry, a rootfs URL, another tag — suggestions, not a
+whitelist) and scrolls to **the fields**, not to the preview: whoever tapped it came to type. Only typing then reveals the preview,
+which is when it becomes the news. Neither direction takes focus, so no keyboard lands on a list someone is still reading.
 
 ### How loud each Termux problem is
 
 The picker is the first screen a fresh device sees, and on that device Termux is simply not there. Saying so in a red card pushed the SSH rows — the workspaces that actually work with no Termux at all — off the screen, so the reporting is tiered by whether the phone itself can do anything about it:
 
-| State | What the screen says |
-| --- | --- |
-| Termux absent (no `com.termux` package at all) | one link under the phone group: *Tip: Install Termux to work directly on your phone*, rows greyed with no per-row hint, **no card** |
-| Termux installed but too old to declare `RUN_COMMAND` (the Google Play build) | a red **"This Termux is too old for Cline"** card that says why there is nothing to grant, names the build actually on the phone (*On this phone: 0.65-play, updated 19 Nov, 15:49*), and offers *Uninstall this Termux* → *Install Termux from its releases*; no tip, since something called Termux is plainly installed |
-| Termux installed and refusing — no grant, `allow-external-apps` off, never opened | a "Termux is not ready" card with the buttons that fix it (grant, permission settings, open Termux, paste the command) |
-| Grant answered without a dialog because Android remembered "Don't allow" | one status line naming that, plus the settings route — nothing else on screen says it |
+| State | What is always on screen | What the one tap opens |
+| --- | --- | --- |
+| Termux absent (no `com.termux` package at all) | one link under the phone group: *Tip: Install Termux to work directly on your phone*, rows greyed with no per-row hint, **no chip** | — |
+| Termux installed but too old to declare `RUN_COMMAND` (the Google Play build) | a red chip: **This Termux is too old for Cline** | the sheet that says why there is nothing to grant, names the build actually on the phone (*On this phone: 0.65-play, updated 19 Nov, 15:49*), and offers *Uninstall this Termux* → *Install Termux from its releases*; no tip, since something called Termux is plainly installed |
+| Termux installed and refusing — no grant, `allow-external-apps` off, never opened | a red chip naming it in one line (*Termux permission not granted*, *Open Termux once to finish setup*, …) | the full sentence plus the buttons that fix it (grant, permission settings, open Termux, paste the command); for `allow-external-apps` the sheet also shows the exact line before it is copied |
+| An optional package one group needs (`proot-distro`) | a muted chip: *proot-distro is not installed* | why that group is grey, its `pkg install -y proot-distro` line, and *Copy the command and open Termux* |
+| Saved SSH servers that rejected this phone's key | one counted muted chip (*2 servers reject this phone's key*) plus an alert glyph on each affected row | which destinations refused, and both ways to authorize the key |
+| Grant answered without a dialog because Android remembered "Don't allow" | one status line naming that, plus the settings route | — |
+
+**The tiering lives in `PickerStatus`, not in the view.** It maps `(blocker, checking, environment, broken hosts)` to a list of `PickerIssue` — chip line, sheet title, sheet body, command, fixes, tone — and `PickerStatusTest` pins it, including the two states that must produce nothing at all (a probe still in flight, and Termux absent). Those rules used to be decided inside `renderRequirements` while building Views, which meant an emulator was the only way to check a change to them.
+
+Only the *explanation* moved behind the tap; the fact never does. A blocker's one-line chip stays on screen for as long as the blocker does, and **tapping a greyed row opens the same sheet its chip does** (`openDetailFor`, keyed on `termux:` / `ssh-key:`), so no disabled control is silent. That is the trade stated plainly: details behind a tap are details someone may not tap, and pairing every dead end with its own way out is what keeps it from becoming a way of hiding bugs.
 
 Two booleans decide it: `termuxAbsent` (`NOT_INSTALLED`) keeps the screen quiet, `termuxWrongBuild` (`PERMISSION_UNAVAILABLE`) makes it loud. They were one boolean until it mattered which was true — "nothing declares this permission" reads identically from Android's side whether or not Termux is installed, but a user staring at a Termux icon needs to be told *that install* is the problem, and the permission-settings page is a dead end in that state (the permission is not on it and cannot be), so its button is the release page instead of `OPEN_PERMISSION_SETTINGS`.
 
+**Quiet means the row as well as the chip.** `phoneBlockGlyph` returns nothing when Termux is absent: red on a tile says *this phone is refusing you*, which is the wrong sentence on the first screen of a device where nobody has decided to want Termux yet — the accent-coloured tip under the group carries it, with the install route. Every other blocker keeps its glyph at full strength even though the tile's text column is dimmed (`DISABLED_TEXT_ALPHA`), because the tile is never Android-disabled: it must keep receiving taps so a dead end can open its own sheet. A dimmed alert would say nothing; a full-strength one inside a plain border says *there is a reason here*.
+
+**The accessibility label is the row's sentence, not its parts.** Each tile sets one `contentDescription` — name, subtitle, `current workspace` when it is the one in use, `not available` when it cannot be used — so TalkBack speaks the fact a sighted glance takes in at once instead of stopping on the Current pill and each glyph. Chips append "— double-tap for what to do about it", and every info glyph reads "How <group> works". Check with `uiautomator dump /dev/tty | tr '>' '\n' | grep content-desc`, which also shows a greyed tile as `enabled="true"` — deliberate, since an Android-disabled row could not explain itself.
+
 **The wrong-build state cannot be reproduced with a downloaded Termux.** `RUN_COMMAND` was added in termux-app v0.95, and GitHub only began attaching APKs to releases at v0.118 — every build you can fetch declares it. The builds that lack it are the Play Store ones, which no trustworthy mirror carries, so `android/tools/termux-fixture/` (`./build.sh`) links a manifest-only `com.termux` package instead: the same `getPackageInfo` success and `getPermissionInfo` failure Android reports, and nothing else. Install it on a scratch AVD only (it replaces a working Termux and its data); `adb uninstall com.termux` returns to the absent state, which is how both branches got verified side by side.
 
-**Installing a new Termux over an old one does nothing, and says almost nothing while doing it.** The Play build and the GitHub/F-Droid APK are signed with different keys, so the update is refused — `INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.termux signatures do not match newer version; ignoring!` — Android keeps the app that was already there, and a file manager reduces that to a toast. The user has "installed Termux", Cline still says it is too old, and *Check again* appears to do nothing because the state genuinely has not changed. Reproduced exactly by installing the fixture and then `adb install`-ing a real Termux over it: the command fails and `dumpsys package com.termux` still reports `versionName=0.65-play`. So the card carries what Android reports about the installed package (`TermuxRunCommandClient.installed()` — version name and `lastUpdateTime`) under its verdict: those two numbers are Android's own answer to *did the new one land?*, readable without adb, and both move the moment an install takes. The two steps are buttons in order — `Fix.UNINSTALL_TERMUX` (`ACTION_DELETE`, which puts Android's own confirmation in the user's hands) then `Fix.INSTALL_TERMUX_APK` — since removing the old package is what lets the new one land.
+**Installing a new Termux over an old one does nothing, and says almost nothing while doing it.** The Play build and the GitHub/F-Droid APK are signed with different keys, so the update is refused — `INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.termux signatures do not match newer version; ignoring!` — Android keeps the app that was already there, and a file manager reduces that to a toast. The user has "installed Termux", Cline still says it is too old, and *Check again* appears to do nothing because the state genuinely has not changed. Reproduced exactly by installing the fixture and then `adb install`-ing a real Termux over it: the command fails and `dumpsys package com.termux` still reports `versionName=0.65-play`. So the sheet carries what Android reports about the installed package (`TermuxRunCommandClient.installed()` — version name and `lastUpdateTime`) under its verdict: those two numbers are Android's own answer to *did the new one land?*, readable without adb, and both move the moment an install takes. The two steps are buttons in order — `Fix.UNINSTALL_TERMUX` (`ACTION_DELETE`, which puts Android's own confirmation in the user's hands) then `Fix.INSTALL_TERMUX_APK` — since removing the old package is what lets the new one land.
 
 **The picker re-reads Android while it is open.** Until this existed, `onResume` was the only re-probe, so a Termux that changed without an Activity transition left the card asserting what was true when the screen first drew itself — uninstalling from the sheet this card opens, or installing from a download notification, both keep the picker in the foreground. `PACKAGE_ADDED`/`CHANGED`/`REMOVED` for `com.termux` (the manifest's `<queries>` entry is what makes them deliverable) debounce into `lookAtTermuxAgain`, which acts only if the local verdict actually moved; a two-second poll, running only while a blocker is on screen and reading PackageManager without ever issuing a Termux command, covers a re-check that had to be skipped because a probe owns Termux's single runner. `adb logcat -s ClineWorkspacePicker` logs each change with the reason it looked. Worth knowing when a card seems stuck: every flag here is a live getter (`installed()`, `isTermuxInstalled()`, `hasPermission()`, `RunCommandPermission.declaration()`) and nothing caches, so a card that will not move is a screen that has not re-probed — not a stale value. Which is also why **no card carries a *Check again* button** (`Fix.RECHECK` is gone): every fix on this screen means leaving the app for something only the user can do and coming back, `onResume` re-runs the whole check on that return, and the watcher above covers the installs that happen without one. A button that only repeats what the screen does by itself invites being tapped twice when the real news is that nothing out there changed. The same reasoning cleared recorded SSH health on resume — a key authorized in the manager a minute ago gets asked again rather than staying marked broken.
+
+**A detail sheet holds repaints, not the app.** `renderOptions` rebuilds both containers wholesale, and it runs on that two-second poll exactly while a blocker is up — which is exactly when someone has the sheet explaining that blocker open and half-read. So `WorkspaceSelectorActivity` owns the live `PopupWindow`, folds repaint requests into `pendingRepaint` while it is showing, and flushes them on dismiss; `onPause` closes the window, because a popup that outlives its window throws rather than vanishing quietly. Any change to how often this screen repaints has to keep that guard, or the option list reshuffles under a reader mid-sentence and the popup ends up anchored to a detached View.
 
 **A device whose permission cannot be asked about is never asked.** `RunCommandPermission.declaration()` reads who defines `com.termux.permission.RUN_COMMAND` and whether Android treats it as runtime; when it can't be, both Activities skip `requestPermissions` entirely. Asking anyway produced an instant denial with no dialog, which the picker then reported as a stalled grant — an error about a refusal nobody was shown, in the space where the workspace was about to be chosen.
 
@@ -1002,12 +1053,12 @@ Resume button), not here; Kotlin deliberately does not re-derive failure by read
 
 `com.termux.permission.RUN_COMMAND` is declared `dangerous` by Termux, so asking for it is an ordinary
 `ActivityCompat.requestPermissions` — but **that call does not always show a dialog**, and every silent path looks the
-same on screen: the callback arrives denied, the card repaints, and the button reads as broken. Three ways in:
+same on screen: the callback arrives denied, the chip repaints, and the button reads as broken. Three ways in:
 
 | Cause | What Android does | The fix on screen |
 | --- | --- | --- |
 | The user refused once and it was remembered (`Don't allow`) | answers denied immediately, no dialog | `Open permission settings` → `Settings → Apps → Cline → Permissions`; uninstall + reinstall also resets the answer |
-| No installed app declares the permission (the stale Google Play Termux) | answered denied — there is nothing to ask about | the card becomes `PERMISSION_UNAVAILABLE` and points at F-Droid / GitHub releases |
+| No installed app declares the permission (the stale Google Play Termux) | answered denied — there is nothing to ask about | the red chip becomes `PERMISSION_UNAVAILABLE` and its sheet points at F-Droid / GitHub releases |
 | Two requests race: `MainActivity` asks on create while opening the picker, which asks too | one pending request per app; the loser gets no dialog | `RunCommandPermission.request` debounces, and `MainActivity` stays quiet whenever the picker is opening anyway |
 
 `RunCommandPermission` owns all of it. `declaration()` reads who defines the permission and at what protection level

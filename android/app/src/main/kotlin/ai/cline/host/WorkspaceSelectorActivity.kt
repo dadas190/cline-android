@@ -14,7 +14,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.RadioButton
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -49,20 +49,45 @@ import java.util.Locale
  * know is configured, and a disabled control with no explanation reads as a broken app.
  *
  * Views are built in code, as in [MainActivity]: the app carries no layout XML and no Material dependency, only
- * appcompat, so plain widgets on a dark surface are what matches the rest of the app. The layout is deliberately tight —
- * one label per group, one line per option, no prose between them — because this screen is a switch between places that
- * already exist, and people come back to it more than once.
+ * appcompat, so plain widgets on a dark surface are what matches the rest of the app. The layout is deliberately tight — one
+ * label per group, one line per option, no prose between them — because this screen is a switch between places that already
+ * exist, and people come back to it more than once.
+ *
+ * What explains a problem never takes space on the list itself. An unmet requirement is one chip ([ScreenUi.issueChip]) —
+ * glyph, one line, chevron — and tapping it opens [DetailSheet] with the full sentence, the command and the fix buttons. The
+ * tiering that decides *whether* a chip appears at all is in [PickerStatus], where it can be tested; what moved here is only
+ * where its text lives. Two things make that trade safe rather than a way of hiding bugs: the one-line fact of a blocker is
+ * always on screen, and a row a blocker disables opens the same sheet when tapped, so a dead end explains itself instead of
+ * merely existing. The action that leaves the screen sits in a sticky footer above the keyboard, because it used to sit below
+ * a status line that grew with every warning — which is how "Use this workspace" ended up off-screen on a small phone exactly
+ * when something had gone wrong.
  */
 class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	companion object {
 		private const val TAG = "ClineWorkspacePicker"
 
+		/**
+		 * Why this screen was opened when there is something to say: Termux went away, the SSH connection behind the stored
+		 * workspace was forgotten, the host refused to start it. Shown as the status line so the picker reads as the answer
+		 * to a problem rather than a random detour on the way into a chat — [MainActivity] sets it.
+		 */
+		const val EXTRA_REASON = "ai.cline.host.extra.WORKSPACE_REASON"
+
 		/** How long to wait after a Termux package broadcast before re-probing — one install sends several. */
 		private const val PACKAGE_SETTLE_MS = 700L
 
 		/** How often [termuxPoll] re-reads Android while a blocker is on screen. Reads only; never a command. */
 		private const val TERMUX_POLL_MS = 2_000L
+
+		/**
+		 * How dim the text of an unavailable row gets.
+		 *
+		 * Not [ScreenUi.setEnabled]'s whole-view alpha: a greyed tile must stay tappable so it can explain itself, and at 0.4
+		 * the alert glyph and the border dimmed with the words, which is what made the old rows read as a dead app rather
+		 * than a step to take.
+		 */
+		private const val DISABLED_TEXT_ALPHA = 0.55f
 	}
 
 	private val store by lazy { WorkspaceStore(this) }
@@ -102,6 +127,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	/** The command's own complaint, shown under the blocker's sentence so a failure is not reduced to a guess. */
 	private var blockerDetail = ""
+
+	/** Why [MainActivity] opened this screen, when there was something to explain. See [restateReason]. */
+	private var launchReason: String? = null
 
 	/** Main-thread clock for the package watcher below; everything on this screen settles on the main thread. */
 	private val handler = Handler(Looper.getMainLooper())
@@ -200,6 +228,32 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	private lateinit var requirementsContainer: LinearLayout
 	private lateinit var optionsContainer: LinearLayout
 
+	/** The line above the confirm button that names what is about to be used: `Alpine · /root/code`. */
+	private lateinit var destinationView: TextView
+
+	/**
+	 * The detail sheet currently open, if any.
+	 *
+	 * Owned here rather than left to float, because Android throws when a popup outlives its window — `onPause` must close
+	 * it — and because [renderOptions] rebuilds the views a sheet is anchored to. See [pendingRepaint].
+	 */
+	private var openSheet: PopupWindow? = null
+
+	/**
+	 * A repaint requested while [openSheet] was showing, folded up until it closes.
+	 *
+	 * This screen repaints on a two-second poll whenever a blocker is up — the exact condition under which someone has a
+	 * sheet open and is reading it. Rebuilding `optionsContainer` underneath would yank the list around mid-sentence (and
+	 * leave the popup anchored to a detached view), so the tick sets this flag and the dismiss flushes it.
+	 */
+	private var pendingRepaint = false
+
+	/** What [PickerStatus] said on the last repaint; a greyed row looks its explanation up here when tapped. */
+	private var issues: List<PickerIssue> = emptyList()
+
+	/** The workspace actually in use, so its row can carry a "Current" pill instead of a paragraph saying the same. */
+	private var currentChoice: WorkspaceTarget? = null
+
 	/** The folder that will become the workspace: browsed on the target, or this screen's own suggestion. */
 	private var selectedRoot: String? = null
 
@@ -242,9 +296,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		// workspace actually uses rather than suggesting a new one over it.
 		store.active()?.let { active ->
 			selection = choiceOf(active)
+			currentChoice = selection
 			active.workspaceRoot.takeIf { it.startsWith("/") }?.let { root -> selectedRoot = root.trimEnd('/') }
 			updateRootRow()
 		}
+		launchReason = intent.getStringExtra(EXTRA_REASON)?.takeIf { it.isNotBlank() }
+		restateReason()
 	}
 
 	/**
@@ -257,6 +314,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		handler.removeCallbacks(termuxPoll)
 		handler.postDelayed(termuxPoll, TERMUX_POLL_MS)
 		connections = sshStore.all()
+		currentChoice = store.active()?.let { choiceOf(it) }
 		// Whether this phone's key still gets in is a live fact, and the reason someone comes back to this screen is
 		// usually that they just fixed it somewhere else — a password entered in the manager, a server switched back on.
 		// Dropping the verdicts lets the probes below ask again; holding onto them is what a re-check button existed for.
@@ -276,11 +334,18 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				prefillPath(target)
 			}
 		}
+		// Last, so a probe that has its own thing to say wins: [restateReason] only fills a blank status line, and the
+		// blocker a fresh probe found is better news than the sentence this screen was opened with.
+		restateReason()
 	}
 
 	/** Stop listening: a picker nobody is looking at has no business reacting to installs, and Android wants it gone. */
 	override fun onPause() {
 		super.onPause()
+		// A popup whose window goes away does not vanish quietly, it throws; and a sheet left anchored to a detached chip
+		// would point at nothing when the user comes back. Whatever the poll stacked up while it was open repaints on its own
+		// dismiss callback.
+		DetailSheet.dismiss(openSheet)
 		if (watcherRegistered) {
 			unregisterReceiver(termuxChanges)
 			watcherRegistered = false
@@ -325,47 +390,78 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	private fun buildView(): View {
 		val context = this
-		val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+		val column = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(
+				ScreenUi.dp(context, 20),
+				ScreenUi.dp(context, 16),
+				ScreenUi.dp(context, 20),
+				ScreenUi.dp(context, 24),
+			)
+		}
 
-		column.addView(
+		// Mark and heading share one line. A centred 84dp logo over a two-line lede spent the top third of every phone screen
+		// on branding, and this is a screen people return to rather than arrive at for the first time.
+		val title = LinearLayout(context).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+		}
+		title.addView(
 			ImageView(context).apply {
 				setImageResource(R.drawable.cline_logo)
 				contentDescription = "Cline"
-				layoutParams =
-					LinearLayout.LayoutParams(ScreenUi.dp(context, 84), ScreenUi.dp(context, 84)).apply {
-						gravity = Gravity.CENTER_HORIZONTAL
-					}
+				layoutParams = LinearLayout.LayoutParams(ScreenUi.dp(context, 30), ScreenUi.dp(context, 30))
 			},
 		)
-
-		column.addView(
-			ScreenUi.heading(context, "Where do you want to work?").apply {
-				gravity = Gravity.CENTER_HORIZONTAL
-				setPadding(0, ScreenUi.dp(context, 18), 0, 0)
+		title.addView(
+			TextView(context).apply {
+				text = "Where do you want to work?"
+				setTextColor(Color.WHITE)
+				setTypeface(typeface, android.graphics.Typeface.BOLD)
+				setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 19f)
+				setPadding(ScreenUi.dp(context, 10), 0, 0, 0)
 			},
+			LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
 		)
-		column.addView(
-			ScreenUi.lede(
+		title.addView(
+			ScreenUi.iconButton(
 				context,
-				"Cline reads files, runs git and executes commands in one of these places. Conversations and settings " +
-					"stay the same whichever you choose.",
-			),
+				R.drawable.ic_info,
+				"How workspaces work",
+				tint = ScreenUi.MUTED,
+				glyphDp = 18,
+				targetDp = 38,
+			) { anchor ->
+				DetailSheet.show(
+					anchor = anchor,
+					title = "Two ways to work",
+					body =
+						"Cline reads files, runs git and executes commands in one place at a time — either a machine you " +
+							"reach over SSH, or this phone through Termux.\n\nConversations, settings and history stay the " +
+							"same whichever you pick; only where commands run changes. The workspace in use is marked on its " +
+							"row.",
+					tone = ScreenUi.MUTED,
+				)
+			},
 		)
+		column.addView(title)
 
 		optionsContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 		column.addView(optionsContainer)
 
-		// Where an unmet requirement is explained and fixed — below the options, because it belongs to one group (this
-		// phone) and putting it on top made the whole screen look switched off when only part of it was.
+		// Where an unmet requirement is named — below the options, because it belongs to one group (this phone) and putting it
+		// on top made the whole screen look switched off when only part of it was. One line each; the rest is a tap away.
 		requirementsContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 		column.addView(requirementsContainer)
 
-		column.addView(ScreenUi.sectionLabel(context, "Project folder"))
 		column.addView(
-			ScreenUi.body(
-				context,
-				"Where commands start. Browse the target and pick a folder; Cline creates it if it is not there yet.",
-			).apply { setPadding(0, 0, 0, ScreenUi.dp(context, 10)) },
+			sectionHeader(
+				label = "Project folder",
+				infoBody =
+					"Where commands start. Tap to browse the target and pick a folder; Cline creates it if it is not there " +
+						"yet.\n\nEach workspace keeps its own folder: a Termux path is not a distro path, and neither is a " +
+						"remote one, so choosing a different machine starts you on a fresh suggestion.",
+			),
 		)
 		rootButton = browseButton(context)
 		column.addView(rootButton)
@@ -373,21 +469,54 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		statusView = ScreenUi.body(context, "").apply { setPadding(0, ScreenUi.dp(context, 14), 0, 0) }
 		column.addView(statusView)
 
-		useButton = Button(context).apply {
-			text = "Use this workspace"
-			setOnClickListener { confirm() }
-		}
-		column.addView(useButton)
-
-		return ScrollView(context).apply {
+		val scroll = ScrollView(context).apply {
 			addView(column)
+			isVerticalScrollBarEnabled = true
+			layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+		}
+
+		// The action that ends this screen sits outside the scroll. It used to live under a status line that grew with every
+		// warning, so on a small phone the button fell off the bottom exactly when something had gone wrong and needed
+		// confirming — and the summary above it answers "which folder am I about to use?" without scrolling back up.
+		val footer = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(
+				ScreenUi.dp(context, 20),
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 20),
+				ScreenUi.dp(context, 14),
+			)
+		}
+		destinationView = ScreenUi.body(context, "").apply {
+			maxLines = 1
+			ellipsize = android.text.TextUtils.TruncateAt.START
+			setPadding(0, 0, 0, ScreenUi.dp(context, 8))
+		}
+		footer.addView(destinationView)
+		useButton = ScreenUi.primaryButton(context, "Use this workspace") { confirm() }
+		footer.addView(useButton)
+
+		return LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
 			setBackgroundColor(ScreenUi.SURFACE)
-			setPadding(ScreenUi.dp(context, 24), ScreenUi.dp(context, 32), ScreenUi.dp(context, 24), ScreenUi.dp(context, 32))
+			addView(scroll)
+			addView(ScreenUi.hairline(context))
+			addView(footer)
 		}
 	}
 
-	/** Rebuild the requirement cards and the option list. Cheap, and it keeps rows, ticks, hints and notes from drifting apart. */
+	/**
+	 * Rebuild the chips and the option list. Cheap, and it keeps rows, glyphs, footer and notes from drifting apart.
+	 *
+	 * Deferred while a detail sheet is open — see [pendingRepaint] — because this runs on a two-second poll whenever a
+	 * blocker is showing, which is precisely when someone is reading the sheet that explains it.
+	 */
 	private fun renderOptions() {
+		if (openSheet?.isShowing == true) {
+			pendingRepaint = true
+			return
+		}
+		pendingRepaint = false
 		val context = this
 		renderRequirements()
 		optionsContainer.removeAllViews()
@@ -399,88 +528,104 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		 * Remote first. It is the one option that installs nothing — this app connects, authorizes its own key and runs
 		 * the command — so leading with it means a fresh device shows a working path instead of an install checklist.
 		 */
-		optionsContainer.addView(ScreenUi.sectionLabel(context, "Remote machine over SSH"))
+		optionsContainer.addView(
+			sectionHeader(
+				label = "Remote machine over SSH",
+				action = ScreenUi.headerAction(context, if (connections.isEmpty()) "+ Add" else "Manage") {
+					startActivity(Intent(context, SshConnectionsActivity::class.java))
+				},
+				infoBody =
+					"Cline connects this itself: it makes the phone a key, signs in with the host's password once, and uses " +
+						"that key from then on.\n\nNothing has to be installed for this route — a phone without Termux can " +
+						"still work on a remote project.",
+			),
+		)
 		if (connections.isEmpty()) {
-			optionsContainer.addView(
-				ScreenUi.body(
-					context,
-					"No machines saved yet. Add a host and its password once; Cline makes this phone a key and signs in " +
-						"with that from then on.",
-				),
-			)
+			optionsContainer.addView(emptyRow("Nothing saved yet. Add a host and its password once."))
 		} else {
 			for (connection in connections) {
 				val health = sshHealth[connection.id] ?: ConnectionHealth.UNKNOWN
 				optionsContainer.addView(
-					optionRow(
-						WorkspaceTarget.Connection(connection),
-						connection.name,
-						connection.destination() + when (health) {
-							ConnectionHealth.WORKING -> " · signed in with this phone's key"
-							ConnectionHealth.CHECKING -> " · checking sign-in…"
-							ConnectionHealth.BROKEN -> " · this phone's key is not authorized"
-							ConnectionHealth.UNKNOWN -> ""
-						},
-						// Only a server that actually said no takes the option away. A probe that never ran (the screen
-						// left mid-flight) leaves the row selectable: greying out a working connection on a missed answer
-						// is worse than letting one command fail and say why.
+					optionTile(
+						choice = WorkspaceTarget.Connection(connection),
+						title = connection.name,
+						subtitle = connection.destination(),
+						icon = R.drawable.ic_server,
+						// Only a server that actually said no takes the option away. A probe that never ran (the screen left
+						// mid-flight) leaves the row selectable: greying out a working connection on a missed answer is worse
+						// than letting one command fail and say why. The verdict itself is a glyph — tapping the row opens the
+						// sheet that says what to do about it, so a dead end is never silent.
 						enabled = health != ConnectionHealth.BROKEN,
-						disabledHint = when (health) {
+						detailIdPrefix = "ssh-key:",
+						trailing = when (health) {
+							ConnectionHealth.WORKING ->
+								ScreenUi.statusIcon(context, R.drawable.ic_check, ScreenUi.OK, "Signed in with this phone's key")
+							ConnectionHealth.CHECKING -> ScreenUi.spinner(context)
 							ConnectionHealth.BROKEN ->
-								"Enter this server's password once under “Manage SSH connections” to authorize this " +
-									"phone's key."
-							else -> null
+								ScreenUi.statusIcon(
+									context,
+									R.drawable.ic_alert,
+									ScreenUi.ERROR,
+									"This phone's key is not authorized",
+								)
+							ConnectionHealth.UNKNOWN -> null
 						},
 					),
 				)
 			}
 		}
 		/*
-		 * The way into the connection manager has to exist before there is anything to manage: on a fresh phone this
-		 * section is only an empty state, and describing a thing the screen offers no way to do is worse than saying it
-		 * twice. The label changes because with nothing saved, "manage" is not what the next tap is.
+		 * The way into the connection manager lives in that header rather than under the rows: on a fresh phone this section
+		 * is only an empty state, and describing a thing with no visible way to do it is worse than saying it twice — but a
+		 * full-height `Button` per group was also a good part of why the screen ran off the bottom. The label changes because
+		 * with nothing saved, "manage" is not what the next tap is.
 		 *
-		 * There is deliberately no separate "check again" link underneath the rows: the probes run when this screen
-		 * appears and again after any action, and the manager behind this link already tests each host on demand.
+		 * There is deliberately no separate "check again" control: the probes run when this screen appears and again after any
+		 * action, and the manager behind that link already tests each host on demand.
 		 */
-		optionsContainer.addView(
-			ScreenUi.linkButton(
-				context,
-				if (connections.isEmpty()) "+ Add an SSH connection" else "+ Manage SSH connections",
-			) {
-				startActivity(Intent(context, SshConnectionsActivity::class.java))
-			},
-		)
 
 		/*
 		 * This phone as one group: Termux is where commands run, and a proot-distro userspace is a choice inside it
 		 * rather than a destination of its own. Splitting them into two sections made the screen read as three ways to
 		 * work when there are two, and pushed the SSH rows off the first screen.
 		 */
-		optionsContainer.addView(ScreenUi.sectionLabel(context, "On this phone"))
+		optionsContainer.addView(
+			sectionHeader(
+				label = "On this phone",
+				trailing = if (checking) ScreenUi.spinner(context, sizeDp = 16) else null,
+				infoBody =
+					"Commands run inside Termux; a Linux distro is a choice within it rather than somewhere else to " +
+						"connect.\n\nCline installs nothing here by itself. Anything that changes the phone is copied for you " +
+						"to paste into Termux, where its download and any questions it asks are visible.",
+			),
+		)
 		val phoneUsable = localReady
 		optionsContainer.addView(
-			optionRow(
-				WorkspaceTarget.Termux,
-				"Termux",
-				ClineHostEngine.DEFAULT_WORKSPACE_ROOT,
+			optionTile(
+				choice = WorkspaceTarget.Termux,
+				title = "Termux",
+				subtitle = ClineHostEngine.DEFAULT_WORKSPACE_ROOT,
+				icon = R.drawable.ic_terminal,
 				enabled = phoneUsable,
-				disabledHint = rowHint(),
+				detailIdPrefix = "termux:",
+				trailing = phoneBlockGlyph(phoneUsable),
 			),
 		)
 		when {
-			checking -> optionsContainer.addView(ScreenUi.body(context, "Checking which distros are installed…"))
-			// No rows and no extra line: there is nothing to list without proot-distro, and the hint under the group says
-			// what would install it.
+			// The header's spinner is the whole message while the probe runs; a line under it would say the same thing twice.
+			checking -> Unit
+			// No rows and no extra line: there is nothing to list without proot-distro, and its chip says what installs it.
 			!environment.prootDistro -> Unit
 			else -> for (distro in environment.distros) {
 				optionsContainer.addView(
-					optionRow(
-						WorkspaceTarget.Distro(distro),
-						distro,
-						"Linux user-space inside Termux",
+					optionTile(
+						choice = WorkspaceTarget.Distro(distro),
+						title = distro,
+						subtitle = "Linux user-space inside Termux",
+						icon = R.drawable.ic_terminal,
 						enabled = phoneUsable,
-						disabledHint = rowHint(),
+						detailIdPrefix = "termux:",
+						trailing = phoneBlockGlyph(phoneUsable),
 					),
 				)
 			}
@@ -494,62 +639,194 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		}
 		if (termuxAbsent) {
 			optionsContainer.addView(termuxTip(context))
-		} else {
-			phoneHint()?.let { hint -> optionsContainer.addView(ScreenUi.hint(context, hint, ScreenUi.MUTED)) }
 		}
 
-		updateUseButton()
+		updateFooter()
 	}
 
 	/**
-	 * One selectable option, or a dimmed one that says what would make it usable.
+	 * One selectable option as a tile: kind glyph, name, one line of substance, status mark on the right.
 	 *
-	 * A greyed row keeps its place in the list rather than disappearing: an option that vanishes reads as a bug, while one
-	 * that stays and explains itself reads as a step. The hint sits under the title in the same column so it lines up with
-	 * the text rather than with the radio button.
+	 * A greyed tile keeps its place in the list rather than disappearing — an option that vanishes reads as a bug, while one
+	 * that stays explains itself. Two things changed from the radio row this replaces:
+	 *
+	 *  - The tile is never Android-disabled. It has to keep receiving taps so a dead end can open its own explanation, which
+	 *    means dimming applies to the text column only: a full-strength alert glyph inside a plain border still reads as
+	 *    *"there is a reason here"*, whereas 40%-alpha everything did not.
+	 *  - The reason is not printed inside the row. With four phone rows and one blocker, an inline hint said the same sentence
+	 *    four times and pushed the SSH options off the first screen. The glyph carries the verdict at a glance, and
+	 *    [detailIdPrefix] names the chip whose sheet explains it.
 	 */
-	private fun optionRow(
+	private fun optionTile(
 		choice: WorkspaceTarget,
 		title: String,
 		subtitle: String,
+		icon: Int,
 		enabled: Boolean = true,
-		disabledHint: String? = null,
+		detailIdPrefix: String? = null,
+		trailing: View? = null,
 	): View {
 		val context = this
-		val row = LinearLayout(context).apply {
+		val tile = LinearLayout(context).apply {
 			orientation = LinearLayout.HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
 			isClickable = true
-			setPadding(0, ScreenUi.dp(context, 6), 0, ScreenUi.dp(context, 6))
-			setOnClickListener { select(choice) }
+			isFocusable = true
+			background = ScreenUi.tileBackground(context, choice == selection)
+			setPadding(
+				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 12),
+				ScreenUi.dp(context, 10),
+				ScreenUi.dp(context, 12),
+			)
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply { topMargin = ScreenUi.dp(context, 8) }
+			setOnClickListener {
+				if (enabled) {
+					select(choice)
+				} else {
+					openDetailFor(this, detailIdPrefix)
+				}
+			}
 		}
-		row.addView(
-			RadioButton(context).apply {
-				// The row owns the tap: a radio button that also handled clicks would fight the parent over which one
-				// ran, and the parent's `select` is what repaints every tick.
-				isClickable = false
-				isChecked = choice == selection
+		tile.addView(ScreenUi.statusIcon(context, icon, if (enabled) ScreenUi.LINK else ScreenUi.MUTED, "", sizeDp = 22))
+
+		val text = LinearLayout(context).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(ScreenUi.dp(context, 12), 0, ScreenUi.dp(context, 6), 0)
+			alpha = if (enabled) 1f else DISABLED_TEXT_ALPHA
+		}
+		val headline = LinearLayout(context).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+		}
+		headline.addView(
+			ScreenUi.body(context, title).apply {
+				setTextColor(Color.WHITE)
+				setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16f)
 			},
 		)
-		row.addView(
-			LinearLayout(context).apply {
-				orientation = LinearLayout.VERTICAL
-				addView(
-					ScreenUi.body(context, title).apply {
-						setTextColor(Color.WHITE)
-						setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16f)
-					},
-				)
-				addView(ScreenUi.body(context, subtitle))
-				if (!enabled && !disabledHint.isNullOrBlank()) {
-					addView(ScreenUi.hint(context, disabledHint, ScreenUi.ERROR))
-				}
+		if (currentChoice == choice) {
+			headline.addView(currentPill(context))
+		}
+		text.addView(headline)
+		text.addView(
+			ScreenUi.body(context, subtitle).apply {
+				maxLines = 2
+				ellipsize = android.text.TextUtils.TruncateAt.END
+			},
+		)
+		tile.addView(text, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+		trailing?.let { tile.addView(it) }
+		// The whole row spoken as one thing: the pill and the glyphs are decoration next to this sentence, because a
+		// screen-reader user should not have to assemble "alpine", "Current", "Linux user-space inside Termux" from three
+		// stops into the single fact a sighted read gives in a glance.
+		tile.contentDescription =
+			listOfNotNull(
+				title.takeIf { it.isNotBlank() },
+				subtitle.takeIf { it.isNotBlank() },
+				"current workspace".takeIf { currentChoice == choice },
+				"not available".takeIf { !enabled },
+			).joinToString(", ")
+		return tile
+	}
+
+	/**
+	 * A group label with room for a trailing spinner and an action, plus an optional info glyph.
+	 *
+	 * The old layout was label, then a sentence of prose, then the rows — three lines before anything tappable in every
+	 * group, twice over. Here the sentence lives behind the glyph and the group's own action (*+ Add*, *Manage*) shares the
+	 * label line, so what someone came to look at is what they see first.
+	 */
+	private fun sectionHeader(
+		label: String,
+		action: View? = null,
+		trailing: View? = null,
+		infoBody: String? = null,
+	): View {
+		val context = this
+		val header = LinearLayout(context).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+			setPadding(0, ScreenUi.dp(context, 22), 0, ScreenUi.dp(context, 2))
+		}
+		header.addView(
+			TextView(context).apply {
+				text = label
+				setTextColor(Color.WHITE)
+				setTypeface(typeface, android.graphics.Typeface.BOLD)
+				setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f)
 			},
 			LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
 		)
-		ScreenUi.setEnabled(row, enabled)
-		return row
+		if (infoBody != null) {
+			header.addView(
+				ScreenUi.iconButton(
+					context,
+					R.drawable.ic_info,
+					"How $label works",
+					tint = ScreenUi.MUTED,
+					glyphDp = 16,
+					targetDp = 34,
+				) { anchor -> DetailSheet.show(anchor, title = label, body = infoBody, tone = ScreenUi.MUTED) },
+			)
+		}
+		trailing?.let { header.addView(it) }
+		action?.let { header.addView(it) }
+		return header
 	}
+
+	/**
+	 * The mark on a phone row that cannot be used: an alert whose words name the build, not just the failure.
+	 *
+	 * For sighted users this is confirmation of what the dimmed tile already said; for TalkBack it is the whole message, so
+	 * it carries [Requirements.shortMessage] — and for the wrong-build case, the thing someone has to hear before hunting for
+	 * a Settings toggle that cannot exist ([termuxWrongBuild]).
+	 *
+	 * A Termux that is simply **absent** gets no glyph. Red means *this phone is refusing you*; what it means here is that an
+	 * app nobody has decided to want yet is missing, and the tiering in [PickerStatus] keeps that state quiet for exactly one
+	 * reason — this is the first screen every new device sees, and a red mark on the group it cannot use yet buries the SSH
+	 * rows that work today. The one-line tip under the group carries it instead, in the accent colour, with the install route.
+	 */
+	private fun phoneBlockGlyph(phoneUsable: Boolean): View? {
+		if (phoneUsable || checking || termuxAbsent) {
+			return null
+		}
+		val description =
+			if (termuxWrongBuild) "This Termux is too old for Cline" else Requirements.shortMessage(blocker)
+		return ScreenUi.statusIcon(this, R.drawable.ic_alert, ScreenUi.ERROR, description)
+	}
+
+	/** One muted line for a group with nothing in it: the empty state, without the paragraph that used to follow it. */
+	private fun emptyRow(text: String): View {
+		val context = this
+		return ScreenUi.body(context, text).apply {
+			setPadding(ScreenUi.dp(context, 4), ScreenUi.dp(context, 8), 0, 0)
+		}
+	}
+
+	/**
+	 * The marker on the row in use right now.
+	 *
+	 * This used to be a line of prose somewhere above the list, true of exactly one row and readable as chrome. On the row
+	 * itself it answers the question this screen actually poses — *which one am I on?* — for the price of eleven sp of type.
+	 */
+	private fun currentPill(context: Context): TextView =
+		TextView(context).apply {
+			text = "Current"
+			setTextColor(ScreenUi.OK)
+			setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+			setTypeface(typeface, android.graphics.Typeface.BOLD)
+			gravity = Gravity.CENTER
+			background = ScreenUi.roundedSurface(context, 999, 0x00000000, ScreenUi.OK)
+			setPadding(ScreenUi.dp(context, 8), 0, ScreenUi.dp(context, 8), 0)
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+				ScreenUi.dp(context, 18),
+			).apply { leftMargin = ScreenUi.dp(context, 8) }
+		}
 
 	private fun select(choice: WorkspaceTarget) {
 		if (choice == selection) {
@@ -597,22 +874,13 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		else -> localReady
 	}
 
-	/** The one line under the phone group, shown only when something about it needs explaining. */
-	private fun phoneHint(): String? = when {
-		checking -> "Checking what Termux can do…"
-		blocker == TermuxBlocker.NONE -> null
-		// Its card is the explanation for a Termux on the wrong build, and it says this in full with two buttons under it.
-		termuxWrongBuild -> null
-		else -> Requirements.shortMessage(blocker)
-	}
-
 	/**
 	 * Whether Termux is not on this phone at all, as opposed to installed and unusable.
 	 *
 	 * The distinction decides how loud the screen gets, because the two states have different audiences: a visitor who has
 	 * never installed Termux is being told about an app they have not decided to want, so [termuxTip] under its own group is
-	 * the whole message. Someone whose phone already has it and still cannot work is in a state they believe is fine — that
-	 * one needs a card saying why ([termuxWrongBuild]).
+	 * the whole message and [PickerStatus] gives them no chip. Someone whose phone already has it and still cannot work is in
+	 * a state they believe is fine — that one needs the red chip and its sheet ([termuxWrongBuild]).
 	 */
 	private val termuxAbsent: Boolean get() = blocker == TermuxBlocker.NOT_INSTALLED
 
@@ -621,8 +889,8 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 *
 	 * `com.termux.permission.RUN_COMMAND` has to be declared by an installed package before Android has anything to ask
 	 * about, and the copy of Termux still on the Google Play Store is a snapshot from before it existed. From here that is
-	 * indistinguishable from having nothing installed, except that the user can see Termux on their home screen — so this
-	 * gets the red card with the release page beside it, rather than a tip about installing something they already have.
+	 * indistinguishable from having nothing installed, except that the user can see Termux on their home screen — so this gets
+	 * the red chip with the release page in its sheet, rather than a tip about installing something they already have.
 	 */
 	private val termuxWrongBuild: Boolean get() = blocker == TermuxBlocker.PERMISSION_UNAVAILABLE
 
@@ -639,16 +907,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			RequirementFixes.openUrl(context, Requirements.TERMUX_GITHUB)
 		}
 
-	/**
-	 * A greyed row's reason, or nothing when something below the group already says it.
-	 *
-	 * Absent Termux is covered by [termuxTip]; a Termux on the wrong build is covered by its red card, which says the same
-	 * one line and adds the buttons. Repeating it under every phone row is how the screen got tall in the first place.
-	 */
-	private fun rowHint(): String? = if (localReady || termuxAbsent || termuxWrongBuild) null else blockedHint()
-
-
-	/** The short reason shown inside a greyed-out row; the full sentence and its buttons live in the card above. */
+	/** The short reason shown in the status line when an action is refused; the fix's buttons live in the chip's sheet. */
 	private fun blockedHint(): String = if (checking) {
 		"Checking what Termux can do…"
 	} else {
@@ -740,106 +999,87 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * The cards under the options: one per unmet requirement, required ones first.
+	 * The chips under the options: one per unmet requirement, required ones first.
 	 *
-	 * Order matters here — a missing Termux makes proot-distro unanswerable, so listing both as separate problems would
-	 * send the user chasing an install button that cannot work until the first thing is fixed. While something is required,
-	 * only that requirement is shown; optional cards appear once commands actually run.
-	 *
-	 * A Termux that is not installed gets no card at all: [termuxTip] under its own group is the whole message, and the
-	 * probe's "checking" line lives there too rather than twice on one screen. A Termux that *is* installed but predates the
-	 * Run Command permission does get one ([termuxWrongBuild]): from the user's side nothing is missing — the app is on their
-	 * home screen — so only a card naming the build explains why every phone workspace is greyed out, and it needs the
-	 * release page as a button because reinstalling is the whole fix.
+	 * Which states earn a chip at all is [PickerStatus]'s decision — including the two that earn none (a probe in flight, and
+	 * a Termux that was never installed, where [termuxTip] is the whole message). That rule lives there so it can be tested;
+	 * this turns the list into pills and wires each one to its sheet.
 	 */
 	private fun renderRequirements() {
+		val context = this
 		requirementsContainer.removeAllViews()
-
-		if (termuxAbsent || checking) {
-			return
-		}
-		if (blocker != TermuxBlocker.NONE) {
-			requirementCard(
-				title = if (termuxWrongBuild) "This Termux is too old for Cline" else "Termux is not ready",
-				message = Requirements.message(blocker, blockerDetail),
-				color = ScreenUi.ERROR,
-				fixes = Requirements.fixes(blocker),
-			)
-			return
-		}
-		for (pkg in TermuxPackage.entries) {
-			if (!environment.has(pkg)) {
-				requirementCard(
-					title = "${pkg.label} is not installed",
-					message = Requirements.missingPackageMessage(pkg),
-					color = ScreenUi.MUTED,
-					fixes = listOf(Fix.COPY_COMMAND),
-					pkg = pkg,
-				)
-			}
-		}
-		val broken = connections.filter { sshHealth[it.id] == ConnectionHealth.BROKEN }
-		if (broken.isNotEmpty()) {
-			requirementCard(
-				title = if (broken.size == 1) "One SSH connection cannot be used" else "${broken.size} SSH connections cannot be used",
-				message =
-					broken.joinToString(" ") { it.destination() } +
-						" did not accept this phone's key. Open “Manage SSH connections” and enter the password once to " +
-						"authorize it — or copy that screen's public key line into the server's authorized_keys.",
-				color = ScreenUi.MUTED,
-				fixes = listOf(Fix.OPEN_SSH_MANAGER),
+		issues = PickerStatus.issues(
+			blocker = blocker,
+			checking = checking,
+			environment = environment,
+			brokenHosts = connections.filter { sshHealth[it.id] == ConnectionHealth.BROKEN }.map { it.destination() },
+			detail = blockerDetail,
+		)
+		for (issue in issues) {
+			requirementsContainer.addView(
+				ScreenUi.issueChip(context, issueGlyph(issue), issueColor(issue), issue.summary) { anchor ->
+					showIssueSheet(anchor, issue)
+				},
 			)
 		}
 	}
 
+	/** Red for something that stops phone work, muted for one option being short of something: the two card tiers, kept. */
+	private fun issueColor(issue: PickerIssue): Int =
+		if (issue.tone == IssueTone.BLOCKER) ScreenUi.ERROR else ScreenUi.MUTED
+
+	private fun issueGlyph(issue: PickerIssue): Int =
+		if (issue.tone == IssueTone.BLOCKER) R.drawable.ic_alert else R.drawable.ic_info
+
 	/**
-	 * One unmet requirement and the buttons that fix it.
+	 * Open the sheet behind a chip — or behind a row that a blocker switched off.
 	 *
-	 * Plain buttons rather than link-styled text: when a card is showing, fixing it *is* the screen's primary action —
-	 * nothing else on it can proceed until it is dealt with.
+	 * [idPrefix] is how a greyed tile finds its explanation: `termux:` for anything in the phone group, `ssh-key:` for a
+	 * connection whose key was refused. When no chip matches there is nothing to explain yet — the probe is still in flight —
+	 * so the status line says that instead of opening an empty sheet.
 	 */
-	private fun requirementCard(
-		title: String,
-		message: String,
-		color: Int,
-		fixes: List<Fix>,
-		pkg: TermuxPackage? = null,
-	) {
-		val context = this
-		val card = ScreenUi.card(context)
-		card.addView(
-			ScreenUi.body(context, title).apply {
-				setTextColor(color)
-				setTypeface(typeface, android.graphics.Typeface.BOLD)
+	private fun openDetailFor(anchor: View, idPrefix: String?) {
+		val issue = idPrefix?.let { prefix -> issues.firstOrNull { it.id.startsWith(prefix) } }
+		if (issue == null) {
+			setStatus(blockedHint(), ScreenUi.MUTED)
+			return
+		}
+		showIssueSheet(anchor, issue)
+	}
+
+	/**
+	 * Show one issue in full: its sentence, the command if it has one, and the buttons that fix it.
+	 *
+	 * The window is tracked rather than fired and forgotten — [onPause] has to close it, and [renderOptions] defers itself
+	 * while it is open (see [pendingRepaint]). Dismissing flushes whatever the poll stacked up in the meantime, so a sheet
+	 * that was open through an install being fixed shows the truth the moment it is closed and reopened.
+	 */
+	private fun showIssueSheet(anchor: View, issue: PickerIssue) {
+		openSheet?.takeIf { it.isShowing }?.dismiss()
+		openSheet = DetailSheet.show(
+			anchor = anchor,
+			title = issue.title,
+			body = issue.body,
+			icon = issueGlyph(issue),
+			tone = issueColor(issue),
+			code = issue.command,
+			actions = issue.fixes.map { fix -> SheetAction(fix.label) { applyFix(fix, packageOf(issue)) } },
+			onDismiss = {
+				openSheet = null
+				if (pendingRepaint) {
+					pendingRepaint = false
+					renderOptions()
+				}
 			},
 		)
-		card.addView(ScreenUi.body(context, message).apply { setPadding(0, ScreenUi.dp(context, 4), 0, 0) })
-		if (fixes.isNotEmpty()) {
-			val actions = LinearLayout(context).apply {
-				// Stacked, not in a row: a permission card carries four of these, and "Copy the command and open Termux"
-				// already overflowed at two. A full-width button is also the thing to tap when it is the only way forward.
-				orientation = LinearLayout.VERTICAL
-				gravity = Gravity.START
-				setPadding(0, ScreenUi.dp(context, 4), 0, 0)
-			}
-			for (fix in fixes) {
-				actions.addView(
-					Button(context).apply {
-						text = fix.label
-						isAllCaps = false
-						background = null
-						setTextColor(ScreenUi.LINK)
-						setOnClickListener { applyFix(fix, pkg) }
-					},
-				)
-			}
-			card.addView(actions)
-		}
-		requirementsContainer.addView(card)
 	}
 
+	/** The package a chip is about, or null when the command its fix copies comes from the blocker instead. */
+	private fun packageOf(issue: PickerIssue): TermuxPackage? =
+		TermuxPackage.entries.firstOrNull { "package:${it.command}" == issue.id }
+
 	/**
-	 * Do what a card's button asked — all of which mean leaving this app for something only the user can do.
+	 * Do what a detail sheet's button asked — all of which mean leaving this app for something only the user can do.
 	 *
 	 * There is nothing to tap to make this screen look again: returning here re-runs the whole check ([onResume]), and a
 	 * package that changes while the screen is open is caught by [termuxChanges]. So no button repeats the probe.
@@ -867,7 +1107,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			// this is the `allow-external-apps` blocker, whose command is the fix.
 			Fix.COPY_COMMAND -> {
 				RequirementFixes.copyAndOpenTermux(this, pkg?.installCommand ?: Requirements.EXTERNAL_APPS_COMMAND)
-				setStatus("Copied. Run it in Termux — this card clears itself when you come back.", ScreenUi.MUTED)
+				setStatus("Copied. Run it in Termux — this chip clears itself when you come back.", ScreenUi.MUTED)
 			}
 			Fix.OPEN_SSH_MANAGER -> startActivity(Intent(this, SshConnectionsActivity::class.java))
 		}
@@ -956,12 +1196,11 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * The project folder as a control rather than a line of text.
+	 * The project folder as a control rather than a line of text: folder glyph, path, and the word *Browse* with a chevron.
 	 *
-	 * A path with a chevron on the end read as part of the paragraph above it, and this is the only way onto a filesystem
-	 * the app cannot reach any other way (see [FolderPickerActivity]) — so it borrows the shape of a button: outlined,
-	 * lifted off the surface, rippled to its own corners, with "Browse" pinned right. The path ellipsises from the front,
-	 * because the tail of it is the part worth checking.
+	 * A path with a chevron on the end read as part of the paragraph above it, and this is the only way onto a filesystem the
+	 * app cannot reach any other way (see [FolderPickerActivity]) — so it borrows the shape of a button: outlined, lifted off
+	 * the surface, rippled to its own corners. The path ellipsises from the front, because the tail is the part worth checking.
 	 */
 	private fun browseButton(context: Context): LinearLayout {
 		val path = TextView(context).apply {
@@ -979,23 +1218,31 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			isFocusable = true
 			background = ScreenUi.boxedSurface(context)
 			setPadding(
-				ScreenUi.dp(context, 16),
 				ScreenUi.dp(context, 14),
-				ScreenUi.dp(context, 12),
-				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 13),
+				ScreenUi.dp(context, 8),
+				ScreenUi.dp(context, 13),
 			)
 			layoutParams =
 				LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-			addView(path)
+			addView(ScreenUi.statusIcon(context, R.drawable.ic_folder, ScreenUi.LINK, "", sizeDp = 20))
+			// Added straight into the row: a weight only stretches along a LinearLayout's own axis, so giving this
+			// `width = 0, weight = 1f` inside a nested *vertical* column made it zero pixels wide and the path vanished.
+			addView(path, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+				leftMargin = ScreenUi.dp(context, 12)
+				rightMargin = ScreenUi.dp(context, 6)
+			})
 			addView(
 				TextView(context).apply {
-					text = "Browse  ›"
+					text = "Browse"
 					setTextColor(ScreenUi.LINK)
 					setTypeface(typeface, android.graphics.Typeface.BOLD)
 					setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-					setPadding(ScreenUi.dp(context, 12), 0, 0, 0)
+					setPadding(ScreenUi.dp(context, 4), 0, 0, 0)
 				},
 			)
+			addView(ScreenUi.statusIcon(context, R.drawable.ic_chevron_right, ScreenUi.LINK, "", sizeDp = 18))
+			contentDescription = "Project folder"
 			setOnClickListener { browseForFolder() }
 		}
 	}
@@ -1132,25 +1379,30 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	private fun beginWork(message: String) {
 		working = true
-		updateUseButton()
+		updateFooter()
 		setStatus(message, ScreenUi.MUTED)
 	}
 
 	private fun endWork() {
 		working = false
-		updateUseButton()
+		updateFooter()
 	}
 
 	/**
-	 * Whether the choice can be saved right now.
+	 * The sticky footer: what is about to be used, and whether it can be used yet.
 	 *
-	 * The button is the only place a user finds out that "Use this workspace" is not available, so it follows every input:
-	 * a command in flight, a probe that has not answered, or a Termux that will not answer at all.
+	 * The summary exists because the folder row scrolls away above the fold on a phone with two distros and a chip, while the
+	 * button that commits that folder stays fixed at the bottom — without it, confirming means trusting something you cannot
+	 * currently see. It ellipsises from the front for the same reason the path does: the tail is the part worth checking.
 	 */
-	private fun updateUseButton() {
-		if (::useButton.isInitialized) {
-			useButton.isEnabled = !working && readyToChoose
+	private fun updateFooter() {
+		if (!::useButton.isInitialized) {
+			return
 		}
+		useButton.isEnabled = !working && readyToChoose
+		val root = selectedRoot.orEmpty().trim().trimEnd('/')
+		destinationView.text = if (root.isEmpty()) label(selection) else "${label(selection)} · $root"
+		destinationView.setTextColor(ScreenUi.MUTED)
 	}
 
 	/**
@@ -1237,9 +1489,34 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		)
 	}
 
+	/**
+	 * Write the status line, with one exception: an empty message means "nothing to report", and while this screen was
+	 * opened for a reason, that reason is what belongs there instead of blank space. Probes clear the line on success (see
+	 * [prefillPath]), which would otherwise blink the explanation out seconds after the user arrived to read it. Any real
+	 * message still wins, and choosing a workspace replaces it with the next thing that needs saying.
+	 */
 	private fun setStatus(message: String, color: Int) {
+		if (message.isBlank() && launchReason != null) {
+			statusView.text = launchReason
+			statusView.setTextColor(ScreenUi.MUTED)
+			return
+		}
 		statusView.text = message
 		statusView.setTextColor(color)
+	}
+
+	/**
+	 * Put [launchReason] on the status line, but only while nothing else is being said there.
+	 *
+	 * This screen is normally a choice; when [MainActivity] opens it because the stored workspace stopped working, it is
+	 * the answer to a problem, and the sentence explaining that must not vanish on the next resume. A probe's own line wins
+	 * — it is fresher, and it names the live blocker rather than the reason someone pressed a button earlier.
+	 */
+	private fun restateReason() {
+		val reason = launchReason ?: return
+		if (statusView.text.isNullOrBlank()) {
+			setStatus(reason, ScreenUi.MUTED)
+		}
 	}
 }
 
