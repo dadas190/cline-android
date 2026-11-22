@@ -180,6 +180,47 @@ describe("createClineCoreAgent", () => {
 		expect(core.displayReads).toBeLessThanOrEqual(readsAfterStart + 2);
 	});
 
+	// A phone pays for every snapshot in full: the host serializes the whole transcript, ships it over
+	// the JS bridge, and the webview re-renders the list. Measured mid-turn that was 8–17 frames per
+	// second at ~50 KB each, which is what made scrolling and typing seize up on a longer chat — even
+	// though most of those events carried nothing new (streamed text goes down the partial channel).
+	it("does not re-post the transcript for an event that changed nothing", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		let snapshots = 0;
+		const stop = store.subscribe(() => {
+			snapshots += 1;
+		});
+		for (let i = 0; i < 5; i += 1) {
+			core.emit(chunkEvent());
+		}
+		await agent.flush();
+		stop();
+
+		expect(snapshots).toBe(0);
+	});
+
+	it("posts the transcript again as soon as a row is new", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		let snapshots = 0;
+		const stop = store.subscribe(() => {
+			snapshots += 1;
+		});
+		core.transcript = [
+			...core.transcript,
+			{ message: { role: "assistant", content: "here you go", id: "a1" } },
+		];
+		core.emit(chunkEvent());
+		await agent.flush();
+		stop();
+
+		expect(snapshots).toBeGreaterThan(0);
+		expect((store.get().clineMessages as HostClineMessage[]).some((m) => m.text === "here you go")).toBe(true);
+	});
+
 	it("sends a follow-up prompt as SendSessionInput", async () => {
 		const { core, agent } = setup();
 		await agent.startTask({ text: "x" });
@@ -209,8 +250,11 @@ describe("createClineCoreAgent", () => {
 		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
 		await agent.flush();
 
-		expect(store.get().turnState).toMatchObject({ phase: "completed" });
+		// A stop is not a finished task: with no completion tool in the transcript the footer offers the
+		// composer, not Start New Task. See `settleTurnEnd`.
+		expect(store.get().turnState).toMatchObject({ phase: "idle" });
 	});
+
 
 	it("does not let a status flip steal a pending approval", async () => {
 		const { core, store, tracker, agent } = setup();
@@ -264,6 +308,120 @@ describe("createClineCoreAgent", () => {
 		expect(core.aborted).toEqual(["sess-1"]);
 		expect(store.get().turnState).toMatchObject({ phase: "resumable" });
 	});
+
+	it("keeps offering Resume through a cancelled turn's teardown events", async () => {
+		const { core, store, tracker, agent } = setup();
+		await agent.startTask({ text: "x" });
+
+		await agent.abortTask("sess-1");
+		expect(tracker.current()).toBe("resumable");
+
+		// The runtime does not go quiet on abort: it drains the turn and republishes `running`, then closes
+		// it with `idle` (and an `ended` whose reason is "aborted"). Following any of those took the footer
+		// off Resume Task — first back to Thinking…, then onto Start New Task, which offers a fresh
+		// conversation for work the user merely interrupted. The desktop host guards the same straggler in
+		// `sdk-session-event-coordinator.ts`.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		core.emit(endedEvent("aborted"));
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "resumable" });
+	});
+
+	it("honours a Cancel pressed before the runtime reports a session id", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const agent = createClineCoreAgent({ core, store, tracker, buildConfig: () => ({}) });
+		// Stands in for the real runtime, where `start` resolves only when the turn ends — so for the first
+		// seconds of a task there is no id to abort, which is exactly when Cancel gets pressed.
+		core.startDelayMs = 40;
+
+		const started = agent.startTask({ text: "write an essay" });
+		await nap(5);
+		await agent.abortTask("");
+
+		expect(core.aborted).toEqual([]);
+		expect(tracker.current()).toBe("resumable");
+
+		// The first envelope reveals the id, and the held cancel fires on it. Following that event's
+		// `running` status would have put Thinking… back over a turn the user had already stopped.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await nap(5);
+
+		expect(core.aborted).toEqual(["sess-1"]);
+		expect(tracker.current()).toBe("resumable");
+		await started;
+	});
+
+	it("does not start a task that was cancelled during its warm-up", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		let releaseWarmup!: () => void;
+		const warmup = new Promise<void>((resolve) => {
+			releaseWarmup = resolve;
+		});
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig: () => ({}),
+			beforeStart: () => warmup,
+		});
+
+		// The MCP/config snapshot at the top of `startTask` takes seconds on a cold boot, and Cancel pressed
+		// in that window has no session to abort. Starting anyway made Cancel look ignored — the run began and
+		// its own events walked the footer off Resume Task, ending on Start New Task.
+		const started = agent.startTask({ text: "write an essay" });
+		await nap(5);
+		await agent.abortTask("");
+		releaseWarmup();
+		const sessionId = await started;
+
+		expect(sessionId).toBe("");
+		expect(core.startInputs).toHaveLength(0);
+		// Nothing reached the runtime, so there is nothing to resume: the composer comes back, and
+		// `TaskService` says why in the transcript.
+		expect(tracker.current()).toBe("idle");
+	});
+
+	it("returns to streaming when the user resumes a cancelled turn", async () => {
+
+
+		const { core, tracker, agent } = setup();
+		await agent.startTask({ text: "x" });
+		await agent.abortTask("sess-1");
+
+		// Holding the cancel phase must not outlive the cancel itself: pressing Resume starts a real turn,
+		// and its Thinking…/Cancel footer has to come back.
+		await agent.sendInput("sess-1", "continue");
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await agent.flush();
+
+		expect(tracker.current()).toBe("streaming");
+	});
+
+	it("offers Start New Task only for a turn that ended with the completion tool", async () => {
+		const { core, store, agent } = setup();
+		core.transcript = [
+			{ message: { role: "user", content: "do the thing", id: "u1" } },
+			{
+				message: {
+					role: "assistant",
+					content: [{ type: "tool_use", id: "c1", name: "submit_and_exit", input: { summary: "all done" } }],
+				},
+			},
+		];
+
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "completed" });
+	});
+
 
 	it("stops listening once the session is stopped", async () => {
 		const { core, agent } = setup();
@@ -334,8 +492,9 @@ describe("createClineCoreAgent", () => {
 		core.duringSend = (emit) => emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
 		await agent.sendInput("sess-1", "again");
 
-		expect(tracker.current()).toBe("completed");
+		expect(tracker.current()).toBe("idle");
 	});
+
 
 	it("keeps a follow-up queued into a running turn streaming", async () => {
 		const core = new FakeCore();
@@ -1051,6 +1210,133 @@ describe("continuing a conversation opened from history", () => {
 
 		await expect(agent.continueStoredSession("gone", "hello?")).rejects.toThrow(/no stored messages/);
 		expect(core.startInputs).toHaveLength(0);
+	});
+});
+
+
+/**
+ * The SDK agent answers with a text block and stops; nothing in the transcript says "this was the answer".
+ * Desktop infers it at turn end (`message-translator.ts`, its `done` handler): the last text row is retagged
+ * in place — same `ts`, so the webview upserts it — into a completion row, which is the green box. Android has
+ * to make the same inference or an ordinary reply ends with no final-message visual at all.
+ */
+describe("the final message of a turn that just stops", () => {
+	const quietTranscript = (): DisplayMessageLike[] => [entry("user", "the prompt"), entry("assistant", "All done.")];
+	const idleEvent = { type: "status", payload: { sessionId: "sess-1", status: "idle" } } as const;
+	const runningEvent = { type: "status", payload: { sessionId: "sess-1", status: "running" } } as const;
+
+	const rowsOf = (store: ReturnType<typeof streamSetup>["store"]): HostClineMessage[] =>
+		store.get().clineMessages as HostClineMessage[];
+	const tail = (store: ReturnType<typeof streamSetup>["store"]): HostClineMessage | undefined => {
+		const rows = rowsOf(store);
+		return rows[rows.length - 1];
+	};
+
+	it("marks a plain-text answer as the final message once the turn ends", async () => {
+		const { core, store, agent } = streamSetup({ transcript: quietTranscript() });
+
+		await agent.startTask({ text: "the prompt" });
+		core.emit(idleEvent);
+		await agent.flush();
+
+		expect(rowsOf(store).map((row) => row.say)).toEqual(["task", "completion_result"]);
+		expect(tail(store)?.text).toBe("All done.");
+	});
+
+	it("does not crown a paragraph the model is still writing", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		core.startDelayMs = 60;
+		core.duringStart = (emit) => {
+			core.transcript = quietTranscript();
+			emit(contentStart({ type: "content_start", contentType: "text", text: "All done." }));
+		};
+
+		const running = agent.startTask({ text: "the prompt" });
+		await nap(15);
+
+		// Mid-turn the row is what it always was. Promoting here would put a completion box over work that has
+		// not finished, on a runtime that is still streaming into it.
+		expect(tail(store)?.say).toBe("text");
+
+		await running;
+		core.emit(idleEvent);
+		await agent.flush();
+		expect(tail(store)?.say).toBe("completion_result");
+	});
+
+	it("leaves a cancelled turn's unfinished sentence alone", async () => {
+		const { core, store, tracker, agent } = streamSetup({ transcript: quietTranscript() });
+
+		await agent.startTask({ text: "the prompt" });
+		core.emit(runningEvent);
+		await agent.abortTask("sess-1");
+		await agent.flush();
+
+		// The user stopped this one; nothing ended, and a green box would claim otherwise.
+		expect(tracker.current()).toBe("resumable");
+		expect(tail(store)?.say).toBe("text");
+	});
+
+	it("gives every turn its own box and keeps the earlier ones", async () => {
+		const { core, store, agent } = streamSetup({ transcript: quietTranscript() });
+
+		await agent.startTask({ text: "the prompt" });
+		core.emit(idleEvent);
+		await agent.flush();
+
+		core.transcript = [...quietTranscript(), entry("user", "and now?"), entry("assistant", "Second answer.")];
+		await agent.sendInput("sess-1", "and now?");
+		core.emit(idleEvent);
+		await agent.flush();
+
+		// Each turn's ending promotes its own row, and the first must survive the second: the transcript still
+		// calls it `text`, so a snapshot that forgot the retag would strip boxes off history as it grows.
+		expect(rowsOf(store).filter((row) => row.say === "completion_result").map((row) => row.text)).toEqual([
+			"All done.",
+			"Second answer.",
+		]);
+	});
+
+	it("spells the plan-mode answer the way the webview's plan box reads", async () => {
+		const { core, store, agent } = streamSetup({ transcript: quietTranscript() });
+		store.patch({ mode: "plan" });
+
+		await agent.startTask({ text: "the prompt" });
+		core.emit(idleEvent);
+		await agent.flush();
+
+		expect(tail(store)?.say).toBe("plan_completion_result");
+	});
+
+	it("does not add a second box to a turn that ended with the completion tool", async () => {
+		const { core, store, agent } = streamSetup({
+			transcript: [
+				entry("user", "the prompt"),
+				entry("assistant", [{ type: "tool_use", id: "t1", name: "submit_and_exit", input: { summary: "Bye." } }]),
+			],
+		});
+
+		await agent.startTask({ text: "the prompt" });
+		core.emit(idleEvent);
+		await agent.flush();
+
+		const boxes = rowsOf(store).filter((row) => row.say === "completion_result");
+		expect(boxes).toHaveLength(1);
+		expect(boxes[0]?.text).toBe("Bye.");
+	});
+
+	it("shows the box again when the conversation is reopened from history", async () => {
+		const { core, agent } = setup();
+		core.transcript = quietTranscript();
+		if (!agent.readSessionTranscript) {
+			throw new Error("opening a stored conversation needs the session-store surface");
+		}
+
+		// The retag is not in what the runtime stored, so reopening has to infer it again — otherwise the answer
+		// loses its box the moment the user leaves and comes back.
+		const opened = await agent.readSessionTranscript("old");
+		expect(opened[opened.length - 1]?.say).toBe("completion_result");
+		expect(opened[opened.length - 1]?.text).toBe("All done.");
 	});
 });
 

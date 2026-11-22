@@ -138,6 +138,11 @@ export class HistoryService {
 		// A fence bump, not an empty list: same-epoch webview merges only add rows, so a replacement
 		// transcript cannot be published any other way.
 		this.deps.store.beginTranscript({ clineMessages: [...rows], queuedPrompts: [] });
+		// `idle` is the truthful phase here (no turn in flight, nothing pending) and the composer accepts a typed
+		// follow-up at idle over a transcript — see `turnAllowsFollowup` in the webview's useMessageHandlers. Do
+		// not "fix" an unresponsive input by moving this to `awaiting_followup`: that phase maps to
+		// KeepAlive.WAITING_FOR_USER, so simply opening a conversation from history would start the foreground
+		// service and pin "Waiting for your answer" over a task that is not running.
 		this.deps.tracker.idle();
 		this.deps.events.emit("chatButtonClicked");
 		this.deps.onOpenStoredSession?.(id);

@@ -16,7 +16,15 @@
  */
 
 import { primaryWorkspaceRoot, type HostStateStore } from "../rpc/host-state";
-import { displayUserText, projectDisplayMessages, type DisplayMessageLike, type HostClineMessage } from "./display-mapping";
+import {
+	displayUserText,
+	projectDisplayMessages,
+	retagCompletionRows,
+	turnFinalSay,
+	turnFinalTextTs,
+	type DisplayMessageLike,
+	type HostClineMessage,
+} from "./display-mapping";
 import type { HostSessionHistoryRecord } from "./history";
 import { PartialStream } from "./partial-stream";
 import { isPendingAskPhase, type TurnPhase, type TurnTracker } from "./turn-tracker";
@@ -181,7 +189,19 @@ export interface ClineCoreAgent extends AgentClient {
  * them untouched instead would hand raw envelopes to host subscribers, whose switches would miss
  * silently — the mismatch this normalization exists to prevent.
  */
+/**
+ * The runtime's own end reason -> the footer's phase.
+ *
+ * A session that *ends* (as opposed to an interactive turn going idle) is one the user cannot continue:
+ * if it was stopped, nothing finished and Resume Task is the honest offer; if it ran out, the only move is
+ * a new task. `classifyEnd` overrides this where a host knows its runtime's vocabulary better.
+ */
+export function phaseForEndReason(reason: string): TurnPhase {
+	return reason === "aborted" || reason === "cancelled" ? "resumable" : "completed";
+}
+
 export function toHostEvent(envelope: CoreSessionEventLike | undefined): AgentEvent | undefined {
+
 	const payload = asRecord(envelope?.payload);
 	if (!payload) {
 		return undefined;
@@ -295,6 +315,40 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 */
 	let turnInFlight = false;
 	/**
+	 * Whether the current turn ended with a final message (the completion tool), as read from the latest
+	 * projection (`ProjectedTranscript.completedThisTurn`).
+	 */
+	let completionSeenThisTurn = false;
+	/**
+	 * The user pressed Cancel, and nothing has started work since.
+	 *
+	 * A cancelled turn keeps talking for a moment: the runtime drains it and republishes `running`, then
+	 * `idle` (and an `ended` whose reason is "aborted"). Following any of those would take the footer off
+	 * Resume Task — first back to Thinking, then to Start New Task, which offers a fresh conversation for
+	 * work that is merely interrupted. The desktop host guards the same straggler in
+	 * `sdk-session-event-coordinator.ts`; here it is one flag, cleared by anything that genuinely starts
+	 * work again (`startTask`, a follow-up) or leaves the conversation (`retireActiveSession`).
+	 */
+	let awaitingResume = false;
+	/**
+	 * A Cancel that arrived before there was a session id to abort.
+	 *
+	 * `core.start()` resolves only when the turn ends, so for the first seconds of a task neither this
+	 * adapter nor `TaskService` has an id, and a Cancel pressed in that window aborted nothing: the run
+	 * carried on, and its own events later walked the footer off Resume Task — Thinking…, then the end of
+	 * the turn. The intent is held here and applied the moment an event reveals the id.
+	 */
+	let pendingStartAbort = false;
+	/** Bumped by every `startTask`, so a Cancel that lands during its warm-up can be matched to it. */
+	let startGeneration = 0;
+	/**
+	 * Which `startTask` a Cancel found nothing to abort while it was still warming up. Compared against
+	 * `startGeneration` when that start resumes, so the task is never started against the user's wishes —
+	 * and so a Cancel pressed on an idle screen cannot poison the next task.
+	 */
+	let cancelledStartGeneration = -1;
+
+	/**
 	 * The session this adapter deliberately left, whose events must be ignored.
 	 *
 	 * Stopping an interactive session does not silence it. On device its teardown arrived as a `status`
@@ -320,12 +374,27 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * reads belong to the same conversation.
 	 */
 	let rowIdentity = new Map<string, number>();
+	/**
+	 * Rows retagged into a completion row, `ts` -> the `say` chosen when their turn ended.
+	 *
+	 * The runtime transcript keeps calling them `text`, so this has to be re-applied to every snapshot: a box
+	 * that only lived until the next refresh would disappear from earlier answers as the conversation grew.
+	 * The mode is captured at promotion time, so switching plan/act afterwards cannot restyle an old answer.
+	 */
+	let finalRowRetags = new Map<number, string>();
+	/** The row promoted for the turn in flight; a new turn starts the search over. */
+	let promotedFinalTsThisTurn: number | undefined;
 
 	/** Forget everything about the conversation being shown; the next one starts from nothing. */
 	const forgetTranscript = (): void => {
 		lastProjected = [];
 		rowIdentity = new Map();
 		streamedRows.length = 0;
+		finalRowRetags = new Map();
+		promotedFinalTsThisTurn = undefined;
+		// The next conversation's snapshot must reach the screen even if its rows happen to compose to
+		// what the last one published (`snapshotSignature` is the only thing gating a patch).
+		lastSnapshotSignature = "";
 	};
 
 	/** Unique and strictly increasing — the webview identifies rows by `ts`. */
@@ -497,7 +566,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// prompt row and a refresh never clears it (see `doRefresh`), so this only holds before any task at
 		// all. Host rows (a pending approval) aren't ordered relative to the transcript, so those go out.
 		if (projected.length === 0) {
-			return [...closedRows, ...hostRows];
+			return retagCompletionRows([...closedRows, ...hostRows], finalRowRetags);
 		}
 		const out: HostClineMessage[] = [...projected];
 		for (const row of partial.current()) {
@@ -515,8 +584,45 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				out.push(row);
 			}
 		}
-		return hostRows.length > 0 ? [...out, ...hostRows] : out;
+		return retagCompletionRows(hostRows.length > 0 ? [...out, ...hostRows] : out, finalRowRetags);
 	};
+
+	/**
+	 * Everything a snapshot carries except text that is still arriving.
+	 *
+	 * Streaming rows go down the dedicated partial channel, so a refresh whose projection has not
+	 * moved since the last patch brings nothing new to the screen — yet each one used to re-serialize
+	 * and post the entire transcript. Measured on a phone mid-turn: 8–17 frames per second at ~50 KB
+	 * each (500–950 KB/s), growing with the conversation. The webview parses every frame and re-renders
+	 * the whole list, which is what made scrolling and typing seize up after a few turns.
+	 *
+	 * Rows still streaming are excluded because their text is on screen already; when the block ends,
+	 * the projection takes it over and this signature moves. The row payload is compared in full (less
+	 * `seq`/`epoch`, which are per-publish bookkeeping) so a change to any field — command completion,
+	 * an image, a tool row's state — forces the snapshot through.
+	 */
+	const snapshotSignature = (rows: readonly HostClineMessage[]): string => {
+		const streaming = new Set(partial.current().map((row) => Number(row.ts)));
+		let out = "";
+		for (const row of rows) {
+			if (streaming.has(Number(row.ts))) {
+				continue;
+			}
+			// `unknown` first: `HostClineMessage` is an interface, so it has no implicit index signature.
+			const { seq: _seq, epoch: _epoch, ...content } = row as unknown as Record<string, unknown>;
+
+			out += `${JSON.stringify(content)}\n`;
+		}
+		return out;
+	};
+	let lastSnapshotSignature = "";
+
+	/**
+	 * Whether the turn is over without having produced its own final-message row: stopped mid-stream, blocked on
+	 * an ask, cancelled, or ended by the completion tool all answer "no".
+	 */
+	const turnEndedQuietly = (): boolean =>
+		!turnInFlight && !awaitingResume && !completionSeenThisTurn && !isPendingAskPhase(tracker.current());
 
 	const doRefresh = async (): Promise<void> => {
 		if (!sessionId) {
@@ -546,7 +652,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			cwd: primaryWorkspaceRoot(store.get()),
 		});
 		seq = projected.nextSeq;
+		// Whether this turn finished with a final message is a property of the transcript, so it is read
+		// here rather than guessed from events — and before any early return below, or a quiet turn would
+		// report whatever the previous one ended with.
+		completionSeenThisTurn = projected.completedThisTurn;
 		// A turn that has not persisted anything yet reads back empty — display messages land at
+
 		// `iteration_end`. Overwriting with nothing would erase the prompt row this adapter put on screen at
 		// start, and `composeMessages` holds streamed rows back while the projection is empty (their
 		// wall-clock `ts` would sort them above the prompt). Together that made every reply invisible until
@@ -556,7 +667,30 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		}
 		// Whatever this read did not take over is as finished as it is going to get, so it stops being
 		// published as a streaming row. Collected before the patch: the snapshot has to carry the correction.
-		store.patch({ clineMessages: composeMessages(lastProjected, collectStaleRows()) });
+		const closing = collectStaleRows();
+		let composed = composeMessages(lastProjected, closing);
+		// A turn that stopped on plain text still ended with a final message, so crown its last text row the
+		// completion row — the same inference desktop's `done` handler makes, and the only way an ordinary reply
+		// gets the "Completed" box. Gated on the turn being genuinely over: mid-stream, blocked on an ask,
+		// cancelled, or ended by the completion tool (which already rendered its own box) must not promote.
+		if (turnEndedQuietly()) {
+			const finalTs = turnFinalTextTs(composed);
+			if (finalTs !== undefined && finalTs !== promotedFinalTsThisTurn) {
+				const say = turnFinalSay(store.get().mode);
+				promotedFinalTsThisTurn = finalTs;
+				finalRowRetags.set(finalTs, say);
+				composed = composed.map((row) => (row.ts === finalTs && row.say === "text" ? { ...row, say } : row));
+			}
+		}
+		// Skip the snapshot when only in-flight text moved — see `snapshotSignature`. A row closing for
+		// good is part of `composed` and was excluded while it streamed, so a correction always changes
+		// the signature and never gets swallowed here.
+		const signature = snapshotSignature(composed);
+		if (signature === lastSnapshotSignature) {
+			return;
+		}
+		lastSnapshotSignature = signature;
+		store.patch({ clineMessages: composed });
 		if (projected.unrenderedToolResults > reportedToolResults) {
 			reportedToolResults = projected.unrenderedToolResults;
 			// Intentional, but it should not be mysterious: a turn of reads and edits shows the
@@ -586,6 +720,29 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		}, 0);
 	};
 
+	/**
+	 * Where the footer sits once a turn stops, mirroring the desktop's turn-end rule
+	 * (`sdk-session-event-coordinator.ts`): a cancelled turn stays resumable, a turn blocked on an ask keeps
+	 * that phase, and "Start New Task" is offered only for a turn that ended with the completion tool — a
+	 * model that simply stopped talking has not finished anything.
+	 *
+	 * The plain-stop case lands on `idle` rather than desktop's `awaiting_followup`. The composer is the
+	 * same either way (`buttonConfig.ts` gives neither a primary button, and `useMessageHandlers.ts` accepts
+	 * input in both), but on Android `awaiting_followup` additionally means "keep the foreground service up
+	 * and post a 'Cline has a question' heads-up", which would fire after every ordinary reply. `idle` is
+	 * also what opening a stored task publishes for this same situation, so the two agree.
+	 */
+	const settleTurnEnd = (): void => {
+		if (awaitingResume || isPendingAskPhase(tracker.current())) {
+			return;
+		}
+		if (completionSeenThisTurn) {
+			tracker.turnCompleted();
+		} else {
+			tracker.idle();
+		}
+	};
+
 	const handleEvent = (event: AgentEvent): void => {
 		switch (event.type) {
 			case "ended":
@@ -593,7 +750,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// final snapshot cannot carry a half-finished paragraph alongside the real one.
 				turnInFlight = false;
 				partial.reset();
-				tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? "completed");
+				if (!awaitingResume) {
+					tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? phaseForEndReason(event.payload.reason));
+				}
+
 				void doRefresh();
 				return;
 			case "status": {
@@ -607,12 +767,17 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// it is owed no more.
 					turnInFlight = false;
 					partial.reset();
-					if (!isPendingAskPhase(tracker.current())) {
-						tracker.setPhase("completed");
-					}
+					settleTurnEnd();
 					void doRefresh();
 				} else if (status === "running" || status === "starting") {
+					if (awaitingResume) {
+						// A cancelled turn draining, not a new one starting: following it would put
+						// Thinking… and Cancel back over work the user already stopped.
+						scheduleRefresh();
+						return;
+					}
 					turnInFlight = true;
+
 					if (isPendingAskPhase(tracker.current())) {
 						scheduleRefresh();
 					} else {
@@ -623,6 +788,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				}
 				return;
 			}
+
 			case "stream_delta":
 				partial.delta(event.payload.kind, event.payload.chunk, event.payload.accumulated);
 				return;
@@ -652,6 +818,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// gets this far is not the abandoned one (that case returned above), so the fence moves on.
 				sessionId = eventSessionId;
 				abandonedSessionId = null;
+				if (pendingStartAbort) {
+					pendingStartAbort = false;
+					// Cancel was pressed before there was an id to abort. Honour it now, or the turn runs to
+					// completion under a footer that already says Resume Task.
+					void Promise.resolve(core.abort(sessionId)).catch(() => undefined);
+				}
+
 			}
 		}
 		const mapped = toHostEvent(envelope);
@@ -670,7 +843,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * `abandonedSessionId` filters.
 	 */
 	const retireActiveSession = async (): Promise<void> => {
+		// Leaving a conversation ends any cancel claim on it, wherever the next one starts.
+		awaitingResume = false;
+
+		pendingStartAbort = false;
 		if (!sessionId) {
+
 			return;
 		}
 		const previous = sessionId;
@@ -702,7 +880,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		attachments?: { images?: string[]; files?: string[] },
 	): Promise<void> => {
 		turnInFlight = true;
+		// Anything the user sends from here on is a new turn: the previous one's final message and any
+		// cancel that preceded it stop governing what the footer says.
+		completionSeenThisTurn = false;
+
+		awaitingResume = false;
+		// A fresh turn looks for its own final row; the last one's box stays where it is.
+		promotedFinalTsThisTurn = undefined;
 		const feedbackText = displayUserText(text);
+
 		if (feedbackText.length > 0) {
 			const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: "user_feedback", text: feedbackText };
 			lastProjected = [...lastProjected, feedbackRow];
@@ -728,17 +914,31 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// The reply finished while we were awaiting it and nothing else claimed the boundary: land the phase now, or
 		// the footer keeps showing Thinking… + Cancel for a turn that is already over.
 		if (!turnInFlight && tracker.current() === "streaming") {
-			tracker.turnCompleted();
+			settleTurnEnd();
 		}
 		scheduleRefresh();
-	};
 
+	};
 
 	return {
 		async startTask(input: StartTaskInput): Promise<string> {
+			const generation = ++startGeneration;
 			// Before the config is read: `buildConfig()` snapshots the MCP tool cache, which boot may still be filling. Never
 			// let a hook's failure cost the user their message.
 			await options.beforeStart?.().catch(() => undefined);
+			if (cancelledStartGeneration === generation) {
+				// Cancelled during the warm-up above — after the RPC cleared the transcript, before there was a
+				// session to abort. Starting anyway is what made Cancel look ignored: the run began seconds later
+				// and its own events walked the footer off Resume Task, ending on Start New Task for work nobody
+				// let run. Nothing reached the runtime, so there is nothing to resume either — the composer is
+				// what the user needs back, and `TaskService` says so in the transcript.
+				cancelledStartGeneration = -1;
+				awaitingResume = false;
+				forgetTranscript();
+				partial.reset();
+				tracker.idle();
+				return "";
+			}
 			// Interactive sessions outlive their turn, so the conversation being left still holds a live session.
 			await retireActiveSession();
 			// A new session is a new conversation: drop the previous one's cached transcript and row
@@ -746,6 +946,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// `lastProjected` — the conversation the user just cleared — back onto the screen.
 			forgetTranscript();
 			partial.reset();
+			completionSeenThisTurn = false;
+			awaitingResume = false;
+			pendingStartAbort = false;
+
 			// Put the prompt on screen now, the way the desktop does. Until the transcript's first read there
 			// is nothing to anchor a row, so whatever publishes next — an approval card, a streamed paragraph —
 			// takes the top slot and keeps it: same-epoch webview merges never reorder. `adoptTs` hands this id
@@ -851,7 +1055,20 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		},
 
 		async abortTask(id: string): Promise<void> {
-			await Promise.resolve(core.abort(id));
+			// Before the abort resolves: its own teardown events (a trailing `running`, then `idle`, and an
+			// `ended` with reason "aborted") must not move the phase off Resume Task. See `awaitingResume`.
+			awaitingResume = true;
+			const target = id || sessionId || "";
+			if (target) {
+				await Promise.resolve(core.abort(target));
+			} else {
+				// Nothing to abort yet, and both windows for that are remembered rather than dropped: the runtime
+				// has started but no envelope has revealed its id (`pendingStartAbort`), or `startTask` is still in
+				// its warm-up (`cancelledStartGeneration`), where that start declines to run at all.
+				pendingStartAbort = true;
+				cancelledStartGeneration = startGeneration;
+			}
+
 			tracker.turnAborted();
 			await doRefresh();
 		},
@@ -871,7 +1088,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// Its teardown events keep arriving after the stop; see `abandonedSessionId`.
 			abandonedSessionId = id;
 			partial.reset();
+			completionSeenThisTurn = false;
+
+			awaitingResume = false;
+			pendingStartAbort = false;
 			// The cleared conversation must not survive in the cache: a later partial patch composes
+
 			// `lastProjected`, and same-epoch webview merges mean those rows would never go away again.
 			forgetTranscript();
 		},
@@ -913,10 +1135,24 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			seq = projected.nextSeq;
 			rowIdentity = identity;
 			streamedRows.length = 0;
-			if (projected.messages.length > 0) {
-				lastProjected = projected.messages;
+			// A new conversation, so a fresh set of completion retags — and a saved one ends where it ended: if
+			// its last row is a finished answer, that *was* the final message, and reopening it must show the box
+			// the turn showed live (desktop persists the retag; here it has to be inferred again). A transcript
+			// whose last turn already carries a completion-tool row gets no second box.
+			finalRowRetags = new Map();
+			promotedFinalTsThisTurn = undefined;
+			if (!projected.completedThisTurn) {
+				const storedFinalTs = turnFinalTextTs(projected.messages);
+				if (storedFinalTs !== undefined) {
+					promotedFinalTsThisTurn = storedFinalTs;
+					finalRowRetags.set(storedFinalTs, turnFinalSay(store.get().mode));
+				}
 			}
-			return projected.messages;
+			const messages = retagCompletionRows(projected.messages, finalRowRetags);
+			if (messages.length > 0) {
+				lastProjected = messages;
+			}
+			return messages;
 		},
 
 		async deleteSession(id: string): Promise<boolean> {

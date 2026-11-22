@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { projectDisplayMessages, type DisplayMessageLike } from "../src/agent/display-mapping";
+import {
+	projectDisplayMessages,
+	retagCompletionRows,
+	turnFinalSay,
+	turnFinalTextTs,
+	type DisplayMessageLike,
+	type HostClineMessage,
+} from "../src/agent/display-mapping";
 
 const textBlock = (text: string) => ({ type: "text", text });
 const entry = (
@@ -27,6 +34,55 @@ describe("projectDisplayMessages", () => {
 		expect(messages.map((m) => m.say)).toEqual(["task", "text", "user_feedback"]);
 		expect(messages.map((m) => m.type)).toEqual(["say", "say", "say"]);
 	});
+
+	it("renders the completion tool as a completion row and marks the turn finished", () => {
+		const projected = projectDisplayMessages(
+			[
+				entry("user", "build a parser"),
+				entry("assistant", [
+					{ type: "tool_use", id: "c1", name: "submit_and_exit", input: { summary: "parser shipped" } },
+				]),
+			],
+			opts,
+		);
+
+		// The completion tool's payload is the final message, not a "wants to execute" row; recording it is
+		// what makes the footer offer Start New Task instead of a plain composer.
+		expect(projected.messages.map((m) => m.say)).toEqual(["task", "completion_result"]);
+		expect(projected.messages[1]?.text).toBe("parser shipped");
+		expect(projected.completedThisTurn).toBe(true);
+	});
+
+	it("reads the legacy attempt_completion name and its `result` field, JSON-encoded or not", () => {
+		const projected = projectDisplayMessages(
+			[
+				entry("user", "x"),
+				entry("assistant", [
+					{ type: "tool_use", id: "c1", name: "attempt_completion", input: '{"result":"done"}' },
+				]),
+			],
+			opts,
+		);
+
+		expect(projected.messages[1]).toMatchObject({ say: "completion_result", text: "done" });
+		expect(projected.completedThisTurn).toBe(true);
+	});
+
+	it("forgets a completion once the user sends another message", () => {
+		const projected = projectDisplayMessages(
+			[
+				entry("user", "first"),
+				entry("assistant", [{ type: "tool_use", id: "c1", name: "submit_and_exit", input: { summary: "one" } }]),
+				entry("user", "and now refactor it"),
+				entry("assistant", [textBlock("looking into it")]),
+			],
+			opts,
+		);
+
+		// A completion three turns ago says nothing about whether the current turn finished.
+		expect(projected.completedThisTurn).toBe(false);
+	});
+
 
 	it("strips the runtime's <user_input> envelope from user rows", () => {
 		// Every prompt is persisted wrapped (the durable record of the mode it was sent in), and a WebView renders
@@ -594,3 +650,49 @@ describe("adopting the id of a streamed row", () => {
 });
 
 });
+
+/**
+ * A turn that ends on plain text has no completion-tool call, so the host retags its last text row into the
+ * completion row — what desktop's `done` handler does, and the only way an ordinary reply gets the "Completed"
+ * box. The two helpers below are the whole rule; the adapter decides when to apply them.
+ */
+describe("the inferred final message", () => {
+	const row = (over: Partial<HostClineMessage> & { ts: number }): HostClineMessage => ({ type: "say", ...over });
+
+	it("takes the last finalized text row", () => {
+		const rows = [row({ ts: 1, say: "task", text: "do it" }), row({ ts: 2, say: "text", text: "All done." })];
+		expect(turnFinalTextTs(rows)).toBe(2);
+	});
+
+	it("refuses a row that is not the answer", () => {
+		// Still streaming: the model has not finished, so nothing has ended.
+		expect(turnFinalTextTs([row({ ts: 1, say: "text", text: "Half a tho", partial: true })])).toBeUndefined();
+		// A tool row last: the turn stopped on work, not on an answer.
+		expect(
+			turnFinalTextTs([
+				row({ ts: 1, say: "text", text: "Let me check." }),
+				row({ ts: 2, say: "command", text: "ls" }),
+			]),
+		).toBeUndefined();
+		// An empty paragraph is not a final message either.
+		expect(turnFinalTextTs([row({ ts: 1, say: "text", text: "   " })])).toBeUndefined();
+		// A thinking block last: reasoning was never the reply.
+		expect(turnFinalTextTs([row({ ts: 1, say: "reasoning", text: "hmm" })])).toBeUndefined();
+		expect(turnFinalTextTs([])).toBeUndefined();
+	});
+
+	it("rewrites only the mapped row, in the spelling the mode asks for", () => {
+		const rows = [row({ ts: 1, say: "task", text: "do it" }), row({ ts: 2, say: "text", text: "All done." })];
+
+		expect(retagCompletionRows(rows, new Map([[2, turnFinalSay("act")]])).map((r) => r.say)).toEqual([
+			"task",
+			"completion_result",
+		]);
+		expect(retagCompletionRows(rows, new Map([[2, turnFinalSay("plan")]]))[1]?.say).toBe("plan_completion_result");
+		// Nothing mapped, nothing changed — and the rows themselves are not mutated, since the caller's
+		// projection is reused by the next snapshot.
+		expect(retagCompletionRows(rows, new Map()).map((r) => r.say)).toEqual(["task", "text"]);
+		expect(rows[1]?.say).toBe("text");
+	});
+});
+

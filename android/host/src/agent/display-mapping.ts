@@ -17,7 +17,77 @@
  * render nothing — see `unrenderedToolResults`.
  */
 
-import { buildToolRow, isCommandTool, isUserInteractionTool } from "./tool-row";
+import { asRecord, buildToolRow, isCommandTool, isUserInteractionTool, stringField } from "./tool-row";
+
+/**
+ * The tool that closes a run with a final message, plus the legacy `attempt_completion` name older
+ * transcripts still carry (the same pair the desktop host matches in `isCompletionTool`).
+ */
+const COMPLETION_TOOL_NAMES = new Set(["submit_and_exit", "attempt_completion"]);
+
+export function isCompletionToolName(toolName: string | undefined): boolean {
+	return toolName !== undefined && COMPLETION_TOOL_NAMES.has(toolName);
+}
+
+/**
+ * The final message itself: `submit_and_exit` puts it in `summary`, `attempt_completion` in `result`.
+ * Either way it is what the green completion box shows.
+ */
+function completionResultText(input: unknown): string {
+	const parsed = asRecord(input);
+	return stringField(parsed, "summary") ?? stringField(parsed, "result") ?? "";
+}
+
+/**
+ * The `say` a turn that ended on plain text is retagged to, per chat mode.
+ *
+ * Desktop picks between the same two (`message-translator.ts`, its `done` handler): act gets the green
+ * completion box, plan gets the yellow plan-answer box.
+ */
+export function turnFinalSay(mode: "plan" | "act"): string {
+	return mode === "plan" ? "plan_completion_result" : "completion_result";
+}
+
+/**
+ * The row a finished turn ended with, when it ended on plain text instead of the completion tool.
+ *
+ * The SDK agent answers with a text block and stops; there is no `submit_and_exit` call whose payload could
+ * become the final message, so nothing on the transcript says "this was the answer". Desktop papers over that
+ * in its `done` handler by retagging the turn's last text row *in place* — same `ts`, so the message store and
+ * the webview reducer upsert it — into a completion row. Without the same move here, an ordinary reply on the
+ * phone ends with no final-message visual at all while the identical reply in VS Code shows the green box.
+ *
+ * Only a finalized, non-empty text row that is genuinely last qualifies: a turn that stopped on a tool row, an
+ * error, or mid-stream leaves the tail as it is.
+ */
+export function turnFinalTextTs(rows: readonly HostClineMessage[]): number | undefined {
+	const tail = rows[rows.length - 1];
+	if (!tail || tail.type !== "say" || tail.say !== "text" || tail.partial === true || !tail.text?.trim()) {
+		return undefined;
+	}
+	return tail.ts;
+}
+
+/**
+ * Rewrite the rows a turn ended on into their completion row, keeping every other row untouched.
+ *
+ * The runtime transcript still calls these rows `text`, so every projection would undo the retag — including
+ * one for a turn that ended several messages ago, whose box would then vanish mid-conversation. That is why the
+ * caller keeps the mapping for the life of the conversation rather than applying it only at the turn boundary.
+ */
+export function retagCompletionRows(
+	rows: readonly HostClineMessage[],
+	retags: ReadonlyMap<number, string>,
+): HostClineMessage[] {
+	if (retags.size === 0) {
+		return [...rows];
+	}
+	return rows.map((row) => {
+		const say = retags.get(row.ts);
+		return say !== undefined && row.say === "text" ? { ...row, say } : row;
+	});
+}
+
 
 /**
  * Delete `<tag>…</tag>` elements including their content.
@@ -176,7 +246,15 @@ export interface ProjectedTranscript {
 	 * than silent so a transcript of mostly reads is visible in logs.
 	 */
 	unrenderedToolResults: number;
+	/**
+	 * Whether the conversation's last turn ended with the completion tool — i.e. whether the agent
+	 * actually finished, as opposed to simply stopping mid-conversation. "Start New Task" belongs to
+	 * the first case only; the desktop host applies the same test (`wasAttemptCompletionSeen()` in
+	 * `apps/vscode/src/sdk/message-translator.ts`).
+	 */
+	completedThisTurn: boolean;
 	nextSeq: number;
+
 }
 
 interface ContentBlock {
@@ -405,6 +483,12 @@ export function projectDisplayMessages(
 	/** `tool_use` id -> tool name, so a later `tool_result` knows what it belongs to. */
 	const toolNames = new Map<string, string>();
 	let taskRowEmitted = false;
+	/**
+	 * Did the turn after the last user message call the completion tool? Reset by every user row, so a
+	 * completion three turns ago cannot make the current turn look finished.
+	 */
+	let completionInFinalTurn = false;
+
 
 	/** Stamps identity (`ts`) plus freshness (`seq`, `epoch`) the webview merges on. */
 	const emit = (
@@ -517,7 +601,10 @@ export function projectDisplayMessages(
 				return;
 			}
 			taskRowEmitted = true;
+			// A new turn starts here: whatever the previous one ended with is no longer current.
+			completionInFinalTurn = false;
 			emit((ts) => ({ ts, type: "say", say, text: shown }));
+
 		};
 
 		/**
@@ -571,6 +658,18 @@ export function projectDisplayMessages(
 					// The host prompts for these itself (a question card, and the answer bubble that replaces
 					// it), so a generic tool row would only be a third copy of the same exchange.
 					if (isUserInteractionTool(toolName)) {
+						break;
+					}
+					// The completion tool is not a "Cline wants to execute…" row: its payload is the final
+					// message, and the webview renders it as the green completion box. Recording it here is
+					// what lets the turn end in `completed` (Start New Task) rather than a plain stop.
+					if (isCompletionToolName(toolName)) {
+						completionInFinalTurn = true;
+						const text = completionResultText(block.input);
+						emit(
+							(ts) => ({ ts, type: "say", say: "completion_result", text }),
+							callId ? `tool:${callId}` : undefined,
+						);
 						break;
 					}
 					const lifecycle = options.toolRowLifecycle;
@@ -632,5 +731,5 @@ export function projectDisplayMessages(
 		flushReasoning();
 	}
 
-	return { messages, unrenderedToolResults, nextSeq: seq };
+	return { messages, unrenderedToolResults, completedThisTurn: completionInFinalTurn, nextSeq: seq };
 }

@@ -128,6 +128,19 @@ describe("TaskService lifecycle", () => {
 		expect(bridge.store.get().turnState).toMatchObject({ phase: "resumable" });
 	});
 
+	it("hands Cancel to the agent even when no session id is known yet", async () => {
+		const { bridge, agent, call } = setup();
+
+		await call("cancelTask");
+
+		// `newTask` resolves its id only when the turn ends, so a Cancel pressed early has nothing to abort.
+		// The empty id is how the adapter learns to hold the intent and fire it on the first envelope; not
+		// calling through at all let the run continue behind a Resume footer and overwrite that phase.
+		expect(agent.aborted).toEqual([""]);
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "resumable" });
+	});
+
+
 	it("clears the transcript and goes idle", async () => {
 		const { bridge, agent, call } = setup();
 		await call("newTask", { text: "hi" });

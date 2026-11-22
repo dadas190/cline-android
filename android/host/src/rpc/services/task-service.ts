@@ -105,6 +105,14 @@ export class TaskService {
 				...(request.images?.length ? { images: request.images } : {}),
 				...(request.files?.length ? { files: request.files } : {}),
 			});
+			if (!sessionId) {
+				// Cancelled while the task was still warming up — before there was a session to abort. Nothing
+				// reached the runtime, so there is nothing to resume either; the adapter already put the phase
+				// back to idle. Say so, or the composer comes back with no explanation at all.
+				this.noteInTranscript("Cancelled before the task started — nothing was sent.");
+				return { value: "" };
+			}
+
 			this.sessionId = sessionId;
 			// The turn just ended, which is when its record lands in the session store — so this is the
 			// moment history gains an entry. Nothing else tells the user their conversation was saved.
@@ -122,10 +130,16 @@ export class TaskService {
 		this.deps.interactions?.cancelPending("The task was cancelled before this request was answered.");
 		const agent = this.deps.getAgent();
 		const session = agent ? this.resolveSessionId(agent) : null;
-		if (agent && session) {
-			await agent.abortTask(session);
+		if (agent) {
+			// Hand the cancel to the agent even with no id yet. During a task's first seconds `core.start()`
+			// has not resolved and there is nothing abortable, so the adapter holds the intent and aborts as
+			// soon as an event reveals the id. Skipping the call here meant Cancel pressed early stopped
+			// nothing: the run carried on behind a footer that already said Resume Task, and its own events
+			// then overwrote that phase (Thinking…, then the turn's end).
+			await agent.abortTask(session ?? "");
 		}
 		this.deps.tracker.turnAborted();
+
 		return {};
 	}
 
