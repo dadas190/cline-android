@@ -62,6 +62,7 @@ class FolderPickerActivity : AppCompatActivity() {
 			RunCommandPermission.request(this)
 		}
 		setContentView(buildView())
+		attachAmbientGlitter()
 		if (chosen == null) {
 			statusView.text = "The workspace this browser was opened for is no longer configured."
 			statusView.setTextColor(ScreenUi.ERROR)

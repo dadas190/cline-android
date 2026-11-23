@@ -119,6 +119,7 @@ class DistroManagerActivity : AppCompatActivity() {
 		super.onCreate(savedInstanceState)
 		runner = TermuxUiRunner(this)
 		setContentView(buildView())
+		attachAmbientGlitter()
 		RunCommandPermission.request(this)
 	}
 

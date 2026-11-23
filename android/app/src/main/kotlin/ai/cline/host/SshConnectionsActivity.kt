@@ -64,6 +64,7 @@ class SshConnectionsActivity : AppCompatActivity() {
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
 		setContentView(buildView())
+		attachAmbientGlitter()
 	}
 
 	override fun onResume() {

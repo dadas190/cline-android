@@ -29,35 +29,70 @@ import android.widget.Toast
  * centralising them keeps the three screens from each inventing their own shade of grey.
  */
 object ScreenUi {
-	const val SURFACE = 0xFF1F1F1F.toInt()
-	const val MUTED = 0xFFB0B0B0.toInt()
-	const val ERROR = 0xFFFF8A80.toInt()
-	const val OK = 0xFF9ECE9A.toInt()
-	const val LINK = 0xFF7FB2FF.toInt()
+
+	/*
+	 * The colours below are read through [Glitter] rather than written here as constants, which is what lets Sparkle mode —
+	 * ten presses of the picker's logo — recolour every native screen without a single widget being rewritten. They used to be
+	 * `const val`s, and that is exactly why they could not change: a compile-time constant is inlined into each of the ninety
+	 * call sites, so no later value could ever reach them. Same names, same spelling at every call site, one live source.
+	 */
+
+	/** The base surface of a screen. */
+	val SURFACE: Int get() = Glitter.palette.surface
+
+	/** Body text and secondary glyphs: readable against [SURFACE], quiet next to a heading. */
+	val MUTED: Int get() = Glitter.palette.muted
+
+	/** Something has gone wrong. */
+	val ERROR: Int get() = Glitter.palette.error
+
+	/** Something worked, and the "Current" marker on the row it worked for. */
+	val OK: Int get() = Glitter.palette.ok
+
+	/** The accent: links, the filled button's face, the edge of the chosen tile. */
+	val LINK: Int get() = Glitter.palette.link
 
 	/** The stroke around a boxed control — enough to read as an edge against [SURFACE] without competing with text. */
-	const val BORDER = 0xFF5A5A5A.toInt()
+	val BORDER: Int get() = Glitter.palette.border
 
 	/** A greyed-out row is still readable — it has to explain itself — but plainly not the thing to tap. */
 	private const val DISABLED_ALPHA = 0.4f
 
 	/** A selected tile: [CARD] lifted a shade, so the chosen row is visible without reading its border. */
-	const val CARD_SELECTED = 0xFF333333.toInt()
+	val CARD_SELECTED: Int get() = Glitter.palette.cardSelected
 
 	/** Slightly lifted from [SURFACE]: the inset note behind a requirement card, and behind a boxed control. */
-	const val CARD = 0xFF2A2A2A.toInt()
+	val CARD: Int get() = Glitter.palette.card
 
 	/** A translucent highlight over [CARD] — the theme's own ripple is tuned for a light surface. */
-	private const val RIPPLE = 0x33FFFFFF.toInt()
+	private val RIPPLE: Int get() = Glitter.palette.ripple
 
 	/**
 	 * Ink for text sitting on an [LINK]-filled surface — the primary button's label. Dark rather than white, because a
 	 * filled accent bar with white type fails contrast at this hue.
 	 */
-	const val ON_ACCENT = 0xFF10243D.toInt()
+	val ON_ACCENT: Int get() = Glitter.palette.onAccent
 
 	/** A control lifted one step above [CARD]: the code block inside a detail sheet. */
-	const val CODE_SURFACE = 0xFF161616.toInt()
+	val CODE_SURFACE: Int get() = Glitter.palette.codeSurface
+
+	/**
+	 * Fill a shape with a palette's stops: flat for one colour, diagonally lit for two.
+	 *
+	 * The single place that decides a shiny theme's gradient runs top-left to bottom-right, so a tile, a boxed control and
+	 * the primary button all catch their light from the same direction instead of looking like four separate lamps.
+	 */
+	private fun paintStops(shape: GradientDrawable, stops: IntArray) {
+		if (stops.size == 1) {
+			shape.setColor(stops[0])
+			return
+		}
+		// `setColors`, not `setColor`: GradientDrawable has no int-array overload of the latter — it takes a colour or a
+		// state list, and the multi-stop form is a different method.
+		shape.setColors(stops)
+		shape.orientation = GradientDrawable.Orientation.TL_BR
+	}
+
 
 	fun dp(context: Context, value: Int): Int = (value * context.resources.displayMetrics.density).toInt()
 
@@ -101,7 +136,7 @@ object ScreenUi {
 	 */
 	fun boxedSurface(context: Context, radiusDp: Int = 10): Drawable {
 		val box = GradientDrawable().apply {
-			setColor(CARD)
+			paintStops(this, Glitter.palette.tileFill(false))
 			cornerRadius = dp(context, radiusDp).toFloat()
 			setStroke(dp(context, 1), BORDER)
 		}
@@ -198,7 +233,7 @@ object ScreenUi {
 	 */
 	fun tileBackground(context: Context, selected: Boolean): Drawable {
 		val box = GradientDrawable().apply {
-			setColor(if (selected) CARD_SELECTED else CARD)
+			paintStops(this, Glitter.palette.tileFill(selected))
 			cornerRadius = dp(context, 12).toFloat()
 			// Two strokes of the accent against one of the border colour: the chosen row has to read as chosen from
 			// across the room, and a single line in a near-mid grey does not survive that.
@@ -296,7 +331,7 @@ object ScreenUi {
 			typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
 			setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
 			background = GradientDrawable().apply {
-				setColor(LINK)
+				paintStops(this, Glitter.palette.accentFill())
 				cornerRadius = dp(context, 12).toFloat()
 			}
 			// The platform's state-list animator lifts a button on press by animating elevation; against a flat drawable

@@ -51,6 +51,10 @@ class ClineApplication : Application(), Application.ActivityLifecycleCallbacks {
 	override fun onCreate() {
 		super.onCreate()
 		registerActivityLifecycleCallbacks(this)
+		// Before any screen draws itself: the workspace picker is usually the first thing on screen, and it reads its whole
+		// colour scheme while building its views. Loading later would show a grey frame of the theme on a phone that is in
+		// Sparkle mode, then flip — see [Glitter].
+		Glitter.load(this)
 	}
 
 	override fun onActivityStarted(activity: android.app.Activity) {

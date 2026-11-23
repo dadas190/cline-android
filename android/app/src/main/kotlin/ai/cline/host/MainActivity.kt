@@ -51,10 +51,11 @@ class MainActivity : AppCompatActivity() {
 
 		/**
 		 * The page paints dark from the first frame (see webview-ui/src/standalone-theme.css), so a WebView left at
-		 * its default white flashes through during a cold start. Keep in step with `--vscode-editor-background`
-		 * there; the page itself decides the colours, this only removes the white behind it.
+		 * its default white flashes through during a cold start. Read from [Glitter] rather than fixed: Sparkle mode
+		 * restyles the page as well, and the surface behind it has to follow. The page decides its own colours — this
+		 * only removes the white behind them.
 		 */
-		private const val DARK_SURFACE = 0xFF1F1F1F.toInt()
+		private val baseSurface: Int get() = Glitter.palette.surface
 		/**
 		 * The origin `WebViewAssetLoader` serves from. It is not arbitrary: the loader only intercepts
 		 * requests for its own configured host (the default, `appassets.androidplatform.net`), so a
@@ -223,7 +224,7 @@ class MainActivity : AppCompatActivity() {
 
 		val view = WebView(this)
 		setContentView(view)
-		view.setBackgroundColor(DARK_SURFACE)
+		view.setBackgroundColor(baseSurface)
 		webView = view
 
 		val assetLoader = WebViewAssetLoader.Builder()
@@ -302,13 +303,20 @@ class MainActivity : AppCompatActivity() {
 				// The page can answer Back now (see [installBackNavigation]).
 				backCallback?.isEnabled = true
 				flushEarlyFrames()
+				// A fresh document has none of our styles in it, so the theme gets pushed in whether or not the last page had
+				// it. `force` is what makes a reload during Sparkle mode come back pink instead of grey.
+				syncSparkle(force = true)
 			}
 		}
 
-		// Declared before loadUrl so the shim is in place for the first script the page runs.
+		// Declared before loadUrl so the shim is in place for the first script the page runs. Sparkle mode's class comes
+		// along here too: a document that starts unmarked paints one frame of grey chrome before the stylesheet lands at
+		// `onPageFinished`, which makes the theme flicker on every reload. The CSS itself cannot come this early — there is
+		// no head to put it in yet — so this is only the marker the colour overrides hang off. The glitter does not depend on
+		// the document at all: it is a native layer over the WebView, see [syncSparkle].
 		WebViewCompat.addDocumentStartJavaScript(
 			view,
-			DOCUMENT_START_SCRIPT,
+			DOCUMENT_START_SCRIPT + Glitter.pageMarkScript(Glitter.isEnabled()),
 			setOf(HOST_ORIGIN),
 		)
 
@@ -343,6 +351,50 @@ class MainActivity : AppCompatActivity() {
 		}
 		maybeRunDebugEval(view)
 		maybeRunHostProbe()
+	}
+
+	/**
+	 * Come back from the workspace picker in whatever theme the logo left it in.
+	 *
+	 * Sparkle mode is switched from the picker, which sits on top of this screen — so the window behind is still showing the
+	 * theme that was current when it loaded, and nothing else would ever revisit it. Three things are re-read here rather than
+	 * trusted from [onCreate]: the WebView's own background colour, the glitter layer over it, and the injected stylesheet.
+	 */
+	override fun onResume() {
+		super.onResume()
+		webView?.setBackgroundColor(baseSurface)
+		syncSparkle()
+	}
+
+	/** The theme currently in the page, or null while nothing has been sent. Keeps [syncSparkle] from re-sending on every resume. */
+	private var sparkleInPage: Boolean? = null
+
+	/**
+	 * Push [Glitter]'s current theme into the page, if it is not already there.
+	 *
+	 * Runs on a document that may still be loading — `evaluateJavascript` against a half-built page would drop the style on
+	 * the floor — so it waits for [pageReady]; `onPageFinished` calls back in with `force`, which is also what catches a
+	 * theme change that happened while the page was reloading.
+	 */
+	private fun syncSparkle(force: Boolean = false) {
+		val on = Glitter.isEnabled()
+		// The glitter itself is native pixels laid over the WebView rather than CSS inside it, so that the chat and the picker
+		// are the same effect and not two approximations of one. [syncAmbientGlitter] also owns the status bar tint: neither the
+		// layer nor the page CSS can recolour the system bars, and [Glitter.palette] answers DARK when the mode is off, which
+		// puts the bar back on the surface the app was designed on.
+		//
+		// Deliberately ahead of the `pageReady` guard below — this layer is a child of the window and has no opinion about
+		// whether a document finished loading, so a slow or failing page must not cost the theme.
+		syncAmbientGlitter()
+		val view = webView ?: return
+		if (!pageReady) {
+			return
+		}
+		if (!force && sparkleInPage == on) {
+			return
+		}
+		sparkleInPage = on
+		view.evaluateJavascript(Glitter.pageApplyScript(on), null)
 	}
 
 	/**

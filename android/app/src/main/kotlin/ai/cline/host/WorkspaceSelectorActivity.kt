@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -66,6 +67,16 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	companion object {
 		private const val TAG = "ClineWorkspacePicker"
+
+		/**
+		 * A theme flip is in flight.
+		 *
+		 * Set when the logo gesture toggles [Glitter], consumed by the recreated instance to fire the fireworks. Process
+		 * state rather than a field because `recreate()` builds a *new* Activity — the one that noticed the gesture is gone
+		 * by the time there is a fresh view tree to draw on — and it cannot travel as an intent extra, since `recreate()`
+		 * carries no intent at all.
+		 */
+		private var celebrateOnCreate = false
 
 		/**
 		 * Why this screen was opened when there is something to say: Termux went away, the SSH connection behind the stored
@@ -264,6 +275,18 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	private lateinit var statusView: TextView
 	private lateinit var useButton: Button
 
+	/**
+	 * The Cline mark in the header — and the only control Sparkle mode has anywhere in the app.
+	 *
+	 * Ten presses of it close together turn the pink theme on; ten more put the grey back ([ConsecutiveTaps] holds the run).
+	 * Nothing announces it: no menu entry, no long-press, no tooltip. That is what makes it an easter egg rather than a
+	 * setting — and it is why the mark keeps its plain look and gets no ripple either, since a highlight would advertise it.
+	 */
+	private var logoView: ImageView? = null
+
+	/** The presses so far in this run; a gap longer than [Glitter.TAP_WINDOW_MS] starts a new one. */
+	private val logoTaps = ConsecutiveTaps()
+
 	/** The browser screen hands the chosen path back here; it never touches [lastPrefill], so a probe cannot erase it. */
 	private val folderBrowser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
 		val picked = result.data?.getStringExtra(FolderPickerActivity.EXTRA_PATH)?.trim()?.trimEnd('/')
@@ -302,6 +325,46 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		}
 		launchReason = intent.getStringExtra(EXTRA_REASON)?.takeIf { it.isNotBlank() }
 		restateReason()
+		// Last, over a finished view tree: the glitter layer covers the whole window, and this is also where a flip that
+		// came from the logo gets its fireworks (see [onLogoTapped] for why they cannot fire at the tap).
+		attachGlitter()
+	}
+
+	/**
+	 * Ten presses of the mark, close together, put the app in pink — and ten more take it out again.
+	 *
+	 * The flip is followed by `recreate()` rather than a repaint because every native colour is read while views are being
+	 * built: [ScreenUi] hands out finished drawables and [DetailSheet] tints glyphs at construction, so there is no hook
+	 * that would recolour what is already on screen. Rebuilding this one Activity covers the picker, and whatever opened it
+	 * re-reads the theme itself — [MainActivity.onResume] for the page behind, its own `onCreate` for the surface under it.
+	 *
+	 * The fireworks cannot fire from here: `recreate()` throws this view tree away mid-celebration. So the intent travels in
+	 * [celebrateOnCreate] and [attachGlitter] spends it once the new instance has a decor to paint on, which is also why the
+	 * burst appears over a freshly pink screen rather than fading one out of grey.
+	 */
+	private fun onLogoTapped() {
+		if (!logoTaps.tap(SystemClock.elapsedRealtime())) {
+			return
+		}
+		val on = Glitter.toggle(this)
+		Log.i(TAG, "the logo gesture turned sparkle mode ${if (on) "on" else "off"}")
+		celebrateOnCreate = true
+		recreate()
+	}
+
+	/**
+	 * Put the glitter overlay over this window: ambient sparkle while Sparkle mode is on, plus the fireworks if the logo has
+	 * just set it off.
+	 *
+	 * [attachAmbientGlitter] hangs it on the decor view rather than in a slot of [buildView]'s column, because the effect has
+	 * to reach the sticky confirm bar as well as the scrolling list — and hanging it there means no layout change anywhere in
+	 * the picker. That helper is also what tints the status bar, which the picker used to leave at the platform default: a
+	 * plum screen with a black band along the top was what the first device run showed.
+	 */
+	private fun attachGlitter() {
+		val celebrate = celebrateOnCreate
+		celebrateOnCreate = false
+		attachAmbientGlitter(celebrate = celebrate)
 	}
 
 	/**
@@ -406,11 +469,19 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			orientation = LinearLayout.HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
 		}
+		// The mark doubles as Sparkle mode's switch (see [onLogoTapped]), so its touch target is a finger rather than a
+		// glyph: 40dp of view around a 30dp picture, centred by padding instead of by another wrapper layout. Ten presses
+		// on a 30dp square is the kind of thing people miss, and a missed gesture is an easter egg that does not exist.
 		title.addView(
 			ImageView(context).apply {
 				setImageResource(R.drawable.cline_logo)
 				contentDescription = "Cline"
-				layoutParams = LinearLayout.LayoutParams(ScreenUi.dp(context, 30), ScreenUi.dp(context, 30))
+				scaleType = ImageView.ScaleType.CENTER_INSIDE
+				isClickable = true
+				isFocusable = true
+				logoView = this
+				setOnClickListener { onLogoTapped() }
+				layoutParams = LinearLayout.LayoutParams(ScreenUi.dp(context, 40), ScreenUi.dp(context, 40))
 			},
 		)
 		title.addView(
