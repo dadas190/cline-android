@@ -735,6 +735,22 @@ This file is the secret sauce for working effectively in this codebase. It captu
   releases. Two runtime rules ride along: search is **submit-driven only** (Termux serializes `RUN_COMMAND`, so per-keystroke searching
   queues behind the distro listing and the agent's own commands), and results are **untrusted input** — they become the argument of an
   install command later, so `parse()` keeps only lines that pass `DistroInstallModel.IMAGE` and drops anything containing a space.
+- **Docker Hub cannot tell an operating system from an application image, so filter against the tool's own lists — exactly, never
+  by namespace.** Nothing can be *asked*: Hub search has no OS facet, `proot-distro search` exposes only `--limit`/`--quiet`
+  (measured on 5.10.3), and every container reports `os=linux`, nginx included. 5.x also dropped the supported-distro table that used
+  to exist — `install` takes any OCI reference, `$PREFIX/etc/proot-distro/` is empty, and `proot_distro/names.py` is only
+  container-name grammar — so there is no runtime catalogue to read either. What the tool *does* carry is two authored lists:
+  **RECOMMENDED IMAGES** at the end of `install --help` (in `commands/help/pages.py`) and the fifteen bundled aliases in the v4.23.0
+  README (`adelie…void`). The first cut also trusted a distribution's Docker *organisation*, and that is wrong: measured live, `suse`
+  returns `opensuse/portus`, `opensuse/clair`, `opensuse/python`; `gentoo` returns `gentoo/portage`; `rockylinux` returns
+  `rockylinux/rocky-toolbox`; `alpine` returns helm/git/socat. Distro orgs ship tooling beside rootfs builds, so match exact
+  repository references only (`opensuse/leap`, `gentoo/stage3`, `archlinux/archlinux` are all named outright by the tool anyway), and
+  **group rather than hide** — unmatched results go under a *Show N more images* link, because the classification is a guess from a
+  name. Second lesson, also measured: Hub matches repository *names*, so `suse` answers with twenty personal repos called
+  `someone/suse` and `void` finds none of Void's images (they live at `ghcr.io/void-linux/void-musl`) — any example search term put
+  in a placeholder or a hint must be run against the real command first, and the no-match copy should tell people to search the
+  publisher's name. Third: read the screen, not just the code — the status line and the note under the tiles ended up printing the
+  same sentence at the same time, which only shows in a screenshot.
 - **A plain webview build silently ships the wrong platform to the APK.** The app needs `PLATFORM=standalone`
   (`android/build-assets.sh` sets it); `bun run build:webview` or a bare `vite build` produces a `vscode` bundle in the same
   output directory, and everything gated on `PlatformType.STANDALONE` — including the Back handler — then does nothing at all

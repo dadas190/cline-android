@@ -1,6 +1,7 @@
 package ai.cline.host
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -121,5 +122,72 @@ class DistroSearchModelTest {
 			"",
 		).joinToString("\n")
 		assertEquals(listOf("alpine", "ghcr.io/org/image"), DistroSearchModel.parse(stdout))
+	}
+
+	@Test
+	fun `distributions are recognised from the names proot-distro recommends`() {
+		for (image in listOf(
+			"alpine",
+			"debian",
+			"ubuntu:24.04",
+			"fedora",
+			"void",
+			"opensuse",
+			"opensuse/leap",
+			"gentoo/stage3",
+			"almalinux/almalinux",
+			"ghcr.io/void-linux/void-musl",
+			"docker.io/library/debian",
+			"Alpine",
+			"alpine@sha256:" + "a".repeat(64),
+		)) {
+			assertTrue("$image should read as a distribution", DistroSearchModel.looksLikeDistribution(image))
+		}
+	}
+
+	@Test
+	fun `an application image is not one, even under a distribution's own namespace`() {
+		// Every string here is a real Docker Hub result measured against this app's own search command — the reason matching is
+		// exact rather than "anything under opensuse/ or gentoo/". Distros publish their tooling next to their root filesystems,
+		// and `alpine/helm` is the case that started it: offered as an operating system, it downloads a Kubernetes package manager.
+		for (image in listOf(
+			"rust",
+			"rustlang/rust",
+			"i386/rust",
+			"postgres",
+			"nginx",
+			"debianutils",
+			"alpine/helm",
+			"alpine/git",
+			"ubuntu/nginx",
+			"ubuntu/squid",
+			"opensuse/portus",
+			"opensuse/python",
+			"gentoo/portage",
+			"rockylinux/rocky-toolbox",
+			"centos/postgresql-10-centos7",
+			"mstormo/suse",
+			"",
+		)) {
+			assertFalse("$image is not an operating system", DistroSearchModel.looksLikeDistribution(image))
+		}
+	}
+
+	@Test
+	fun `results split into operating systems and the rest, keeping Hub's order`() {
+		val split = DistroSearchModel.split(
+			listOf("rustlang/rust", "alpine/helm", "alpine", "opensuse/leap", "postgres"),
+		)
+		assertEquals(listOf("alpine", "opensuse/leap"), split.distributions)
+		assertEquals(listOf("rustlang/rust", "alpine/helm", "postgres"), split.others)
+		assertEquals(5, split.total)
+	}
+
+	@Test
+	fun `a term that matches no distribution still reports what came back`() {
+		// The screen has to be able to say "none of these are distros" instead of showing twenty tiles and implying they are.
+		val split = DistroSearchModel.split(listOf("rust", "rustlang/rust", "docker.io/rust"))
+		assertEquals(0, split.distributions.size)
+		assertEquals(3, split.total)
 	}
 }

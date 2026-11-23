@@ -131,5 +131,122 @@ object DistroSearchModel {
 			.distinct()
 			.take(REQUEST_LIMIT)
 			.toList()
+
+	/** What a result list looks like once operating systems are told apart from everything else. */
+	data class SearchSplit(val distributions: List<String>, val others: List<String>) {
+		val total: Int
+			get() = distributions.size + others.size
+	}
+
+	/**
+	 * Split a result list into operating systems and the rest, keeping Docker Hub's order inside both.
+	 *
+	 * This is the answer to "why does searching `rust` offer me twenty things that are not distros": Hub ranks by
+	 * popularity, so an application image with the word in it outranks the OS nobody thought to name after it. The split is
+	 * a grouping rather than a deletion — [DistroManagerActivity] puts the rest one tap below — because a wrong call here
+	 * would otherwise cost someone the exact image they came for.
+	 */
+	fun split(images: List<String>): SearchSplit =
+		SearchSplit(
+			distributions = images.filter { looksLikeDistribution(it) },
+			others = images.filterNot { looksLikeDistribution(it) },
+		)
+
+	/**
+	 * Whether a Hub result is a Linux distribution rather than an application image.
+	 *
+	 * Docker Hub cannot answer this: its search has no operating-system facet (every container image reports `os=linux`,
+	 * including nginx), and `proot-distro search` exposes no filter flag — only `--limit` and `--quiet`. So the comparison is
+	 * made against names the tool itself vouches for, read off a device running proot-distro 5.10.3:
+	 *
+	 *  - `install --help` closes with a **RECOMMENDED IMAGES** list of distribution image references;
+	 *  - the v4 line that preceded the Python rewrite shipped rootfs tarballs for fifteen named distributions
+	 *    (adelie, alpine, archlinux, artix, chimera, debian, deepin, fedora, manjaro, openkylin, opensuse, pardus,
+	 *    rockylinux, ubuntu, void), which is the closest thing to an official set of "distros proot-distro is built around".
+	 *
+	 * A short list of well-known OS base images (CentOS, AlmaLinux, Oracle Linux, Clear Linux, Kali, Gentoo, …) rides along,
+	 * since people search for them by name and they are distributions whatever the tool's help happens to say.
+	 *
+	 * **Matching is exact, per repository — never by namespace.** That was measured rather than assumed: querying live Hub for
+	 * `suse` and `gentoo` returns `opensuse/portus`, `opensuse/clair`, `opensuse/python` and `gentoo/portage`, `gentoo/python`,
+	 * and `rockylinux` answers with `rockylinux/rocky-toolbox`. A distribution's Docker organisation publishes its tooling
+	 * alongside its root filesystems, so "under the opensuse org" says nothing about being an operating system. The exact list
+	 * costs nothing here because every image the tool recommends is reachable by its full name — `opensuse/leap`,
+	 * `gentoo/stage3`, `archlinux/archlinux` are all spelled out above.
+	 *
+	 * A repository that is not on the list is not rejected, only filed lower: see [split].
+	 */
+	fun looksLikeDistribution(image: String): Boolean = repositoryOf(image) in DISTRIBUTION_IMAGES
+
+	/**
+	 * The repository a reference points at: lower-cased, without its tag or digest, and without Docker's `library/` prefix.
+	 *
+	 * The tag is what makes `ubuntu:24.04` and `ubuntu:14.04` different strings while both are Ubuntu; the digest likewise.
+	 * A port in a registry host (`localhost:5000/foo`) must survive, so a colon only ends the reference when nothing after it
+	 * is a path separator.
+	 */
+	private fun repositoryOf(image: String): String {
+		val withoutDigest = image.trim().lowercase().substringBefore('@')
+		val colon = withoutDigest.lastIndexOf(':')
+		val base = if (colon >= 0 && !withoutDigest.substring(colon).contains('/')) {
+			withoutDigest.substring(0, colon)
+		} else {
+			withoutDigest
+		}
+		return when {
+			base.startsWith("docker.io/library/") -> base.removePrefix("docker.io/library/")
+			base.startsWith("library/") -> base.removePrefix("library/")
+			else -> base
+		}
+	}
+
+	/**
+	 * The exact repositories this screen will call a distribution — see [looksLikeDistribution] for where each block comes
+	 * from and why nothing matches by namespace.
+	 */
+	private val DISTRIBUTION_IMAGES = setOf(
+		// `proot-distro install --help` → RECOMMENDED IMAGES (5.10.3).
+		"alpine",
+		"archlinux/archlinux",
+		"danhunsaker/archlinuxarm",
+		"chimeralinux/chimera",
+		"debian",
+		"fedora",
+		"gentoo/stage3",
+		"manjarolinux/base",
+		"nixos/nix",
+		"opensuse/leap",
+		"opensuse/tumbleweed",
+		"rockylinux/rockylinux",
+		"aclemons/slackware",
+		"termux/termux-docker",
+		"arfshl/trisquel",
+		"ubuntu",
+		"ghcr.io/void-linux/void-musl",
+		// The aliases proot-distro 4.x shipped rootfs tarballs for.
+		"adelie",
+		"artix",
+		"chimera",
+		"deepin",
+		"manjaro",
+		"openkylin",
+		"pardus",
+		"void",
+		// Official base images of distributions people search for by name.
+		"almalinux",
+		"almalinux/almalinux",
+		"archlinux",
+		"centos",
+		"centos/centos",
+		"clear-linux-os",
+		"devuan",
+		"gentoo",
+		"kalilinux/kali-rolling",
+		"nixos",
+		"opensuse",
+		"oraclelinux",
+		"rockylinux",
+		"slackware",
+	)
 }
 

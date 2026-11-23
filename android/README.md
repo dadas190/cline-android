@@ -730,6 +730,19 @@ preview, one path to the clipboard.
 - **Results are untrusted input.** They arrive from a network service and later become the argument of an install command, so
   `parse()` keeps only lines that pass `DistroInstallModel.IMAGE` and drops anything with a space (which also removes stray info
   lines like "Showing 3 of 291103 matches."). Quoting, the parser and every message are pinned by `DistroSearchModelTest`.
+- **Operating systems first, the rest one tap away.** Searching `rust` returned twenty application images and no distro, because
+  Hub ranks by popularity — and Hub cannot be asked to filter: its search has no operating-system facet, `search` exposes only
+  `--limit` and `--quiet`, and every container image reports `os=linux`, nginx included. So `looksLikeDistribution()` compares the
+  name against what the tool itself vouches for: the **RECOMMENDED IMAGES** list that closes `proot-distro install --help` (read off
+  5.10.3 on a device) and the fifteen aliases proot-distro 4.x shipped rootfs tarballs for, plus the official base images of
+  distributions people search for by name. **Matching is exact, per repository — never by namespace**, because that was measured:
+  `suse` answers with `opensuse/portus`, `opensuse/clair` and `opensuse/python`, `gentoo` with `gentoo/portage`, `rockylinux` with
+  `rockylinux/rocky-toolbox`, and `alpine` with helm, git and socat. A distribution's Docker organisation ships its tooling next to
+  its root filesystems, so "under the opensuse org" says nothing; every image the tool recommends is spelled out in full anyway
+  (`opensuse/leap`, `gentoo/stage3`, `archlinux/archlinux`). Whatever does not match moves under *Show N more images* rather than
+  disappearing: the classification is a guess made from a repository name, and hiding the image someone came for is worse than a
+  longer scroll. When nothing matches, the note explains what Hub actually did — searching `suse` finds twenty personal repos named
+  `someone/suse`, and `void` finds none of Void's images because they live on ghcr.io — and says to search the **publisher's** name.
 
 What searching cannot know goes behind the group's info glyph rather than into a paragraph: Hub does not say which CPU architectures
 an image was built for, nor whether it holds a usable root filesystem — both surface when the download runs, and learning that after

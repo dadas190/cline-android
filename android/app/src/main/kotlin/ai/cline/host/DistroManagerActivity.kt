@@ -74,6 +74,15 @@ class DistroManagerActivity : AppCompatActivity() {
 	/** The term [searchResults] belong to. Repeating it must not spend another Termux round trip and another Hub request. */
 	private var searchedQuery = ""
 
+	/**
+	 * Whether the results that are not distributions are showing.
+	 *
+	 * Off by default, and a control rather than a deletion. Docker Hub ranks by popularity, so "rust" answers with twenty
+	 * application images and buries whatever operating system is in there — but a filter that *hides* is worse than one that
+	 * files, because a misclassified image may be exactly the one someone came for. So they move below a tap, not away.
+	 */
+	private var showOtherImages = false
+
 	/** The names on screen, so a repaint can rebuild the tiles without asking Docker Hub again. */
 	private var images: List<String> = emptyList()
 
@@ -182,7 +191,7 @@ class DistroManagerActivity : AppCompatActivity() {
 		 * command for the user to run.
 		 */
 		column.addView(searchHeader(context))
-		searchInput = ScreenUi.field(context, "Search images — rust, postgres, archlinux").apply {
+		searchInput = ScreenUi.field(context, "Search images — try a distro name: alpine, gentoo, archlinux").apply {
 			imeOptions = EditorInfo.IME_ACTION_SEARCH
 			setOnEditorActionListener { _, actionId, _ ->
 				if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
@@ -447,13 +456,14 @@ class DistroManagerActivity : AppCompatActivity() {
 			is DistroSearchOutcome.Found -> {
 				searchedQuery = query
 				images = outcome.images
+				showOtherImages = false
 				renderSearchResults()
+				val split = DistroSearchModel.split(outcome.images)
+				// When nothing matched, the sentence sits under the search box next to the control it explains — repeating it
+				// in the status line below made one screen say the same thing twice. The status only adds something when there
+				// are tiles above it to summarise.
 				setStatus(
-					if (outcome.atLimit) {
-						"Top ${outcome.images.size} images for \"$query\" — a narrower term finds a specific one."
-					} else {
-						"${outcome.images.size} image(s) for \"$query\". Pick one to see the command."
-					},
+					if (split.distributions.isEmpty()) "" else resultsSummary(query, split, outcome.atLimit),
 					ScreenUi.MUTED,
 				)
 				DetailSheet.revealAndEmphasize(scroll, column, searchResults)
@@ -475,8 +485,35 @@ class DistroManagerActivity : AppCompatActivity() {
 	}
 
 	/**
+	 * The one line under the results, summarising what the list contains.
+	 *
+	 * "20 images for rust" reads like an invitation until you notice none of them is a distro, so the count that matters is
+	 * the distributions among them. Callers only reach for this when at least one matched — when none did, there are no tiles
+	 * and [NONE_A_DISTRIBUTION] says it where the eye already is.
+	 */
+	private fun resultsSummary(query: String, split: DistroSearchModel.SearchSplit, atLimit: Boolean): String {
+		val distros = split.distributions.size
+		val head = if (split.others.isEmpty()) {
+			"${count(distros, "image")} for \"$query\". Pick one to see the command."
+		} else {
+			"$distros of the ${split.total} images for \"$query\" " +
+				if (distros == 1) "is a Linux distribution." else "are Linux distributions."
+		}
+		return if (atLimit) "$head A narrower term finds a specific one." else head
+	}
+
+	/** "1 image" / "4 images". These strings state a count out loud, so an "(s)" in one reads as a bug rather than caution. */
+	private fun count(noun: Int, word: String): String = "$noun ${if (noun == 1) word else word + "s"}"
+
+	/**
 	 * Rebuild the result tiles, with [note] underneath them when there is something to say about the list — a nothing-found
 	 * sentence, or the reason there is no list at all.
+	 *
+	 * Distributions first, then everything else behind one line of text. That ordering is the whole point of
+	 * [DistroSearchModel.split]: someone searching "postgres" wants the database image and does not care, but someone
+	 * searching "void" wants an operating system and was previously asked to scan twenty application images for it. The rest
+	 * stay reachable — one tap, same screen — because this classification is a guess about a repository's contents made from
+	 * its name, and a guess that hides things would be a bug report waiting to happen.
 	 *
 	 * Any open detail sheet goes first: it is anchored to one of the views about to be removed, and Android throws rather
 	 * than let a popup point at a detached view.
@@ -486,17 +523,41 @@ class DistroManagerActivity : AppCompatActivity() {
 		DetailSheet.dismiss(openSheet)
 		openSheet = null
 		searchResults.removeAllViews()
-		for (image in images) {
+		val split = DistroSearchModel.split(images)
+		for (image in split.distributions) {
 			searchResults.addView(resultTile(image))
 		}
-		if (note.isNotBlank()) {
+		if (split.others.isNotEmpty()) {
+			val others = split.others.size
+			if (split.distributions.isEmpty()) {
+				searchResults.addView(resultsNote(NONE_A_DISTRIBUTION))
+			}
 			searchResults.addView(
-				ScreenUi.body(context, note).apply {
-					setPadding(ScreenUi.dp(context, 4), ScreenUi.dp(context, 8), 0, 0)
+				ScreenUi.linkButton(
+					context,
+					if (showOtherImages) "Hide the images that are not distributions"
+					else "Show $others more ${if (others == 1) "image" else "images"} from Docker Hub",
+				) {
+					showOtherImages = !showOtherImages
+					renderSearchResults(note)
 				},
 			)
+			if (showOtherImages) {
+				for (image in split.others) {
+					searchResults.addView(resultTile(image))
+				}
+			}
+		}
+		if (note.isNotBlank()) {
+			searchResults.addView(resultsNote(note))
 		}
 	}
+
+	/** A sentence underneath the tiles: why the list is empty, or what came back instead. */
+	private fun resultsNote(text: String): View =
+		ScreenUi.body(this, text).apply {
+			setPadding(ScreenUi.dp(this.context, 4), ScreenUi.dp(this.context, 8), 0, 0)
+		}
 
 	/**
 	 * One image from Docker Hub as a tile.
@@ -771,6 +832,16 @@ class DistroManagerActivity : AppCompatActivity() {
 		private const val ONE_AT_A_TIME = "One command at a time in Termux — try again once the current one finishes."
 
 		/**
+		 * Shown when every result landed under "not a distribution" — e.g. searching "suse", where Hub answers with twenty
+		 * personal repositories literally named `someone/suse` while openSUSE's own images sit under the `opensuse` namespace.
+		 * The sentence therefore teaches the thing that actually works: search for the publisher, not the product word.
+		 */
+		private const val NONE_A_DISTRIBUTION =
+			"None of these is a Linux distribution. Docker Hub matches repository names, so one word often finds personal " +
+				"repos named after it rather than the project's own images — try the publisher's name: opensuse, archlinux " +
+				"or gentoo."
+
+		/**
 		 * What the search group's info glyph says.
 		 *
 		 * The architecture caveat is the reason the sheet exists: a Docker Hub result does not say whether the image runs on
@@ -783,6 +854,10 @@ class DistroManagerActivity : AppCompatActivity() {
 				"A result is a repository name with no description attached — that is all Hub's search returns — and anything " +
 				"on the list can be installed by reference. Searching downloads nothing: picking a row only fills in the " +
 				"command below, which you still run in Termux.\n\n" +
+				"Hub cannot say which of those names are operating systems: its search has no such filter, and every " +
+				"container image reports itself as Linux, nginx included. So results are sorted against the distributions " +
+				"proot-distro's own help recommends, and what does not match waits under \"Show more images\" rather than " +
+				"disappearing — a name is a weak signal about a repository, and the image you came for must stay reachable.\n\n" +
 				"Two things a result cannot tell you: which CPU architectures an image was built for, and whether it holds a " +
 				"usable root filesystem. Both become clear only when the download runs, so for a distro stick to a well-known " +
 				"name. Installing needs proot-distro in Termux — pkg install -y proot-distro."
