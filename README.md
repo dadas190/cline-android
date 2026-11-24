@@ -2,234 +2,150 @@
   <img src="assets/icons/icon.png" width="80" alt="Cline" />
 </p>
 
-<h1 align="center">Cline</h1>
+<h1 align="center">Cline for Android</h1>
 
 <p align="center">
-The open source coding agent in your IDE, terminal, & desktop!
+The open source coding agent, running on a phone.<br>
+Kotlin shell, real V8, the same agent that powers the VS Code extension.
 </p>
 
-<div align="center">
+This is my monumental AI slop project that I had running while gaming, the goal was to make a standalone Cline Android app.
 
-<div align="center">
-<table>
-<tbody>
-<td align="center">
-<a href="https://docs.cline.bot" target="_blank"><strong>Docs</strong></a>
-</td>
-<td align="center">
-<a href="https://discord.gg/cline" target="_blank"><strong>Discord</strong></a>
-</td>
-<td align="center">
-<a href="https://www.reddit.com/r/cline/" target="_blank"><strong>r/cline</strong></a>
-</td>
-<td align="center">
-<a href="https://github.com/cline/cline/discussions/categories/feature-requests?discussions_q=is%3Aopen+category%3A%22Feature+Requests%22+sort%3Atop" target="_blank"><strong>Feature Requests</strong></a>
-</td>
-<td align="center">
-<a href="https://cline.bot/join-us" target="_blank"><strong>Join us!</strong></a>
-</td>
-</tbody>
-</table>
-</div>
+I have decided to port the VScode extension to Android, I think it is going pretty good, but I only tested it with my local OpenAI Compatible LLM and the free ClinePass. There may be issues with other providers
 
-</div>
+You can work fully locally on your phone by installing Termux - its a kinda userspace linux distro for android, it even lets you install userspace chroot distros like Debian.
+This app can then do its work there, completely on your phone. Well, almost - you still need some external LLM provider
 
-<br>
+You can also connect to a remote SSH server and work there - the agent runs on your phone, so nothing needs to be installed on the SSH server. Command execution and file reads / writes are done via the SSH connection.
 
-<div align="center">
-<table>
-<tr>
-<td align="center" width="50%">
+Its still early so it may have issues, no guarantee of ever fixing it tho, maybe i will get bored with it
 
-### CLI
-
-Run Cline in your terminal.
-Interactive chat or fully headless 
-for CI/CD and scripting.
-
-```
-npm i -g cline
-```
-
-<a href="./apps/cli/README.md">Learn more</a>
-<br><br>
-
-</td>
-<td align="center" width="50%">
-
-### Desktop App
-
-Cline as a native app for macOS and Windows.
-Run agent sessions in any folder, schedule
-routines, and manage models, plugins, and MCP servers.
-
-<a href="https://cline.bot/desktop">Download for macOS and Windows</a>
-<br><br>
-
-</td>
-</tr>
-<tr>
-<td align="center" width="50%">
-
-### VS Code Extension
-
-AI coding assistant in your editor.
-Create files, run commands, browse the web,
-and use tools with human-in-the-loop approval.
-
-<a href="https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev">Install from VS Marketplace</a>
-<br><br>
-
-</td>
-<td align="center" width="50%">
-
-### JetBrains Plugin
-
-The same Cline experience in IntelliJ IDEA,
-PyCharm, WebStorm, GoLand, and the rest of
-the JetBrains family.
-
-<a href="https://plugins.jetbrains.com/plugin/28247-cline">Install from JetBrains Marketplace</a>
-<br><br>
-
-</td>
-</tr>
-</table>
-</div>
-
-<div align="center">
-<table>
-<tr>
-<td align="center">
-
-### SDK
-
-Build your own AI agents and integrations powered by the same engine that runs the CLI, desktop app, VS Code extension, and JetBrains plugin. Custom tools, multi-agent teams, connectors, scheduled automations, and more.
-
-```
-npm install @cline/sdk
-```
-
-<a href="https://docs.cline.bot/cline-sdk/overview">Documentation</a>
-<br><br>
-
-</td>
-</tr>
-</table>
-</div>
+AI slop generated readme begins:
 
 ---
 
-## Index
+## What it looks like
 
-| Product | Description | Location | CHANGELOG |
-|---------|------------|--------------|--------------|
-| **SDK** | Node.js programmatic agent API and extension exports. | [`sdk/`](https://github.com/cline/cline/tree/main/sdk) | [CHANGELOG.md](https://github.com/cline/cline/blob/main/sdk/CHANGELOG.md) |
-| **CLI** | Terminal UI, headless mode, shell commands, and CLI-specific flows. | [`apps/cli/`](https://github.com/cline/cline/tree/main/apps/cli) | [CHANGELOG.md](https://github.com/cline/cline/blob/main/apps/cli/CHANGELOG.md) |
-| **VS Code Extension** | The Marketplace extension and extension host integration. | [`apps/vscode/`](https://github.com/cline/cline/tree/main/apps/vscode) | [CHANGELOG.md](https://github.com/cline/cline/blob/main/CHANGELOG.md) |
-| **Desktop App** | Native macOS and Windows app (Tauri shell, Bun sidecar, Next.js UI). | [`apps/examples/desktop-app/`](https://github.com/cline/cline/tree/main/apps/examples/desktop-app) | [CHANGELOG.md](https://github.com/cline/cline/blob/main/apps/examples/desktop-app/CHANGELOG.md) |
-| **JetBrains Plugin** | JetBrains-hosted client that talks to the shared agent core. | Currently we are not open-sourcing JetBrains plugins | - |
-| **Docs site** | Public documentation pages. | [`docs/`](https://docs.cline.bot/) | - |
+<table>
+<tr>
+<td align="center" width="33%">
+<img src="assets/android/workspace-picker.png" width="240" alt="The workspace picker: pick SSH, Termux, or a Linux distro, then the project folder" /><br>
+<b>Where do you want to work?</b><br>
+<sub>Pick a machine and a folder. Every launch asks, so a workspace that stopped working can't trap you.</sub>
+</td>
+<td align="center" width="33%">
+<img src="assets/android/chat-turn.png" width="240" alt="A real turn: a shell command with its output, a file being created, and the completion summary" /><br>
+<b>A real turn</b><br>
+<sub>Same chat UI as the VS Code extension. Command ran in an Alpine guest, output came back, file got written.</sub>
+</td>
+<td align="center" width="33%">
+<img src="assets/android/settings-provider.png" width="240" alt="Settings: API provider, model list and reasoning effort" /><br>
+<b>Bring your own model</b><br>
+<sub>ClinePass free tier out of the box, or any OpenAI-compatible endpoint you point at.</sub>
+</td>
+</tr>
+<tr>
+<td align="center">
+<img src="assets/android/mcp-servers.png" width="240" alt="MCP servers installed on the phone, with a Skills tab next to it" /><br>
+<b>MCP &amp; Skills</b><br>
+<sub>Browse the marketplace, install, toggle. Reads the same settings file your desktop Cline reads.</sub>
+</td>
+<td align="center">
+<img src="assets/android/linux-distros.png" width="240" alt="Linux distros screen with installed guests and a Docker Hub search" /><br>
+<b>Linux guests</b><br>
+<sub>Install a proot distro, or search Docker Hub for one that isn't listed.</sub>
+</td>
+<td align="center">
+<img src="assets/android/ssh-connections.png" width="240" alt="SSH connections screen with a saved host and a key-based add form" /><br>
+<b>Remote machines</b><br>
+<sub>The app makes its own signing key. Password only to authorize it once, never stored.</sub>
+</td>
+</tr>
+</table>
 
-## Edits Code Across Your Project
+## What this actually is
 
-Cline reads your project structure, understands the relationships between files, and makes coordinated changes across your codebase. It monitors linter and compiler errors as it works, fixing issues like missing imports, type mismatches, and syntax errors before you even see them. In VS Code and JetBrains, every edit shows up as a diff you can review, modify, or revert. All changes are tracked with checkpoints, so you can easily undo the agent's work.
+A phone is not a great place to run a Node.js agent, so the app cheats in three specific ways:
 
-## Runs Bash Commands
+- **The agent is JavaScript, running on-device.** The Kotlin half is a shell. `@cline/core` — the same SDK the desktop and CLI use — runs in a V8 isolate via [Javet](https://www.javet.dev/), which gives it Node built-ins (including SQLite for session storage) without shipping a whole Node distribution.
+- **The chat UI is not rewritten.** It's the VS Code extension's webview, built with `PLATFORM=standalone` and loaded unchanged. It talks JSON over `postMessage`, and a small RPC router on the JS side implements exactly the gRPC-shaped envelope the generated page client expects — which is why the phone gets plan/act mode, inline diffs, `@`-mentions, slash commands, the MCP panel and the model pickers for free.
+- **The tools don't run in the isolate.** Every file read, write, search and shell command goes to an *execution target* that speaks POSIX. The host builds shell scripts and parses their framed output; a transport only changes how the script gets delivered.
 
-Cline executes commands directly in your terminal and watches the output in real time. Install packages, run build scripts, execute tests, deploy applications, manage databases. For long-running processes like dev servers, Cline continues working in the background and reacts to new output as it appears, catching compile errors, test failures, and server crashes as they happen.
+The interesting constraint is that libuv never runs inside Javet: `setTimeout`, `fetch` and `node:fs/promises` would simply hang forever — no error, no timeout, nothing in the log. So timers are a JS queue that Kotlin ticks, provider HTTP is bridged out through the Android network stack, and async fs is shimmed over the sync API. That's also why the runtime reports `icu: "none"` — with no ICU, some Unicode regexes fail to *parse*, which took down the whole bundle until a Babel pass learned to expand them.
 
-## Plan and Act
+## Where the work happens
 
-Toggle between Plan mode and Act mode. In Plan mode, Cline explores your codebase, asks clarifying questions, and lays out a strategy. Once you're aligned, switch to Act mode and Cline executes the plan. Every file edit and terminal command requires your approval, so you stay in control of what actually changes. Or toggle auto-approve and let Cline run autonomously.
+| Target | Commands run | Reached by |
+| --- | --- | --- |
+| **Termux** | on the phone | Termux's `RUN_COMMAND` broadcast |
+| **proot distro** | an Ubuntu / Debian / Alpine / Arch guest | `proot-distro login <distro> -- sh -c '<script>'` |
+| **SSH host** | another machine, anywhere | `ssh -T <host> 'sh -c "..."'`, launched from Termux |
 
-## Rules and Skills
+Everything above the channel is identical, so reads, writes, search and edits behave the same in all three — nobody re-implemented the file tools per target. SSH really is "nothing installed on the server": plain `sshd`, and the agent never leaves the phone.
 
-Define project-specific rules in `.clinerules` files that guide how Cline works in your codebase: coding standards, architecture conventions, deployment procedures, testing requirements. Rules are picked up automatically by the CLI, VS Code extension, and JetBrains plugin. Use skills to let the model load specific rules when needed.
+Bulk file movement doesn't go through the command channel at all. Large payloads ride a one-shot loopback HTTP slot under a random token (or SFTP when the workspace is remote), because a round trip costs ~380 ms whatever it carries — an 8 MB attachment was over a hundred serialized commands before this existed.
 
-## Works With Every Model
+## Getting it running
 
-Cline is not locked to a single AI provider. Use whichever model fits your workflow:
+### On the phone
 
-| Provider | Models |
-|----------|--------|
-| Anthropic | Claude Opus, Sonnet, Haiku |
-| OpenAI | GPT series models |
-| Google | Gemini series models |
-| OpenRouter | 200+ models from any provider |
-| Vercel AI Gateway | Route to many providers through one gateway |
-| AWS Bedrock | Claude, Llama, and more |
-| Azure / GCP Vertex | All hosted models |
-| Cerebras / Groq | Fast inference models |
-| Ollama / LM Studio | Run local models on your machine |
-| Any OpenAI-compatible API | Self-hosted or third-party endpoints |
+- **Android 8.0 or newer** (`minSdk = 26`). Everything so far was driven on an x86_64 API 35 emulator, so a real arm64 handset is expected-but-unproven.
+- **Termux**, if you want the work to happen locally. There are three gates and only one of them is an Android permission:
+  1. grant Cline `com.termux.RUN_COMMAND` when it asks;
+  2. set `allow-external-apps=true` in Termux's `~/.termux/termux.properties` (it defaults to false and there's no UI switch for it);
+  3. **open Termux once**, so its `$PREFIX` exists — otherwise there is no bash to exec, and the failure you get back is a useless `Error Code: 150`.
+- **A model.** ClinePass free tier needs no card; or point it at any OpenAI-compatible base URL with a key. The provider picker carries the full SDK catalog, and each vendor's "refresh models" goes through the app's own HTTP bridge.
 
-## Extend With Plugins or MCP Servers
-
-Extend Cline's capabilities with plugins. Using the SDK, register tools and lifecycle hooks programmatically through the plugin system for logging, auditing, policy enforcement, or adding domain-specific capabilities. Simple plugin example below.
-
-```typescript
-import { Agent, createTool } from "@cline/sdk"
-
-const deployTool = createTool({
-  name: "deploy",
-  description: "Deploy the current branch to staging.",
-  inputSchema: { type: "object", properties: { env: { type: "string" } }, required: ["env"] },
-  execute: async (input) => {
-    // your deployment logic
-  },
-})
-
-const agent = new Agent({ tools: [deployTool], /* ... */ })
-```
-...or use [MCPs](https://github.com/modelcontextprotocol) to connect to databases, query APIs, manage cloud infrastructure, and interact with external systems. Use [community-built servers](https://github.com/modelcontextprotocol/servers) or ask Cline to create custom tools on the fly. In the CLI, manage servers with `cline mcp`.
-
-## Multi-Agent Teams
-
-Coordinate multiple agents working together on complex tasks. A coordinator agent breaks the work into subtasks and delegates to specialist agents, each with their own tools and context. Team state persists across sessions so you can pick up where you left off.
-
-```bash
-cline --team-name auth-sprint "Plan and implement user authentication with tests"
-```
-
-## Scheduled Agents
-
-Run agents on cron schedules for recurring automations. Daily PR summaries, weekly dependency checks, codebase health reports. Schedules persist across restarts and run independently of any terminal session.
+### Build the APK
 
 ```bash
-cline schedule create "PR summary" \
-  --cron "0 9 * * MON-FRI" \
-  --prompt "List all open PRs and their review status" \
-  --workspace /path/to/repo
+cd android
+./build-assets.sh                 # host bundle + standalone webview (needs bun)
+./gradlew :app:assembleDebug      # JDK 17-21; Android Studio's bundled JBR works
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Connect to Slack, Telegram, Discord, and More
+The APK is ~260 MB, and that isn't the agent — Javet's native library is roughly 120 MB *per ABI*. For an emulator, build one ABI: `./gradlew :app:assembleDebug -PclineAbi=x86_64`. Uninstall before reinstalling the two-ABI build or Android will answer `INSTALL_FAILED_INSUFFICIENT_STORAGE`.
 
-Chat with your agent from any messaging platform: Telegram, Slack, Discord, Google Chat, WhatsApp, and Linear. Each conversation thread maps to an agent session with full context. Set up access control to restrict who can interact with your agent.
+Then open the app, choose where to work, and pick a provider in Settings. An SSH workspace needs nothing on the server but `sshd` — the app generates its own key, and if the server doesn't accept it yet you can enter a password once to authorize it (that password is never stored).
+
+## What works
+
+- Reads, writes and edits with **inline diffs**, workspace-relative paths, and tapping a filename to open it.
+- **Shell commands** with approval, status and output — including long ones, and jobs that outlive the command that started them.
+- Turns keep running when you leave the app: a foreground service plus a wake lock while streaming, and a heads-up notification when something needs you (obeying Cline's own notification toggle).
+- **Plan / Act modes**, task history, resuming an old conversation, `@`-mentions for files, slash commands, attachments.
+- **MCP**: remote servers over streamable HTTP or SSE through the bridged fetch; stdio servers actually run — on Termux, dialling their stdin/stdout back to a loopback socket the app binds. A server that answers 401 opens a browser to sign in instead of erroring. The marketplace browses, installs, toggles and uninstalls both MCP rows and skills, against the same `cline_mcp_settings.json` your desktop reads.
+- **Skills** install by downloading markdown into `<CLINE_DIR>/skills`; nothing is executed, because a skill is somebody else's text.
+- Auto-approval defaults are **stricter than desktop**: reads are allowed, edits and commands ask.
+
+## Rough edges
+
+Being honest about the state of it:
+
+- Only **OpenAI-compatible endpoints and ClinePass free** have real mileage. Other providers may work, may not, and nobody has checked.
+- **Never run on a physical phone.** Emulator only, so battery behaviour, arm64 quirks and touch edge cases are all still surprises.
+- Anything that *installs* something — `proot-distro install`, `pkg install` — is offered as "copy the command and open Termux", never run for you. Termux's `RUN_COMMAND` only returns output when a process exits, so an in-app install was a screen that said nothing for ten minutes, which reads exactly like a hang.
+- Marketplace rows that need `npx` or `uvx` die instantly on stock Termux, because there is no Node there. Install one inside a distro and they work.
+- **Plugins are refused**, stdio MCP on an SSH workspace is refused (nothing out there can dial the phone back), and per-tool auto-approve persists without changing Android's ask-every-time behaviour for MCP tools.
+- The JS runtime has no ICU, so anything formatting through `Intl` fails at call time. Nothing on the paths that matter does today.
+
+## Hacking on it
+
+[`android/README.md`](android/README.md) is where the real documentation lives — the frame protocol, the Javet seam, why every promise that touches libuv had to be replaced, and what each bug cost to find. The short version of the testing story: `TermuxRunCommandBackend` generates POSIX shell scripts, so asserting on generated strings would only prove we can repeat ourselves. The test target instead *executes* them against an in-memory filesystem (`android/host/test/support/minishell.ts`), and anything it doesn't support throws rather than guessing. That fake found four real backend bugs that string assertions had all waved through.
 
 ```bash
-# Connect to Telegram
-cline connect telegram -k $BOT_TOKEN
-# Connect to Slack through webhook
-cline connect slack --bot-token $SLACK_TOKEN --signing-secret $SECRET --base-url $URL
-# Connect to Slack using socket mode
-cline connect slack --bot-token $SLACK_TOKEN --app-token $SLACK_APP_TOKEN
+cd android/host
+bun install
+bun run typecheck
+bun test          # no device or emulator needed
 ```
 
-## Headless CLI for CI/CD
+CI (`.github/workflows/android-host-test.yml`) runs the host tests, the SDK conformance gate against a built `@cline/core`, and `:app:assembleDebug` on any change under `android/` — so a missing bundle or a webview that won't build fails a build instead of a phone.
 
-Run Cline with zero interaction for scripting and automation. Pipe input, get JSON output, chain commands, integrate into CI/CD pipelines.
+## About this repo
 
-```bash
-cline "Run tests and fix any failures"
-git diff origin/main | cline "Review these changes for issues"
-cline --json "List all TODO comments" | jq -r 'select(.type == "agent_event" and .event.text) | .event.text'
-```
+This is a fork of [cline/cline](https://github.com/cline/cline), so the upstream tree is all here: the VS Code extension in `apps/vscode`, the CLI, the desktop app and the SDK in `sdk/`. The Android port lives entirely inside [`android/`](android/), and it consumes the SDK rather than modifying it — which is most of why this was possible in the time it took.
 
-## Contributing
+Still early. It may break, I may not fix it, and I might get bored of it. It works on my emulator.
 
-Start with the [Contributing Guide](CONTRIBUTING.md). Join our [Discord](https://discord.gg/cline) and head to the `#contributors` channel to connect with other contributors. Check our [careers page](https://cline.bot/join-us) for full-time roles.
-
-## License
-
-[Apache 2.0 © 2026 Cline Bot Inc.](./LICENSE)
