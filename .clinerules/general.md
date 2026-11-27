@@ -330,6 +330,42 @@ This file is the secret sauce for working effectively in this codebase. It captu
   The field crosses host→webview as plain JSON read by generated `AuthState.fromJSON`, so touching it needs
   `bun run protos` in `apps/vscode` **and** a standalone webview rebuild (`PLATFORM=standalone vite build`) before
   Gradle stages anything — the APK copies `webview-ui/build`, it does not build it.
+- **A sign-in only ends onboarding because `AccountService.onSignedIn` writes the flag — nothing else on Android
+  does.** The desktop clears `welcomeViewCompleted` when auth lands (`SdkAuthService.markWelcomeViewCompleted`); the
+  phone's `boot-services.ts` now passes the same rule through the hook, and both halves are needed — patch the store
+  *and* `welcome.json` (`applyWelcomeViewCompleted`, shared with the `setWelcomeViewCompleted` RPC). Publishing the
+  account alone left the app spinning on "Almost there!" over a signed-in, working agent. The other half of that bug
+  is on-screen, and the sentence comes from the RPC's **return value**: `accountLoginClicked` answers with
+  "Enter code ABCD-EFGH in the browser…", while `useClineSignIn`'s `authStatusMessage` is state local to whichever
+  component called *that hook's* `handleSignIn`. OnboardingView calls the client directly, so reading the hook there
+  typechecks, looks wired up, and shows nothing forever — keep a local `signInMessage` fed from the awaited response
+  (plus "Unable to start sign-in. Please try again." on rejection), render `signInError ?? signInMessage`, and clear it
+  when an account arrives or the user leaves the step. The card's code detection accepts both wordings (SDK's
+  "code: ABCD-EFGH" and the device flow's "code ABCD-EFGH in the browser") but refuses anything that is not an
+  uppercase token, or "That sign-in code expired…" would render the word *expired* as a copyable code. A tap-time
+  failure now **publishes** `signInError` on the auth stream rather than only answering the caller, so every open view
+  drops the stale code; and the footer's "Complete sign in in your browser" line is gated on
+  `!clineUser && !signInError`, because when the host answers "Already signed in as x@example.com" there is nothing
+  left to complete. Pinned by `boot-services.test.ts` ("a completed sign-in ends onboarding"),
+  `account-service.test.ts` ("reporting a finished sign-in to the host", "puts a failed sign-in on the auth stream so
+  no view is left holding a live code") and `ClineAuthStatus.test.tsx`.
+- **The welcome-flow fix was proven on emulator-5554 against real WorkOS, and three things about that setup are worth
+  reusing.** (1) To make onboarding appear at all you must clear *both* sources the boot seed consults — `welcome.json`
+  with `completed: false` **and** `files/host/provider.json` — because `seedWithSetupState` in `boot.js` sets
+  `welcomeViewCompleted = readWelcomeCompleted() || Boolean(seed.apiConfiguration)`; delete provider.json immediately
+  before the launch, since once the chat renders it re-writes that file within seconds (which is also why a reboot
+  after any configured sign-in goes straight to chat). (2) This AVD has **no default route** (`ip route` shows only the
+  two 10.0.2.0/24s), `-dns-server 8.8.8.8` does not add one, and `10.0.2.2` is unreachable too — every WorkOS call
+  dies with `UnknownHostException`. The egress that does work is an adb tunnel: run
+  `android/tools/connect-proxy.py` on the laptop, then `adb reverse tcp:8899 tcp:8899` and
+  `adb shell settings put global http_proxy 127.0.0.1:8899`. That
+  works because the host HTTP bridge uses a bare `url.openConnection()`, so it honors the platform proxy, and the
+  laptop does the resolving; undo with `settings put global http_proxy :0` plus `adb reverse --remove tcp:8899`.
+  (3) DNS can die **mid-flow** — the code arrived, then every poll failed for a minute — and the bounded window with
+  backoff is exactly what still landed it on the first good poll after approval (`[auth] signed in as … (poll 1)`),
+  flipping `welcome.json` to true and dropping the page into chat, restart-stable. Drive the UI over CDP with
+  `android/tmp/cdp/eval_page.py`, whose wrapper is `(async () => { <file> })()`: probe files must be statements ending
+  in `return {…}`, because an IIFE expression prints `{type: "undefined"}` and reads like a dead renderer.
 - **Connect timeouts: three seconds for anything asking "is it there", six for work.**
   `NativeSsh.HEALTH_CONNECT_TIMEOUT_MS` (the picker's per-row health check and *Test connection*) is 3 s,
   `CONNECT_TIMEOUT_MS` (a session real tool calls run on) 6 s, and the host HTTP bridge's connect

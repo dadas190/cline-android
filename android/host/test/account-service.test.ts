@@ -189,6 +189,32 @@ describe("AccountService.accountLoginClicked", () => {
 		expect(retry.startCalls).toBe(1);
 	});
 
+	it("puts a failed sign-in on the auth stream so no view is left holding a live code", async () => {
+		const bridge = fakeBridge({ startError: "no route to host" });
+		const host = setup(bridge);
+		const pending = openAuthStream(host.router);
+		await tick();
+		expect(payloads(host.frames, "auth-1")).toEqual([{}]);
+
+		await answerOf(host, "accountLoginClicked");
+		await tick();
+
+		const streamed = payloads(host.frames, "auth-1");
+		expect(String(streamed[streamed.length - 1]?.signInError ?? "")).toContain("no route to host");
+		await cancel(host.router, "auth-1");
+		await pending;
+
+		// A view that opens afterwards has to start out telling the truth as well, not only the streams that happened
+		// to be open when the request died.
+		const late = setup(fakeBridge({ startError: "no route to host" }));
+		await answerOf(late, "accountLoginClicked");
+		const latePending = openAuthStream(late.router);
+		await tick();
+		expect(String(payloads(late.frames, "auth-1")[0]?.signInError ?? "")).toContain("no route to host");
+		await cancel(late.router, "auth-1");
+		await latePending;
+	});
+
 	it("starts nothing when a device is already signed in", async () => {
 		const bridge = fakeBridge({ stored: USER });
 		const host = setup(bridge);
@@ -451,6 +477,60 @@ describe("telling the page a sign-in died", () => {
 		await new Promise((resolve) => setTimeout(resolve, 10));
 
 		expect(states[states.length - 1]).toEqual({ user: USER });
+		controller.abort();
+		await stream;
+	});
+});
+
+/**
+ * What the host is told when a sign-in lands. The phone's onboarding waits on this: `boot-services.ts` uses it to
+ * close the welcome view, because nothing else on Android writes that flag and the browser cannot move the screen by
+ * itself. A hook that throws must not cost the user their account — they are signed in whatever the flag does.
+ */
+describe("reporting a finished sign-in to the host", () => {
+	it("hands the account over once, before publishing it", async () => {
+		const bridge = fakeBridge();
+		const seen: string[] = [];
+		const states: HostAuthState[] = [];
+		const service = new AccountService({
+			bridge,
+			log: () => {},
+			onSignedIn: (user) => seen.push(user.uid),
+		});
+
+		const controller = new AbortController();
+		const stream = service.subscribe((state) => states.push(state), controller.signal);
+		await service.loginClicked();
+		bridge.settle(USER);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(seen).toEqual([USER.uid]);
+		expect(states[states.length - 1]).toEqual({ user: USER });
+		controller.abort();
+		await stream;
+	});
+
+	it("publishes the account even when the host's hook throws", async () => {
+		const bridge = fakeBridge();
+		const logs: string[] = [];
+		const states: HostAuthState[] = [];
+		const service = new AccountService({
+			bridge,
+			log: (_level, message) => logs.push(message),
+			onSignedIn: () => {
+				throw new Error("no host state directory");
+			},
+		});
+
+		const controller = new AbortController();
+		const stream = service.subscribe((state) => states.push(state), controller.signal);
+		await service.loginClicked();
+		bridge.settle(USER);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(states[states.length - 1]).toEqual({ user: USER });
+		expect(service.user?.email).toBe(USER.email);
+		expect(logs.some((line) => line.includes("no host state directory"))).toBe(true);
 		controller.abort();
 		await stream;
 	});

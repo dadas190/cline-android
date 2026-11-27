@@ -44,7 +44,7 @@ import {
 } from "./host-state";
 import { persistUserSettings, readMode, readTerminalExecutionMode } from "./settings-map";
 import { untilAborted, type RpcRouter } from "./router";
-import { registerStateService } from "./services/state-service";
+import { applyWelcomeViewCompleted, registerStateService } from "./services/state-service";
 import { registerTaskService } from "./services/task-service";
 import { registerUiService } from "./services/ui-service";
 import { UiEventBus } from "./ui-events";
@@ -321,6 +321,13 @@ export function registerBootServices(
 	const accountService = new AccountService({
 		...(clineAccount ? { bridge: clineAccount } : {}),
 		...(openExternal ? { openExternal } : {}),
+		// A signed-in user has finished setup whether or not they ever tapped past the welcome screen, and this is the
+		// only host-side writer of that flag. Without it, approving in the browser leaves the phone spinning on
+		// "Almost there!" over an app that works — the desktop closes the same step in `SdkAuthService`.
+		onSignedIn: () =>
+			applyWelcomeViewCompleted(store, true, persistWelcomeCompleted, (message) =>
+				logger.warn(`[state] ${message}`),
+			),
 		log: (_level, message) => logger.warn(message),
 	});
 	registerAccountService(router, accountService);

@@ -70,6 +70,15 @@ export interface AccountServiceOptions {
 	 */
 	pollWindowMs?: number;
 	pollRetryDelayMs?: number;
+	/**
+	 * Fires once, right after a sign-in lands and just before the account is published to the open streams.
+	 *
+	 * The desktop treats that moment as a finished setup: `SdkAuthService.markWelcomeViewCompleted` clears the welcome
+	 * flag so the page leaves onboarding's "Almost there!" step. This host has no other writer for that flag, so
+	 * without this hook a phone whose sign-in worked keeps spinning over an app that is signed in and functional.
+	 * `boot-services.ts` supplies it; anything else can omit it.
+	 */
+	onSignedIn?: (user: HostAuthUser) => void;
 }
 
 /** Between failed polls, before backoff. One failure says nothing, so the next ask is quick. */
@@ -143,8 +152,14 @@ export class AccountService {
 		} catch (error) {
 			this.pending = null;
 			const reason = errorMessage(error);
+			const message = `Sign-in failed: ${reason}. Tap again to retry.`;
 			this.options.log?.("warn", `[auth] device-code request failed: ${reason}`);
-			return { value: `Sign-in failed: ${reason}. Tap again to retry.` };
+			// Publish as well as answer. The page that tapped learns from this response, but the notice it is holding
+			// may be a code from an earlier attempt, and only the stream can tell every open view that flow is over —
+			// otherwise the screen keeps offering a code that was never created, or one whose request died in transit.
+			this.signInError = message;
+			this.publish();
+			return { value: message };
 		}
 	}
 
@@ -221,6 +236,9 @@ export class AccountService {
 				this.account = user;
 				this.signInError = null;
 				this.options.log?.("info", `[auth] signed in as ${describe(user)} (poll ${attempt})`);
+				// End onboarding before publishing, so the state snapshot and the account reach the page together —
+				// the order the desktop uses for the same reason.
+				this.notifySignedIn(user);
 				this.publish();
 				return;
 			} catch (error) {
@@ -274,6 +292,22 @@ export class AccountService {
 		} catch (error) {
 			// Not fatal: the code still works if the user reaches the page another way.
 			this.options.log?.("warn", `[auth] opening ${url} failed: ${errorMessage(error)}`);
+		}
+	}
+
+	/**
+	 * Hand the finished sign-in to the host so it can end onboarding. A hook that throws must not cost the user their
+	 * account — they are signed in whatever the welcome flag does — so the failure is logged and publishing goes on.
+	 */
+	private notifySignedIn(user: HostAuthUser): void {
+		const onSignedIn = this.options.onSignedIn;
+		if (!onSignedIn) {
+			return;
+		}
+		try {
+			onSignedIn(user);
+		} catch (error) {
+			this.options.log?.("warn", `[auth] ending onboarding after sign-in failed: ${errorMessage(error)}`);
 		}
 	}
 

@@ -6,10 +6,12 @@ import { VSCodeLink } from "@vscode/webview-ui-toolkit/react"
 import { AlertCircleIcon, CircleCheckIcon, CircleIcon, ListIcon, LoaderCircleIcon, ZapIcon } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import ClineLogoWhite from "@/assets/ClineLogoWhite"
+import { ClineAuthStatus } from "@/components/account/ClineAuthStatus"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Item, ItemContent, ItemDescription, ItemHeader, ItemMedia, ItemTitle } from "@/components/ui/item"
+import { useClineAuth } from "@/context/ClineAuthContext"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { useProviderConfig } from "@/hooks/useProviderConfig"
 import { useProviderModels } from "@/hooks/useProviderModels"
@@ -357,6 +359,12 @@ const OnboardingStepContent = ({
 const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: OnboardingModelGroup }) => {
 	const { handleFieldsChange } = useApiConfigurationHandlers()
 	const { openRouterModels, hideSettings, hideAccount, setShowWelcome } = useExtensionState()
+	// Two sources, in the order a reader needs them: the sentence the host answered with when this page asked it to
+	// start a sign-in (a device code to type into the browser, or why that request never made it), and the verdict the
+	// auth stream carries once a flow is over. The stream outranks the sentence — after a sign-in dies, the code on
+	// screen can never be approved and only the host knows that. `accountLoginClicked` answers with the first, and
+	// onboarding used to drop it, so a phone that opened a browser asking you to confirm a code showed nothing of it.
+	const { clineUser, signInError } = useClineAuth()
 	const { models: clineModels } = useProviderModels("cline")
 	const { commitSelection } = useProviderConfig("cline")
 	const loginAttemptIdRef = useRef(0)
@@ -365,6 +373,11 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 
 	const [stepNumber, setStepNumber] = useState(0)
 	const [isActionLoading, setIsActionLoading] = useState(false)
+	// A sign-in the browser still holds: tapped, no account yet. `isActionLoading` covers only the RPC that starts
+	// it — about a second — while what the user is really waiting on is a provider page and their own typing.
+	const [awaitingBrowserSignIn, setAwaitingBrowserSignIn] = useState(false)
+	// The host's answer to the tap that started it: `Enter code ABCD-EFGH …`, or why the request failed.
+	const [signInMessage, setSignInMessage] = useState<string | null>(null)
 	const [userType, setUserType] = useState<NEW_USER_TYPE>(NEW_USER_TYPE.FREE)
 
 	const [selectedModelId, setSelectedModelId] = useState("")
@@ -399,6 +412,15 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 			}
 		}
 	}, [])
+
+	// An account that arrives ends the wait whether or not the host also closed the welcome view, and a sign-in can
+	// land while someone is still reading the code on screen. The code goes with it: once signed in, it is spent.
+	useEffect(() => {
+		if (clineUser?.uid) {
+			setAwaitingBrowserSignIn(false)
+			setSignInMessage(null)
+		}
+	}, [clineUser?.uid])
 
 	useEffect(() => {
 		const telemetryKey = `${stepNumber}:${currentPage}`
@@ -534,6 +556,10 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 			}
 
 			setIsActionLoading(true)
+			setAwaitingBrowserSignIn(true)
+			// A fresh attempt starts with no notice: the previous code or failure describes a flow that is over, and
+			// showing it above a new one reads as the same tap having happened twice.
+			setSignInMessage(null)
 			// Allow the user to re-attempt after 10s
 			loginLoadingTimeoutRef.current = setTimeout(() => {
 				if (loginAttemptIdRef.current === loginAttemptId) {
@@ -541,19 +567,21 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 				}
 			}, 10_000)
 
-			await AccountServiceClient.accountLoginClicked({})
+			const started = await AccountServiceClient.accountLoginClicked({})
+				.then((response) => response.value)
 				.catch((error) => {
 					console.error("Failed to log in during onboarding:", error)
+					return "Unable to start sign-in. Please try again."
 				})
-				.finally(() => {
-					if (loginAttemptIdRef.current !== loginAttemptId) {
-						return
-					}
-					if (loginLoadingTimeoutRef.current) {
-						clearTimeout(loginLoadingTimeoutRef.current)
-						loginLoadingTimeoutRef.current = null
-					}
-				})
+			if (loginAttemptIdRef.current === loginAttemptId) {
+				// The host's sentence is the only thing that says what to do next — a code to type into the browser, or
+				// that the request never reached it. An answer superseded by a newer tap must not overwrite that one.
+				setSignInMessage(started || null)
+				if (loginLoadingTimeoutRef.current) {
+					clearTimeout(loginLoadingTimeoutRef.current)
+					loginLoadingTimeoutRef.current = null
+				}
+			}
 
 			// Save the selection but stay on the "Almost there!" step — the host
 			// completes the welcome view once the browser sign-in succeeds.
@@ -598,10 +626,16 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 				case "back":
 					// Abandon any pending ClinePass subscription redirect when the user goes back.
 					setPendingClinePassSubscribe(false)
+					// Leaving the step abandons its sign-in notice too: a code still live in the browser belongs to
+					// the step that asked for it, and this one is showing model choices again.
+					setAwaitingBrowserSignIn(false)
+					setSignInMessage(null)
 					captureNavigation("back_clicked", stepNumber - 1)
 					setStepNumber(stepNumber - 1)
 					break
 				case "done":
+					setAwaitingBrowserSignIn(false)
+					setSignInMessage(null)
 					await finishOnboarding(false, stepNumber)
 					break
 			}
@@ -647,6 +681,12 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 				</div>
 
 				<footer className="flex w-full max-w-lg flex-col gap-3 my-2 px-2 overflow-hidden flex-shrink-0">
+					{/* The code the browser is asking for, or the reason a sign-in ended without an account. This is where
+						the user can compare it with what their browser is showing — on a phone the two screens are far
+						apart, and the host's verdict (a dead code) outranks the sentence this page was told. */}
+					{awaitingBrowserSignIn || stepNumber === 2 ? (
+						<ClineAuthStatus message={signInError ?? signInMessage} />
+					) : null}
 					{stepDisplayInfo.buttons.map((btn) => {
 						// Block ClinePass signup when no ClinePass model is selected (e.g. empty list).
 						const isLoginAction = btn.action === "signin" || btn.action === "signup"
@@ -667,7 +707,9 @@ const OnboardingViewContent = ({ onboardingModels }: { onboardingModels: Onboard
 						)
 					})}
 
-					{isActionLoading && stepNumber !== 2 && (
+					{/* Only while a sign-in is genuinely outstanding: once the host has said the attempt died, or an
+						account is already here, promising to continue automatically contradicts the card above it. */}
+					{!clineUser && !signInError && (awaitingBrowserSignIn || isActionLoading) && stepNumber !== 2 && (
 						<div className="items-center justify-center flex text-sm text-foreground/70 text-pretty text-center">
 							Complete sign in in your browser. We'll continue automatically once you're done.
 						</div>

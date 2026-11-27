@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { registerBootServices, type HostBridge } from "../src/rpc/boot-services";
 import { RpcRouter } from "../src/rpc/router";
 import type { HostInbound, HostOutbound } from "../src/protocol";
+import type { ClineAccountBridge, HostAuthUser } from "../src/rpc/services/account-service";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -542,3 +543,78 @@ describe("boot services: the AutoApproveBar drives approvals", () => {
 	});
 });
 
+/**
+ * A sign-in that succeeds is also the end of onboarding — the desktop host treats it that way in
+ * `SdkAuthService.markWelcomeViewCompleted`. Android has no other writer for that flag, so a build without this wiring
+ * leaves the phone spinning on "Almost there!" over an app that is signed in and working, which is what a real device
+ * did: Google approved the code, the token landed, and the screen never moved.
+ */
+describe("boot services: a completed sign-in ends onboarding", () => {
+	const APPROVED: HostAuthUser = { uid: "user_1", email: "dev@example.com" };
+
+	/** The WorkOS halves with approval handed back immediately — what the browser eventually does. */
+	function bridgeThatApproves(): ClineAccountBridge {
+		return {
+			async start() {
+				return {
+					deviceCode: "device-secret",
+					userCode: "ABCD-EFGH",
+					verificationUri: "https://auth.cline.example/activate",
+					expiresInSeconds: 60,
+					pollIntervalSeconds: 0,
+				};
+			},
+			complete: async () => APPROVED,
+			read: () => null,
+			clear: () => false,
+		};
+	}
+
+	it("closes the welcome view when the browser approves, and writes it down", async () => {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		const written: boolean[] = [];
+		registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			clineAccount: bridgeThatApproves(),
+			persistWelcomeCompleted: (completed) => written.push(completed),
+		});
+
+		const pending = openStream(router, "StateService", "subscribeToState");
+		await tick();
+		const welcomeFlags = () => payloads(frames, "sub-1").map((state) => JSON.parse(state.stateJson).welcomeViewCompleted);
+		expect(welcomeFlags()[0]).toBe(false);
+
+		await call(router, "AccountService", "accountLoginClicked");
+		await tick();
+
+		expect(welcomeFlags().at(-1)).toBe(true);
+		// Both halves or neither: the snapshot alone means the next launch opens onboarding again.
+		expect(written).toEqual([true]);
+		await cancel(router, "sub-1");
+		await pending;
+	});
+
+	it("still publishes the account when the welcome write fails", async () => {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			clineAccount: bridgeThatApproves(),
+			persistWelcomeCompleted: () => {
+				throw new Error("no host state directory");
+			},
+		});
+
+		const auth = openStream(router, "AccountService", "subscribeToAuthStatusUpdate", "auth-1");
+		await tick();
+		await call(router, "AccountService", "accountLoginClicked");
+		await tick();
+
+		// The user is signed in whatever the flag file does, and an error frame on the tap they already
+		// succeeded with would read as a failed login.
+		expect(frames.some((frame) => frame.grpc_response.error)).toBe(false);
+		const states = payloads(frames, "auth-1");
+		expect(states[states.length - 1]).toEqual({ user: APPROVED });
+		await cancel(router, "auth-1");
+		await auth;
+	});
+});

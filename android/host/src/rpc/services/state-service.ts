@@ -42,6 +42,35 @@ export interface StateServiceDeps {
 	log?: (message: string) => void;
 }
 
+/**
+ * End (or restart) the welcome flow: patch the live snapshot, then write it down.
+ *
+ * Two things reach for this. `StateService/setWelcomeViewCompleted` is the page saying it is done; a Cline sign-in
+ * that succeeds while onboarding is open is the host saying so, which is what the desktop does in
+ * `SdkAuthService.markWelcomeViewCompleted`. Both need both halves: patching the store alone means the next launch
+ * re-opens onboarding over a configured app, and writing the file alone leaves the page sitting on "Almost there!"
+ * until the app restarts — the snapshot is the only thing that moves `showWelcome` (`ExtensionStateContext`).
+ *
+ * A failed write must not fail its caller: the user has already moved on, and an error frame reads worse than a
+ * welcome flow that repeats.
+ */
+export function applyWelcomeViewCompleted(
+	store: HostStateStore,
+	completed: boolean,
+	persistWelcomeCompleted?: (completed: boolean) => void,
+	log: (message: string) => void = () => {},
+): void {
+	store.patch({ welcomeViewCompleted: completed });
+	if (!persistWelcomeCompleted) {
+		return;
+	}
+	try {
+		persistWelcomeCompleted(completed);
+	} catch (error) {
+		log(`could not persist welcomeViewCompleted=${completed}: ${String(error)}`);
+	}
+}
+
 export function registerStateService(router: RpcRouter, deps: StateServiceDeps): void {
 	const {
 		store,
@@ -70,18 +99,9 @@ export function registerStateService(router: RpcRouter, deps: StateServiceDeps):
 	router.registerUnary("StateService", "getAvailableTerminalProfiles", () => ({ profiles: [] }));
 
 	router.registerUnary("StateService", "setWelcomeViewCompleted", (message: { value?: boolean }) => {
-		const completed = Boolean(message?.value);
-		store.patch({ welcomeViewCompleted: completed });
-		// Patching the store alone means the next launch forgets it and re-opens onboarding over a configured
-		// app, so write through. A failed write must not fail the RPC: the webview has already moved on to the
-		// chat screen, and an error frame there reads worse than a welcome flow that repeats.
-		if (persistWelcomeCompleted) {
-			try {
-				persistWelcomeCompleted(completed);
-			} catch (error) {
-				console.warn(`[state] could not persist welcomeViewCompleted=${completed}: ${String(error)}`);
-			}
-		}
+		applyWelcomeViewCompleted(store, Boolean(message?.value), persistWelcomeCompleted, (m) =>
+			console.warn(`[state] ${m}`),
+		);
 		return {};
 	});
 
