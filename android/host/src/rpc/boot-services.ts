@@ -42,7 +42,7 @@ import {
 	type HostStateSeed,
 	type HostUserSettings,
 } from "./host-state";
-import { persistUserSettings, readMode, readTerminalExecutionMode } from "./settings-map";
+import { persistUserSettings, readTerminalExecutionMode, readToggledMode } from "./settings-map";
 import { untilAborted, type RpcRouter } from "./router";
 import { applyWelcomeViewCompleted, registerStateService } from "./services/state-service";
 import { registerTaskService } from "./services/task-service";
@@ -477,7 +477,9 @@ export function registerBootServices(
 		"StateService",
 		"togglePlanActModeProto",
 		async (message: { mode?: unknown; chatContent?: { message?: string; images?: string[]; files?: string[] } }) => {
-			const mode = readMode(message?.mode);
+			// An unnamed mode means Plan: `PLAN` is the proto3 zero value, so the frame the composer sends when
+			// switching *into* Plan carries no `mode` key at all. See `readToggledMode`.
+			const mode = readToggledMode(message?.mode);
 			if (!mode) {
 				throw new Error(`togglePlanActModeProto carried a mode this host cannot use: ${JSON.stringify(message?.mode)}`);
 			}

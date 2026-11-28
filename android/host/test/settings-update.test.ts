@@ -215,6 +215,20 @@ describe("StateService/togglePlanActModeProto", () => {
 		expect(persisted.at(-1)?.mode).toBe("plan");
 	});
 
+	it("switches into Plan from the frame the page really sends", async () => {
+		// `PLAN` is the proto3 zero value, so protobufjs leaves the field out: a tap on "Plan" puts exactly this on
+		// the wire. It used to come back as an error frame the composer swallows without a word, which reads on
+		// screen as a button that does nothing.
+		const { store, call, result, persisted } = setup();
+
+		await call("togglePlanActModeProto", { chatContent: {} });
+
+		expect(result("togglePlanActModeProto").error).toBeUndefined();
+		expect(result("togglePlanActModeProto").payload).toEqual({ value: false });
+		expect(store.get().mode).toBe("plan");
+		expect(persisted.at(-1)?.mode).toBe("plan");
+	});
+
 	it("reports that it sent nothing when the composer was empty", async () => {
 		const { call, result, agent } = setup();
 

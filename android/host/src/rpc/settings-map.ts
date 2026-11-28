@@ -66,6 +66,21 @@ export function readMode(value: unknown): HostMode | undefined {
 	return key === "plan" || key === "act" ? key : undefined;
 }
 
+/**
+ * The mode a `togglePlanActModeProto` request asks for, where an absent field means Plan.
+ *
+ * `PLAN` is the proto3 zero value of `PlanActMode`, and protobufjs leaves default-valued fields out when it turns a
+ * message into JSON — so the frame the composer sends when switching *into* Plan carries no `mode` key at all. Only a
+ * device shows this: a hand-written test object can spell `{ mode: 0 }`, so every unit test passed while tapping
+ * "Plan" on a phone answered an error frame nobody displayed. The other caller (`MarkdownBlock`'s "Act Mode" link)
+ * always names ACT, so an unnamed toggle request can only mean Plan — which is also what the desktop's `fromJSON`
+ * decode of the same frame yields. A mode that *is* named and cannot be read still comes back undefined, so a
+ * malformed request stays loud rather than silently moving the composer.
+ */
+export function readToggledMode(value: unknown): HostMode | undefined {
+	return value === undefined ? "plan" : readMode(value);
+}
+
 /** `McpDisplayMode` as the webview's string spelling (`rich` | `plain` | `markdown`). */
 function readMcpDisplayMode(value: unknown): string | undefined {
 	const key = typeof value === "number" ? ["rich", "plain", "markdown"][value] : String(value ?? "").toLowerCase();
