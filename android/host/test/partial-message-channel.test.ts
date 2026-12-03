@@ -87,8 +87,12 @@ describe("UiService.subscribeToPartialMessage", () => {
 		await tick();
 
 		// One frame per row: the webview merges these into its replica by `ts`, so shipping the whole
-		// transcript per update is what this channel exists to avoid.
-		expect(payloads(frames, "sub-partial")).toEqual([row("Hel"), row("Hello")]);
+		// transcript per update is what this channel exists to avoid. The frames are proto JSON rather than
+		// the host's own row shape — see `agent/partial-wire.ts`.
+		expect(payloads(frames, "sub-partial")).toEqual([
+			{ ts: 100, type: "SAY", say: "TEXT", text: "Hel", partial: true, seq: 7, epoch: 3 },
+			{ ts: 100, type: "SAY", say: "TEXT", text: "Hello", partial: true, seq: 7, epoch: 3 },
+		]);
 
 		await cancel(router);
 		await pending;
@@ -125,10 +129,31 @@ describe("UiService.subscribeToPartialMessage", () => {
 		bridge.partialMessages.publish([row("hi")]);
 		await tick();
 
-		expect(payloads(frames, "sub-qualified")).toEqual([row("hi")]);
+		expect(payloads(frames, "sub-qualified")).toEqual([
+			{ ts: 100, type: "SAY", say: "TEXT", text: "hi", partial: true, seq: 7, epoch: 3 },
+		]);
 		expect(frames.some((frame) => frame.grpc_response.error !== undefined)).toBe(false);
 
 		await cancel(router, "sub-qualified");
+		await pending;
+	});
+
+	it("keeps a reasoning row's kind across the wire", async () => {
+		const { router, frames, bridge } = setup();
+		const pending = openStream(router, "sub-reasoning");
+		await tick();
+
+		bridge.partialMessages.publish([row("counting to ten", { say: "reasoning" })]);
+		await tick();
+
+		// The bug this pins: the frame used to carry `say: "reasoning"`, which the page's generated decoder maps to
+		// UNRECOGNIZED and its converter then drops, so ChatRow rendered thinking as ordinary reply text until the next
+		// state snapshot replaced the row. A frame has to name the kind in proto JSON for the block to stream as one.
+		expect(payloads(frames, "sub-reasoning")).toEqual([
+			{ ts: 100, type: "SAY", say: "REASONING", text: "counting to ten", partial: true, seq: 7, epoch: 3 },
+		]);
+
+		await cancel(router, "sub-reasoning");
 		await pending;
 	});
 });

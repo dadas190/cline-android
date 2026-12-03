@@ -19,6 +19,7 @@
  *   bun scripts/mock-llm-server.ts --port 8123 --words 300        # a long turn
  *   bun scripts/mock-llm-server.ts --port 8123 --fail-after 5     # drop the stream mid-reply
  *   bun scripts/mock-llm-server.ts --port 8123 --tool execute_command   # answer with a tool call instead of prose
+ *   bun scripts/mock-llm-server.ts --port 8123 --reasoning 10           # think out loud first (delta.reasoning_content)
  *
  * Then point the phone at it — either in `<filesDir>/host/provider.json` or from Settings → OpenAI Compatible:
  *
@@ -52,6 +53,17 @@ interface Options {
 	failAfter: number;
 	/** Reply with a tool call for this tool name instead of prose. Empty means prose. */
 	tool: string;
+	/**
+	 * Words of reasoning to stream **before** the answer, as `delta.reasoning_content`. Zero means no thinking at all.
+	 *
+	 * This is what makes "does a thinking block stream as one?" testable offline: `@ai-sdk/openai-compatible` turns any
+	 * `delta.reasoning_content` (or `delta.reasoning`) into a reasoning part, which reaches the host as a `reasoning-delta`
+	 * and lands on its own `say: "reasoning"` row. A reply that finishes in one chunk shows nothing of the kind — hence the
+	 * same slow-per-word pacing as the prose.
+	 */
+	reasoning: number;
+	/** The delta field to put reasoning words in. `reasoning` covers the servers that spell it that way. */
+	reasoningField: string;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -62,6 +74,8 @@ function parseArgs(argv: string[]): Options {
 		delayMs: DEFAULT_DELAY_MS,
 		failAfter: 0,
 		tool: "",
+		reasoning: 0,
+		reasoningField: "reasoning_content",
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const flag = argv[i];
@@ -72,6 +86,8 @@ function parseArgs(argv: string[]): Options {
 		else if (flag === "--delay-ms") options.delayMs = Math.max(0, Number(next()) ?? DEFAULT_DELAY_MS);
 		else if (flag === "--fail-after") options.failAfter = Math.max(0, Number(next()) || 0);
 		else if (flag === "--tool") options.tool = next();
+		else if (flag === "--reasoning") options.reasoning = Math.max(0, Number(next()) || 0);
+		else if (flag === "--reasoning-field") options.reasoningField = next() || "reasoning_content";
 	}
 	return options;
 }
@@ -115,6 +131,11 @@ function replyWords(count: number): string[] {
 	return Array.from({ length: count }, (_, i) => `word${i}`);
 }
 
+/** The thinking text, spelled so it cannot be mistaken for the answer when both are on screen. */
+function thoughtWords(count: number): string[] {
+	return Array.from({ length: count }, (_, i) => `thought${i}`);
+}
+
 /** SSE headers: HTTP/1.1, no content-length, so the runtime frames the body as `Transfer-Encoding: chunked`. */
 const SSE_HEADERS = {
 	"content-type": "text/event-stream; charset=utf-8",
@@ -124,6 +145,15 @@ const SSE_HEADERS = {
 
 async function streamProse(res: ServerResponse, id: string, created: number) {
 	res.writeHead(200, SSE_HEADERS);
+	// Thinking first, the way a reasoning model replies: deltas carrying only the reasoning field, then the answer.
+	const thoughts = thoughtWords(OPTIONS.reasoning);
+	if (thoughts.length > 0) {
+		console.log(`  streaming ${thoughts.length} reasoning deltas as delta.${OPTIONS.reasoningField}`);
+		for (const thought of thoughts) {
+			writeChunk(res, completionChunk(id, created, OPTIONS.model, { [OPTIONS.reasoningField]: `${thought} ` }, null));
+			await sleep(OPTIONS.delayMs);
+		}
+	}
 	const words = replyWords(OPTIONS.words);
 	for (let i = 0; i < words.length; i++) {
 		if (OPTIONS.failAfter > 0 && i >= OPTIONS.failAfter) {

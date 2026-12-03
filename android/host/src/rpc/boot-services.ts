@@ -11,6 +11,7 @@
 import { TurnTracker, type TurnPhase } from "../agent/turn-tracker";
 import { AskCoordinator } from "../agent/approvals";
 import { PartialMessageBus } from "../agent/partial-bus";
+import { partialMessageWire } from "../agent/partial-wire";
 import { isToolAutoApproved } from "../agent/auto-approve";
 import type { AgentClient } from "../agent/agent-client";
 import {
@@ -302,9 +303,15 @@ export function registerBootServices(
 	// update instead of a re-serialized transcript inside every state snapshot (measured on device, that
 	// full-snapshot repaint was what made typing look choppy while VS Code streamed smoothly). The agent
 	// publishes here while this stream holds a subscriber and patches `clineMessages` until it does.
+	//
+	// Rows are encoded on the way out (`agent/partial-wire.ts`), not passed straight through: this stream's declared
+	// payload is proto `ClineMessage`, and the standalone page decodes every frame with the generated decoder, which
+	// maps the host's `say: "reasoning"` to UNRECOGNIZED and drops it — leaving ChatRow to render streamed thinking as
+	// ordinary reply text until the next snapshot replaced the row. State snapshots keep going out app-shaped, because
+	// those travel as one JSON string the page parses itself rather than through a decoder.
 	const partialMessages = new PartialMessageBus();
 	router.registerStream("UiService", "subscribeToPartialMessage", async (_message, emit, context) => {
-		const unsubscribePartial = partialMessages.subscribe((row) => emit(row));
+		const unsubscribePartial = partialMessages.subscribe((row) => emit(partialMessageWire(row)));
 		try {
 			await untilAborted(context.signal);
 		} finally {
