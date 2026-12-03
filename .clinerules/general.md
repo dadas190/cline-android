@@ -244,9 +244,14 @@ This file is the secret sauce for working effectively in this codebase. It captu
   reads like an app bug. Prove the mock itself first (`curl` it from the laptop), then check the device sees it in logcat
   (`ClineHost: http http-N POST 10.0.2.2 -> 200`). The fixture is `android/host/scripts/mock-llm-server.ts` (like
   `mcp-loopback-server.ts`, it exists so a device question can be answered against something real):
-  `bun scripts/mock-llm-server.ts --port 8123 [--words N] [--delay-ms N] [--fail-after N] [--tool run_commands]`. It streams
-  one word per second by default — a turn that finishes in 400 ms cannot show whether the process stayed awake — and
-  `--tool` answers with a streamed tool call, which is the only way to reach the approval path without a real model. No bun
+  `bun scripts/mock-llm-server.ts --port 8123 [--words N] [--delay-ms N] [--fail-after N] [--tool run_commands] [--reasoning N]`.
+  It streams one word per second by default — a turn that finishes in 400 ms cannot show whether the process stayed awake — and
+  `--tool` answers with a streamed tool call, which is the only way to reach the approval path without a real model.
+  `--reasoning N` puts N deltas carrying only `delta.reasoning_content` (or `--reasoning-field reasoning`) ahead of the answer;
+  `@ai-sdk/openai-compatible` folds either spelling into a reasoning part, so this is how a thinking block gets exercised offline.
+  An adb-pushed `provider.json` must spell it `"providerId": "openai-compatible"`: the host registry rejects the legacy *webview*
+  spelling `openai`, and that failure arrives as an ordinary reply row reading `Unknown or disabled provider "openai"` rather than
+  an error screen. No bun
   on Windows? `C:\\Users\\David\\tools\\node\\node.exe --experimental-strip-types scripts/mock-llm-server.ts` runs it natively,
   which matters because a WSL-hosted server dies with the distro and is not reachable from the emulator at `10.0.2.2` anyway.
 - **`apply_patch` spans three bundles and nothing typechecks the middle.** The engine is `@cline/core`'s (it takes an
@@ -671,11 +676,45 @@ This file is the secret sauce for working effectively in this codebase. It captu
     the slot. A follow-up left to the projection minted its id *after* its own streamed reply — the answer rendered above the
     request that caused it, for good. Fix: `sendInput` publishes (and reserves) the `user_feedback` row before awaiting `core.send`,
     like `startTask` does for the prompt. Pinned by `cline-core-adapter.test.ts > puts a follow-up above the reply it asks for`.
+- **A typed follow-up is gated by a *whitelist* of turn phases, so any phase off that list is silence.**
+  `handleSendMessage` (`chat-view/hooks/useMessageHandlers.ts`) continues a conversation only at
+  `completed` / `awaiting_followup` / `streaming` / `idle` / `resumable`; anything else returns without an
+  RPC, without touching the draft, and without logging — which is why "I came back and couldn't reply;
+  closing and reopening the chat fixed it" turned out to be three states in which the host *could* have
+  served the message:
+  - `resumable` (a turn that stopped without finishing — Cancel, or a session the runtime ended while the
+    app was backgrounded) simply wasn't in the list. Desktop resumes; Android reopens the stored session
+    from the same `askResponse`. Adding it stops Enter being discarded, and Resume's button is unchanged.
+  - `TaskService.askResponse` now **self-heals a dead session**: if `sendInput` throws (Android reclaimed
+    the process, or the runtime closed the session along with its turn) it clears `sessionId` and tries
+    `continueStoredSession` on the id it just used, then on `openedSessionId()`. That is exactly what
+    closing the chat and opening it again achieved by hand — `showTaskWithId` is what sets
+    `openedSessionId` — so nobody should have to. It reopens only when there is text: an approval press
+    carries no message, and restarting a conversation to deliver nothing would run the agent over old
+    ground; that path still fails visibly.
+  - An abandoned `ask_question` used to **swallow the next message**: `AskCoordinator.resolvePending`
+    answered whatever was pending, so a question whose promise the runtime had left behind consumed the
+    follow-up and resolved into nowhere — neither the model nor the transcript saw the text. It now checks
+    the published phase first (`phase !== "awaiting_followup"` means nothing is owed) and retags the dead
+    card to a plain bubble, because a row can only leave the screen by being retagged or adopted.
+- **Measure before blaming a missed frame.** `adb logcat -d -s ClineHost | grep "\[task\]"` now states
+  where every message went (`follow-up handed to session X`, `session X refused input (…); reopening its
+  conversation`, `follow-up reopened conversation Y`), and `[approvals] dropping a question nothing is
+  waiting on (footer says "…")` says when an ask was discarded. Measured while proving the above: plain
+  backgrounding (HOME for ~30 s) and even forced Doze (`cmd deviceidle force-idle` plus screen off for two
+  minutes) do **not** lose state frames — the page still received `phase: idle`, and a follow-up typed
+  through the real composer reached the model. So "the renderer missed the update" needs evidence before
+  being coded against. Drive it with `android/tmp/cdp/fx-hooks2.js` (wraps `standalonePostMessage` and
+  `__clineDeliverFrame`, counts snapshots carrying `turnState`) and `fx-followup.js` (types with
+  `execCommand('insertText')`, clicks `.input-icon-button.codicon-send`) — calling `askResponse` directly
+  bypasses the gate under test, exactly like the host-side tests did while this bug was live.
   Related: the adapter publishes the prompt itself at `startTask` (an optimistic `say: "task"` row, adopted by the projected one
   via the same mechanism). Without it the first row out — an approval card, a streamed paragraph — owns the task header slot.
   Reset the identity map with the conversation (`startTask`/`stopTask`). Pinned by `display-mapping.test.ts` and
   `cline-core-adapter.test.ts > streamed rows and the transcript`.
 - **A thinking block collapses only when its row stops saying `partial` — and its text comes from three different fields.** The runtime persists Anthropic's shape (`{type:"thinking",thinking}`), the LLM part is `{type:"reasoning",text}`, a stream chunk carries `reasoning`; `reasoningText()` in `display-mapping.ts` reads all three and joins adjacent thinking blocks into one row (matching what `PartialStream` accumulated and what the SDK's `extractReasoningPart` returns). `ChatRow.tsx` renders a reasoning row expanded, shimmering and un-clickable while `message.partial === true`, so a streamed row nothing supersedes — cancelled mid-block, turn failed before `assistant-message` persisted it, provider streamed thinking it never wrote down — is an expanded "Thinking…" that outlives its own turn. `collectStaleRows` in `cline-core-adapter.ts` republishes each un-adopted, no-longer-live streamed row once with `partial` cleared (rows pushed directly by `startTask` are marked `streamed: false`; they never carried the flag). Device check over CDP: `android/tmp/cdp/verify_thinking.py` (`send`, `poll`, `toggle`, `cancel`) — one row, same `ts`, collapsed at block end, toggles both ways.
+- **A streamed row must be proto JSON, or the page loses its kind and reasoning streams as answer text.** `UiService/subscribeToPartialMessage` is declared in `apps/vscode/proto/cline/ui.proto` as a stream of `ClineMessage`, and on this platform `messageEncoding` is `"json"` (`webview-ui/src/config/platform-configs.json`), so `grpc-client-base.ts` runs every frame through the generated `ClineMessage.fromJSON` before `ExtensionStateContext` converts it. That decoder does not pass unknown enum values through — it assigns `UNRECOGNIZED` (-1) — and `convertProtoToClineMessage` (`src/shared/proto-conversions/cline-message.ts`) copies `say`/`ask` only when `type` decoded to SAY/ASK. So the app-shaped rows this host uses everywhere else arrived with **no kind at all**, fell through `ChatRow`'s `default:` branch, and rendered as ordinary markdown: thinking typed out as the reply, collapsing into a "Thinking…" block only when the next state snapshot (one JSON string the page parses itself and never decodes — which is why snapshots keep working) replaced it under the same `ts`. Rows now leave through `partialMessageWire` (`android/host/src/agent/partial-wire.ts`), the one place host rows cross a proto decoder; snapshots stay app-shaped. Three traps: uppercasing the app string is not enough (`command` → `COMMAND_SAY`, not `COMMAND`; it *does* work for `text`/`error`/`user_feedback`, which is what makes that shortcut look right), `seq`/`epoch` must ride along or the reducer drops the frame as stale, and nothing typechecks either side (the host bundle cannot import the page's generated code, and CI installs only `android/host`'s dependencies) — so `android/host/test/partial-wire.test.ts` parses enum names out of `ui.proto` as text while `webview-ui/src/services/streamed-row-frames.test.ts` pins the decode from the other end. To diagnose this class of bug, decode a frame exactly as the page does (`ClineMessage.fromJSON` in a throwaway bun script inside `apps/vscode`): reading host code alone cannot show that a string is destroyed at the boundary. Verified on emulator-5554 against `mock-llm-server.ts --reasoning 10`: the partial stream delivered `SAY/REASONING` fourteen times then `SAY/TEXT` with no kindless frame in sight, the first reasoning row being `{type: "SAY", say: "REASONING", partial: true, seq: 1, epoch: 2}`, and a capture taken mid-stream shows the thinking inside an expanded "Thinking…" that collapses when the block ends and opens again on tap — `android/tmp/cdp/verify_reasoning_wire.py` (record / send / report / dom) wraps `__clineDeliverFrame` to prove it, since a snapshot-only recorder cannot see the stream at all.
+
 - **Subscribe before `core.start`, and raise the fence before that.** In this runtime `core.start()` resolves only when the turn
 - **Subscribe before `core.start`, and raise the fence before that.** In this runtime `core.start()` resolves only when the turn
   ends, so subscribing afterwards meant nothing reached the screen while the agent worked (a tool approval arrived as the
