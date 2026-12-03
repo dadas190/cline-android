@@ -235,6 +235,19 @@ export class AskCoordinator {
 		// A question is answered by whatever the user types or picks — there is no Approve
 		// button to wait for. Only tool approvals stay open on a typed message.
 		if (pending.kind === "question") {
+			// …and only while the footer still says an answer is owed. The runtime can move on without
+			// this promise — a turn that ended, a session closed while the app sat in the background — and
+			// then the prompt owns nothing: consuming the next message as its "answer" resolves a promise
+			// nobody awaits, so the text reaches neither the model nor the transcript, and the conversation
+			// reads as having stopped listening. The phase is what the user was shown; if it no longer says
+			// awaiting_followup, this is a follow-up, and it goes to the agent.
+			const phase = this.deps.tracker.current();
+			if (phase !== undefined && phase !== "awaiting_followup") {
+				this.pending = undefined;
+				this.retireStaleQuestion(pending.messageTs);
+				this.deps.log?.(`dropping a question nothing is waiting on (footer says "${phase}")`);
+				return false;
+			}
 			this.pending = undefined;
 			const answer = text ?? "";
 			// The answer never becomes a transcript row of its own — it reaches the model as a tool
@@ -337,6 +350,30 @@ export class AskCoordinator {
 			this.rows.splice(at, 1);
 		}
 		this.patchMessages(this.messages().filter((row) => row.ts !== ts));
+	}
+
+	/**
+	 * Retag an unanswered question into an ordinary bubble.
+	 *
+	 * A row only leaves the screen by being retagged or adopted — the webview merges same-epoch
+	 * transcripts and never truncates — so a question whose prompt died has to say something true in
+	 * place. Left as an `ask` it keeps advertising an input affordance nothing can satisfy, which is
+	 * the other half of why a conversation looks stuck: the card says answer me, and answering it
+	 * does nothing.
+	 */
+	private retireStaleQuestion(ts: number): void {
+		const row = this.messages().find((candidate) => candidate.ts === ts);
+		const raw = typeof row?.text === "string" ? row.text : "";
+		let text = raw;
+		try {
+			const parsed = JSON.parse(raw) as { question?: string };
+			if (typeof parsed.question === "string" && parsed.question.length > 0) {
+				text = parsed.question;
+			}
+		} catch {
+			// Not the JSON envelope: keep whatever text the row already carried.
+		}
+		this.replaceRow(ts, { ts, type: "say", say: "text", text, partial: false });
 	}
 
 	/** Keep an answered card's id available for the transcript row that replaces it; newest entries win. */

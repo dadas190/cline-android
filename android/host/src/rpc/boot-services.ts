@@ -271,6 +271,7 @@ export function registerBootServices(
 		getAgent: () => agent,
 		interactions,
 		openedSessionId: () => viewed.storedSessionId,
+		log: (message) => logger.warn(`[task] ${message}`),
 		onSessionChange: () => {
 			// Any task transition means the screen is no longer just a stored conversation being read.
 			viewed.storedSessionId = null;

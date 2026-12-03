@@ -11,6 +11,10 @@ class FakeAgent implements AgentClient {
 	stopped: string[] = [];
 	failNextStart: Error | null = null;
 	failNextSend: Error | null = null;
+	/** Whether the runtime can reopen a stored conversation. Off by default; a fixture opts in to
+	/** prove a follow-up survives the session behind it dying. */
+	canContinue = false;
+	continued: Array<[string, string]> = [];
 	/** What the agent knows mid-turn, before `startTask` resolves. */
 	liveSessionId: string | null = null;
 	/** The footer at the moment input was handed over — pins *when* the phase gets stamped. */
@@ -38,6 +42,13 @@ class FakeAgent implements AgentClient {
 		}
 		this.phaseAtSend = this.observePhase?.();
 		this.sent.push([sessionId, text]);
+	}
+	async continueStoredSession(id: string, text: string): Promise<string> {
+		if (!this.canContinue) {
+			throw new Error(`no stored session ${id}`);
+		}
+		this.continued.push([id, text]);
+		return `sess-reopened-${this.continued.length}`;
 	}
 	async abortTask(sessionId: string): Promise<void> {
 		this.aborted.push(sessionId);
@@ -260,5 +271,39 @@ describe("TaskService lifecycle", () => {
 		// after the transcript, so a settled card would otherwise reappear at the end of the new one.
 		const rows = bridge.store.get().clineMessages as Array<{ ask?: string }>;
 		expect(rows.every((row) => row.ask === undefined)).toBe(true);
+	});
+});
+
+describe("TaskService.askResponse over a conversation whose session died", () => {
+	it("reopens the conversation instead of dropping the follow-up", async () => {
+		// The app was backgrounded and its session went away with it (Android reclaimed the process, or
+		// the runtime closed the session along with its turn). Nothing tells the page, so the transcript
+		// stays on screen with a composer pointed at a dead id — and every message typed into it came
+		// back as a rejection the webview swallows. Reopening under that id is what closing the chat and
+		// opening it again achieved by hand, so the host does it itself.
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		agent.canContinue = true;
+		agent.failNextSend = new Error("session not found");
+
+		await call("askResponse", { responseType: "messageResponse", text: "and then?" }, "r-reopen");
+
+		expect(agent.continued).toEqual([["sess-1", "and then?"]]);
+		expect(frameFor(frames, "r-reopen")?.error).toBeUndefined();
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "streaming" });
+	});
+
+	it("does not reopen a conversation just to deliver an approval press", async () => {
+		// An approval carries no message; restarting the conversation would run the agent over old ground
+		// to answer a prompt that no longer exists. That one still fails visibly.
+		const { frames, agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		agent.canContinue = true;
+		agent.failNextSend = new Error("session not found");
+
+		await call("askResponse", { responseType: "yesButtonClicked" }, "r-approve");
+
+		expect(agent.continued).toEqual([]);
+		expect(frameFor(frames, "r-approve")?.error).toInclude("session not found");
 	});
 });

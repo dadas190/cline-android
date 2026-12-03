@@ -391,7 +391,15 @@ export function useMessageHandlers(messages: ClineMessage[], chatState: ChatStat
 						turnState?.phase === "completed" ||
 						turnState?.phase === "awaiting_followup" ||
 						turnState?.phase === "streaming" ||
-						turnState?.phase === "idle"
+						turnState?.phase === "idle" ||
+						// A turn that stopped without finishing still belongs to the conversation on screen, and
+						// hosts can serve it: the desktop resumes the task, and a host whose session ended reopens
+						// it from the askResponse below — which is what reopening the chat by hand was doing. With
+						// this phase left out, a typed follow-up vanished inside this function: no RPC, draft still
+						// in the box, nothing logged. That is how "the task finished while I was away and then I
+						// could not reply; closing and reopening the chat fixed it" reads. The Resume button is
+						// unaffected — this only stops Enter from being discarded.
+						turnState?.phase === "resumable"
 
 					if (turnAllowsFollowup || isTaskRunning) {
 						// Continue the conversation / interrupt with feedback.
@@ -408,7 +416,10 @@ export function useMessageHandlers(messages: ClineMessage[], chatState: ChatStat
 									turnState?.phase === "awaiting_followup" ||
 									// Idle + a stored transcript means nothing is streaming, so the bubble is the
 									// only sign the send left the composer while the host reopens the session.
-									turnState?.phase === "idle",
+									turnState?.phase === "idle" ||
+									// A resumable turn has no live session either, so the bubble is the only sign the send
+									// left the composer while its conversation is reopened.
+									turnState?.phase === "resumable",
 							},
 						)
 						messageSent = true

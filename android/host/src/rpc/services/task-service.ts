@@ -35,6 +35,13 @@ export interface TaskServiceDeps {
 	 * what made a chat opened from history look dead: the webview swallows a rejected send and restores the draft.
 	 */
 	openedSessionId?: () => string | null;
+	/**
+	 * Where each message actually went: which session a follow-up landed in, or why it could not.
+	 * A rejected send is invisible to the user — the webview rolls its optimistic state back and
+	 * says nothing — so this is the only record of what the host did with the text, and the only way
+	 to tell "the session was gone" from "the composer never sent anything" after the fact.
+	 */
+	log?: (message: string) => void;
 }
 
 export class TaskService {
@@ -226,11 +233,74 @@ export class TaskService {
 		}
 		try {
 			await agent.sendInput(session, text ?? "");
+			this.deps.log?.(`follow-up handed to session ${session}`);
+			return {};
 		} catch (error) {
+			// A session can die with its conversation still on screen: the app sat in the background and
+			// Android reclaimed it, or the runtime closed the session along with its turn. Nothing tells the
+			// page, so the footer keeps offering a composer pointed at a session that is gone, and every
+			// message typed into it comes back as this error. The text still belongs to that conversation,
+			// and reopening it under its own id is what makes the send work — exactly what the user was doing
+			// by hand when they closed the chat and opened it again, since opening a stored task is what sets
+			// `openedSessionId`. Without this the rejection lands in a webview that swallows it: draft back in
+			// the box, footer flipped to error, and no reason ever said out loud.
+			const reason = error instanceof Error ? error.message : String(error);
+			this.deps.log?.(`session ${session} refused input (${reason}); reopening its conversation`);
+			this.sessionId = null;
+			const reopened = await this.reopenAndSend(
+				agent,
+				[session, this.deps.openedSessionId?.()],
+				text ?? "",
+				request.images,
+			);
+			if (reopened) {
+				return {};
+			}
 			this.deps.tracker.turnFailed();
 			throw error;
 		}
-		return {};
+	}
+
+	/**
+	 * Send `text` by reopening one of these stored conversations, trying each id once.
+	 *
+	 * Only attempted when there is text to carry: an approval button press has no message, and
+	 * restarting a conversation to deliver nothing would run the agent over old ground. Ids are
+	 * deduped and empties skipped, so a caller can hand over "the session I just tried, then
+	 * whatever was opened from history" without checking either. Returns the id the message landed
+	 * in, or null when nothing reopened — the caller turns that into the failure the user can see.
+	 */
+	private async reopenAndSend(
+		agent: AgentClient,
+		candidates: Array<string | null | undefined>,
+		text: string,
+		images?: string[],
+	): Promise<string | null> {
+		if (!text.trim() || !agent.continueStoredSession) {
+			return null;
+		}
+		const tried = new Set<string>();
+		for (const candidate of candidates) {
+			if (!candidate || tried.has(candidate)) {
+				continue;
+			}
+			tried.add(candidate);
+			try {
+				const continued = await agent.continueStoredSession(candidate, text, {
+					...(images?.length ? { images } : {}),
+				});
+				this.sessionId = continued;
+				this.deps.onSessionChange?.(continued);
+				this.deps.log?.(`follow-up reopened conversation ${continued}`);
+				return continued;
+			} catch (reopenError) {
+				this.deps.log?.(
+					`reopening ${candidate} failed: `
+					+ `${reopenError instanceof Error ? reopenError.message : String(reopenError)}`,
+				);
+			}
+		}
+		return null;
 	}
 	/**
 	 * Put a line in the transcript, at the current fence.

@@ -571,6 +571,35 @@ describe("useMessageHandlers — send routing", () => {
 		})
 	})
 
+	it("phase resumable sends the follow-up instead of dropping it", async () => {
+		// A turn that stopped without finishing — cancelled, or a session that ended while the app was
+		// backgrounded — still shows a conversation the user can continue. Treating this phase as unsendable
+		// dropped the message inside handleSendMessage: no RPC left the page, the draft stayed in the box,
+		// and nothing was logged. That is the "I came back and couldn't reply; closing and reopening the chat
+		// fixed it" report, and the host can serve it (resume on desktop, reopen where sessions persist).
+		mockTurnState = { phase: "resumable", seq: 7 }
+		const setPendingResponse = vi.fn()
+		const { result } = renderHook(() =>
+			useMessageHandlers(completedConversation, makeChatState(completedConversation, { setPendingResponse })),
+		)
+
+		await act(async () => {
+			await result.current.handleSendMessage("pick this back up", [], [])
+		})
+
+		expect(newTask).not.toHaveBeenCalled()
+		expect(askResponse).toHaveBeenCalledTimes(1)
+		expect(askResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ responseType: "messageResponse", text: "pick this back up" }),
+		)
+		// Nothing is streaming in this phase, so the optimistic bubble is the only sign the send left.
+		expect(setPendingResponse).toHaveBeenCalledWith({
+			id: 1,
+			turnStateSeq: 7,
+			messageCount: completedConversation.length,
+		})
+	})
+
 	it("disables recovery for an unconfirmed cloud creation but still clears it for New Task", async () => {
 		mockTurnState = { phase: "error", anchorTs: 2, seq: 4 }
 		const conversation: ClineMessage[] = [

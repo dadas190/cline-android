@@ -525,3 +525,45 @@ describe("AskCoordinator auto-approval", () => {
 	});
 });
 
+describe("AskCoordinator: a question the runtime abandoned", () => {
+	it("routes the next message as a follow-up instead of answering a dead prompt", async () => {
+		const { tracker, coordinator, messages, logs } = setup();
+		let answered: string | undefined;
+		void coordinator.askQuestion("Which file?").then((answer) => {
+			answered = answer;
+		});
+		expect(tracker.current()).toBe("awaiting_followup");
+
+		// The turn moved on without the prompt — a session closing while the app sat in the background is
+		// how this shows up in the field. The footer no longer says an answer is owed.
+		tracker.idle();
+		await Promise.resolve();
+
+		const consumed = coordinator.resolvePending("messageResponse", "the second one");
+		await Promise.resolve();
+
+		// The text is a follow-up: the caller keeps it and routes it to the agent rather than letting a
+		// promise nobody awaits swallow it.
+		expect(consumed).toBe(false);
+		expect(coordinator.hasPending()).toBe(false);
+		expect(answered).toBeUndefined();
+		// And the abandoned card stops advertising an input nothing can satisfy.
+		expect(messages().some((row) => row.ask === "followup")).toBe(false);
+		expect(messages().some((row) => row.say === "text")).toBe(true);
+		expect(logs.some((line) => line.includes("dropping a question"))).toBe(true);
+	});
+
+	it("still answers the question while the footer says one is owed", async () => {
+		const { coordinator } = setup();
+		let answered: string | undefined;
+		void coordinator.askQuestion("Which file?").then((answer) => {
+			answered = answer;
+		});
+
+		const consumed = coordinator.resolvePending("messageResponse", "the second one");
+		await Promise.resolve();
+
+		expect(consumed).toBe(true);
+		expect(answered).toBe("the second one");
+	});
+});
