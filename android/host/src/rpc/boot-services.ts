@@ -502,6 +502,13 @@ export function registerBootServices(
 	// Onboarding analytics has nowhere to go; accepting the call keeps the welcome flow from erroring.
 	router.registerUnary("StateService", "captureOnboardingProgress", () => ({}));
 
+	// The message editor's "Reset Code" (workspace restore) button asks whether a checkpoint exists for the
+	// message it is editing. This host does not maintain the extension's shadow-git checkpoints, so the honest
+	// answer is always `false` — registering it lets the button settle into its unavailable state with the
+	// explanatory tooltip instead of logging a rejected RPC every time an editor opens. (`restoreWorkspace`
+	// edits are refused by `TaskService/editMessageAndRegenerate` with the desktop's own sentence.)
+	router.registerUnary("CheckpointsService", "checkpointExistsForMessage", () => ({ value: false }));
+
 	// The Plan/Act switch in the composer, and the "switch to Act" links markdown renders. Nothing else on this
 	// host wrote `mode`, so the chip could not move: the page takes mode straight from the snapshot, and the RPC
 	// that would have changed it did not exist.

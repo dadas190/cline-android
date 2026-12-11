@@ -172,11 +172,13 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	{
 		reason:
 			"Checkpoints are the extension's shadow git repository. The host maintains none, so there is nothing to " +
-			"diff, count, or restore — which is why `enableCheckpointsSetting` ships off.",
+			"diff, count, or restore — which is why `enableCheckpointsSetting` ships off. The message editor's " +
+			"existence lookup is answered now, honestly: `CheckpointsService/checkpointExistsForMessage` reports no " +
+			"checkpoint (`rpc/boot-services.ts`), so the Reset Code control shows its unavailable state instead of " +
+			"logging a rejected RPC.",
 		methods: [
 			"CheckpointsService.checkpointViewLatestChanges",
 			"CheckpointsService.checkpointLatestChangesCount",
-			"CheckpointsService.checkpointExistsForMessage",
 		],
 	},
 	{
@@ -271,10 +273,11 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	},
 	{
 		reason:
-			"Mid-turn surfaces the SDK adapter does not have yet: editing a sent message and regenerating, cancelling " +
-			"a queued prompt, and continuing or cancelling a still-running background command. Export needs a save dialog.",
+			"Mid-turn surfaces the SDK adapter does not have yet: cancelling a queued prompt, and continuing or " +
+			"cancelling a still-running background command. Export needs a save dialog. Editing a sent message and " +
+			"regenerating runs now: `TaskService/editMessageAndRegenerate` rebuilds the conversation from the edited " +
+			"prompt (`rpc/services/task-service.ts`, `AgentClient.editAndRegenerate` in `agent/cline-core-adapter.ts`).",
 		methods: [
-			"TaskService.editMessageAndRegenerate",
 			"TaskService.cancelQueuedPrompt",
 			"TaskService.cancelBackgroundCommand",
 			"TaskService.proceedWhileRunningCommand",

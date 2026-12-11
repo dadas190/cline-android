@@ -40,8 +40,9 @@ import {
 import type { HostSessionHistoryRecord } from "./history";
 import { PartialStream } from "./partial-stream";
 import { isPendingAskPhase, type TurnPhase, type TurnTracker } from "./turn-tracker";
-import type { AgentClient, AgentEvent, StartTaskInput } from "./agent-client";
+import type { AgentClient, AgentEvent, EditAndRegenerateInput, StartTaskInput } from "./agent-client";
 import { asRecord } from "./tool-row";
+import { findUserMessageIndexByOrdinal, type CanonicalMessageLike } from "./user-message-mapping";
 
 /**
  * What the adapter passes to `ClineCore.start`, as a structural mirror of `StartSessionInput`.
@@ -1113,6 +1114,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		id: string,
 		text: string,
 		attachments?: { images?: string[]; files?: string[] },
+		/**
+		 * The `say` the row goes up under. A follow-up is feedback mid-conversation; the edited
+		 * first message of a regenerated conversation is its task, and the projection issues the
+		 * opening user row as `task` too (`taskRowEmitted` in `display-mapping.ts`) — seeding the
+		 * same `say` is what lets `adoptTs` recognize the row when the transcript catches up.
+		 */
+		rowSay: "task" | "user_feedback" = "user_feedback",
 	): Promise<void> => {
 		turnInFlight = true;
 		// Anything the user sends from here on is a new turn: the previous one's final message and any
@@ -1125,10 +1133,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		const feedbackText = displayUserText(text);
 
 		if (feedbackText.length > 0) {
-			const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: "user_feedback", text: feedbackText };
+			const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: rowSay, text: feedbackText };
 			lastProjected = [...lastProjected, feedbackRow];
 			streamedRows.push({
-				say: "user_feedback",
+				say: rowSay,
 				text: feedbackText,
 				ts: feedbackRow.ts,
 				adopted: false,
@@ -1275,6 +1283,102 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// A resume start carries no prompt — that is what makes it reuse the stored artifacts — so the message the
 			// user typed goes in as an ordinary follow-up, which also puts its row on screen before any reply can stream.
 			await sendFollowUp(sessionId, text, attachments);
+			return sessionId;
+		},
+
+		/**
+		 * Edit a past user message and regenerate: truncate the conversation immediately before it
+		 * and restart from the edited text.
+		 *
+		 * The desktop's counterpart (`SdkController.performEditMessageAndRegenerate`) maps the edited
+		 * display row to the canonical history by ordinal, seeds a fresh session with everything
+		 * before it, and sends the edited prompt. Same shape here, using the runtime's seeding start
+		 * as the mechanism: a start that names no session id but carries `initialMessages` creates a
+		 * brand-new conversation persisted from those messages right away (`ensureSessionPersisted`
+		 * + `persistSessionMessages` in `local-runtime-host.ts`), so the regenerated chat is its own
+		 * history entry and the replaced one survives — the desktop's fork semantics.
+		 */
+		async editAndRegenerate(input: EditAndRegenerateInput): Promise<string> {
+			if (!core.readMessages) {
+				throw new Error("This runtime cannot read a stored transcript, so the conversation cannot be edited.");
+			}
+			const stored = await core.readMessages(input.sessionId);
+			if (!stored || stored.length === 0) {
+				throw new Error(`Session ${input.sessionId} has no stored messages to edit from.`);
+			}
+			// The ordinal the webview counted over display rows -> the index in the canonical history,
+			// skipping the synthetic prompts that have no visible counterpart. Everything at or after
+			// it is what the edit drops.
+			// The cast is the same guarantee `continueStoredSession` relies on when it hands `stored`
+			// to `initialMessages`: the session store holds messages, whatever the port's loose typing.
+			const targetIndex = findUserMessageIndexByOrdinal(
+				stored as readonly CanonicalMessageLike[],
+				input.userOrdinal,
+			);
+			if (targetIndex === -1) {
+				throw new Error("Could not map the edited message to the conversation history");
+			}
+			const initialMessages = stored.slice(0, targetIndex);
+
+			// The edited conversation supersedes the one being replaced: stop its session (TaskService
+			// settled any prompt it was parked on first) and fence its teardown events off, exactly
+			// like `startTask` and `continueStoredSession` do before taking the runtime over.
+			await retireActiveSession();
+			// The conversation on screen is about to be rewritten. Everything belonging to the dropped
+			// half goes: the projected transcript, whatever is still streaming, and the event-minted
+			// rows (compaction dividers, notices). `rowIdentity` and `finalRowRetags` are kept on
+			// purpose — the surviving prefix re-projects against the same canonical message ids, and
+			// reusing their row ids and completion retags is what keeps a kept answer looking exactly
+			// as it did before the edit.
+			lastProjected = [];
+			streamedRows.length = 0;
+			eventRows = [];
+			openCompactionTs = undefined;
+			partial.reset();
+			completionSeenThisTurn = false;
+			promotedFinalTsThisTurn = undefined;
+			// The snapshot gate must not swallow the rebuild: the rows about to publish may compose to
+			// what the last patch published.
+			lastSnapshotSignature = "";
+			// The boundary is owed from here — the same reasoning as `startTask`: the edited prompt's
+			// turn starts right below, and a refresh in between must not crown the prefix's last
+			// answer as the conversation's final message.
+			turnInFlight = true;
+
+			startingSession = true;
+			unsubscribe ??= core.subscribe(handleEnvelope);
+			const started = await core
+				.start({
+					config: options.buildConfig(),
+					// An edit of the first message has no prefix to seed; every later one carries the
+					// canonical messages that survive it. No prompt: as with a resume start, the edited
+					// text goes in as a follow-up, which is what puts its row on screen before any
+					// reply can stream.
+					...(initialMessages.length > 0 ? { initialMessages } : {}),
+					interactive: true,
+				})
+				.finally(() => {
+					startingSession = false;
+				});
+			sessionId = started.sessionId;
+			abandonedSessionId = null;
+			// Publish the kept prefix *before* the edited row. A same-epoch webview merge never
+			// reorders: a prefix row first seen after the edited row would render beneath it,
+			// permanently. (`turnInFlight` above is what keeps this read from promoting the prefix's
+			// last answer into a completion box — the conversation is not over; it is being rewritten.)
+			await doRefresh();
+			// The edited row takes the `say` the projection would give it — the opening user message
+			// is the task, later ones are feedback — so `adoptTs` recognizes it when the transcript
+			// catches up and it is not duplicated.
+			await sendFollowUp(
+				sessionId,
+				input.text,
+				{
+					...(input.images?.length ? { images: input.images } : {}),
+					...(input.files?.length ? { files: input.files } : {}),
+				},
+				input.userOrdinal === 1 ? "task" : "user_feedback",
+			);
 			return sessionId;
 		},
 

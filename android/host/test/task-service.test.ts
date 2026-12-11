@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentClient, AgentEvent, StartTaskInput } from "../src/agent/agent-client";
+import type { AgentClient, AgentEvent, EditAndRegenerateInput, StartTaskInput } from "../src/agent/agent-client";
 import { registerBootServices } from "../src/rpc/boot-services";
+import { HostStateStore } from "../src/rpc/host-state";
 import { RpcRouter } from "../src/rpc/router";
 import type { HostOutbound } from "../src/protocol";
 
@@ -23,6 +24,24 @@ class FakeAgent implements AgentClient {
 	/** prove a follow-up survives the session behind it dying. */
 	canContinue = false;
 	continued: Array<[string, string]> = [];
+	/** `editMessageAndRegenerate` inputs, in call order. */
+	edits: EditAndRegenerateInput[] = [];
+	failNextEdit: Error | null = null;
+	/**
+	 * An instance field rather than a prototype method, so a test can `delete` it to stand in for an
+	 * agent without edit support — the port declares `editAndRegenerate` optional for exactly that.
+	 */
+	editAndRegenerate = async (input: EditAndRegenerateInput): Promise<string> => {
+		if (this.failNextEdit) {
+			const error = this.failNextEdit;
+			this.failNextEdit = null;
+			throw error;
+		}
+		this.edits.push(input);
+		// The rebuilt conversation is a new session, adopted the way a fresh `startTask` id is.
+		this.liveSessionId = `sess-edited-${this.edits.length}`;
+		return this.liveSessionId;
+	};
 	/** What the agent knows mid-turn, before `startTask` resolves. */
 	liveSessionId: string | null = null;
 	/** The footer at the moment input was handed over — pins *when* the phase gets stamped. */
@@ -387,5 +406,180 @@ describe("TaskService.askResponse over a conversation whose session died", () =>
 
 		expect(agent.continued).toEqual([]);
 		expect(frameFor(frames, "r-approve")?.error).toInclude("session not found");
+	});
+});
+
+describe("TaskService.editMessageAndRegenerate", () => {
+	/** A transcript shaped the way the projection emits it: a task, an answer, a follow-up, another answer. */
+	const seedTranscript = (store: HostStateStore): void => {
+		store.beginTranscript({
+			clineMessages: [
+				{ ts: 100, type: "say", say: "task", text: "first" },
+				{ ts: 101, type: "say", say: "text", text: "answer one" },
+				{ ts: 102, type: "say", say: "user_feedback", text: "second" },
+				{ ts: 103, type: "say", say: "text", text: "answer two" },
+			],
+			queuedPrompts: [],
+		});
+	};
+
+	it("rewinds to the edited message and regenerates from it", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		await call(
+			"editMessageAndRegenerate",
+			{ messageTs: 102, text: "second (edited)", images: ["data:image/png;base64,x"] },
+			"r-edit",
+		);
+
+		expect(frameFor(frames, "r-edit")?.error).toBeUndefined();
+		// The ordinal is what the webview counted over visible user rows: the task row is 1, this is 2.
+		expect(agent.edits).toEqual([
+			{ sessionId: "sess-1", userOrdinal: 2, text: "second (edited)", images: ["data:image/png;base64,x"] },
+		]);
+		// The rebuilt conversation is the live session now, and the transcript was fenced for it: the
+		// fake agent publishes nothing, so the old rows are gone rather than lingering beneath the rebuild.
+		expect(bridge.tasks.currentSessionId()).toBe("sess-edited-1");
+		expect(bridge.store.get().clineMessages).toEqual([]);
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "streaming" });
+	});
+
+	it("counts the task row as the first user message", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 100, text: "first (edited)" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toBeUndefined();
+		expect(agent.edits[0]).toMatchObject({ sessionId: "sess-1", userOrdinal: 1, text: "first (edited)" });
+	});
+
+	it("accepts the string spelling of the int64 messageTs", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		// proto JSON permits int64 as a string; the generated client may round it or stringify it.
+		await call("editMessageAndRegenerate", { messageTs: "102", text: "second (edited)" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toBeUndefined();
+		expect(agent.edits[0]).toMatchObject({ sessionId: "sess-1", userOrdinal: 2 });
+	});
+
+	it("refuses to edit a row that is not a user message", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 101, text: "edited answer" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("Only user messages can be edited");
+		expect(agent.edits).toHaveLength(0);
+	});
+
+	it("rejects a timestamp that matches no message", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 999, text: "x" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("not found");
+		expect(agent.edits).toHaveLength(0);
+	});
+
+	it("rejects an empty edit without touching the agent", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "   " }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("cannot be empty");
+		expect(agent.edits).toHaveLength(0);
+	});
+
+	it("refuses a workspace restore this host has no checkpoints for", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "x", restoreWorkspace: true }, "r-edit");
+
+		// This host keeps no shadow-git repository, so there is no workspace state to restore — the
+		// desktop's own sentence for a message without a checkpoint, and the editor's Reset Code
+		// button is already disabled by `CheckpointsService/checkpointExistsForMessage` answering false.
+		expect(frameFor(frames, "r-edit")?.error).toInclude("No workspace checkpoint is available");
+		expect(agent.edits).toHaveLength(0);
+	});
+
+	it("fails loudly instead of pretending when no agent is attached", async () => {
+		const { frames, bridge, call } = setup(false);
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "x" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("No agent client attached");
+	});
+
+	it("an agent without edit support says so instead of doing nothing", async () => {
+		const { frames, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		// The port declares `editAndRegenerate` optional; a build whose agent lacks it must answer
+		// with a sentence rather than a success that regenerated nothing.
+		delete (agent as { editAndRegenerate?: unknown }).editAndRegenerate;
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "x" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("no edit support");
+	});
+
+	it("fails when there is no conversation to regenerate from", async () => {
+		const { frames, bridge, call } = setup();
+		// Rows on screen, but no session ever started and none opened from history: nothing to rebuild.
+		seedTranscript(bridge.store);
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "x" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("no conversation to regenerate from");
+	});
+
+	it("settles an unanswered question before rebuilding the conversation", async () => {
+		const { bridge, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+		let rejection: string | undefined;
+		void bridge.interactions.askQuestion("which one?").catch((error: Error) => {
+			rejection = error.message;
+		});
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "second (edited)" }, "r-edit");
+
+		// The agent loop blocks on that prompt and stopping its session waits for it — the same rule
+		// `newTask` follows — and the prompt's row belonged to the conversation being rebuilt.
+		expect(rejection).toInclude("Superseded by an edited message");
+		const rows = bridge.store.get().clineMessages as Array<{ ask?: string }>;
+		expect(rows.every((row) => row.ask === undefined)).toBe(true);
+	});
+
+	it("marks the turn failed and says why when the rebuild cannot run", async () => {
+		const { frames, bridge, agent, call } = setup();
+		await call("newTask", { text: "first" });
+		seedTranscript(bridge.store);
+		agent.failNextEdit = new Error("provider unavailable");
+
+		await call("editMessageAndRegenerate", { messageTs: 102, text: "second (edited)" }, "r-edit");
+
+		expect(frameFor(frames, "r-edit")?.error).toInclude("provider unavailable");
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "error" });
+		// The transcript was already fenced for the rebuild, so the reason has to land as a row —
+		// the webview swallows the rejected RPC's error text.
+		expect(
+			(bridge.store.get().clineMessages as Array<{ text?: string }>).map((row) => row.text).join("\n"),
+		).toInclude("could not be edited");
+		expect(bridge.tasks.currentSessionId()).toBeNull();
 	});
 });

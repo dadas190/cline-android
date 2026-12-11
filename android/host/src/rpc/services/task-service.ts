@@ -147,6 +147,115 @@ export class TaskService {
 		}
 	}
 
+	/**
+	 * `EditMessageAndRegenerateRequest`: edit a past user message, drop everything after it, and
+	 * regenerate from the edited text — the message editor's "Reset Chat" button.
+	 *
+	 * The desktop's counterpart (`SdkController.performEditMessageAndRegenerate`) maps the edited
+	 * display row to the canonical history by ordinal and restarts the session seeded with everything
+	 * before it. Here the agent owns that rebuild (`AgentClient.editAndRegenerate`); this side finds
+	 * the row, counts the ordinal the same way the desktop does, settles the conversation being left,
+	 * and raises the transcript fence first — the webview merges same-epoch transcripts and never
+	 * truncates, so without a new epoch the rows after the edited message would stay on screen forever.
+	 */
+	async editMessageAndRegenerate(request: {
+		messageTs?: number | string;
+		text?: string;
+		images?: string[];
+		files?: string[];
+		restoreWorkspace?: boolean;
+	}): Promise<Record<string, never>> {
+		const editedText = request?.text?.trim() ?? "";
+		const images = request?.images ?? [];
+		const files = request?.files ?? [];
+		if (!editedText && images.length === 0 && files.length === 0) {
+			throw new Error("Edited message cannot be empty");
+		}
+		if (request.restoreWorkspace) {
+			// This host does not maintain the extension's shadow-git checkpoints, so there is no
+			// workspace state to restore for a past message — the desktop's own sentence for a message
+			// without a checkpoint. (The editor's "Reset Code" button is already disabled by that
+			// absence, so this is the backstop for any other caller asking for the same thing.)
+			throw new Error("No workspace checkpoint is available for this message");
+		}
+		const agent = this.deps.getAgent();
+		if (!agent) {
+			throw new NoAgentError("TaskService.editMessageAndRegenerate");
+		}
+		if (!agent.editAndRegenerate) {
+			// The SDK adapter implements this; an agent without the method gets a sentence rather than
+			// a silent no-op that would look like a successful edit.
+			throw new Error("This build cannot edit and regenerate: the attached agent exposes no edit support.");
+		}
+
+		// The row the editor pointed at. The generated client's `toJSON` rounds the int64 `messageTs`
+		// to a number, but proto JSON also permits the string spelling — normalize both, and compare
+		// the way the transcript's timestamps are already read.
+		const messageTs = Number(request?.messageTs);
+		if (!Number.isFinite(messageTs)) {
+			throw new Error("editMessageAndRegenerate requires a message timestamp");
+		}
+		const rows = this.deps.store.get().clineMessages as Array<Record<string, unknown>>;
+		const isUserRow = (row: Record<string, unknown> | undefined): boolean =>
+			row?.type === "say" && (row.say === "task" || row.say === "user_feedback");
+		const targetIndex = rows.findIndex((row) => Number(row?.ts) === messageTs);
+		if (targetIndex === -1) {
+			throw new Error("Message to edit was not found");
+		}
+		if (!isUserRow(rows[targetIndex])) {
+			throw new Error("Only user messages can be edited");
+		}
+		// The ordinal the canonical-history mapping counts in: visible user messages up to and
+		// including the edited one — the same count the desktop takes over `clineMessages`. Synthetic
+		// prompts are already absent from the projected transcript, so they cannot shift it.
+		const userOrdinal = rows.slice(0, targetIndex + 1).filter(isUserRow).length;
+
+		// The conversation to rebuild. A stored conversation opened from history wins over the agent's
+		// current id: it is what is on screen, and the adapter's live session can still name the
+		// *previous* conversation in that case (same precedence as `askResponse`).
+		const source = this.deps.openedSessionId?.() ?? this.resolveSessionId(agent);
+		if (!source) {
+			throw new Error("Cannot edit a message with no conversation to regenerate from");
+		}
+
+		// Settle whatever the conversation being left is still waiting on before its session is stopped
+		// — the agent loop blocks on an unanswered approval or question, and stopping the session does
+		// not complete until the prompts are settled — and drop the rows those prompts put on screen:
+		// they belong to the conversation being rebuilt.
+		this.deps.interactions?.cancelPending("Superseded by an edited message");
+		this.deps.interactions?.clearRows();
+
+		this.sessionId = null;
+		// Raise the fence before the rebuild: everything on screen belongs to the conversation being
+		// rewritten, and the webview will never remove a row on its own.
+		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
+		this.deps.tracker.turnStarted();
+		try {
+			const sessionId = await agent.editAndRegenerate({
+				sessionId: source,
+				userOrdinal,
+				text: editedText,
+				...(images.length ? { images } : {}),
+				...(files.length ? { files } : {}),
+			});
+			this.sessionId = sessionId;
+			// The rebuilt conversation is a new session: history gains an entry for it, and the screen
+			// stops being "a stored conversation being read".
+			this.deps.onSessionChange?.(sessionId);
+			this.deps.log?.(`edited message ${messageTs} (ordinal ${userOrdinal}); regenerated as session ${sessionId}`);
+			return {};
+		} catch (error) {
+			this.deps.tracker.turnFailed();
+			// The transcript was already fenced for the rebuild, so a failure here would otherwise
+			// leave a blank chat with nothing but an editor error. Say the reason in the transcript —
+			// the webview swallows the rejected RPC's details.
+			this.noteInTranscript(
+				`That message could not be edited: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			throw error;
+		}
+	}
+
 	async cancelTask(): Promise<Record<string, never>> {
 		// Settle a pending prompt first: the agent loop is blocked on it, and after cancel the
 		// user can no longer answer it.
@@ -351,6 +460,7 @@ export function registerTaskService(router: RpcRouter, deps: TaskServiceDeps): T
 	const service = new TaskService(deps);
 
 	router.registerUnary("TaskService", "newTask", (message) => service.newTask(message));
+	router.registerUnary("TaskService", "editMessageAndRegenerate", (message) => service.editMessageAndRegenerate(message));
 	router.registerUnary("TaskService", "cancelTask", () => service.cancelTask());
 	router.registerUnary("TaskService", "clearTask", () => service.clearTask());
 	router.registerUnary("TaskService", "askResponse", (message) => service.askResponse(message));

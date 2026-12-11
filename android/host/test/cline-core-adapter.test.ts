@@ -1267,6 +1267,204 @@ describe("continuing a conversation opened from history", () => {
 	});
 });
 
+/**
+ * Editing a past message and regenerating — the agent side of `TaskService/editMessageAndRegenerate`,
+ * the message editor's "Reset Chat" button. The desktop (`SdkController.performEditMessageAndRegenerate`)
+ * maps the edited display row to the canonical history by ordinal, seeds a fresh task with everything
+ * before it, and sends the edited prompt. Same shape here through the runtime's seeding start: a start
+ * that names no session id but carries `initialMessages` creates a new conversation persisted from
+ * those messages right away, so the rebuilt chat is its own history entry and the replaced one survives.
+ */
+describe("editing a message and regenerating", () => {
+	/** A two-exchange chat: the display projection, and its canonical twin. */
+	const chatTranscript: DisplayMessageLike[] = [
+		{ message: { role: "user", content: "first question", id: "m1" } },
+		{ message: { role: "assistant", content: "first answer", id: "m2" } },
+		{ message: { role: "user", content: "second question", id: "m3" } },
+		{ message: { role: "assistant", content: "second answer", id: "m4" } },
+	];
+	const chatCanonical = [
+		{ role: "user", content: "first question", id: "m1" },
+		{ role: "assistant", content: "first answer", id: "m2" },
+		{ role: "user", content: "second question", id: "m3" },
+		{ role: "assistant", content: "second answer", id: "m4" },
+	];
+
+	it("truncates before the edited message and reseeds the survivors", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("sess-1", chatCanonical);
+		// What the runtime shows for the rebuilt session: only the messages that survived the edit.
+		core.transcript = chatTranscript.slice(0, 2);
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate, or the editor's Reset Chat cannot work");
+		}
+
+		const newId = await agent.editAndRegenerate({
+			sessionId: "sess-1",
+			userOrdinal: 2,
+			text: "second question (edited)",
+			images: ["data:image/png;base64,x"],
+		});
+
+		expect(newId).toBe("sess-2");
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		// No session id named: a seeding start creates a brand-new conversation rather than resuming
+		// the replaced one — history keeps an entry for the rebuilt chat, and the old one survives.
+		expect(start.config).toMatchObject({ providerId: "anthropic", modelId: "claude-sonnet-4-5" });
+		expect((start.config as { sessionId?: string }).sessionId).toBeUndefined();
+		// Everything before the second user message — canonical messages, not display rows, so tool
+		// calls and results the projection drops come along — and nothing after it.
+		expect(start.initialMessages).toEqual(chatCanonical.slice(0, 2));
+		// No prompt on the start: the edited text goes in as a follow-up, which also puts its row on
+		// screen before any reply can stream.
+		expect(start.prompt).toBeUndefined();
+		expect(start.interactive).toBe(true);
+		expect(core.sent).toEqual([
+			{ sessionId: "sess-2", prompt: "second question (edited)", userImages: ["data:image/png;base64,x"] },
+		]);
+	});
+
+	it("stops the session it is replacing before starting the rebuilt one", async () => {
+		const { core, agent } = setup();
+		await agent.startTask({ text: "first question" });
+		core.canonical.set("sess-1", chatCanonical);
+		core.transcript = chatTranscript.slice(0, 2);
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 2, text: "second question (edited)" });
+
+		// The edited conversation supersedes the live one, and `core.start` would otherwise race it.
+		expect(core.stopped).toEqual(["sess-1"]);
+	});
+
+	it("keeps the ids of the rows that survive and republishes none of the ones the edit dropped", async () => {
+		const { core, store, agent } = setup();
+		core.canonical.set("sess-1", chatCanonical);
+		if (!agent.readSessionTranscript || !agent.editAndRegenerate) {
+			throw new Error("opening and editing a conversation both need the session-store surface");
+		}
+		// The conversation as it stands on screen: the full four-row chat, read and published the way
+		// the history service would.
+		core.transcript = chatTranscript;
+		const opened = await agent.readSessionTranscript("sess-1");
+		store.beginTranscript({ clineMessages: [...opened] });
+
+		// The runtime has reseeded: display reads now return only the surviving prefix.
+		core.transcript = chatTranscript.slice(0, 2);
+		core.nextSessionId = "sess-2";
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 2, text: "second question (edited)" });
+		await agent.flush();
+
+		const rows = store.get().clineMessages as Array<{ ts: number; text?: string }>;
+		// The kept prefix rows land on the ids they already had — a same-epoch merge upserts them in
+		// place instead of showing the conversation twice.
+		for (const row of opened.slice(0, 2)) {
+			expect(rows.filter((candidate) => candidate.ts === row.ts)).toHaveLength(1);
+		}
+		// The dropped half is gone from what the host publishes, and the edited row took its place once.
+		expect(rows.some((row) => row.text === "second answer")).toBe(false);
+		expect(rows.some((row) => row.text === "second question")).toBe(false);
+		expect(rows.filter((row) => row.text === "second question (edited)")).toHaveLength(1);
+		// Order: the kept prefix above the edited prompt — a same-epoch merge never re-sorts, so a
+		// prefix row first seen after the edited one would render beneath it, permanently.
+		const editedRow = rows.find((row) => row.text === "second question (edited)");
+		const lastPrefixRow = rows.find((row) => row.ts === opened[1]?.ts);
+		if (!editedRow || !lastPrefixRow) {
+			throw new Error("the rebuilt transcript lost a row");
+		}
+		expect(editedRow.ts).toBeGreaterThan(lastPrefixRow.ts);
+	});
+
+	it("maps the ordinal past the prompts that have no bubble", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("sess-1", [
+			{ role: "user", content: "first question", id: "m1" },
+			{ role: "user", content: "<hook_context source=\"ToolSuccess\">workspace notes</hook_context>", id: "m2" },
+			{ role: "assistant", content: "first answer", id: "m3" },
+			{ role: "user", content: "<user_input mode=\"act\">second question</user_input>", id: "m4" },
+		]);
+		// What the user sees: two bubbles. The hook injection has none, and the envelope is stripped.
+		core.transcript = [
+			{ message: { role: "user", content: "first question", id: "m1" } },
+			{ message: { role: "assistant", content: "first answer", id: "m3" } },
+			{ message: { role: "user", content: "second question", id: "m4" } },
+		];
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 2, text: "second question (edited)" });
+
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		// The second *visible* user message is the fourth canonical one — everything before it, hook
+		// context included (the model still needs it), survives the edit. Counting the injection
+		// would have truncated one message early and deleted the first answer.
+		expect(start.initialMessages).toEqual((core.canonical.get("sess-1") ?? []).slice(0, 3));
+		expect(core.sent).toEqual([{ sessionId: "sess-2", prompt: "second question (edited)" }]);
+	});
+
+	it("starts an edit of the first message from an empty conversation, and its row speaks as the task", async () => {
+		const { core, store, agent } = setup();
+		core.canonical.set("sess-1", chatCanonical);
+		// Nothing survives the edit of the opening message: a start with no seed at all.
+		core.transcript = [];
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 1, text: "first question (edited)" });
+
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		expect(start.initialMessages).toBeUndefined();
+		// The row takes the `say` the projection gives the opening user message, so `adoptTs`
+		// recognizes it when the transcript catches up instead of duplicating it.
+		const rows = store.get().clineMessages as Array<{ say?: string; text?: string }>;
+		expect(rows.find((row) => row.text === "first question (edited)")?.say).toBe("task");
+	});
+
+	it("refuses when there is nothing to edit from", async () => {
+		const { core, agent } = setup();
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await expect(agent.editAndRegenerate({ sessionId: "gone", userOrdinal: 1, text: "x" })).rejects.toThrow(
+			/no stored messages/,
+		);
+		expect(core.startInputs).toHaveLength(0);
+	});
+
+	it("refuses when the ordinal maps to no message, leaving the conversation as it was", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("sess-1", chatCanonical);
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await expect(agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 9, text: "x" })).rejects.toThrow(
+			/could not map/i,
+		);
+		expect(core.startInputs).toHaveLength(0);
+		expect(core.stopped).toHaveLength(0);
+	});
+});
+
 
 /**
  * The SDK agent answers with a text block and stops; nothing in the transcript says "this was the answer".

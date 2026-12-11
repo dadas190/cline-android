@@ -60,6 +60,27 @@ export interface StartTaskInput {
 	files?: string[];
 }
 
+/**
+ * `AgentClient.editAndRegenerate`'s input: which conversation to rebuild from, which of its
+ * visible user messages the edit replaces, and the edited prompt to regenerate with.
+ */
+export interface EditAndRegenerateInput {
+	/**
+	 * The session the conversation on screen belongs to: the live one, or a stored one opened from
+	 * history. Its canonical messages are what gets truncated and reseeded.
+	 */
+	sessionId: string;
+	/**
+	 * The 1-based ordinal of the visible user message being edited, counted over `say: "task"` /
+	 * `say: "user_feedback"` transcript rows — the same count the webview's editor takes. The
+	 * conversation is truncated immediately before it; everything after is dropped.
+	 */
+	userOrdinal: number;
+	text: string;
+	images?: string[];
+	files?: string[];
+}
+
 export interface AgentClient {
 	/** Starts a task and returns its session id. */
 	startTask(input: StartTaskInput): Promise<string>;
@@ -101,6 +122,23 @@ export interface AgentClient {
 		text: string,
 		options?: { images?: string[]; files?: string[] },
 	): Promise<string>;
+	/**
+	 * Edit a past user message and regenerate the conversation after it — the Android counterpart
+	 * of the desktop's `SdkController.editMessageAndRegenerate`, reached from the message editor's
+	 * "Reset Chat" button via `TaskService/editMessageAndRegenerate`.
+	 *
+	 * The conversation is truncated immediately before the Nth visible user message (`userOrdinal`)
+	 * and a fresh session starts seeded with the canonical messages that survive it — tool calls and
+	 * results included, display rows excluded — so the rebuilt conversation keeps the context the
+	 * edit sits in. The edited text is then sent as the rebuilt conversation's first prompt.
+	 * Returns the new session's id; the replaced session stays in history as its own entry, the
+	 * same way the desktop forks on edit.
+	 *
+	 * Optional because it needs the session-store surface: an agent built without `readMessages`
+	 * cannot read the history to truncate, and the RPC says so instead of starting an empty chat
+	 * under the old title.
+	 */
+	editAndRegenerate?(input: EditAndRegenerateInput): Promise<string>;
 	/**
 	 * Manual context compaction — the `/compact` (alias `/smol`) slash command and the task header's
 	 * compact button, answered through `SlashService/condense`. The Android counterpart of the desktop's
