@@ -154,8 +154,17 @@ export function sftpFailure(code: string | undefined, action: string, detail?: s
 /** A mover's needs: the app's SFTP client, and a way to run one command on the target to finish a write. */
 export interface SftpMoverDeps {
 	sftp: SftpBridge;
-	/** The **workspace** transport — the remote machine, not the phone's own shell. */
+	/**
+	 * The **workspace** transport — the machine or rootfs the files live in, not the phone's own shell. For a distro
+	 * that is `LocalProotCommandClient`, so the promote script runs inside the guest with guest paths.
+	 */
 	exec(request: { command: string; timeoutMs?: number }): Promise<ExecResult>;
+	/**
+	 * How this route names itself in the log. Defaults to "sftp", which is right for a remote machine and a lie for a
+	 * distro: `bulk-route.ts` passes "direct file IO" there, because a log line that names the wrong transport sends
+	 * whoever reads it looking for a network problem that cannot exist.
+	 */
+	routeLabel?: string;
 	log?: (message: string) => void;
 }
 
@@ -185,6 +194,7 @@ function reportedBytes(frameFields: readonly string[]): number {
  * target, in the same breath as the rename.
  */
 export function createSftpMover(deps: SftpMoverDeps): BulkMover {
+	const label = deps.routeLabel ?? "sftp";
 	const cleanup = async (stagePath: string): Promise<void> => {
 		try {
 			await deps.exec({ command: `rm -f ${shq(stagePath)}`, timeoutMs: 15_000 });
@@ -210,7 +220,7 @@ export function createSftpMover(deps: SftpMoverDeps): BulkMover {
 		if (payload.sizeBytes > 0 && bytes.byteLength === 0) {
 			throw sftpFailure("failed", `Reading ${path}`, "the server answered with no bytes");
 		}
-		deps.log?.(`read ${bytes.byteLength} bytes from ${path} over sftp`);
+		deps.log?.(`read ${bytes.byteLength} bytes from ${path} over ${label}`);
 		return bytes;
 	};
 
@@ -246,7 +256,7 @@ export function createSftpMover(deps: SftpMoverDeps): BulkMover {
 						`Writing ${path}: the target reported ${Number.isFinite(written) ? written : "nothing"} of ${bytes.byteLength} bytes`,
 					);
 				}
-				deps.log?.(`wrote ${written} bytes to ${path} over sftp`);
+				deps.log?.(`wrote ${written} bytes to ${path} over ${label}`);
 				return { bytesWritten: written };
 			} catch (error) {
 				// A guard that refused has already removed the stage itself; this catches everything else, including the

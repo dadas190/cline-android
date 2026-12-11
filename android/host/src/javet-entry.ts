@@ -478,9 +478,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		 */
 		const targetRunner = new ShellChannelBackend({ profile, channel: targetChannel });
 		/**
-		 * The bulk route for this workspace: SFTP for a machine reached through this app's own ssh session, or null
-		 * when there is none (see `exec/bulk-route.ts` — an in-app distro has no bulk route in this build, so large
-		 * files there page base64 through the command channel).
+		 * The bulk route for this workspace: direct file IO for an in-app distro, SFTP for a machine reached through
+		 * this app's own ssh session, or null when there is none (see `exec/bulk-route.ts`). Both arrive through the
+		 * same `native.beginSftp` seam, answered by whichever command client is active.
 		 *
 		 * One mover, consulted by every read and write above the direct-transfer size — patching a file, reading one
 		 * through the fs shim, saving an attachment. A target it cannot serve keeps the chunked path because that is its

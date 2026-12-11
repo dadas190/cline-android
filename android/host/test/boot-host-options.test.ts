@@ -166,9 +166,10 @@ describe("boot.js -> startHost options", () => {
  * commands. So every name is pinned on both sides here.
  *
  * The loopback slot server (`LoopbackTransferServer.kt` + `exec/transfer.ts` + boot.js's old `createTransferBridge`) is
- * deliberately **not** pinned: nothing routes through it since the in-app distro became the only local workspace
- * (`exec/bulk-route.ts` keeps the mover unwired until a guest has a `curl` to fetch with — see the plan). The Kotlin and
- * host code stay as the reserved route; the boot.js seam that fed them is what Phase 2 removed.
+ * deliberately **not** pinned: nothing routes through it since the in-app distro became the only local workspace. A
+ * distro moves its bytes through this same `beginSftp` seam — answered by `LocalProotCommandClient` with direct file IO
+ * inside the rootfs, which needs no `curl` a guest might lack — so the loopback route is reserved, not load-bearing.
+ * The Kotlin and host code stay as that reserved route; the boot.js seam that fed it is what Phase 2 removed.
  */
 describe("boot.js -> ClineNative sftp calls", () => {
 	const bridgeSource = read("../../app/src/main/kotlin/ai/cline/host/ClineNativeBridge.kt");

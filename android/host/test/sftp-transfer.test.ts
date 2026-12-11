@@ -381,17 +381,57 @@ function loopbackBridge(): TransferBridge & { staged: string[] } {
 }
 
 describe("bulk route selection", () => {
-	it("leaves an in-app distro on the chunked path — this build has no bulk route for it", () => {
-		// The loopback slot server still exists (`transfer.ts` covers it command for command), but nothing is wired to
-		// fetch from a guest yet: the fetch script needs a `curl` the minirootfs does not ship, and a mover that throws
-		// on a missing tool is worse than the chunked path that always works. See `exec/bulk-route.ts`.
+	it("moves a distro's bytes directly instead of paging them through commands", async () => {
+		// The route is the app's own file IO inside the rootfs (`LocalProotCommandClient.beginSftp`), not a session:
+		// the workspace *is* local storage, so base64-paging a file cost ~280 chunked commands for what is one read.
+		// The fake bridge stands in for that client; the promote command still runs through the workspace shell, which
+		// is the half that has to be right for BusyBox. See `exec/bulk-route.ts`.
+		const target = new FakeTarget();
+		const sftp = fakeSftp(target);
+		const shell = shellExec(target);
+		const profile = profileFor("proot");
+
+		const mover = createBulkMover({ profile, sftp, targetExec: shell.exec });
+
+		expect(mover).not.toBeNull();
+		expect(describeBulkRoute(profile, mover)).toContain("direct file IO");
+		await mover?.write(FILE, bytesOf("guest body"));
+		expect(textOf(target.read(FILE))).toBe("guest body");
+	});
+
+	it("never calls a distro's transfer sftp, in the log or anywhere else", async () => {
+		// A log line naming the wrong transport sends whoever reads it looking for a network problem that cannot
+		// exist — nothing left the phone.
+		const messages: string[] = [];
 		const target = new FakeTarget();
 		const shell = shellExec(target);
 
-		const mover = createBulkMover({ profile: profileFor("proot"), sftp: fakeSftp(target), targetExec: shell.exec });
+		const mover = createBulkMover({
+			profile: profileFor("proot"),
+			sftp: fakeSftp(target),
+			targetExec: shell.exec,
+			log: (message) => messages.push(message),
+		});
+
+		await mover?.write(FILE, bytesOf("guest body"));
+		const logged = messages.join(" ");
+		expect(logged).toContain("direct file IO");
+		expect(logged).not.toContain("sftp");
+	});
+
+	it("keeps a distro chunking when the app build carries no sftp client", () => {
+		// Chunking is the route that always works, so a build without the bridge degrades instead of failing — the
+		// one case where returning null is a choice rather than a statement that the target has no route.
+		const messages: string[] = [];
+		const target = new FakeTarget();
+		const shell = shellExec(target);
+		const profile = profileFor("proot");
+
+		const mover = createBulkMover({ profile, targetExec: shell.exec, log: (message) => messages.push(message) });
 
 		expect(mover).toBeNull();
-		expect(describeBulkRoute(profileFor("proot"), mover)).toContain("chunked");
+		expect(describeBulkRoute(profile, mover)).toContain("chunked");
+		expect(messages.join(" ")).toContain("direct file IO");
 	});
 
 	it("serves a remote workspace on the app's own connection over sftp", async () => {

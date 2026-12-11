@@ -1438,13 +1438,15 @@ scripts and maps each framed failure onto a sentence.
 
 The route reaches the tools through one injected object: `createBulkMover()` (`exec/bulk-route.ts`) picks the mover for the
 target and `javet-entry.ts` hands it to `ShellChannelBackend` as its `bulk` option. Movers implement `BulkMover`
-(`readBytes` / `readText` / `write`, each answering `null` only for "this target has no bulk route"), and **only one is wired
-today**: `createSftpMover()` (`exec/sftp.ts`), for a workspace reached through the app's own ssh session. Every other target —
-an in-app distro included — answers `null` and stays on the chunked path, which `describeBulkRoute` names in the one line of
-Logcat that says how this workspace moves files. So patching a file, reading one through the fs shim, and saving an attachment
-all pick the same route under the same rule — nothing about bulk-ness is specific to uploads any more. Reads use it whenever
-the file is bigger than one command's page (the chunked path truncates at ~96 KiB), and a `readText` range that would have
-been clipped now fetches the whole file and slices locally, which is what the model used to get from a desktop.
+(`readBytes` / `readText` / `write`, each answering `null` only for "this target has no bulk route"), and **one mover serves
+both kinds of target**: `createSftpMover()` (`exec/sftp.ts`), reached through `native.beginSftp`. What that call *is* depends
+on the workspace, and `bulk-route.ts` is where the difference gets named — SFTP over the app's ssh session for a machine on
+another host, direct `java.io.File` IO inside the rootfs for an in-app distro. Only a build carrying no sftp client at all
+falls back to chunking, and `describeBulkRoute` says which route is in force in the one line of Logcat that reports it. So
+patching a file, reading one through the fs shim, and saving an attachment all pick the same route under the same rule —
+nothing about bulk-ness is specific to uploads any more. Reads use it whenever the file is bigger than one command's page (the
+chunked path truncates at ~96 KiB), and a `readText` range that would have been clipped now fetches the whole file and slices
+locally, which is what the model used to get from a desktop.
 
 **The loopback mover is dormant, and the reason is `curl`.** `exec/transfer.ts` holds bytes on `127.0.0.1:<random port>` under
 a one-shot token and has the target fetch the whole payload with `curl` — **one** command for any size: `GET` for a write (the
@@ -1452,10 +1454,10 @@ app staged bytes), `PUT` for a read (the target pushes them back). The host half
 failure onto a sentence. What stops it is that the fetch script needs a `curl` the guest is not guaranteed to have, and
 neither curated rootfs promises one — `transfer.ts` says exactly that in its own header rather than letting the route look
 live. Two things are worth knowing about waking it up: an in-app distro shares the phone's network namespace, so it can fetch
-over loopback from *inside* the guest with no path translation at all; and the Kotlin side already answers `beginSftp` for a
-distro by reading and writing a `File` inside the rootfs (`LocalProotCommandClient`, confined by `resolveInRootfs`), speaking
-the same request and response shapes as the ssh client. For a distro the cheap route is therefore direct file IO, not a
-network hop — and `createBulkMover` does not select it yet, which is the largest unclaimed win left in Phase 2.
+over loopback from *inside* the guest with no path translation at all. It turns out not to be needed: the Kotlin side answers
+`beginSftp` for a distro by reading and writing a `File` inside the rootfs (`LocalProotCommandClient`, confined by
+`resolveInRootfs`), speaking the same request and response shapes as the ssh client, so `createBulkMover` selects that route
+instead — direct file IO rather than a network hop, and no dependence on a tool the minirootfs might not ship.
 
 - **A short read is an error, not content.** The chunked reader used to hand back the truncated buffer, so `apply_patch`
   patched a partial file and reported success — and `readFileStrippingUtf8Bom` on a log made the model believe it had read

@@ -444,12 +444,13 @@ This file is the secret sauce for working effectively in this codebase. It captu
   the app is backgrounded can be dropped with no log at all, so re-send before concluding the handler did not run.
 - **The bulk route is one injected object, and the fake shell's quoting is load-bearing.** The chooser is
   `createBulkMover()` (`android/host/src/exec/bulk-route.ts`), whose answer `javet-entry.ts` passes to
-  `ShellChannelBackend` as its `bulk` option. **Only one mover is wired today**: an SSH workspace on the app's own connection
-  gets `createSftpMover`, and every other target — a distro included — answers `null` and stays on the chunked path, so reads
-  bigger than one command's page and writes over `DIRECT_TRANSFER_LIMIT_BYTES` (32 KiB — the same constant `file-upload.ts`
-  re-exports rather than restating) travel as commands for a distro. `createLoopbackMover()` (`exec/transfer.ts`) still exists
-  and is dormant: its fetch script needs a `curl` the guest is not guaranteed to have — and `LocalProotCommandClient` already
-  answers `beginSftp` with direct file IO inside the rootfs, which is the route worth wiring next. Two guards ride along: a
+  `ShellChannelBackend` as its `bulk` option. **One mover serves both target kinds**, through the same `native.beginSftp`
+  seam: `bulkRouteFor` answers `"sftp"` for an SSH workspace on the app's own connection and `"direct-file-io"` for a distro,
+  because `LocalProotCommandClient` answers that call by reading and writing a `File` inside the rootfs (`resolveInRootfs`).
+  Chunking is now only what a build with no sftp client gets, and the log names the route instead of guessing —
+  `createSftpMover` takes a `routeLabel`, so a distro's transfer never reads "over sftp" when nothing left the phone.
+  `createLoopbackMover()` (`exec/transfer.ts`) still exists and is dormant: its fetch script needs a `curl` the guest is not
+  guaranteed to have, and a distro no longer needs it. Two guards ride along: a
   read that comes back short **throws** unless the target proves the
   file shrank between the size check and the fetch (the old truncated buffer let `apply_patch` patch half a file and report
   success), and a write whose caller passed `WriteExpectations` (`wc -c` + `stat -c %Y`) refuses with `changed_on_target`
