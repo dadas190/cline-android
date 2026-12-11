@@ -200,6 +200,12 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	private val streamingHttp = ConcurrentHashMap.newKeySet<String>()
 	private var frameSink: ((String) -> Unit)? = null
+	/**
+	 * Bounds how often transfer progress becomes a frame: both bulk routes (the SFTP put and the loopback serve)
+	 * report from the byte pump, and the page's renderer is the fragile part of this app — it should hear about a
+	 * transfer a few times a second, not on every chunk. See [TransferProgressThrottle].
+	 */
+	private val transferProgressThrottle = TransferProgressThrottle()
 	/** Timer ticks fail together (runtime closing, a throwing callback); log the first few only. */
 	private var tickFailures = 0
 
@@ -217,6 +223,9 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	fun start(seedJson: String, targetJson: String?, onFrame: (String) -> Unit) {
 		frameSink = onFrame
+		// The loopback route's upload direction: the target's curl pulls staged bytes, and the socket's write
+		// side is the only place that sees how much landed. Same frame channel as the SFTP route's below.
+		transfers.progressListener = { sent, total -> emitTransferProgress(sent, total) }
 		val connection = nativeSshTarget(targetJson)
 		if (connection == null) {
 			termux = TermuxRunCommandClient(
@@ -233,10 +242,31 @@ class ClineHostEngine(private val context: Context) {
 				connection = connection,
 				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
 				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
+				onTransferProgress = { sent, total -> emitTransferProgress(sent, total) },
 			)
 			Log.i(TAG, "commands run on ${NativeSsh.describe(connection)} through the in-app ssh client (no Termux)")
 		}
 		hostHandler.post { bootstrap(seedJson, targetJson) }
+	}
+
+	/**
+	 * One transfer-progress sample toward the page, as a `cline_transfer_progress` frame.
+	 *
+	 * The shape is what the page's attachment UI matches a running upload against (`totalBytes` picks the file out
+	 * of the in-flight ones, `bytesSent` moves its percentage). `type` is written first on purpose: `MainActivity`
+	 * peeks at the frame's prefix to decide whether a frame produced while no page is ready can be dropped —
+	 * progress is the one frame kind whose value is entirely in being current.
+	 */
+	private fun emitTransferProgress(sentBytes: Long, totalBytes: Long) {
+		if (!transferProgressThrottle.shouldEmit(sentBytes, totalBytes)) {
+			return
+		}
+		val frame = JSONObject()
+			.put("type", "cline_transfer_progress")
+			.put("bytesSent", sentBytes)
+			.put("totalBytes", totalBytes)
+			.toString()
+		frameSink?.let { sink -> mainHandler.post { sink(frame) } }
 	}
 
 	/**

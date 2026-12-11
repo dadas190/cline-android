@@ -46,6 +46,14 @@ class LoopbackTransferServer {
 
 	private val slots = ConcurrentHashMap<String, Slot>()
 
+	/**
+	 * Told `(bytes served, total)` as a GET hands a staged payload to the target's curl. This is the upload
+	 * direction — the page staged the bytes here and the target is pulling them into the workspace — so a caller
+	 * that wants to show an attachment's progress reads it from here. One listener, set once by the engine; the
+	 * accept loop serves one connection at a time, so samples never interleave.
+	 */
+	@Volatile var progressListener: ((sent: Long, total: Long) -> Unit)? = null
+
 	@Volatile private var server: ServerSocket? = null
 	@Volatile private var acceptThread: Thread? = null
 	@Volatile private var stopping = false
@@ -196,7 +204,7 @@ class LoopbackTransferServer {
 			"GET" -> {
 				val payload = slot.staged
 				if (payload == null) write(connection, statusLine(405, "Method Not Allowed"), ByteArray(0), null)
-				else write(connection, statusLine(200, "OK"), payload, "application/octet-stream")
+				else writeServing(connection, statusLine(200, "OK"), payload, "application/octet-stream")
 			}
 			"PUT", "POST" -> {
 				if (contentLength > MAX_SLOT_BYTES) {
@@ -287,6 +295,29 @@ class LoopbackTransferServer {
 		out.flush()
 	}
 
+	/**
+	 * [write], except the body goes out in [SERVE_CHUNK_BYTES] pieces with [progressListener] called after each:
+	 * curl pulls a staged upload byte by byte at its own pace, and the socket's write side is the only place that
+	 * sees how much of it actually landed. Same headers, same `Connection: close` — only the body's journey differs.
+	 */
+	private fun writeServing(connection: Socket, status: String, body: ByteArray, contentType: String) {
+		val out = BufferedOutputStream(connection.getOutputStream())
+		val headers = StringBuilder(status)
+			.append("Content-Length: ${body.size}\r\n")
+			.append("Content-Type: $contentType\r\n")
+			.append("Connection: close\r\n\r\n")
+		out.write(headers.toString().toByteArray(Charsets.ISO_8859_1))
+		var offset = 0
+		while (offset < body.size) {
+			val end = minOf(offset + SERVE_CHUNK_BYTES, body.size)
+			out.write(body, offset, end - offset)
+			offset = end
+			out.flush()
+			progressListener?.invoke(offset.toLong(), body.size.toLong())
+		}
+		out.flush()
+	}
+
 	private companion object {
 		const val TAG = "ClineTransfer"
 
@@ -305,6 +336,11 @@ class LoopbackTransferServer {
 		const val SOCKET_TIMEOUT_MS = 30_000
 		/** What one slot will hold in RAM. Well above any file a phone session realistically moves. */
 		const val MAX_SLOT_BYTES = 64L * 1024 * 1024
+		/**
+		 * How much of a served payload goes out per progress sample. Big enough that the flushes stay cheap, small
+		 * enough that an 8 MB upload reports ~30 times on its way — the engine throttles what reaches the page.
+		 */
+		private const val SERVE_CHUNK_BYTES = 256 * 1024
 
 		fun errorJson(message: String): String = JSONObject().put("error", message).toString()
 	}

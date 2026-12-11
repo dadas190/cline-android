@@ -79,6 +79,11 @@ class NativeSshCommandClient(
 	 */
 	private val onSettleTransfer: (id: String, resultJson: String?, error: String?) -> Unit =
 		{ id, _, error -> onSettle(id, null, error ?: "this build has no sftp transfer route") },
+	/**
+	 * Bulk-transfer progress, as `(bytes on the wire, total)`. Optional and throttled by the caller (the engine
+	 * frames it at a human rate); `null` leaves an SFTP write exactly as silent as it always was.
+	 */
+	private val onTransferProgress: ((sent: Long, total: Long) -> Unit)? = null,
 ) : CommandClient {
 
 	private val appContext = context.applicationContext
@@ -206,6 +211,7 @@ class NativeSshCommandClient(
 				path,
 				request.optString("dataBase64"),
 				timeoutMs,
+				onTransferProgress,
 			)
 			if (written == null) {
 				sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")

@@ -21,7 +21,15 @@ interface PendingNativeCall {
 	timer: ReturnType<typeof setTimeout>
 }
 
+/**
+ * A listener for the app's transfer-progress frames: `(bytes on the wire, total)`, emitted while a bulk transfer
+ * moves bytes (see `ClineHostEngine.emitTransferProgress` on the Kotlin side). The composer matches them to the
+ * file being attached by their total size.
+ */
+export type TransferProgressListener = (bytesSent: number, totalBytes: number) => void
+
 const pending = new Map<string, PendingNativeCall>()
+const progressListeners = new Set<TransferProgressListener>()
 
 /** How long a call may take. A file sheet waits on a human, so this is minutes, not milliseconds. */
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000
@@ -35,8 +43,26 @@ function installReplyListener(): void {
 	listenerInstalled = true
 	window.addEventListener("message", (event: MessageEvent) => {
 		const frame = event.data as
-			| { type?: string; cline_native_response?: { id?: string; ok?: boolean; value?: unknown; error?: string } }
+			| {
+					type?: string
+					bytesSent?: number
+					totalBytes?: number
+					cline_native_response?: { id?: string; ok?: boolean; value?: unknown; error?: string }
+			  }
 			| undefined
+		if (frame?.type === "cline_transfer_progress") {
+			// Unsolicited, fire-and-forget: a listener that throws must not take the reply channel with it.
+			const bytesSent = Number(frame.bytesSent) || 0
+			const totalBytes = Number(frame.totalBytes) || 0
+			for (const listener of progressListeners) {
+				try {
+					listener(bytesSent, totalBytes)
+				} catch {
+					// One bad listener is its own problem; the rest still hear about the transfer.
+				}
+			}
+			return
+		}
 		if (frame?.type !== "cline_native_response") {
 			return
 		}
@@ -58,6 +84,21 @@ function installReplyListener(): void {
 		}
 		call.resolve(frame.cline_native_response?.value)
 	})
+}
+
+/**
+ * Hear about every bulk transfer the app is running, as it runs it.
+ *
+ * The frames arrive whether or not this page started the transfer — the attachment flow matches them to its own
+ * in-flight upload by total size and ignores the rest — so subscribing is always safe, and unsubscribing is only
+ * needed to stop the work when a page is done caring.
+ */
+export function subscribeTransferProgress(listener: TransferProgressListener): () => void {
+	installReplyListener()
+	progressListeners.add(listener)
+	return () => {
+		progressListeners.delete(listener)
+	}
 }
 
 /** True when this page can ask the app for something. */

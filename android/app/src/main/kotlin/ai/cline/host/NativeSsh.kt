@@ -607,6 +607,9 @@ object NativeSsh {
 	 * Deliberately not the destination: the caller finishes the job with one command there that re-checks the file it read
 	 * under, restores its mode and renames this into place (`sftpPromoteScript` in `exec/sftp.ts`). That is what makes a
 	 * transfer cut by a dropped connection leave a temp nobody reads instead of half a file somebody does.
+	 *
+	 * [onProgress], when given, is called with `(bytes pushed to the wire, total)` as JSch pulls the payload — the
+	 * connection's own read side, so what it counts is what actually left, not what the caller handed over.
 	 */
 	fun sftpWriteTemp(
 		context: Context,
@@ -614,6 +617,7 @@ object NativeSsh {
 		path: String,
 		dataBase64: String,
 		timeoutMs: Long = SFTP_TIMEOUT_MS,
+		onProgress: ((sent: Long, total: Long) -> Unit)? = null,
 	): Pair<Long?, SftpFailure?> =
 		withSftp(context, connection, timeoutMs) { channel ->
 			val bytes = try {
@@ -623,7 +627,7 @@ object NativeSsh {
 			}
 			ensureParentDirs(channel, connection.id, path)
 			try {
-				putStaged(channel, bytes, path)
+				putStaged(channel, bytes, path, onProgress)
 			} catch (error: Exception) {
 				// A folder this session confirmed can stop existing underneath it — a container restarted, a cleanup job ran.
 				// OpenSSH answers that with NO_SUCH_FILE and others with a bare FAILURE; either way the cache is now known to
@@ -637,7 +641,7 @@ object NativeSsh {
 				Log.w(TAG, "${describe(connection)} lost ${path.substringBeforeLast('/', "")} mid-write; re-creating and staging again")
 				forgetKnownDir(connection.id, path)
 				ensureParentDirs(channel, connection.id, path)
-				putStaged(channel, bytes, path)
+				putStaged(channel, bytes, path, onProgress)
 			}
 			bytes.size.toLong()
 		}
@@ -776,14 +780,61 @@ object NativeSsh {
 	 *
 	 * A cut transfer is fine — nothing renames half a file — but the temp itself has to go, because the sweep that clears
 	 * stale ones is a shell command on the target and this is the only side that knows the write was interrupted.
+	 *
+	 * [onProgress] rides the stream JSch pulls from (see [CountingSource]): what it counts is the payload as the
+	 * connection took it, chunk by chunk, while [channel.put] is still running.
 	 */
-	private fun putStaged(channel: ChannelSftp, bytes: ByteArray, path: String) {
+	private fun putStaged(
+		channel: ChannelSftp,
+		bytes: ByteArray,
+		path: String,
+		onProgress: ((sent: Long, total: Long) -> Unit)? = null,
+	) {
+		val source: java.io.InputStream =
+			if (onProgress == null) ByteArrayInputStream(bytes) else CountingSource(bytes, onProgress)
 		try {
-			channel.put(ByteArrayInputStream(bytes), path, ChannelSftp.OVERWRITE)
+			channel.put(source, path, ChannelSftp.OVERWRITE)
 		} catch (error: Exception) {
 			runCatching { channel.rm(path) }
 			throw error
 		}
+	}
+
+	/**
+	 * A byte source that reports every read as `(bytes pulled so far, total)`.
+	 *
+	 * JSch pumps the payload out of whatever [java.io.InputStream] `put` is given, from its own reader thread — so
+	 * the reads this counts are the ones the wire actually consumed, mid-transfer, without the SFTP layer having to
+	 * know anything about progress.
+	 */
+	private class CountingSource(
+		private val bytes: ByteArray,
+		private val onProgress: (Long, Long) -> Unit,
+	) : java.io.InputStream() {
+		private val delegate = ByteArrayInputStream(bytes)
+		private var sent = 0L
+
+		override fun read(): Int {
+			val value = delegate.read()
+			if (value >= 0) {
+				sent++
+				onProgress(sent, bytes.size.toLong())
+			}
+			return value
+		}
+
+		override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+			val count = delegate.read(buffer, offset, length)
+			if (count > 0) {
+				sent += count
+				onProgress(sent, bytes.size.toLong())
+			}
+			return count
+		}
+
+		override fun available(): Int = delegate.available()
+
+		override fun close() = delegate.close()
 	}
 
 	/**
