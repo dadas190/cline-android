@@ -126,7 +126,8 @@ describe("StateService/updateSettings", () => {
 
 		await call("updateSettings", { compactionStrategy: "sideways", shellIntegrationTimeout: "soon" });
 
-		expect(store.get().compactionStrategy).toBe("basic");
+		// Refused, so the shipped default stands: agentic, the SDK's and the desktop's default too.
+		expect(store.get().compactionStrategy).toBe("agentic");
 		expect(store.get().shellIntegrationTimeout).toBe(4000);
 		expect(warnings.join("\n")).toContain("nowhere to put");
 	});

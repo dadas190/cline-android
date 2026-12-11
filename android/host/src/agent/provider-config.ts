@@ -759,8 +759,10 @@ export interface TurnConfigDeps {
 	 */
 	enableCheckpoints?: boolean;
 	/**
-	 * Auto-compaction, re-read per turn so the settings panel's toggle and strategy apply to the next
-	 * message rather than to the next restart.
+	 * Auto-compaction, re-read per turn so the settings panel's toggle and strategy are picked up when
+	 * the session is next (re)started — a new task or a resumed history task. Follow-ups on a live
+	 * conversation reuse the config snapshotted at its start, the same boundary the desktop's per-task
+	 * session factory has.
 	 *
 	 * This is the whole of a phone's context protection. `createContextCompactionPrepareTurn` answers
 	 * `undefined` unless `compaction.enabled === true`, and the session's `prepareTurn` is then a no-op —

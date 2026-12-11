@@ -316,7 +316,13 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 		welcomeViewCompleted: seed.welcomeViewCompleted ?? false,
 		mcpResponsesCollapsed: false,
 		useAutoCondense: true,
-		compactionStrategy: "basic",
+		// Agentic, matching what the SDK and the desktop both default to (`readCompactionStrategyGlobally()`
+		// falls back to "agentic", and `createContextCompactionPrepareTurn` treats a missing strategy as
+		// agentic), so an untouched device shows "Agentic" in the settings panel exactly as the desktop does.
+		// Basic is the lossy deterministic fold — tool results and everything but the three newest assistant
+		// answers are dropped — and a long session that keeps compacting with it forgets its own work and
+		// repeats it. It stays one explicit choice away: `javet-entry.ts` maps only the exact value "basic".
+		compactionStrategy: "agentic",
 		webSearchEnabled: false,
 		subagentsEnabled: false,
 		worktreesEnabled: { user: false, featureFlag: false },

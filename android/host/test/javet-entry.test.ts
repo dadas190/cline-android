@@ -160,6 +160,31 @@ describe("startHost", () => {
 		// protected. Without this the SDK builds no compaction pipeline at all, and a conversation that grows
 		// past the model's window is rejected by the provider with "there is no conversation history to
 		// compact" — which is untrue, the history was there and nothing was ever asked to compact it.
+		// The strategy is agentic by default because the SDK and the desktop both default to it: basic is
+		// the lossy deterministic fold, and shipping it as the default is what made long conversations
+		// forget their own work and repeat it.
+		expect((starts[0] as Record<string, any>).config.compaction).toEqual({ enabled: true, strategy: "agentic" });
+
+		await host.dispose();
+	});
+
+	test("keeps the explicitly chosen basic strategy", async () => {
+		const { native } = makeBridge();
+		const starts: Array<Record<string, unknown>> = [];
+		const host = await startHost({
+			bridge: native,
+			shell,
+			target,
+			seed: { settings: { compactionStrategy: "basic" } },
+			provider: { selection: () => ({ providerId: "openai-compatible", modelId: "model-a" }) },
+			newCore: async () => fakeCore(starts),
+		});
+
+		host.receive(grpcRequest("TaskService", "newTask", { text: "hi" }, "req-condense-basic"));
+		await waitFor(() => starts.length > 0);
+
+		// Basic stays one deliberate choice away: only the exact value maps to it, so a missing or
+		// unknown setting falls through to the agentic default instead of silently downgrading.
 		expect((starts[0] as Record<string, any>).config.compaction).toEqual({ enabled: true, strategy: "basic" });
 
 		await host.dispose();

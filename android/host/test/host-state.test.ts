@@ -27,6 +27,17 @@ describe("HostStateStore", () => {
 		}
 	});
 
+	it("seeds context protection on, with the agentic strategy the SDK and desktop default to", () => {
+		const state = new HostStateStore().get();
+
+		// `createContextCompactionPrepareTurn` and `readCompactionStrategyGlobally()` both default to
+		// agentic; basic is the lossy deterministic fold (tool results and all but the three newest
+		// assistant answers are dropped) and stays an explicit choice. A regression here ships basic as
+		// the default again, and long conversations forget their own work and repeat it.
+		expect(state.useAutoCondense).toBe(true);
+		expect(state.compactionStrategy).toBe("agentic");
+	});
+
 	it("defaults to conservative auto-approval: reads yes, edits and commands no", () => {
 		const actions = new HostStateStore().get().autoApprovalSettings.actions;
 

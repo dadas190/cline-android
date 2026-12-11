@@ -572,13 +572,24 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 							// `updateSettings`; nothing used to carry them into the session config, so the SDK
 							// built no compaction pipeline and a long conversation died on the provider's
 							// context limit with "there is no conversation history to compact".
+							//
+							// Read per turn, but only a (re)started session consumes it: a new task or a resumed
+							// history task builds its config here, while follow-ups on a live conversation reuse the
+							// session prepareTurn snapshotted at its start — the same boundary the desktop's per-task
+							// session factory has. A toggle therefore lands on the next task, not mid-conversation.
 							compaction: () => {
 								const state = host.bridge.store.get();
 								return {
 									// Defaulted on, matching the seed: a device that never opened the settings
 									// panel still gets its context protected.
 									enabled: state.useAutoCondense !== false,
-									strategy: state.compactionStrategy === "agentic" ? "agentic" : "basic",
+								// Agentic unless the user explicitly chose Basic — the SDK's and the desktop's
+								// default too (`readCompactionStrategyGlobally()` falls back to "agentic", and the
+								// settings panel shows Agentic for an unset key). Mapping everything that is not
+								// exactly "agentic" to "basic" here once shipped the lossy deterministic fold as
+								// the default: it drops tool results and all but the three newest assistant
+								// answers, so a long session forgets its own work and repeats it.
+								strategy: state.compactionStrategy === "basic" ? "basic" : "agentic",
 								};
 							},
 							// MCP tools, read from the runtime's cache at turn time — a server that connected after boot
