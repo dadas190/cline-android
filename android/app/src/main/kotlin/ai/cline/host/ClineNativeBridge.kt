@@ -21,12 +21,12 @@ import com.caoccao.javet.values.primitive.V8ValueString
  * handle gets collected. Command results go back through `globalThis.__clineSettleCommand` (see
  * assets/host/boot.js) so that JS — not Java — owns the promise the agent awaits.
  *
- * [runCommandSync] is the one call that answers inside the callback, blocking the host thread until Termux replies.
- * That is only safe because of how this engine is threaded: a command result arrives on the **main** thread (the
- * PendingIntent receiver) and the watchdog runs there too, while every script evaluation — webview frames, inbound RPC,
- * HTTP chunks, timer ticks — is *posted* to the host thread instead of run from it. So nothing tries to enter V8 while
- * this callback holds it. The wait is bounded and short for that same reason: a Termux that never answers must not be
- * able to stall the queue that carries the UI. Reads only, and only small ones — see `installWorkspaceFsReader`.
+ * [runCommandSync] is the one call that answers inside the callback, parking the host thread until the target replies.
+ * That is only safe because of how this engine is threaded: the command runs on a worker the command client owns, and
+ * settles through settleCommand on the host thread — the thread doing the parking — while every other evaluation
+ * (webview frames, inbound RPC, HTTP chunks, timer ticks) is *posted* to it. So nothing enters V8 concurrently, and
+ * nothing collides with the parked call. The wait is bounded for that same reason: a target that never answers must
+ * not be able to stall the queue that carries the UI. Reads only, and small ones — see `installWorkspaceFsReader`.
  */
 class ClineNativeBridge(
 	private val onFrame: (String) -> Unit,

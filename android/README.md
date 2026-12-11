@@ -2,9 +2,9 @@
 
 Runs the Cline agent on an Android phone. The app shell is Kotlin; the agent logic
 is JavaScript running in a **Javet** V8 isolate (`com.caoccao.javet:javet-node-android`),
-and every tool that touches a filesystem or a shell executes on a target reachable
-through Termux's `run-command` broadcast — the phone's own Termux, a proot distro
-inside it, or an SSH host on the LAN.
+and every tool that touches a filesystem or a shell executes on a target the app
+reaches itself — a Linux distro rootfs it downloaded and runs under its own proot,
+or an SSH host on the LAN.
 
 The VS Code extension's webview UI is reused unchanged: it talks JSON over
 `window.postMessage`, and `src/protocol.ts` + `src/rpc/router.ts` implement exactly
@@ -17,10 +17,11 @@ src/
   protocol.ts             postMessage envelopes (grpc_request / grpc_response)
   rpc/router.ts           unary + streaming dispatch, cancellation, error frames
   exec/types.ts           ExecutionBackend: the one interface every target implements
-  exec/channel.ts         thin bridge over the Termux run-command broadcast
+  exec/channel.ts         thin bridge over the app's command channel (proot distro / SSH)
   exec/shell.ts           quoting, path containment, CLINE_META frame parse/emit
   exec/payload.ts         base64 chunking + UTF-8-safe budget truncation
-  exec/termux.ts          ExecutionBackend for a Termux channel (read/write/search/stat)
+  exec/shell-backend.ts   ExecutionBackend for a POSIX target (read/write/search/stat)
+  exec/target-transport.ts where a command actually runs: an in-app distro, or ssh
   exec/tool-executors.ts  ExecutionBackend -> SDK ToolExecutors (readFile/search/bash/editor)
   agent/                  ClineCore port, transcript projection, approvals, streaming rows
   javet-entry.ts          startHost(): the string-only surface Kotlin calls into
@@ -35,15 +36,17 @@ app/                      the Android APK shell (Kotlin; not yet compiled in CI 
     MainActivity.kt         WebView + document-start shim + frame delivery
     ClineHostEngine.kt      owns the Javet runtime on one thread; stages the bundle
     ClineNativeBridge.kt    the four JS-visible callbacks (strings only)
-    TermuxRunCommandClient.kt  RUN_COMMAND service call, watchdog, result correlation
-    TermuxResultReceiver.kt    receives the PendingIntent reply
+    LocalProotCommandClient.kt runs a command inside a distro rootfs, in-process
+    NativeSsh.kt               the app's own SSH client (exec + sftp); no ssh binary
+    ProotRuntime.kt            the vendored proot binary, staged and exec'd per ABI
+    DistroStore.kt             containers/<name> rootfs, meta.json, checksum verify
   src/main/assets/host/boot.js  evaluated inside Javet: wires ClineNative to startHost()
 build-assets.sh           builds host bundle + standalone webview with bun, for the APK
 ```
 
 ## Why a shell interpreter in the tests
 
-`TermuxRunCommandBackend` builds POSIX shell scripts and parses their framed output.
+`ShellChannelBackend` builds POSIX shell scripts and parses their framed output.
 Asserting on generated strings would only prove we can repeat ourselves, so the test
 target actually *executes* those scripts against an in-memory filesystem
 (`test/support/minishell.ts`). It supports the subset the backend emits — pipelines,
@@ -142,12 +145,12 @@ debug APK that boots on an API 35 x86_64 emulator.
   (~800 MB free after a few installs) will not hold two; the same APK size also makes streamed
   reinstalls fail with `INSTALL_FAILED_INSUFFICIENT_STORAGE` — uninstall before reinstalling when the
   full two-ABI build is in play.
-- **An uninstall costs two things that are invisible afterwards.** `com.termux.permission.RUN_COMMAND`
-  is a runtime grant, so it is gone with the app: without it every workspace read answers ENOENT and
-  the only clue is `Termux RUN_COMMAND permission has not been granted` in Logcat. Re-grant headlessly
-  with `adb shell pm grant ai.cline.host com.termux.permission.RUN_COMMAND`. The provider config lives
-  in the app's own `files/host/provider.json`, so copy it out first (`adb exec-out run-as ai.cline.host
-  cat files/host/provider.json`) and push it back after installing, or the next turn starts unconfigured.
+- **An uninstall costs everything the app built up, invisibly.** The distro rootfs, the SSH keys it
+  generated and the provider config all live under the app's private `files/`, so they go with it: after a
+  reinstall every workspace read answers ENOENT and the only clue is a stream of them in Logcat. Copy the
+  provider config out first (`adb exec-out run-as ai.cline.host cat files/host/provider.json`) and push it
+  back after installing, or the next turn starts unconfigured — and the distro has to be installed again
+  from the distro manager, with the SSH hosts re-added.
 - Staging writes into `app/build/generated/assets`, which is registered as an assets source root. It
   must never target `src/main/assets`: `Sync` deletes whatever in its destination is not part of its
   input, and pointing it there erased the committed `host/boot.js` (the app then died with
@@ -207,13 +210,13 @@ server added on a desktop therefore appears on the phone after the next `probe=m
 (`AddRemoteServerForm` → `addRemoteMcpServer`) is written in the same shape. Read it with
 `adb shell run-as ai.cline.host cat files/.cline/data/settings/cline_mcp_settings.json`.
 
-**A stdio server runs on Termux and dials back to the app.** The app cannot fork a child into Termux's UID and libuv never
-runs here, so the process is not spawned *from* the isolate — it is launched with `RUN_COMMAND` and pointed **inward**:
-`McpPipeServer.kt` binds a `ServerSocket(0)` on `127.0.0.1` per server, and `exec/pipe.ts` generates the script that dials it
-(`exec 3<>/dev/tcp/127.0.0.1/<port>`, token on the first line, then `exec <runtime> <&3 >&3`). Bash's `/dev/tcp` is why the
-dial happens in native Termux; a proot guest needs none of it, because `proot-distro login <distro> -- node server.js <&3 >&3`
-inherits the connected socket as stdin/stdout. Closing the socket is the kill: EOF exits a well-behaved server. Stderr goes to
-`~/.cline/mcp/<server>.log` in Termux's home, because stdout belongs to the protocol. Three things are load-bearing and tested
+**A stdio server runs on the target and dials back to the app.** The app cannot fork a child into the guest's UID and libuv never
+runs here, so the process is not spawned *from* the isolate — it is launched through the normal command channel and pointed
+**inward**: `McpPipeServer.kt` binds a `ServerSocket(0)` on `127.0.0.1` per server, and `exec/pipe.ts` generates the script that
+dials it (a bash `/dev/tcp` connection to that port, the token on the first line, then `exec <runtime> <&3 >&3`). The dial
+happens in the shell that starts the guest, so the guest needs no `/dev/tcp` of its own and inherits the connected socket as
+stdin/stdout. Closing the socket is the kill: EOF exits a well-behaved server. Stderr goes to `~/.cline/mcp/<server>.log` on the
+target, because stdout belongs to the protocol. Three things are load-bearing and tested
 in `test/pipe-transport.test.ts`: the port comes from the kernel (`ServerSocket(0)` + `localPort`), nothing is honored until the
 token line matches (any app can dial another app's loopback port), and the runtime is reached through `exec` so no wrapper is
 left holding the socket. `src/mcp/stdio-process.ts` then presents that pipe as the handful of `ChildProcess` members the SDK's
@@ -229,11 +232,13 @@ that `stdin.end()` really closes the socket — `disconnect()` ends stdin and wa
 remote host can dial the phone. Those entries stay listed with `STDIO_UNSUPPORTED`, and `addLocalMcpServer` refuses with the
 same sentence before writing anything. The other route to a remote server is http(s), like everything else.
 
-**What was ruled out first, and why it stayed ruled out.** *Redirecting stdio through files* cannot work: `RUN_COMMAND` returns
-output only when the command exits, inside a Binder bundle capped at 96 KiB (`TERMUX_MAX_OUTPUT_BYTES`), there is no fd on our
-side of the intent to redirect, and a regular-file stdin gives EOF immediately — the MCP transport closes and appending later
-does not revive it. A FIFO would fix the EOF semantics but cannot be shared: Termux's `$HOME`/`$TMPDIR` belong to another UID
-under 0700 and sdcardfs/FUSE has no FIFO support. *An SSH execution target* (`RemoteEnvironmentService` +
+**What was ruled out first, and why it stayed ruled out.** *Redirecting stdio through files* cannot work: the command channel
+returns output only when the command exits, capped at 96 KiB (`CHANNEL_MAX_OUTPUT_BYTES`), there is no fd on our side to redirect,
+and a regular-file stdin gives EOF immediately — the MCP transport closes and appending later does not revive it. A FIFO would fix
+the EOF semantics, and it was ruled out on ground that has since moved: it had to be shared between two UIDs, Termux's home and
+this app's, over storage with no FIFO support. The guest's rootfs now lives inside this app's own `files/`, so a FIFO is an open
+option rather than a dead end — the dial-in works, which is why nobody has needed it. *An SSH execution target*
+(`RemoteEnvironmentService` +
 `backendMode: "remote"`, proven by `apps/examples/desktop-app/scripts/verify-ssh-poc.ts`) still genuinely works and is still
 declined for the same reason — connecting uploads a helper binary into `~/.cline/remote` on someone else's machine.
 
@@ -245,7 +250,7 @@ each parks a thread forever. Someone who would rather keep a server on a laptop 
 emulator, or over USB with `adb reverse tcp:9321 tcp:9321` then `http://127.0.0.1:9321/mcp`.
 
 > **Connection lifecycle** (Phase 0 of [`docs/background-execution.md`](docs/background-execution.md), now done): remote servers
-> connect at boot; **stdio bridges are deliberately not started then** — each one costs a Termux launch, and most conversations
+> connect at boot; **stdio bridges are deliberately not started then** — each one costs a launch on the target, and most conversations
 > never touch MCP. They come up when something asks for them: opening an MCP screen (`getLatestMcpServers` → `wakeForUi`, so the
 > rows report what a server can do instead of sitting on "not connected") or sending a message (`verifyBeforeTurn`, capped at 5 s,
 > with a 60 s backoff per server that failed). Both mark the runtime busy, and the sweep then closes a bridge that has carried
@@ -261,7 +266,7 @@ emulator, or over USB with `adb reverse tcp:9321 tcp:9321` then `http://127.0.0.
 catalog browser. That browser is served here now (`host/src/mcp/marketplace.ts`, registered next to `McpService` in
 `javet-entry.ts`): reading the catalog is one HTTPS GET through the app's bridge, and installing an entry is a settings-file
 write this host already performs, so **MCP entries browse, install, toggle, and uninstall on device**. **Skills do too** — but
-not the way desktop does it. Desktop runs `npx -y skills-cli add … -g`, which needs npm and lands in a prefix a Termux turn would
+not the way desktop does it. Desktop runs `npx -y skills-cli add … -g`, which needs npm and lands in a prefix a distro turn would
 never read back; a catalog skill is markdown in a GitHub repository, so `host/src/mcp/skills.ts` asks
 `git/trees/HEAD?recursive=1` for the layout (one call, and it carries every blob's size, so the byte budget is settled before
 anything downloads) and pulls the files by raw path **at that commit sha** into `<CLINE_DIR>/skills/<name>/` — a directory
@@ -305,7 +310,7 @@ row can run depends on what the workspace target carries**, and two thirds of th
   (see the scope note above). The row installs, retries fail the same way forever, and the instruction cannot be followed. Treat
   "needs sign-in" as a platform gap to fix in one place — a status flag from core that the page can render honestly — rather than
   rewriting core's prose here by string match.
-- **Rows that need a package runner have no runtime.** Stock Termux ships no `node`/`npm`/`npx`, and an Alpine guest has only what
+- **Rows that need a package runner have no runtime.** A fresh Alpine guest ships no `node`/`npm`/`npx` and has only what
   was installed into it, so the catalog's 37 `npx` rows and 8 `uvx` rows start and die at once with
   `MCP process exited for "x" (code=null, signal=null)` — which never says *command not found*. Improving that means distinguishing
   a missing executable from a crashing server before the message is written, not matching on it afterwards.
@@ -400,7 +405,7 @@ Two details there matter to anyone writing another SSE server for this client:
 
 Three things this does not do yet, each stated where the user would otherwise guess:
 
-- **stdio servers** — see above: they run on Termux with their stdin/stdout dialled back to a loopback socket, and stay refused (with the reason) when the workspace is a remote host.
+- **stdio servers** — see above: they run on the target with their stdin/stdout dialled back to a loopback socket, and stay refused (with the reason) when the workspace is a remote host.
 - **OAuth sign-in** (`authenticateMcpServer`) throws a sentence instead of failing silently: the redirect needs a local
   listener to receive the code, and this runtime cannot serve a socket. Put an access token in the server's `headers` and it
   works today.
@@ -415,7 +420,7 @@ different calls, so when a model claims it has no MCP tools while the panel show
 ## Javet entry point (`startHost`)
 
 `src/javet-entry.ts` is the only module Kotlin evaluates. It composes the transport over a
-`NativeBridge`, builds a `TermuxRunCommandBackend` from the injected shell, attaches the SDK agent
+`NativeBridge`, builds a `ShellChannelBackend` from the injected shell, attaches the SDK agent
 when a core factory is supplied, and returns `{ receive, agentAttached, dispose }`. Everything at
 that boundary is a string or a plain object — Javet marshals those cheaply, while class instances and
 promises across the V8 &lt;-&gt; JVM edge are a source of subtle breakage.
@@ -549,23 +554,24 @@ none of them needed new webview code — the reused page already had the rendere
   still renders the plain accordion, which no amount of state assertions would catch. It remains in
   `PERSISTED_STATE_KEYS`, so turning it off survives a restart.
 - **Paths are shown relative to the workspace** (`agent/display-path.ts`, the port of the desktop's `toDisplayPath`). A
-  Termux absolute path spends its first 45 characters on `/data/data/com.termux/files/home/` before any real name, and
-  repeats that prefix on every row. Two asymmetries are load-bearing: a file *outside* the workspace stays absolute (one
-  that is not in the project must not be shown as if it were), and a read row keeps an **absolute** `content` while its
-  displayed `path` shrinks — its card opens the file through `FileService/openFile` with `content`, never with `path`.
+  distro path spends its first ~60 characters on `/data/data/ai.cline.host/files/containers/<distro>/rootfs/` before any
+  real name, and repeats that prefix on every row. Two asymmetries are load-bearing: a file *outside* the workspace stays
+  absolute (one that is not in the project must not be shown as if it were), and a read row keeps an **absolute** `content`
+  while its displayed `path` shrinks — its card opens the file through `FileService/openFile` with `content`, never with
+  `path`.
   The mapping happens inside `toolRowPayload`, so approval cards and transcript rows get it from the same place (they
   share `buildToolRow`); that is why `cwd` threads through `ProjectOptions` and `AskCoordinatorDeps` instead of being
   applied at each call site.
 - **Tapping a filename opens it.** `FileService/openFile` and `openFileRelativePath` (`rpc/services/file-service.ts`)
   resolve against `primaryWorkspaceRoot` — the same value the rows were shortened against, which is why both sides read
-  it out of `HostStateStore` rather than each holding a copy — and hand the absolute path to `exec/open-file.ts`, which
-  runs `termux-open`. The app cannot build a `content://` Uri for these files: they live in Termux's private storage, not
-  the app's, so Termux is the only thing that can ask Android for a viewer. That inherits Termux's three setup gates (see
-  *Termux* above), and all of them fail loudly here — an error frame naming the reason, never a tap that looks ignored. A
+  it out of `HostStateStore` rather than each holding a copy — and hand the absolute path to `exec/open-file.ts`. What
+  that does depends on the target, and it says so rather than pretending: a file inside an in-app distro does exist on
+  this phone, but under a path no Android viewer can read, so the tap answers with the reason (the `content://` FileProvider
+  route is scheduled, not built); a remote file has no local existence at all, and inventing a path for it would only
+  produce a confusing "no app can open this" where the truth is "the file is not on this device". A
   relative path that walks out of the workspace is refused: the row that displayed it claimed the file belonged to the
-  project, and on this host the opener runs with the app's own rights on the device, so "the transcript asked for it" is
-  not a permission. Absolute paths are taken as given, because a read card legitimately points at a home-directory
-  `AGENTS.md` and the desktop opens those from the same RPC.
+  project, and "the transcript asked for it" is not a permission. Absolute paths are taken as given, because a read card
+  legitimately points at a home-directory `AGENTS.md` and the desktop opens those from the same RPC.
 
 `test/tool-row-parity.test.ts` guards the mapping all of this rides on: it parses the desktop's `sdkToolToClineSayTool`
 and fails unless every tool it maps is mapped here too, to a kind that same branch can produce. The mapping cannot be
@@ -643,28 +649,26 @@ Two things measured on device, which constrain any further work here:
   not yet identified, and it is cosmetic: the new task answers correctly. Fixing it needs approval prompts to
   carry their session id, or the SDK to serialise stop-then-start.
 
-## Choosing where the work happens: Termux, a distro, or a remote host
+## Choosing where the work happens: a distro on this phone, or a remote host
 
-The user picks an execution workspace on first launch, and the choice is remembered. Three kinds are supported, all
-of them "one POSIX shell that may not be the one `com.termux.RUN_COMMAND` hands us":
+The user picks an execution workspace on first launch, and the choice is remembered. Two kinds are supported, both
+of them "one POSIX shell that is not the app's own":
 
 | Kind | Where commands run | How it is reached |
 | --- | --- | --- |
-| `termux` | Termux on the phone | the raw shell channel |
-| `termux-proot` | a proot-distro guest (Ubuntu, Debian, Arch…) | `proot-distro login <distro> [--user u] -- sh -c '<script>'` |
-| `ssh` | another machine | `ssh -o BatchMode=yes -T <host> 'sh -c "<script>"'`, run *inside Termux* |
+| `proot` | a distro rootfs this app downloaded and extracted | [LocalProotCommandClient], in-process: the vendored `proot` binary runs the script as the guest |
+| `ssh` | another machine, anywhere | [NativeSsh], in-process: this app's own SSH client execs the script |
 
-**The composition above the channel never changes.** `TermuxRunCommandBackend` builds POSIX scripts and parses their
+**The composition above the channel never changes.** `ShellChannelBackend` builds POSIX scripts and parses their
 framed output; a transport only changes how that script is delivered, which is why reads, writes and search work in a
 distro or over SSH without touching the backend. `exec/target-transport.ts` owns the wrapping, and
-`createTargetChannel()` wraps a `ShellChannel`. A `termux` transport returns the channel untouched, so the common case
-keeps exactly the call path it had before this existed.
+`createTargetChannel()` wraps a `ShellChannel`.
 
 ### The picker lists what actually exists
 
 **Every launch goes through it.** `MainActivity` used to boot straight into the stored workspace and show this screen only
-when nothing had ever been chosen, which made an unusable workspace a silent trap: uninstall Termux and the app still
-opened into the Termux workspace, with every command failing and nothing on screen to explain. `WorkspaceLaunch.decide` now
+when nothing had ever been chosen, which made an unusable workspace a silent trap: delete the distro and the app still
+opened into the workspace that named it, with every command failing and nothing on screen to explain. `WorkspaceLaunch.decide` now
 answers the question at create time — ask, unless this instance exists because the picker just answered (the `recreate()`
 that rebuilds the engine around a new choice) or because a session running in *this process* is being recreated by a
 configuration change Android does not deliver in place. A restore after the process was killed asks again: nothing is

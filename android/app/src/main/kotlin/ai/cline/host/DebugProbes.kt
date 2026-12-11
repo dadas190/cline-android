@@ -87,7 +87,7 @@ internal class DebugProbes(
 					return@post
 				}
 				// Does a large file survive the chunked write path that `editor` uses? The chunking, the dash parsing and the
-				// kernel's argv ceiling all live on the Termux side, so no unit test can prove this works — only a device can.
+				// kernel's argv ceiling all live outside this process, so no unit test proves this — only a device can.
 				// `writebig` writes 256 KiB; `writebig:<kb>` picks another size. The report says how many bytes came back and
 				// where the first mismatch was; the file is removed either way, so a passing probe leaves nothing behind.
 				if (name == "writebig" || name.startsWith("writebig:")) {
@@ -248,7 +248,7 @@ internal class DebugProbes(
 							}, delayMs)
 						}
 					}
-					// The synchronous half of the workspace bridge: do `existsSync` / `readFileSync` reach Termux, and what
+					// The synchronous half of the workspace bridge: do `existsSync` / `readFileSync` reach the target, and what
 					// does each round trip cost while the host thread is parked? Answered in one line — a sync call cannot
 					// come back "pending", which is precisely why it needed its own transport.
 					"syncfs" -> {
@@ -322,7 +322,7 @@ internal class DebugProbes(
 	/**
 	 * Deliver a `TaskService.askResponse` frame, which is what the WebView's Approve/Reject buttons send.
 	 * Every tool call pauses on an ask (`toolPolicies` default to asking), so without this a turn driven from
-	 * adb stops at the first tool and the thing worth verifying — does the executor reach Termux, what does
+	 * adb stops at the first tool and the thing worth verifying — does the executor reach the target, what does
 	 * the bridge do with a real body — never happens.
 	 */
 	private fun injectProbeAskResponse(v8Runtime: V8Runtime, responseType: String, text: String) {

@@ -14,10 +14,10 @@ import org.json.JSONObject
 /**
  * A loopback HTTP server the execution target can talk to.
  *
- * The command channel this app has with Termux is text-only and one-shot: `com.termux.RUN_COMMAND` carries a script in
- * one argv string (128 KiB) and answers with a Binder-sized result, so moving a file through it means base64 in chunks
- * of ~72 KiB, strictly sequential — an 8 MB attachment was over a hundred round trips of visible nothing. The encoding
- * costs nothing; the round trips are everything. So the bytes go somewhere else: this server holds them on
+ * The command channel is text-only and one-shot: a script goes in as one string and the answer comes back as a result
+ * blob of bounded size, so moving a file through it means base64 in chunks, strictly sequential — an 8 MB attachment was
+ * over a hundred round trips of visible nothing. The encoding costs nothing; the round trips are everything. So the
+ * bytes go somewhere else: this server holds them on
  * `127.0.0.1`, and one `curl` on the target fetches (a download for the target) or pushes (an upload to us) the whole
  * thing in a single command.
  *
@@ -30,7 +30,7 @@ import org.json.JSONObject
  *    returns, so a token that leaks into a log line stops being an offer on its own.
  *  - **Bounded payload.** [MAX_SLOT_BYTES] caps what one slot accepts, because an uploaded body is buffered in memory;
  *    the alternative was writing to app storage and cleaning up after a crash, which trades a size limit for garbage.
- *  - **One connection at a time.** Termux's runner serializes commands anyway, so a queue here would only hide that.
+ *  - **One connection at a time.** The command channel serializes commands anyway, so a queue here would only hide that.
  *
  * A target that cannot reach this gets an error out of its own `curl` (`-f`), which the host turns into a sentence
  * naming loopback: a firewall app or a work-profile VPN can block it, and there is no slower path left to fall back to,

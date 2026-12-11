@@ -20,7 +20,7 @@ import org.json.JSONObject
 /**
  * The answer from one command that ran on a remote machine.
  *
- * Shaped like what Termux hands back — stdout, stderr, an exit code, and whether output was cut — because the host
+ * Shaped like what the old Termux channel handed back — stdout, stderr, an exit code, and whether output was cut — because the host
  * parses a single `ShellChannelResponse` no matter where the command went (`android/host/src/exec/channel.ts`). Keeping
  * the shape identical is what lets a remote workspace reuse every tool above the transport unchanged.
  */

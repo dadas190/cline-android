@@ -13,8 +13,8 @@ import org.json.JSONObject
  * Loopback sockets that carry MCP traffic between a stdio server and the host runtime.
  *
  * **Why this exists.** A stdio MCP server speaks JSON-RPC on stdin/stdout, forever, in both directions. The app cannot
- * fork one (the sandbox forbids executing binaries), and Termux's `RUN_COMMAND` is one-way and buffered — output arrives
- * once, when the process exits. So the pipe runs the other way: this class binds a socket on `127.0.0.1`, and the server
+ * fork one (the sandbox forbids executing binaries), and the command channel is one-way and buffered — output arrives once,
+ * when the process exits. So the pipe runs the other way: this class binds a socket on `127.0.0.1`, and the server
  * is launched (by the host, through the normal command channel) with its stdin/stdout attached to a connection *to* us:
  *
  * ```text
@@ -28,13 +28,13 @@ import org.json.JSONObject
  *
  * **The token gates the connection.** Any app on the device can dial another app's loopback port, so the peer must send
  * the expected token as its first line before a single protocol byte is honored; otherwise the socket is closed unread.
- * The token travels in the command line, which Termux can see — the same trust boundary a desktop stdio server already
- * lives inside: whatever can run your commands can read what they pipe.
+ * The token travels in the command line, which anything on the device can read — the same trust boundary a desktop
+ * stdio server already lives inside: whatever can run your commands can read what they pipe.
  *
  * **Closing the socket is the kill.** EOF is how a stdio server is normally asked to stop; `close()` disconnects and
- * closes the listener, and nothing else is tracked. A server that ignores EOF outlives us only until Termux tears its
- * session down — deliberately not solved with pid files or `pkill`, which would mean killing processes this app cannot
- * prove it started.
+ * closes the listener, and nothing else is tracked. A server that ignores EOF outlives us only until the command that
+ * started it is reaped — deliberately not solved with pid files or `pkill`, which would mean killing processes this app
+ * cannot prove it started.
  */
 class McpPipeServer {
 

@@ -13,7 +13,7 @@ This is my monumental AI slop project that I had running while gaming, the goal 
 
 I have decided to port the VScode extension to Android, I think it is going pretty good, but I only tested it with my local OpenAI Compatible LLM and the free ClinePass. There may be issues with other providers
 
-You can work fully locally on your phone by installing Termux - its a kinda userspace linux distro for android, it even lets you install userspace chroot distros like Debian.
+You can work fully locally on your phone: Cline downloads a Linux distro (Alpine or Ubuntu) into its own storage and runs commands inside it through a proot runtime bundled in the APK. No second app, no root, no permissions to grant.
 This app can then do its work there, completely on your phone. Well, almost - you still need some external LLM provider
 
 You can also connect to a remote SSH server and work there - the agent runs on your phone, so nothing needs to be installed on the SSH server. Command execution and file reads / writes are done via the SSH connection.
@@ -29,7 +29,7 @@ AI slop generated readme begins:
 <table>
 <tr>
 <td align="center" width="33%">
-<img src="assets/android/workspace-picker.png" width="240" alt="The workspace picker: pick SSH, Termux, or a Linux distro, then the project folder" /><br>
+<img src="assets/android/workspace-picker.png" width="240" alt="The workspace picker: pick a distro on this phone or a remote machine over SSH, then the project folder" /><br>
 <b>Where do you want to work?</b><br>
 <sub>Pick a machine and a folder. Every launch asks, so a workspace that stopped working can't trap you.</sub>
 </td>
@@ -77,11 +77,10 @@ The interesting constraint is that libuv never runs inside Javet: `setTimeout`, 
 
 | Target | Commands run | Reached by |
 | --- | --- | --- |
-| **Termux** | on the phone | Termux's `RUN_COMMAND` broadcast |
-| **proot distro** | an Ubuntu / Debian / Alpine / Arch guest | `proot-distro login <distro> -- sh -c '<script>'` |
-| **SSH host** | another machine, anywhere | `ssh -T <host> 'sh -c "..."'`, launched from Termux |
+| **Distro on this phone** | an Alpine / Ubuntu guest | the app's own proot runtime, in-process |
+| **SSH host** | another machine, anywhere | the app's own SSH client, in-process |
 
-Everything above the channel is identical, so reads, writes, search and edits behave the same in all three — nobody re-implemented the file tools per target. SSH really is "nothing installed on the server": plain `sshd`, and the agent never leaves the phone.
+Everything above the channel is identical, so reads, writes, search and edits behave the same in both — nobody re-implemented the file tools per target. Neither one needs anything installed on the far side: a distro is a tarball this app extracts into its own storage, and SSH really is "nothing installed on the server" — plain `sshd`, with the agent never leaving the phone.
 
 Bulk file movement doesn't go through the command channel at all. Large payloads ride a one-shot loopback HTTP slot under a random token (or SFTP when the workspace is remote), because a round trip costs ~380 ms whatever it carries — an 8 MB attachment was over a hundred serialized commands before this existed.
 
@@ -90,10 +89,7 @@ Bulk file movement doesn't go through the command channel at all. Large payloads
 ### On the phone
 
 - **Android 8.0 or newer** (`minSdk = 26`). Everything so far was driven on an x86_64 API 35 emulator, so a real arm64 handset is expected-but-unproven.
-- **Termux**, if you want the work to happen locally. There are three gates and only one of them is an Android permission:
-  1. grant Cline `com.termux.RUN_COMMAND` when it asks;
-  2. set `allow-external-apps=true` in Termux's `~/.termux/termux.properties` (it defaults to false and there's no UI switch for it);
-  3. **open Termux once**, so its `$PREFIX` exists — otherwise there is no bash to exec, and the failure you get back is a useless `Error Code: 150`.
+- **Nothing else**, if you want the work to happen locally. Install a distro from the app's own distro manager — Alpine is a ~3 MB download, Ubuntu ~330 MB — and it is checksum-verified, extracted into Cline's storage, and offered as a workspace. There is no permission to grant, no config file to edit, and no second app to open.
 - **A model.** ClinePass free tier needs no card; or point it at any OpenAI-compatible base URL with a key. The provider picker carries the full SDK catalog, and each vendor's "refresh models" goes through the app's own HTTP bridge.
 
 ### Build the APK
@@ -115,7 +111,7 @@ Then open the app, choose where to work, and pick a provider in Settings. An SSH
 - **Shell commands** with approval, status and output — including long ones, and jobs that outlive the command that started them.
 - Turns keep running when you leave the app: a foreground service plus a wake lock while streaming, and a heads-up notification when something needs you (obeying Cline's own notification toggle).
 - **Plan / Act modes**, task history, resuming an old conversation, `@`-mentions for files, slash commands, attachments.
-- **MCP**: remote servers over streamable HTTP or SSE through the bridged fetch; stdio servers actually run — on Termux, dialling their stdin/stdout back to a loopback socket the app binds. A server that answers 401 opens a browser to sign in instead of erroring. The marketplace browses, installs, toggles and uninstalls both MCP rows and skills, against the same `cline_mcp_settings.json` your desktop reads.
+- **MCP**: remote servers over streamable HTTP or SSE through the bridged fetch; stdio servers actually run — inside a distro on the phone, dialling their stdin/stdout back to a loopback socket the app binds. A server that answers 401 opens a browser to sign in instead of erroring. The marketplace browses, installs, toggles and uninstalls both MCP rows and skills, against the same `cline_mcp_settings.json` your desktop reads.
 - **Skills** install by downloading markdown into `<CLINE_DIR>/skills`; nothing is executed, because a skill is somebody else's text.
 - Auto-approval defaults are **stricter than desktop**: reads are allowed, edits and commands ask.
 
@@ -125,14 +121,14 @@ Being honest about the state of it:
 
 - Only **OpenAI-compatible endpoints and ClinePass free** have real mileage. Other providers may work, may not, and nobody has checked.
 - **Never run on a physical phone.** Emulator only, so battery behaviour, arm64 quirks and touch edge cases are all still surprises.
-- Anything that *installs* something — `proot-distro install`, `pkg install` — is offered as "copy the command and open Termux", never run for you. Termux's `RUN_COMMAND` only returns output when a process exits, so an in-app install was a screen that said nothing for ten minutes, which reads exactly like a hang.
-- Marketplace rows that need `npx` or `uvx` die instantly on stock Termux, because there is no Node there. Install one inside a distro and they work.
+- Installing a *distro* happens in the app: download with a progress line and a cancel, checksum against the digest the publisher publishes, then extract. Installing *packages* inside one (`apk add`, `apt install`) runs as an ordinary command and works, but nothing about a long-running command is special-cased — a ten-minute install is still a ten-minute turn.
+- Marketplace rows that need `npx` or `uvx` need Node or uv inside the distro. Alpine's minirootfs ships neither, so `apk add nodejs` first.
 - **Plugins are refused**, stdio MCP on an SSH workspace is refused (nothing out there can dial the phone back), and per-tool auto-approve persists without changing Android's ask-every-time behaviour for MCP tools.
 - The JS runtime has no ICU, so anything formatting through `Intl` fails at call time. Nothing on the paths that matter does today.
 
 ## Hacking on it
 
-[`android/README.md`](android/README.md) is where the real documentation lives — the frame protocol, the Javet seam, why every promise that touches libuv had to be replaced, and what each bug cost to find. The short version of the testing story: `TermuxRunCommandBackend` generates POSIX shell scripts, so asserting on generated strings would only prove we can repeat ourselves. The test target instead *executes* them against an in-memory filesystem (`android/host/test/support/minishell.ts`), and anything it doesn't support throws rather than guessing. That fake found four real backend bugs that string assertions had all waved through.
+[`android/README.md`](android/README.md) is where the real documentation lives — the frame protocol, the Javet seam, why every promise that touches libuv had to be replaced, and what each bug cost to find. The short version of the testing story: `ShellChannelBackend` generates POSIX shell scripts, so asserting on generated strings would only prove we can repeat ourselves. The test target instead *executes* them against an in-memory filesystem (`android/host/test/support/minishell.ts`), and anything it doesn't support throws rather than guessing. That fake found four real backend bugs that string assertions had all waved through.
 
 ```bash
 cd android/host

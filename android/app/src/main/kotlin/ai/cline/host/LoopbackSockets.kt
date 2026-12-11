@@ -41,7 +41,7 @@ internal object LoopbackSockets {
 	 * [bytes] random bytes, hex-encoded: the token a dial-in must present (or a URL must carry) before a server acts.
 	 *
 	 * `SecureRandom` rather than `Random` because the token is the only thing between a bound port and someone else's
-	 * files, sign-in codes or stdio stream — and it travels command lines and URLs that Termux and logcat can read, so
+	 * files, sign-in codes or stdio stream — and it travels command lines and URLs that logcat can read, so
 	 * predictability would be a real hole, not a theoretical one.
 	 */
 	fun token(bytes: Int): String {

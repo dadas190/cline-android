@@ -48,7 +48,7 @@ export interface FileSearchDeps {
  * How deep to walk, and how much to bring back.
  *
  * Depth 8 covers a monorepo package's source without descending into generated labyrinths. The entry cap exists
- * because Termux returns stdout through a broadcast extras buffer of roughly 96 KiB (`TERMUX_MAX_OUTPUT_BYTES`),
+ * because the command channel caps stdout at roughly 96 KiB (`CHANNEL_MAX_OUTPUT_BYTES`),
  * and a couple thousand paths is already near that ceiling; `head` closes the pipe early rather than letting
  * `find` fill it, so a deep repo costs the user some deep files and nothing else.
  */

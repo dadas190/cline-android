@@ -26,14 +26,14 @@ import androidx.appcompat.app.AppCompatActivity
  * app's own sandbox, which contains none of the user's projects.
  *
  * Directories only: this chooses where work happens, not which file to open. The listing is one round trip per directory
- * (Termux answers one command at a time — see [TermuxUiRunner]), so navigation shows a "Reading…" line rather than
+ * the command channel answers one at a time — see [WorkspaceCommands]), so navigation shows a "Reading…" line rather than
  * pretending an empty list is the truth.
  */
 class FolderPickerActivity : AppCompatActivity() {
 
 	private val sshStore by lazy { SshConnectionStore(this) }
 
-	/** Assigned in `onCreate` for the reason spelled out in [TermuxUiRunner]: no base context before Android attaches it. */
+	/** Assigned in `onCreate`: there is no base context before Android attaches one. */
 	private lateinit var commands: WorkspaceCommands
 
 	private var target: WorkspaceTarget? = null

@@ -164,7 +164,7 @@ object TargetCommands {
 	 *
 	 * Refuses an existing name instead of succeeding quietly: the browser re-lists after this returns, and a "created"
 	 * that was really a no-op would leave the user believing they had made a folder that was already there for some other
-	 * reason. Exit 17 is arbitrary but distinct — Termux reports whatever the script exits with.
+	 * reason. Exit 17 is arbitrary but distinct — the channel reports whatever the script exits with.
 	 */
 	fun createDirectory(target: WorkspaceTarget, parent: String, name: String): String {
 		val full = joinPath(parent, name)
