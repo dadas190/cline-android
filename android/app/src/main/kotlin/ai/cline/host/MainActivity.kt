@@ -6,8 +6,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -15,6 +18,7 @@ import androidx.core.content.ContextCompat
 import android.webkit.WebChromeClient
 
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -115,6 +119,14 @@ class MainActivity : AppCompatActivity() {
 		 * that object owns: `onRequestPermissionsResult` hands every code to it and expects null for anything else.
 		 */
 		private const val NOTIFICATION_PERMISSION_REQUEST = 4713
+
+		/**
+		 * Renderer deaths handled without a page loading successfully in between before [rebuildWebView] gives
+		 * up. A page that crashes its renderer on every load must not turn recovery into a reload loop; past the
+		 * cap the app stops rebuilding — the WebView keeps its grey screen as the visible signal, the log says
+		 * why, and the session in the host stays alive for the next launch.
+		 */
+		private const val MAX_RENDERER_REBUILDS = 4
 
 		/**
 		 * The phrase `javet-entry.ts` logs when the stored workspace cannot be run (a proot workspace with no distro,
@@ -225,6 +237,12 @@ class MainActivity : AppCompatActivity() {
 	/** True once the page has its `__clineDeliverFrame`; frames before that would be dropped. */
 	private var pageReady = false
 
+	/**
+	 * Renderer deaths handled back-to-back, reset by a page that finishes loading — see
+	 * [MAX_RENDERER_REBUILDS] for what the cap protects against.
+	 */
+	private var rendererRebuilds = 0
+
 	/** Back handling; enabled with [pageReady], because a half-loaded page cannot answer it. */
 	private var backCallback: OnBackPressedCallback? = null
 
@@ -239,6 +257,55 @@ class MainActivity : AppCompatActivity() {
 		view.setBackgroundColor(baseSurface)
 		webView = view
 
+		installBackNavigation()
+		wireUpWebView(view)
+
+		when (val gate = launchGate(savedInstanceState)) {
+			is LaunchGate.AskWorkspace -> {
+				// Nothing can execute without a target, and booting anyway would leave every tool call answered "no
+				// execution target" with nothing in the chat to fix it — so the host stays unbuilt until there is an answer,
+				// and `recreate()` builds it once there is one. This is every launch now, not just the first: the stored
+				// workspace is a choice about where commands run, and people need to see it change when the thing it depends
+				// on changes (Termux uninstalled, an SSH connection forgotten).
+				//
+				// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
+				// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
+				// first-run "Grant permission" button ends up looking like it does nothing.
+				Log.i(TAG, "asking where to work before starting the host (${gate.reason ?: "every launch asks"})")
+				openWorkspacePicker(gate.reason)
+			}
+
+			is LaunchGate.BootWorkspace -> {
+				Log.i(TAG, "booting workspace ${gate.profile.id} — ${gate.reason}")
+				bootHost(gate.profile)
+				// Last, so it can never race the Run Command request inside [bootHost] for Android's one pending dialog.
+				// While the picker is up instead, this waits: that screen may be holding the request itself.
+				requestNotificationPermissionIfNeeded()
+			}
+		}
+
+		view.loadUrl(ENTRY_URL)
+		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+			// chrome://inspect over `adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>`.
+			WebView.setWebContentsDebuggingEnabled(true)
+		}
+		maybeRunDebugEval(view)
+		maybeRunHostProbe()
+	}
+
+	/**
+	 * Wire a freshly created [WebView] to the app: assets, bridge, clients, document-start shim.
+	 *
+	 * One function for the first page and every rebuilt one (see [rebuildWebView]), because the wiring is
+	 * the part that is easy to get subtly wrong on a second copy — a document-start shim that misses the
+	 * first script, a frame channel that never opens — and a rebuilt page that behaves differently from a
+	 * first one is a bug nobody can reproduce on demand.
+	 *
+	 * Loads nothing: the caller decides when the page opens. [installBackNavigation] deliberately stays in
+	 * [onCreate] — the Back callback is Activity-scoped and survives a rebuild (it reads [webView] when
+	 * pressed), and registering it per WebView would stack one callback per rebuild.
+	 */
+	private fun wireUpWebView(view: WebView) {
 		val assetLoader = WebViewAssetLoader.Builder()
 			.addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
 			.build()
@@ -256,7 +323,6 @@ class MainActivity : AppCompatActivity() {
 		}
 
 		installBridge(view)
-		installBackNavigation()
 
 		view.webChromeClient = object : WebChromeClient() {
 			/**
@@ -312,12 +378,61 @@ class MainActivity : AppCompatActivity() {
 
 			override fun onPageFinished(view: WebView, url: String) {
 				pageReady = true
+				// A page that loaded is a page that stayed up: the renderer-death counter starts over.
+				rendererRebuilds = 0
 				// The page can answer Back now (see [installBackNavigation]).
 				backCallback?.isEnabled = true
 				flushEarlyFrames()
 				// A fresh document has none of our styles in it, so the theme gets pushed in whether or not the last page had
 				// it. `force` is what makes a reload during Sparkle mode come back pink instead of grey.
 				syncSparkle(force = true)
+			}
+
+			/**
+			 * The renderer process behind this WebView is gone, and this is the app's only chance to survive it.
+			 * The inherited `false` is not a neutral default: per the javadoc the application "will crash if
+			 * render process crashed, or be killed if render process was killed by the system" — which is what
+			 * Chromium's `AwBrowserTerminator` does (it answers an unhandled death with `kill(getpid(),
+			 * SIGKILL)`; verified on emulator-5554: killing the sandboxed renderer takes this process down ~50 ms
+			 * later, on signal 9, with nothing in the crash buffer). The session — the Javet runtime, the
+			 * transcript, the provider config — dies with the process, and the user gets a cold launch, workspace
+			 * picker included, for what was supposed to be a resume.
+			 *
+			 * Handled here instead: the process stays up and [rebuildWebView] replaces the dead page around the
+			 * running host. The javadoc also asks to clean up only the WebView passed in — there is exactly one
+			 * in this app, and the identity check keeps that honest if that ever changes.
+			 */
+			override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+				Log.w(
+					TAG,
+					"the page's renderer process is gone (didCrash=${detail.didCrash()}); " +
+						"rebuilding around the running host",
+				)
+				if (view !== webView) {
+					// Not this app's current WebView; the callback is per-instance and a shared renderer can
+					// notify several. Nothing here owns that one.
+					return true
+				}
+				rendererRebuilds++
+				if (rendererRebuilds > MAX_RENDERER_REBUILDS) {
+					// Loud, and deliberately still handled: killing the process here would take the session
+					// with it over what is by now a page problem, not a process problem.
+					Log.e(
+						TAG,
+						"the renderer has died $rendererRebuilds times with no page loading in between; " +
+							"not rebuilding again",
+					)
+					return true
+				}
+				// Stop pushing frames into the dying document before the rebuild runs a loop-turn later:
+				// `deliverFrame` queues while `pageReady` is false, which is the safe path for a view whose
+				// renderer no longer exists.
+				pageReady = false
+				sparkleInPage = null
+				// Rebuild one loop-turn later rather than inside this callback: the WebView is mid-teardown
+				// here, and destroying it from this stack is unsafe on some WebView builds.
+				Handler(Looper.getMainLooper()).post { rebuildWebView() }
+				return true
 			}
 		}
 
@@ -331,38 +446,46 @@ class MainActivity : AppCompatActivity() {
 			DOCUMENT_START_SCRIPT + Glitter.pageMarkScript(Glitter.isEnabled()),
 			setOf(HOST_ORIGIN),
 		)
+	}
 
-		when (val gate = launchGate(savedInstanceState)) {
-			is LaunchGate.AskWorkspace -> {
-				// Nothing can execute without a target, and booting anyway would leave every tool call answered "no
-				// execution target" with nothing in the chat to fix it — so the host stays unbuilt until there is an answer,
-				// and `recreate()` builds it once there is one. This is every launch now, not just the first: the stored
-				// workspace is a choice about where commands run, and people need to see it change when the thing it depends
-				// on changes (Termux uninstalled, an SSH connection forgotten).
-				//
-				// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
-				// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
-				// first-run "Grant permission" button ends up looking like it does nothing.
-				Log.i(TAG, "asking where to work before starting the host (${gate.reason ?: "every launch asks"})")
-				openWorkspacePicker(gate.reason)
-			}
-
-			is LaunchGate.BootWorkspace -> {
-				Log.i(TAG, "booting workspace ${gate.profile.id} — ${gate.reason}")
-				bootHost(gate.profile)
-				// Last, so it can never race the Run Command request inside [bootHost] for Android's one pending dialog.
-				// While the picker is up instead, this waits: that screen may be holding the request itself.
-				requestNotificationPermissionIfNeeded()
-			}
+	/**
+	 * Replace a WebView whose renderer process has died with a new one around the still-running host.
+	 *
+	 * The point of handling [WebViewClient.onRenderProcessGone] is that the process survives — and what
+	 * survives in it is [ClineHostEngine]: the Javet runtime, the session, any in-flight turn. The renderer
+	 * is the least durable part of the app (it is the part a low-memory kill takes first), so it is the part
+	 * that gets rebuilt; everything above it stays up.
+	 *
+	 * The new page boots against the running host exactly like a cold start does — frames produced before
+	 * `pageReady` queue in [earlyFrames], and the page's boot RPCs are buffered in `boot.js` until the entry
+	 * point exists — so the chat comes back with its state instead of starting over. If the renderer died
+	 * while the app was backgrounded, the new page is already loading by the time the user returns, which is
+	 * what turns a kill-then-return from a cold launch back into a resume.
+	 */
+	private fun rebuildWebView() {
+		if (isFinishing || isDestroyed) {
+			return
 		}
-
+		val old = webView ?: return
+		Log.i(TAG, "rebuilding the WebView; the host runtime stays up")
+		// Frames queued for the dead document are stale: the new page re-subscribes on boot and the host
+		// answers with fresh ones.
+		earlyFrames.clear()
+		pageReady = false
+		sparkleInPage = null
+		// The callback's javadoc is explicit that the dead WebView cannot be reused and must leave the view
+		// hierarchy, and `WebView.destroy` documents detaching first. Its teardown is best-effort: a WebView
+		// whose renderer is already gone has thrown here on some builds, and throwing must not cost the
+		// replacement.
+		(old.parent as? ViewGroup)?.removeView(old)
+		runCatching { old.destroy() }
+			.onFailure { Log.w(TAG, "destroying the dead WebView threw; continuing with the rebuild", it) }
+		val view = WebView(this)
+		setContentView(view)
+		view.setBackgroundColor(baseSurface)
+		webView = view
+		wireUpWebView(view)
 		view.loadUrl(ENTRY_URL)
-		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
-			// chrome://inspect over `adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>`.
-			WebView.setWebContentsDebuggingEnabled(true)
-		}
-		maybeRunDebugEval(view)
-		maybeRunHostProbe()
 	}
 
 	/**
@@ -431,9 +554,18 @@ class MainActivity : AppCompatActivity() {
 	 * nothing.
 	 */
 	private fun installBackNavigation() {
-		val view = webView ?: return
 		val callback = object : OnBackPressedCallback(false) {
 			override fun handleOnBackPressed() {
+				// Read the field, not a captured view: a dead renderer replaces the WebView (see
+				// [rebuildWebView]), and a script must never run against a view that has been destroyed.
+				// With no view at all — mid-rebuild, or after [onDestroy] — Back does what it means.
+				val view = webView
+				if (view == null) {
+					isEnabled = false
+					onBackPressedDispatcher.onBackPressed()
+					isEnabled = true
+					return
+				}
 				view.evaluateJavascript("window.__clineHandleSystemBack ? window.__clineHandleSystemBack() : 'exit'") { result ->
 					// `evaluateJavascript` hands back JSON, so the page's answer arrives quoted.
 					when (result?.trim('"')) {
