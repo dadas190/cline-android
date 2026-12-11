@@ -82,6 +82,14 @@ jobs:
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+            # `android/host` pins its own deps outside the root workspaces, and the gate compiles
+            # the package's `core-entry.ts` with the package's own `typescript` — without this the
+            # check answers "typescript is not installed in this package" and the gate never runs
+            # (it has been answering exactly that since at least 3 Dec).
+            - name: Install the host package dependencies
+              working-directory: android/host
+              run: bun install --frozen-lockfile
+
             # `src/core-entry.ts` is excluded from the package typecheck because it imports `@cline/core`, which this package
             # deliberately does not depend on; this gate compiles it against the built SDK instead, so a signature change in
             # ClineCore shows up here rather than as a runtime failure on a phone.
