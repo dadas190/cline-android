@@ -27,6 +27,7 @@ const Thumbnails = ({
 	imagesUnsupported = false,
 }: ThumbnailsProps) => {
 	const [hoveredIndex, setHoveredIndex] = useState<string | null>(null)
+	const [openError, setOpenError] = useState<string | null>(null)
 	const containerRef = useRef<HTMLDivElement>(null)
 	const { width } = useWindowSize()
 
@@ -53,16 +54,25 @@ const Thumbnails = ({
 	const isDeletableImages = setImages !== undefined
 	const isDeletableFiles = setFiles !== undefined
 
+	/**
+	 * A tap that fails has to say why where the tap happened. The host's refusal is a sentence worth reading - which
+	 * Termux gate is closed, which path could not be opened - and the desktop integration shows an error dialog for
+	 * the same moment; swallowing the rejection here (console only) made an Android tap look ignored.
+	 */
+	const openAndReport = (request: Promise<unknown>, consoleMessage: string): void => {
+		setOpenError(null)
+		request.catch((err: unknown) => {
+			console.error(consoleMessage, err)
+			setOpenError(err instanceof Error ? err.message : String(err))
+		})
+	}
+
 	const handleImageClick = (image: string) => {
-		FileServiceClient.openImage(StringRequest.create({ value: image })).catch((err) =>
-			console.error("Failed to open image:", err),
-		)
+		openAndReport(FileServiceClient.openImage(StringRequest.create({ value: image })), "Failed to open image:")
 	}
 
 	const handleFileClick = (filePath: string) => {
-		FileServiceClient.openFile(StringRequest.create({ value: filePath })).catch((err) =>
-			console.error("Failed to open file:", err),
-		)
+		openAndReport(FileServiceClient.openFile(StringRequest.create({ value: filePath })), "Failed to open file:")
 	}
 
 	return (
@@ -217,6 +227,18 @@ const Thumbnails = ({
 					</div>
 				)
 			})}
+			{openError && (
+				<div
+					data-testid="thumbnails-open-error"
+					style={{
+						width: "100%",
+						fontSize: 11,
+						lineHeight: 1.3,
+						color: "var(--vscode-editorError-foreground, #f14c4c)",
+					}}>
+					{openError}
+				</div>
+			)}
 		</div>
 	)
 }
