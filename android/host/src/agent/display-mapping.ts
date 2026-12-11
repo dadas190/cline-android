@@ -13,8 +13,9 @@
  *
  * This projection is the only consumer of `readDisplayMessages()` in the repo (core's own tests
  * aside), so the row choices below are deliberate rather than copied: text/reasoning/tool rows,
- * command output rows, and error rows for failed calls. Successful results for non-command tools
- * render nothing — see `unrenderedToolResults`.
+ * command output rows, error rows for failed calls, and the `api_req_started` usage row that feeds
+ * the webview's context meter. Successful results for non-command tools render nothing — see
+ * `unrenderedToolResults`.
  */
 
 import { asRecord, buildToolRow, isCommandTool, isUserInteractionTool, stringField } from "./tool-row";
@@ -58,10 +59,16 @@ export function turnFinalSay(mode: "plan" | "act"): string {
  * phone ends with no final-message visual at all while the identical reply in VS Code shows the green box.
  *
  * Only a finalized, non-empty text row that is genuinely last qualifies: a turn that stopped on a tool row, an
- * error, or mid-stream leaves the tail as it is.
+ * error, or mid-stream leaves the tail as it is. The usage row a model call's metrics project to
+ * (`api_req_started`) lands after the answer it measured, so it is skipped — desktop's `done` handler makes
+ * the same inference past the usage row that arrives between content_end and done.
  */
 export function turnFinalTextTs(rows: readonly HostClineMessage[]): number | undefined {
-	const tail = rows[rows.length - 1];
+	let index = rows.length - 1;
+	while (index >= 0 && rows[index]?.type === "say" && rows[index]?.say === "api_req_started") {
+		index -= 1;
+	}
+	const tail = index >= 0 ? rows[index] : undefined;
 	if (!tail || tail.type !== "say" || tail.say !== "text" || tail.partial === true || !tail.text?.trim()) {
 		return undefined;
 	}
@@ -177,6 +184,18 @@ export interface HostClineMessage {
 	commandCompleted?: boolean;
 }
 
+/**
+ * The token usage the runtime stamps on the assistant message a model call produced (`usageDelta` in
+ * `sdk/packages/agents/src/agent-runtime.ts`), in the persisted `MessageWithMetadata.metrics` spelling.
+ */
+export interface MessageMetricsLike {
+	inputTokens?: number;
+	outputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	cost?: number;
+}
+
 /** Structural subset of `SessionDisplayMessage`. */
 export interface DisplayMessageLike {
 	origin?: "history" | "model_tool_activity";
@@ -185,6 +204,7 @@ export interface DisplayMessageLike {
 		content?: unknown;
 		id?: string;
 		metadata?: Record<string, unknown>;
+		metrics?: MessageMetricsLike;
 	};
 }
 
@@ -453,6 +473,44 @@ function truncateResult(text: string): string {
 function readTimestamp(metadata: Record<string, unknown> | undefined): number | undefined {
 	const value = metadata?.ts ?? metadata?.timestamp;
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function positiveCount(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * The `ClineApiReqInfo` JSON for a message's stamped usage, or `undefined` when there is nothing to
+ * report.
+ *
+ * The webview reads context-window usage from an `api_req_started` row: `getLastApiReqTotalTokens` in
+ * `apps/vscode/src/shared/getApiMetrics.ts` sums the row's buckets for the context meter, and
+ * `getApiMetrics` sums the same rows for the header's token/cost totals. The runtime persists a model
+ * call's usage on the assistant message it produced, so without a row here the meter sits at zero for
+ * the whole conversation — the desktop host emits the equivalent row per usage event (its
+ * `normalizeUsageEvent` in `apps/vscode/src/sdk/message-translator.ts`), whose field normalization this
+ * mirrors: the runtime reports `inputTokens` as the full request size with cache reads/writes included,
+ * while the webview's metrics expect disjoint buckets.
+ */
+export function usageRowText(metrics: MessageMetricsLike | undefined): string | undefined {
+	if (!metrics) {
+		return undefined;
+	}
+	const cacheReads = positiveCount(metrics.cacheReadTokens);
+	const cacheWrites = positiveCount(metrics.cacheWriteTokens);
+	const tokensIn = Math.max(0, positiveCount(metrics.inputTokens) - cacheReads - cacheWrites);
+	const tokensOut = positiveCount(metrics.outputTokens);
+	const cost = positiveCount(metrics.cost);
+	if (tokensIn + tokensOut + cacheReads + cacheWrites + cost === 0) {
+		return undefined;
+	}
+	return JSON.stringify({
+		...(tokensIn > 0 ? { tokensIn } : {}),
+		...(tokensOut > 0 ? { tokensOut } : {}),
+		...(cacheWrites > 0 ? { cacheWrites } : {}),
+		...(cacheReads > 0 ? { cacheReads } : {}),
+		...(cost > 0 ? { cost } : {}),
+	});
 }
 
 /**
@@ -729,6 +787,18 @@ export function projectDisplayMessages(
 		// this order still matches the document order of the message.
 		flushText();
 		flushReasoning();
+
+		// The usage row goes after the message's content rows, and its identity key is the explicit
+		// `usage` rather than a positional part: a message re-projected after the turn-end metrics
+		// fallback stamps it (the runtime's only late write to `metrics`) must keep every content row's
+		// key — and with it its `ts` — instead of minting on-screen twins. `turnFinalTextTs` skips the
+		// row when looking for what a plain-text turn ended on.
+		if (role === "assistant" && source.metadata?.displayOnly !== true) {
+			const usage = usageRowText(source.metrics);
+			if (usage !== undefined) {
+				emit((ts) => ({ ts, type: "say", say: "api_req_started", text: usage }), "usage");
+			}
+		}
 	}
 
 	return { messages, unrenderedToolResults, completedThisTurn: completionInFinalTurn, nextSeq: seq };

@@ -221,6 +221,41 @@ describe("createClineCoreAgent", () => {
 		expect((store.get().clineMessages as HostClineMessage[]).some((m) => m.text === "here you go")).toBe(true);
 	});
 
+	it("publishes the usage row the context meter reads, from the transcript's stamped metrics", async () => {
+		// The runtime persists a model call's token usage on the assistant message it produced; the
+		// projection turns that into an `api_req_started` row, which is the only place the webview's
+		// context meter (`getLastApiReqTotalTokens`) reads usage from. Without it the meter sat at zero.
+		const { core, store, agent } = setup();
+		core.transcript = [
+			{ message: { role: "user", content: "do the thing", id: "u1" } },
+			{
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "here you go" }],
+					id: "a1",
+					metrics: { inputTokens: 900, outputTokens: 120, cacheReadTokens: 400, cacheWriteTokens: 100, cost: 0.004 },
+				},
+			},
+		];
+
+		await agent.startTask({ text: "do the thing" });
+
+		const messages = store.get().clineMessages as HostClineMessage[];
+		const usage = messages.find((m) => m.say === "api_req_started");
+		expect(usage).toBeDefined();
+		// Cache buckets come out disjoint from tokensIn, the spelling the webview's metrics expect.
+		expect(JSON.parse(usage?.text ?? "{}")).toEqual({
+			tokensIn: 400,
+			tokensOut: 120,
+			cacheWrites: 100,
+			cacheReads: 400,
+			cost: 0.004,
+		});
+		// The answer itself still renders, and the usage row rides along after it.
+		expect(messages.some((m) => m.say === "text" && m.text === "here you go")).toBe(true);
+		expect(messages[messages.length - 1]?.say).toBe("api_req_started");
+	});
+
 	it("sends a follow-up prompt as SendSessionInput", async () => {
 		const { core, agent } = setup();
 		await agent.startTask({ text: "x" });

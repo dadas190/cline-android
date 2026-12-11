@@ -53,6 +53,10 @@ export const SAY_ON_WIRE: Record<string, string> = {
 	error: "ERROR",
 	completion_result: "COMPLETION_RESULT_SAY",
 	plan_completion_result: "PLAN_COMPLETION_RESULT",
+	// The usage row behind the context meter (see display-mapping.ts). It travels in snapshots, not the
+	// partial channel, but the table covers every say the host puts on a row — an unmapped kind would ride
+	// the wire in its app spelling, which the page's decoder cannot read.
+	api_req_started: "API_REQ_STARTED",
 };
 
 /** The host's `ask` values in `ClineAsk` spelling. No ask travels the partial channel today; kept so a future one does not silently lose its kind. */

@@ -6,19 +6,28 @@ import {
 	turnFinalTextTs,
 	type DisplayMessageLike,
 	type HostClineMessage,
+	type MessageMetricsLike,
 } from "../src/agent/display-mapping";
 
 const textBlock = (text: string) => ({ type: "text", text });
 const entry = (
 	role: string,
 	content: unknown,
-	extra: { id?: string; ts?: number } = {},
+	extra: { id?: string; ts?: number; metrics?: MessageMetricsLike; displayOnly?: boolean } = {},
 ): DisplayMessageLike => ({
 	message: {
 		role,
 		content,
 		...(extra.id !== undefined ? { id: extra.id } : {}),
-		...(extra.ts !== undefined ? { metadata: { ts: extra.ts } } : {}),
+		...(extra.ts !== undefined || extra.displayOnly !== undefined
+			? {
+					metadata: {
+						...(extra.ts !== undefined ? { ts: extra.ts } : {}),
+						...(extra.displayOnly !== undefined ? { displayOnly: extra.displayOnly } : {}),
+					},
+				}
+			: {}),
+		...(extra.metrics !== undefined ? { metrics: extra.metrics } : {}),
 	},
 });
 
@@ -693,6 +702,106 @@ describe("the inferred final message", () => {
 		// projection is reused by the next snapshot.
 		expect(retagCompletionRows(rows, new Map()).map((r) => r.say)).toEqual(["task", "text"]);
 		expect(rows[1]?.say).toBe("text");
+	});
+});
+
+/**
+ * The context meter reads token usage from an `api_req_started` row: `getLastApiReqTotalTokens` in
+ * `apps/vscode/src/shared/getApiMetrics.ts` sums the row's buckets, and the host never emitted one — so on
+ * device the meter sat at zero for the whole conversation. The runtime persists a model call's usage on the
+ * assistant message that produced it; these rows are where that becomes screen.
+ */
+describe("the usage row behind the context meter", () => {
+	const usageOf = (rows: readonly HostClineMessage[]): Record<string, unknown> =>
+		JSON.parse(rows.find((m) => m.say === "api_req_started")?.text ?? "{}");
+
+	it("projects an assistant message's stamped metrics into an api_req_started row", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "build it", { id: "u1" }),
+				entry("assistant", "here you go", { id: "a1", metrics: { inputTokens: 1200, outputTokens: 340 } }),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "text", "api_req_started"]);
+		expect(usageOf(messages)).toEqual({ tokensIn: 1200, tokensOut: 340 });
+	});
+
+	it("reports cache buckets disjoint from tokensIn, the way the webview's metrics expect", () => {
+		// The runtime reports inputTokens as the full request size with cache reads/writes included;
+		// desktop's normalizeUsageEvent subtracts them, and the meter's sum depends on the same spelling.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", "ok", {
+					id: "a1",
+					metrics: { inputTokens: 5000, outputTokens: 100, cacheReadTokens: 4000, cacheWriteTokens: 800, cost: 0.0123 },
+				}),
+			],
+			opts,
+		);
+
+		expect(usageOf(messages)).toEqual({ tokensIn: 200, tokensOut: 100, cacheWrites: 800, cacheReads: 4000, cost: 0.0123 });
+	});
+
+	it("emits the row after the message's content, so a plain-text turn still ends on its answer", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("assistant", [{ type: "reasoning", text: "hmm" }, textBlock("done")], {
+					id: "a1",
+					metrics: { inputTokens: 10, outputTokens: 5 },
+				}),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["reasoning", "text", "api_req_started"]);
+		// The completion-row promotion reads the tail; the usage row must not hide the answer beneath it.
+		expect(turnFinalTextTs(messages)).toBe(messages[1]?.ts);
+	});
+
+	it("emits nothing when the message carries no usage", () => {
+		const plain = projectDisplayMessages([entry("assistant", "hi", { id: "a1" })], opts);
+		const zeroed = projectDisplayMessages(
+			[
+				entry("assistant", "hi", {
+					id: "a2",
+					metrics: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 },
+				}),
+			],
+			opts,
+		);
+
+		expect(plain.messages.every((m) => m.say !== "api_req_started")).toBe(true);
+		expect(zeroed.messages.every((m) => m.say !== "api_req_started")).toBe(true);
+	});
+
+	it("keeps bookkeeping and user messages out of the meter", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "feedback", { id: "u1", metrics: { inputTokens: 99, outputTokens: 9 } }),
+				entry("assistant", "notice", { id: "a1", displayOnly: true, metrics: { inputTokens: 99, outputTokens: 9 } }),
+			],
+			opts,
+		);
+
+		expect(messages.every((m) => m.say !== "api_req_started")).toBe(true);
+	});
+
+	it("adds the row late without renumbering the rows already projected", () => {
+		// The turn-end metrics fallback is the runtime's only late write to `metrics`; a re-projection
+		// must keep every content row's identity and append the usage row, never twin them.
+		const identity = new Map<string, number>();
+		const answer = entry("assistant", [textBlock("the answer")], { id: "a1" });
+
+		const first = projectDisplayMessages([answer], { ...opts, baseTs: 1_000, identity });
+		const later = projectDisplayMessages(
+			[{ ...answer, message: { ...answer.message, metrics: { inputTokens: 30, outputTokens: 12 } } }],
+			{ ...opts, baseTs: 900_000, identity },
+		);
+
+		expect(later.messages[0]?.ts).toBe(first.messages[0]?.ts);
+		expect(later.messages.map((m) => m.say)).toEqual(["text", "api_req_started"]);
 	});
 });
 
