@@ -265,3 +265,58 @@ describe("messageReducer — deterministic", () => {
 		})
 	})
 })
+
+describe("messageReducer — indexByTs invariant", () => {
+	/** indexByTs must map every ts to its first occurrence, and every message's ts back to its slot. */
+	function assertIndexConsistent(s: ReplicaState) {
+		const firstOccurrence = new Map<number, number>()
+		s.messages.forEach((m, i) => {
+			if (!firstOccurrence.has(m.ts)) {
+				firstOccurrence.set(m.ts, i)
+			}
+		})
+		expect(s.indexByTs.size).toBe(firstOccurrence.size)
+		for (const [ts, i] of firstOccurrence) {
+			expect(s.indexByTs.get(ts)).toBe(i)
+			expect(s.messages[i].ts).toBe(ts)
+		}
+	}
+
+	it("stays in sync through appends, in-place replacements, snapshot merges and epoch advances", () => {
+		let s = createReplicaState()
+		s = applyMessage(s, msg(1, 1, 1))
+		s = applyMessage(s, msg(2, 1, 1))
+		assertIndexConsistent(s)
+		// In-place replacement (a streaming delta on the tail).
+		s = applyMessage(s, msg(2, 2, 1, true, "growing"))
+		assertIndexConsistent(s)
+		// Same-epoch snapshot merge with a new row.
+		s = applyStateSnapshot(s, [msg(1, 1, 1), msg(2, 3, 1), msg(3, 1, 1)], 1, 5)
+		assertIndexConsistent(s)
+		// Epoch advance carrying the transcript forward.
+		s = applyMessage(s, msg(9, 1, 2))
+		assertIndexConsistent(s)
+		expect(s.transcriptCarriedForward).toBe(true)
+	})
+
+	it("first occurrence wins for a duplicate ts, matching the findIndex lookup it replaced", () => {
+		let s = createReplicaState()
+		s = applyStateSnapshot(s, [msg(1, 1, 1), msg(1, 5, 1), msg(2, 1, 1)], 1, 1)
+		assertIndexConsistent(s)
+		// Upserting the duplicated ts replaces the first slot, exactly as findIndex-based
+		// lookup did before indexByTs existed.
+		s = applyMessage(s, msg(1, 9, 1, false, "newer"))
+		assertIndexConsistent(s)
+		expect(s.messages[0].text).toBe("newer")
+	})
+
+	it("a stale copy dropped by the seq gate leaves the index untouched", () => {
+		let s = createReplicaState()
+		s = applyMessage(s, msg(1, 5, 1, false, "fresh"))
+		const before = s
+		s = applyMessage(s, msg(1, 2, 1, true, "stale-partial"))
+		assertIndexConsistent(s)
+		expect(s).toBe(before) // identical state object returned
+		expect(s.messages[0].text).toBe("fresh")
+	})
+})

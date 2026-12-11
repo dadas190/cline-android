@@ -25,6 +25,13 @@ export interface ReplicaState {
 	epoch: number
 	/** Highest per-message seq applied per ts. Used to ignore older copies of the same ts. */
 	seqByTs: Map<number, number>
+	/**
+	 * ts -> position in `messages` (first occurrence), kept in lockstep with `messages` on every
+	 * mutation. The merge lookup this replaces (`messages.findIndex(...)`) was an O(n) scan per
+	 * incoming message, which made a same-epoch snapshot merge O(n²) in transcript length — the
+	 * one part of the streaming pipeline that grew quadratically with task length.
+	 */
+	indexByTs: Map<number, number>
 	/** Highest state snapshot version applied. Older snapshots are ignored wholesale. */
 	stateVersion: number
 	/**
@@ -42,7 +49,7 @@ export interface ReplicaState {
 
 /** Create an empty replica. */
 export function createReplicaState(): ReplicaState {
-	return { messages: [], epoch: 0, seqByTs: new Map(), stateVersion: 0, turnState: undefined }
+	return { messages: [], epoch: 0, seqByTs: new Map(), indexByTs: new Map(), stateVersion: 0, turnState: undefined }
 }
 
 /**
@@ -60,13 +67,19 @@ function seqOf(message: ClineMessage): number {
 /** Replace the replica's transcript wholesale at a new epoch (new task / history load). */
 function resetTo(epoch: number, messages: ClineMessage[], stateVersion: number, turnState?: TurnState): ReplicaState {
 	const seqByTs = new Map<number, number>()
-	for (const m of messages) {
+	const indexByTs = new Map<number, number>()
+	for (let i = 0; i < messages.length; i++) {
+		const m = messages[i]
 		const existing = seqByTs.get(m.ts)
 		if (existing === undefined || seqOf(m) >= existing) {
 			seqByTs.set(m.ts, seqOf(m))
 		}
+		// First occurrence wins, matching the findIndex-based lookup this index replaces.
+		if (!indexByTs.has(m.ts)) {
+			indexByTs.set(m.ts, i)
+		}
 	}
-	return { messages: [...messages], epoch, seqByTs, stateVersion, turnState }
+	return { messages: [...messages], epoch, seqByTs, indexByTs, stateVersion, turnState }
 }
 
 /**
@@ -116,6 +129,7 @@ export function applyMessage(state: ReplicaState, incoming: ClineMessage): Repli
 			messages: [...state.messages],
 			epoch: incomingEpoch,
 			seqByTs: new Map(state.seqByTs),
+			indexByTs: new Map(state.indexByTs),
 			stateVersion: state.stateVersion,
 			turnState: state.turnState,
 			transcriptCarriedForward: state.messages.length > 0,
@@ -125,7 +139,7 @@ export function applyMessage(state: ReplicaState, incoming: ClineMessage): Repli
 
 	// Same epoch: merge by ts, keep highest seq.
 	const existingSeq = state.seqByTs.get(incoming.ts)
-	const index = state.messages.findIndex((m) => m.ts === incoming.ts)
+	const index = state.indexByTs.get(incoming.ts) ?? -1
 
 	if (index !== -1) {
 		// A copy of this ts already exists. Keep ours unless the incoming is at least as fresh.
@@ -136,6 +150,7 @@ export function applyMessage(state: ReplicaState, incoming: ClineMessage): Repli
 		messages[index] = incoming
 		const seqByTs = new Map(state.seqByTs)
 		seqByTs.set(incoming.ts, Math.max(existingSeq ?? 0, seqOf(incoming)))
+		// indexByTs rides along unchanged through the spread: the ts keeps its position.
 		return { ...state, messages, seqByTs }
 	}
 
@@ -143,7 +158,9 @@ export function applyMessage(state: ReplicaState, incoming: ClineMessage): Repli
 	const messages = [...state.messages, incoming]
 	const seqByTs = new Map(state.seqByTs)
 	seqByTs.set(incoming.ts, seqOf(incoming))
-	return { ...state, messages, seqByTs }
+	const indexByTs = new Map(state.indexByTs)
+	indexByTs.set(incoming.ts, messages.length - 1)
+	return { ...state, messages, seqByTs, indexByTs }
 }
 
 /**

@@ -45,6 +45,15 @@ const MessageRenderer: React.FC<MessageRendererProps> = ({
 }) => {
 	const { mode } = useExtensionState()
 
+	// ChatRow is memoized with a deep-equal comparator, but a fresh inline arrow per render
+	// defeated it: every streaming delta re-rendered every mounted row, re-parsing markdown and
+	// highlighted code for a transcript that only changed at its tail. Keying the callback off
+	// the stable executeButtonAction keeps unchanged rows skipped across cascades.
+	const onCancelCommand = useMemo(
+		() => () => messageHandlers.executeButtonAction({ type: "cancel" }),
+		[messageHandlers.executeButtonAction],
+	)
+
 	// The rendered list can end with the synthetic "Thinking..." placeholder, and that row is not an
 	// event in the conversation. Counting it would strip `isLast` from every real tail message for as
 	// long as the loader is up — enough to make a running command label itself "Skipped", since its
@@ -110,7 +119,7 @@ const MessageRenderer: React.FC<MessageRendererProps> = ({
 				lastModifiedMessage={modifiedMessages.at(-1)}
 				message={messageOrGroup}
 				mode={mode}
-				onCancelCommand={() => messageHandlers.executeButtonAction({ type: "cancel" })}
+				onCancelCommand={onCancelCommand}
 				onHeightChange={onHeightChange}
 				onLastRowContentChange={onLastRowContentChange}
 				onSetQuote={onSetQuote}

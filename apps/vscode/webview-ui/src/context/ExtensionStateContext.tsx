@@ -1,6 +1,6 @@
 import { DEFAULT_AUTO_APPROVAL_SETTINGS } from "@shared/AutoApprovalSettings"
 import { DEFAULT_BROWSER_SETTINGS } from "@shared/BrowserSettings"
-import { DEFAULT_PLATFORM, type ExtensionState } from "@shared/ExtensionMessage"
+import { type ClineMessage, DEFAULT_PLATFORM, type ExtensionState } from "@shared/ExtensionMessage"
 import { DEFAULT_MCP_DISPLAY_MODE } from "@shared/McpDisplayMode"
 import type { UserInfo } from "@shared/proto/cline/account"
 import { EmptyRequest } from "@shared/proto/cline/common"
@@ -32,6 +32,20 @@ import {
 	type SettingsNavigationTarget,
 } from "../components/settings/settingsTargets"
 import { McpServiceClient, ModelsServiceClient, StateServiceClient, UiServiceClient } from "../services/grpc-client"
+
+/**
+ * Coalescing window for the partial-message stream.
+ *
+ * The provider flushes streaming deltas in chunks of roughly twenty tokens, several times a
+ * second, and each delta used to mean its own `setState` — and with it a full render cascade:
+ * ChatView re-derives the whole message list per cascade (the combine* passes over the entire
+ * history), and every mounted row re-renders. Buffering deltas into one `setState` per window
+ * bounds the cascade rate without changing what the UI converges to: the replica reducer
+ * (chat-view/messageReducer.ts) is order-independent and idempotent per (ts, seq), so applying
+ * a batch in one go is equivalent to applying each delta the moment it lands. 100 ms keeps
+ * streamed text at ~10 updates/second, which matches the chunkiness of the source stream.
+ */
+const PARTIAL_FLUSH_WINDOW_MS = 100
 
 export type ProviderId = string
 
@@ -603,7 +617,40 @@ export const ExtensionStateContextProvider: React.FC<{
 			},
 		)
 
-		// Subscribe to partial message events
+		// Subscribe to partial message events.
+		//
+		// Deltas are coalesced into one setState per PARTIAL_FLUSH_WINDOW_MS window (see the
+		// constant for why that is safe and what it saves). The buffer and timer live in this
+		// effect's closure — the effect runs once for the app's lifetime — and cleanup below
+		// clears the timer. Buffered-but-unflushed rows are only ever dropped when the
+		// subscription itself is torn down, and the next state snapshot re-converges the
+		// transcript regardless.
+		const pendingPartials: ClineMessage[] = []
+		let flushTimer: ReturnType<typeof setTimeout> | null = null
+		const flushPendingPartials = () => {
+			flushTimer = null
+			if (pendingPartials.length === 0) {
+				return
+			}
+			const batch = pendingPartials.splice(0, pendingPartials.length)
+			setState((prevState) => {
+				// Route through the convergent-replica reducer: merge by ts keeping the
+				// higher seq, fence stale epochs, never let an out-of-order or duplicate
+				// delivery corrupt the transcript. Unstamped (classic/legacy) messages
+				// default to epoch 0 and merge by ts as before.
+				let replica = replicaRef.current
+				for (const partialMessage of batch) {
+					replica = reducerApplyMessage(replica, partialMessage)
+				}
+				if (replica === replicaRef.current) {
+					// Stale/ignored — no change.
+					return prevState
+				}
+				replicaRef.current = replica
+				return { ...prevState, clineMessages: replica.messages }
+			})
+		}
+
 		partialMessageUnsubscribeRef.current = UiServiceClient.subscribeToPartialMessage(EmptyRequest.create({}), {
 			onResponse: (protoMessage: any) => {
 				try {
@@ -614,19 +661,10 @@ export const ExtensionStateContextProvider: React.FC<{
 					}
 
 					const partialMessage = convertProtoToClineMessage(protoMessage)
-					setState((prevState) => {
-						// Route through the convergent-replica reducer: merge by ts keeping the
-						// higher seq, fence stale epochs, never let an out-of-order or duplicate
-						// delivery corrupt the transcript. Unstamped (classic/legacy) messages
-						// default to epoch 0 and merge by ts as before.
-						const before = replicaRef.current
-						replicaRef.current = reducerApplyMessage(before, partialMessage)
-						if (replicaRef.current === before) {
-							// Stale/ignored — no change.
-							return prevState
-						}
-						return { ...prevState, clineMessages: replicaRef.current.messages }
-					})
+					pendingPartials.push(partialMessage)
+					if (flushTimer === null) {
+						flushTimer = setTimeout(flushPendingPartials, PARTIAL_FLUSH_WINDOW_MS)
+					}
 				} catch (error) {
 					console.error("Failed to process partial message:", error, protoMessage)
 				}
@@ -705,6 +743,10 @@ export const ExtensionStateContextProvider: React.FC<{
 			if (worktreesButtonClickedSubscriptionRef.current) {
 				worktreesButtonClickedSubscriptionRef.current()
 				worktreesButtonClickedSubscriptionRef.current = null
+			}
+			if (flushTimer !== null) {
+				clearTimeout(flushTimer)
+				flushTimer = null
 			}
 			if (partialMessageUnsubscribeRef.current) {
 				partialMessageUnsubscribeRef.current()
