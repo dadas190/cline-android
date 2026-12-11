@@ -201,6 +201,21 @@ describe("history RPCs", () => {
 		expect(stateHistory().map((task) => task.id)).toEqual(["b", "a"]);
 	});
 
+	it("publishes the stored list as soon as an agent attaches, so a fresh launch shows recent chats without opening the history tab", async () => {
+		// The welcome screen renders its recent-chats preview from `taskHistory`, and the store seeds it
+		// empty. Nothing else fills it until the user opens the history screen or a task transitions, so
+		// attaching the agent — the first moment the session store is reachable — has to re-read it.
+		const { bridge, agent, stateHistory } = setup(false);
+		expect(stateHistory()).toEqual([]);
+		agent.sessions = [record("a"), record("b", { updatedAt: "2026-01-08T00:00:00.000Z" })];
+
+		bridge.attachAgent(agent);
+		// The refresh is fire-and-forget from `attachAgent`; let its promise chain settle.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(stateHistory().map((task) => task.id)).toEqual(["b", "a"]);
+	});
+
 	it("opens a stored conversation by replacing the transcript, and switches to chat", async () => {
 		const { bridge, agent, rows } = setup();
 		const saved: HostClineMessage[] = [

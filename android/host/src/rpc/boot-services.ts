@@ -100,6 +100,10 @@ export interface HostBridge {
 	/**
 	 * Installs the SDK-backed agent. Until then, task RPCs answer with a clear
 	 * "no agent client attached" error instead of pretending a task started.
+	 *
+	 * Attaching one also re-reads the stored session list into `taskHistory`, so the welcome screen's
+	 * recent-chats preview is populated from the first snapshots instead of staying empty until the
+	 * user opens the history tab (see the comment at the returned `attachAgent`).
 	 */
 	attachAgent(agent: AgentClient | null): void;
 	/** The currently attached agent, for lifecycle owners that must dispose it. */
@@ -628,6 +632,16 @@ export function registerBootServices(
 		partialMessages,
 		attachAgent: (next) => {
 			agent = next;
+			// Attaching the agent is the first moment the stored session list is reachable — the core bundle
+			// loads after this bridge is built — so re-read it here. Nothing else fills `taskHistory` until
+			// the user opens the history screen or a task transitions, and the welcome screen renders its
+			// recent-chats preview from that field: without this, a fresh launch showed no recent chats
+			// until the user visited the history tab and came back. The refresh publishes a new snapshot,
+			// so the preview appears whether the page subscribed before or after the attach; detaching
+			// (null) must not re-read, and a failed read is logged, not thrown.
+			if (next) {
+				refreshHistory();
+			}
 		},
 		currentAgent: () => agent,
 	};
