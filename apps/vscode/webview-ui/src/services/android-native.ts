@@ -1,0 +1,95 @@
+/**
+ * The few things only the Android app can do, asked for over the same bridge the gRPC frames ride.
+ *
+ * The page's whole world is a WebView: it cannot open a system file sheet, and it cannot write outside
+ * its own origin. Everything the app *can* do arrives as a `ClineAndroid` message and comes back as a
+ * frame, so this is the small correlation layer on top — one id per call, one reply matched to it.
+ *
+ * Replies ride `window.__clineDeliverFrame`, which the app's document-start script already turns into a
+ * `message` event, so there is no second channel to install. A distinct `type` is what keeps them from
+ * being read as gRPC responses by `grpc-client-base`.
+ *
+ * Nothing here is available on another host: `window.ClineAndroid` is what `MainActivity` injects and
+ * nothing else does (see `isAndroidHost` in `config/platform.config`). Callers gate on that and read the
+ * rejection as "this build cannot do it", never as a crash.
+ */
+
+/** One in-flight call, keyed by the id the app was given. */
+interface PendingNativeCall {
+	resolve(value: unknown): void
+	reject(error: Error): void
+	timer: ReturnType<typeof setTimeout>
+}
+
+const pending = new Map<string, PendingNativeCall>()
+
+/** How long a call may take. A file sheet waits on a human, so this is minutes, not milliseconds. */
+const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000
+
+let listenerInstalled = false
+
+function installReplyListener(): void {
+	if (listenerInstalled || typeof window === "undefined") {
+		return
+	}
+	listenerInstalled = true
+	window.addEventListener("message", (event: MessageEvent) => {
+		const frame = event.data as
+			| { type?: string; cline_native_response?: { id?: string; ok?: boolean; value?: unknown; error?: string } }
+			| undefined
+		if (frame?.type !== "cline_native_response") {
+			return
+		}
+		const id = frame.cline_native_response?.id
+		if (!id) {
+			return
+		}
+		const call = pending.get(id)
+		if (!call) {
+			// A reply for something already settled (a timeout, or a page that navigated). Dropping it is
+			// the only option: the id is gone and a second resolve would be a no-op anyway.
+			return
+		}
+		pending.delete(id)
+		clearTimeout(call.timer)
+		if (frame.cline_native_response?.ok === false) {
+			call.reject(new Error(frame.cline_native_response.error ?? "The app could not complete that."))
+			return
+		}
+		call.resolve(frame.cline_native_response?.value)
+	})
+}
+
+/** True when this page can ask the app for something. */
+export function hasAndroidNativeBridge(): boolean {
+	return typeof window !== "undefined" && window.ClineAndroid !== undefined
+}
+
+/**
+ * Ask the app to do something and wait for its answer.
+ *
+ * @param kind What the app should do — `"save_file"` today. An unknown kind is answered with an error
+ *   frame rather than silence, so a typo surfaces as a message instead of a spinner that never ends.
+ * @param payload Kind-specific arguments, carried to the app verbatim.
+ */
+export function callAndroidNative<T = unknown>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
+	installReplyListener()
+	if (!hasAndroidNativeBridge()) {
+		return Promise.reject(new Error("This build cannot do that: the app's bridge is not present."))
+	}
+	const id = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => {
+			pending.delete(id)
+			reject(new Error(`The app did not answer the ${kind} request.`))
+		}, DEFAULT_TIMEOUT_MS)
+		pending.set(id, {
+			resolve: (value) => resolve(value as T),
+			reject,
+			timer,
+		})
+		window.ClineAndroid?.postMessage(
+			JSON.stringify({ type: "cline_native_request", cline_native_request: { id, kind, payload } }),
+		)
+	})
+}

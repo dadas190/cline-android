@@ -189,4 +189,28 @@ describe("TaskService.exportChatHistory", () => {
 		const service = new HistoryService(serviceDeps(undefined));
 		await expect(service.exportChatHistory({})).rejects.toThrow(/CLINE_DIR/);
 	});
+
+	it("writes into the directory the caller names", async () => {
+		const root = fixtureRoot();
+		const chosen = join(root, "somewhere", "else");
+		const service = new HistoryService(serviceDeps(root));
+
+		const response = await service.exportChatHistory({ exportDir: chosen });
+
+		expect(response.path.startsWith(chosen)).toBe(true);
+		expect(existsSync(response.path)).toBe(true);
+	});
+
+	it("treats a blank exportDir as not specified rather than as a directory", async () => {
+		const root = fixtureRoot();
+		const service = new HistoryService(serviceDeps(root));
+
+		// The proto's own TypeScript defaults a missing string field to `""`, so "unset" and "set to nothing"
+		// arrive identically. Passing that through would fail in `mkdirSync("")` — an export that dies with a
+		// filesystem error instead of landing in the default exports folder like every unset request does.
+		const response = await service.exportChatHistory({ exportDir: "" });
+
+		expect(response.path.startsWith(join(root, "exports"))).toBe(true);
+		expect(existsSync(response.path)).toBe(true);
+	});
 });

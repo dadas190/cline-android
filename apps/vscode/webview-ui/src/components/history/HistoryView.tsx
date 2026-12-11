@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { PLATFORM_CONFIG, PlatformType } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { useResolvedCloudStatuses } from "@/hooks/useResolvedCloudStatuses"
+import { callAndroidNative, hasAndroidNativeBridge } from "@/services/android-native"
 import { TaskServiceClient } from "@/services/grpc-client"
 import { formatSize } from "@/utils/format"
 import ViewHeader from "../common/ViewHeader"
@@ -56,19 +57,51 @@ const HistoryView = ({ onDone }: HistoryViewProps) => {
 	const [pendingFavoriteToggles, setPendingFavoriteToggles] = useState<Record<string, boolean>>({})
 
 	const [exportStatus, setExportStatus] = useState<string | null>(null)
+	const [exporting, setExporting] = useState(false)
+	/**
+	 * Export the selected conversations — every stored one when nothing is selected — and let the user
+	 * choose where the file goes.
+	 *
+	 * Two steps, because only each half can do its own. The host reads the session store under
+	 * `<CLINE_DIR>`, which is this app's private directory and invisible to every other app; and only the
+	 * app can open the system's save sheet. So the host writes the export and hands back its path, then
+	 * the app copies that file into whatever folder the user picked. Without the second step the export
+	 * lands behind `adb`, which is no export at all for anyone without a computer.
+	 */
 	const handleExportHistory = useCallback(async () => {
+		if (exporting) {
+			return
+		}
+		setExporting(true)
 		setExportStatus("Exporting…")
 		try {
 			const response = await TaskServiceClient.exportChatHistory(
 				ExportChatHistoryRequest.create({ sessionIds: selectedItems }),
 			)
-			setExportStatus(
-				`Exported ${response.sessionCount} session(s), ${response.messageCount} message(s) to ${response.path}`,
-			)
+			const counts = `${response.sessionCount} session(s), ${response.messageCount} message(s)`
+			// No bridge means a host other than the Android app. The file is where the host put it, and
+			// saying so beats offering a sheet nothing can answer.
+			if (!hasAndroidNativeBridge()) {
+				setExportStatus(`Exported ${counts} to ${response.path}`)
+				return
+			}
+			setExportStatus("Choose where to save it…")
+			const saved = await callAndroidNative<{ savedTo: string; cancelled?: boolean }>("save_file", {
+				path: response.path,
+				suggestedName: response.path.split("/").pop() ?? "cline-chat-history.json",
+			})
+			if (saved?.cancelled) {
+				// The export itself succeeded and is still on disk; only the copy was refused.
+				setExportStatus(`Export not saved. The file is still at ${response.path}`)
+				return
+			}
+			setExportStatus(`Exported ${counts} to ${saved?.savedTo ?? response.path}`)
 		} catch (error) {
 			setExportStatus(`Export failed: ${error instanceof Error ? error.message : String(error)}`)
+		} finally {
+			setExporting(false)
 		}
-	}, [selectedItems])
+	}, [exporting, selectedItems])
 
 	// Load filtered task history with gRPC
 	const [tasks, setTasks] = useState<TaskItem[]>([])
@@ -557,12 +590,24 @@ const HistoryView = ({ onDone }: HistoryViewProps) => {
 					<Button className="flex-1" onClick={() => handleBatchHistorySelect(false)} variant="secondary">
 						Select None
 					</Button>
-					{PLATFORM_CONFIG.type === PlatformType.STANDALONE && (
-						<Button className="flex-1" onClick={handleExportHistory} variant="secondary">
-							Export
-						</Button>
-					)}
 				</div>
+				{/* Full width and primary, matching the destructive button below it. Export is the one thing
+				    on this screen that gets something *out* of the phone, and as a third secondary button in
+				    a row it was easy to miss — and easy to mis-tap next to Delete. */}
+				{PLATFORM_CONFIG.type === PlatformType.STANDALONE && (
+					<Button
+						aria-label="Export chat history"
+						className="w-full mb-2.5"
+						disabled={exporting}
+						onClick={handleExportHistory}
+						variant="default">
+						{exporting
+							? "Exporting…"
+							: selectedItems.length > 0
+								? `Export ${selectedItems.length} Selected`
+								: "Export All Chat History"}
+					</Button>
+				)}
 				{selectedItems.length > 0 ? (
 					<Button
 						aria-label="Delete selected items"

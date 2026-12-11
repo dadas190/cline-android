@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.ConsoleMessage
 import androidx.core.app.ActivityCompat
@@ -27,6 +28,7 @@ import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.io.File
 import java.util.ArrayDeque
 import org.json.JSONObject
 
@@ -71,6 +73,16 @@ class MainActivity : AppCompatActivity() {
 		 * end the app from a screen that is not the root.
 		 */
 		const val EXTRA_CLOSE = "ai.cline.host.extra.CLOSE"
+
+		/**
+		 * The two frame types of the app-only request channel, see [routePageMessage].
+		 *
+		 * Kept here rather than spelled out at each use because the page's half
+		 * (`webview-ui/src/services/android-native.ts`) has to agree with them exactly, and a typo on either
+		 * side is a button that does nothing with no error anywhere.
+		 */
+		private const val NATIVE_REQUEST_TYPE = "cline_native_request"
+		private const val NATIVE_RESPONSE_TYPE = "cline_native_response"
 
 		/**
 		 * Debug-only escape hatch for the launch gate: boot straight into the stored workspace instead of opening the
@@ -760,12 +772,171 @@ class MainActivity : AppCompatActivity() {
 		if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
 			WebViewCompat.addWebMessageListener(view, "ClineAndroid", setOf(HOST_ORIGIN)) { _, message, _, _, _ ->
 				val data = message.data ?: return@addWebMessageListener
-				engine?.receive(data)
+				routePageMessage(data)
 			}
 			return
 		}
 		Log.w(TAG, "WebView has no WEB_MESSAGE_LISTENER; falling back to addJavascriptInterface")
 		view.addJavascriptInterface(ClineBridgeInterface(), "ClineAndroid")
+	}
+
+	/**
+	 * One door for everything the page sends.
+	 *
+	 * Almost all of it is a serialized `grpc_request` frame for the host runtime, and forwarding it is the
+	 * whole job. The exception is a `cline_native_request`: something only the app can do — opening the
+	 * system's save sheet — which the runtime cannot ask for, having no way to reach an Activity. Those are
+	 * answered here and reported back through [deliverFrame], on the same channel the host's own responses
+	 * use, so the page needs one listener rather than two.
+	 */
+	private fun routePageMessage(json: String) {
+		val type = runCatching { JSONObject(json).optString("type") }.getOrNull()
+		if (type == NATIVE_REQUEST_TYPE) {
+			handleNativeRequest(json)
+			return
+		}
+		engine?.receive(json)
+	}
+
+	/** The `save_file` call waiting on the sheet's answer, so the reply can be matched back to it. */
+	private var pendingSaveFile: PendingSaveFile? = null
+
+	/** One `save_file` request: which page call to answer, and what to put in the sheet. */
+	private class PendingSaveFile(val id: String, val sourcePath: String, val suggestedName: String)
+
+	/**
+	 * The system's "save as" sheet. It is a file browser by another name: the user walks to any folder the
+	 * device can write to — Downloads, Documents, a drive app — and names the file. What comes back is a
+	 * `content://` URI this app may write to for the length of the call, so no storage permission is
+	 * involved and nothing is left behind in the app's private directory.
+	 */
+	private val saveFileChooser =
+		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+			val pending = pendingSaveFile
+			pendingSaveFile = null
+			if (pending == null) {
+				Log.w(TAG, "a save sheet came back with nothing waiting for it")
+				return@registerForActivityResult
+			}
+			val uri = result.data?.data
+			if (result.resultCode != RESULT_OK || uri == null) {
+				// Cancelled is an answer, not a failure. The page says so in as many words and leaves the
+				// export where the host wrote it, rather than reporting an error the user did not cause.
+				Log.i(TAG, "save sheet closed without a choice")
+				replyToNative(pending.id, value = JSONObject().put("cancelled", true))
+				return@registerForActivityResult
+			}
+			copyIntoDocument(pending, uri)
+		}
+
+	/**
+	 * Copy the exported file into the document the user picked.
+	 *
+	 * The host writes the export under `<CLINE_DIR>`, which is this app's private directory and invisible to
+	 * every other app, so a copy through the storage framework is the only way for it to be reachable — and
+	 * that is also what lets the sheet offer anywhere the device can write. `"wt"` truncates, so exporting
+	 * twice over one name replaces the first file instead of appending to it.
+	 */
+	private fun copyIntoDocument(pending: PendingSaveFile, uri: Uri) {
+		try {
+			val source = File(pending.sourcePath)
+			val output = contentResolver.openOutputStream(uri, "wt")
+			if (output == null) {
+				throw IllegalStateException("the storage framework would not open $uri for writing")
+			}
+			output.use { stream -> source.inputStream().use { input -> input.copyTo(stream) } }
+			val label = queryDocumentLabel(uri) ?: uri.toString()
+			Log.i(TAG, "exported history copied to $label (${source.length()} bytes)")
+			replyToNative(pending.id, value = JSONObject().put("savedTo", label))
+		} catch (error: Exception) {
+			Log.w(TAG, "copying the export into ${uri} failed", error)
+			replyToNative(pending.id, error = "could not save into the chosen folder: ${error.message}")
+		}
+	}
+
+	/** What the picked document is called, for the message back to the page; null when it has no name. */
+	private fun queryDocumentLabel(uri: Uri): String? =
+		runCatching {
+			contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+				if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
+			}
+		}
+			.getOrNull()
+
+	/**
+	 * Answer one [handleNativeRequest] call.
+	 *
+	 * A frame like every other reply, and a distinct `type` so the page's gRPC client ignores it: that client
+	 * matches on `type === "grpc_response"`, and a frame carrying neither a message nor an error would
+	 * otherwise be logged as "no response or error" by whichever request happened to be in flight.
+	 */
+	private fun replyToNative(id: String, value: JSONObject? = null, error: String? = null) {
+		if (id.isEmpty()) {
+			return
+		}
+		val body =
+			JSONObject()
+				.put("id", id)
+				.put("ok", error == null)
+		if (value != null) {
+			body.put("value", value)
+		}
+		if (error != null) {
+			body.put("error", error)
+		}
+		deliverFrame(JSONObject().put("type", NATIVE_RESPONSE_TYPE).put("cline_native_response", body).toString())
+	}
+
+	private fun handleNativeRequest(json: String) {
+		val request = runCatching { JSONObject(json).getJSONObject("cline_native_request") }.getOrNull()
+		if (request == null) {
+			Log.w(TAG, "a native request arrived that is not JSON: ${json.take(120)}")
+			return
+		}
+		val id = request.optString("id")
+		val kind = request.optString("kind")
+		val payload = request.optJSONObject("payload") ?: JSONObject()
+		if (kind != "save_file") {
+			// Loud, because a silent no-op is what makes a button look dead: the page is waiting on a reply.
+			Log.w(TAG, "unknown native request kind: $kind")
+			replyToNative(id, error = "this build cannot do \"$kind\"")
+			return
+		}
+
+		val sourcePath = payload.optString("path")
+		if (sourcePath.isEmpty()) {
+			replyToNative(id, error = "save_file was given no file to save")
+			return
+		}
+		val source = File(sourcePath)
+		if (!source.isFile) {
+			// The host reported writing it and it is not there: a path that moved, or a directory. Naming the
+			// path is the whole of what can be said without a file browser of our own.
+			replyToNative(id, error = "the export is not a readable file: $sourcePath")
+			return
+		}
+		pendingSaveFile?.let { stale ->
+			// A sheet already open means this request superseded it. Answer the older one, or its promise on
+			// the page hangs until the timeout while the user is looking at a sheet.
+			replyToNative(stale.id, error = "a save sheet was already open")
+		}
+		val suggested = payload.optString("suggestedName").ifEmpty { source.name }
+		pendingSaveFile = PendingSaveFile(id, sourcePath, suggested)
+		val intent =
+			Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+				addCategory(Intent.CATEGORY_OPENABLE)
+				type = "application/json"
+				putExtra(Intent.EXTRA_TITLE, suggested)
+			}
+		try {
+			saveFileChooser.launch(intent)
+		} catch (error: Exception) {
+			// Nothing on the device offers a save sheet (a stripped or headless image). The tap must not crash
+			// the app, and the page has to hear that nothing came of it.
+			pendingSaveFile = null
+			Log.w(TAG, "no activity can show a save sheet: ${error.message}")
+			replyToNative(id, error = "this device cannot show a save sheet")
+		}
 	}
 
 	/**
@@ -776,7 +947,7 @@ class MainActivity : AppCompatActivity() {
 	private inner class ClineBridgeInterface {
 		@JavascriptInterface
 		fun postMessage(message: String) {
-			engine?.receive(message)
+			routePageMessage(message)
 		}
 	}
 }

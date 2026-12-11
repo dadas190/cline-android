@@ -76,9 +76,16 @@ interface TaskFavoriteShape {
 	isFavorited?: boolean;
 }
 
-/** `ExportChatHistoryRequest` as JSON; an empty id list exports every stored session. */
+/**
+ * `ExportChatHistoryRequest` as JSON; an empty id list exports every stored session.
+ *
+ * `exportDir` is optional and may arrive blank: the proto's own TypeScript defaults a missing string field
+ * to `""`, so "not specified" and "specified as nothing" are the same wire value and both mean the host's
+ * default exports folder.
+ */
 interface ExportChatHistoryShape {
 	sessionIds?: string[];
+	exportDir?: string;
 }
 
 export class HistoryService {
@@ -286,9 +293,12 @@ export class HistoryService {
 			clineDir,
 			sessions: readStoredSessions(sessionsDirFor(clineDir), request?.sessionIds),
 		});
-		// When the caller names a directory, write there; otherwise fall back to the
-		// default exports folder under CLINE_DIR.
-		const exportDir = request?.exportDir ?? join(clineDir, "exports");
+		// When the caller names a directory, write there; otherwise fall back to the default exports folder
+		// under CLINE_DIR. A blank name counts as "not specified" rather than as a directory: the proto's
+		// own TypeScript defaults a missing string field to `""`, and `writeExportDocument("")` would throw
+		// on `mkdirSync("")` — an export that fails with a filesystem error instead of landing somewhere.
+		const requestedDir = request?.exportDir?.trim();
+		const exportDir = requestedDir ? requestedDir : join(clineDir, "exports");
 		const path = writeExportDocument(exportDir, doc);
 		const messageCount = doc.sessions.reduce((total, session) => total + session.messages.length, 0);
 		this.deps.log?.(`exported ${doc.sessions.length} session(s), ${messageCount} message(s) to ${path}`);
