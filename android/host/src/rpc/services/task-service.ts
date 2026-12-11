@@ -60,13 +60,22 @@ export class TaskService {
 	 * whole reply. Every message typed during or right after that reply used to hit the `!this.sessionId`
 	 * guard and come back as "no active session" — which the webview swallows, so the send looked like
 	 * nothing at all happened.
+	 *
+	 * The agent's own id wins whenever it has one, because the cache can name a conversation that no
+	 * longer exists: `newTask` stores the id of the turn that just ended and keeps it until the next one
+	 * resolves, so through a *second* task's first turn the cache still points at the first. `core.abort`
+	 * answers an id the runtime does not hold with a silent no-op, which made Cancel move the footer and
+	 * leave the run going. Reading the live id first is also what the port asks for — `currentSessionId`
+	 * exists precisely for "the id mid-turn, before `startTask` resolves".
 	 */
 	private resolveSessionId(agent: AgentClient): string | null {
-		if (!this.sessionId) {
-			this.sessionId = agent.currentSessionId?.() ?? null;
-			if (this.sessionId) {
-				this.deps.onSessionChange?.(this.sessionId);
+		const live = agent.currentSessionId?.() ?? null;
+		if (live) {
+			if (live !== this.sessionId) {
+				this.sessionId = live;
+				this.deps.onSessionChange?.(live);
 			}
+			return live;
 		}
 		return this.sessionId;
 	}
@@ -104,6 +113,13 @@ export class TaskService {
 		// start merged into the previous conversation — which same-epoch webview merges can never undo.
 		// The trade-off matches the desktop, where New Task clears before sending: a turn that fails to
 		// start leaves an empty transcript rather than the old conversation.
+		//
+		// …and drop the id that goes with it. `startTask` does not resolve until its turn ends, so the
+		// previous conversation's id would otherwise sit in the cache through the whole warm-up: a Cancel
+		// pressed in that window would be handed a non-empty id, the adapter would abort it instead of
+		// holding the intent, and the new session would start unopposed. An empty id is what makes the
+		// adapter remember the cancel and fire it on the first envelope.
+		this.sessionId = null;
 		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
 		this.deps.tracker.turnStarted();
 		try {
@@ -137,15 +153,28 @@ export class TaskService {
 		this.deps.interactions?.cancelPending("The task was cancelled before this request was answered.");
 		const agent = this.deps.getAgent();
 		const session = agent ? this.resolveSessionId(agent) : null;
+		let failure: string | undefined;
 		if (agent) {
 			// Hand the cancel to the agent even with no id yet. During a task's first seconds `core.start()`
 			// has not resolved and there is nothing abortable, so the adapter holds the intent and aborts as
 			// soon as an event reveals the id. Skipping the call here meant Cancel pressed early stopped
 			// nothing: the run carried on behind a footer that already said Resume Task, and its own events
 			// then overwrote that phase (Thinking…, then the turn's end).
-			await agent.abortTask(session ?? "");
+			try {
+				await agent.abortTask(session ?? "");
+			} catch (error) {
+				failure = error instanceof Error ? error.message : String(error);
+				this.deps.log?.(`cancelTask: aborting ${session ?? "(no id yet)"} failed: ${failure}`);
+			}
 		}
+		// The footer moves off Cancel whether or not the abort landed. A rejection here is swallowed by the
+		// page — its `finally` re-enables the buttons and nothing else is said — so letting it escape left
+		// the phase on `streaming`: a Cancel button over a turn nobody could stop, and every later tap
+		// refused the same way. Settle it, and put the reason where the user can read it.
 		this.deps.tracker.turnAborted();
+		if (failure !== undefined) {
+			this.noteInTranscript(`Cancel could not reach the running task: ${failure}`);
+		}
 
 		return {};
 	}

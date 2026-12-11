@@ -11,6 +11,14 @@ class FakeAgent implements AgentClient {
 	stopped: string[] = [];
 	failNextStart: Error | null = null;
 	failNextSend: Error | null = null;
+	/** Makes the next `abortTask` reject, the way a runtime that has gone away would. */
+	failNextAbort: Error | null = null;
+	/**
+	 * Holds the next `startTask` open with no session id, the way `core.start()` does through its warm-up
+	 * after the previous conversation has been retired. [releaseStart] lets it finish.
+	 */
+	deferNextStart = false;
+	private startGate?: () => void;
 	/** Whether the runtime can reopen a stored conversation. Off by default; a fixture opts in to
 	/** prove a follow-up survives the session behind it dying. */
 	canContinue = false;
@@ -28,8 +36,22 @@ class FakeAgent implements AgentClient {
 			throw error;
 		}
 		this.started.push(input);
+		if (this.deferNextStart) {
+			this.deferNextStart = false;
+			// The conversation behind it is gone and this one has reported nothing yet: exactly the window
+			// where `core.start()` has not resolved and no envelope has revealed an id.
+			this.liveSessionId = null;
+			await new Promise<void>((resolve) => {
+				this.startGate = resolve;
+			});
+			this.startGate = undefined;
+		}
 		this.liveSessionId = `sess-${this.started.length}`;
 		return this.liveSessionId;
+	}
+	/** Lets a `deferNextStart` task finish, as its turn ending would. */
+	releaseStart(): void {
+		this.startGate?.();
 	}
 	currentSessionId(): string | null {
 		return this.liveSessionId;
@@ -51,6 +73,11 @@ class FakeAgent implements AgentClient {
 		return `sess-reopened-${this.continued.length}`;
 	}
 	async abortTask(sessionId: string): Promise<void> {
+		if (this.failNextAbort) {
+			const error = this.failNextAbort;
+			this.failNextAbort = null;
+			throw error;
+		}
 		this.aborted.push(sessionId);
 	}
 	async stopTask(sessionId: string): Promise<void> {
@@ -149,6 +176,61 @@ describe("TaskService lifecycle", () => {
 		// calling through at all let the run continue behind a Resume footer and overwrite that phase.
 		expect(agent.aborted).toEqual([""]);
 		expect(bridge.store.get().turnState).toMatchObject({ phase: "resumable" });
+	});
+
+	it("cancels the session the agent is on, not the one the previous task left cached", async () => {
+		const { agent, call } = setup();
+		await call("newTask", { text: "first" });
+		// A second task is under way. `newTask` has not resolved — its turn is still running — so the
+		// service's cache still names the conversation that finished, while the agent has already adopted
+		// the new one from its first event. Aborting the cached id reaches a session the runtime has
+		// retired, and `core.abort` answers an id it does not hold with a silent no-op: Cancel moved the
+		// footer and left the run going, which is what a phone showed.
+		agent.liveSessionId = "sess-2";
+
+		await call("cancelTask");
+
+		expect(agent.aborted).toEqual(["sess-2"]);
+	});
+
+	it("holds the cancel for a task that has not reported a session id yet", async () => {
+		const { agent, call } = setup();
+		await call("newTask", { text: "first" });
+		// The second task is in its warm-up: the previous conversation has been retired, `core.start()` has
+		// not resolved, and no envelope has revealed an id yet.
+		agent.deferNextStart = true;
+		const starting = call("newTask", { text: "second" });
+		// Let `newTask` actually reach `startTask` and park on the gate before cancelling: `router.handle`
+		// awaits the service, so one tick is not enough to know the warm-up window has been entered.
+		for (let i = 0; i < 50 && agent.started.length < 2; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		expect(agent.started).toHaveLength(2);
+
+		await call("cancelTask");
+
+		// Empty is what makes the adapter remember the cancel and fire it on the first event. Handing it the
+		// retired id instead made `core.abort` a silent no-op, so the new session started unopposed.
+		expect(agent.aborted).toEqual([""]);
+
+		agent.releaseStart();
+		await starting;
+	});
+
+	it("settles the footer and says so when the abort itself fails", async () => {
+		const { bridge, agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		agent.failNextAbort = new Error("runtime went away");
+
+		await call("cancelTask");
+
+		// A rejected `cancelTask` is swallowed by the page and the phase never moved off streaming, so the
+		// Cancel button stayed up over a turn nobody could stop — and every later tap hit the same
+		// failure. The footer has to settle, and the transcript has to carry the reason.
+		expect(bridge.store.get().turnState).toMatchObject({ phase: "resumable" });
+		expect(
+			(bridge.store.get().clineMessages as Array<{ text?: string }>).map((row) => row.text).join("\n"),
+		).toInclude("runtime went away");
 	});
 
 
