@@ -1133,7 +1133,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		const feedbackText = displayUserText(text);
 
 		if (feedbackText.length > 0) {
-			const feedbackRow: HostClineMessage = { ts: nextTs(), type: "say", say: rowSay, text: feedbackText };
+			// The attachments ride on the row for the same reason as `startTask`'s prompt row: they are
+			// what confirms the page's optimistic copy of this submission.
+			const feedbackRow: HostClineMessage = {
+				ts: nextTs(),
+				type: "say",
+				say: rowSay,
+				text: feedbackText,
+				...(attachments?.images?.length ? { images: attachments.images } : {}),
+				...(attachments?.files?.length ? { files: attachments.files } : {}),
+			};
 			lastProjected = [...lastProjected, feedbackRow];
 			streamedRows.push({
 				say: rowSay,
@@ -1198,7 +1207,18 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// takes the top slot and keeps it: same-epoch webview merges never reorder. `adoptTs` hands this id
 			// to the projected task row when the transcript catches up, so it is not duplicated.
 			const promptText = displayUserText(input.text);
-			const promptRow: HostClineMessage = { ts: nextTs(), type: "say", say: "task", text: promptText };
+			// Attachments ride on the row the page sees, the way the desktop's initial task message
+			// carries them: the webview clears its optimistic copy of this submission only against a
+			// row whose text, images and files all match, and a row without them leaves that copy on
+			// screen as a second copy of the prompt for the rest of the conversation.
+			const promptRow: HostClineMessage = {
+				ts: nextTs(),
+				type: "say",
+				say: "task",
+				text: promptText,
+				...(input.images?.length ? { images: input.images } : {}),
+				...(input.files?.length ? { files: input.files } : {}),
+			};
 			lastProjected = [promptRow];
 			streamedRows.push({
 				say: "task",

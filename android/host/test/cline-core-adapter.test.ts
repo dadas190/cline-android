@@ -1150,6 +1150,71 @@ describe("the prompt goes up before the session does", () => {
 	});
 });
 
+describe("attachments ride on the rows the page confirms against", () => {
+	it("puts them on the task row before the transcript catches up, and keeps them once it does", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		core.startDelayMs = 40;
+
+		const running = agent.startTask({
+			text: "the prompt",
+			images: ["data:image/png;base64,QUJD"],
+			files: [".cline/uploads/notes.txt"],
+		});
+		await nap(10);
+
+		// The page clears its optimistic copy of the submission against a row whose text, images and
+		// files all match: the row has to carry them from the first patch, not only once the
+		// transcript read catches up — otherwise the copy stays on screen as a second prompt.
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows[0]?.say).toBe("task");
+		expect(rows[0]?.images).toEqual(["data:image/png;base64,QUJD"]);
+		expect(rows[0]?.files).toEqual([".cline/uploads/notes.txt"]);
+
+		core.transcript = [
+			entry("user", [
+				{ type: "text", text: "the prompt" },
+				{ type: "image", mediaType: "image/png", data: "QUJD" },
+				{ type: "file", path: ".cline/uploads/notes.txt", content: "hello" },
+			]),
+		];
+		await running;
+
+		// The adopted transcript row keeps them: the row the optimistic copy was confirmed against is
+		// replaced by this one, and a replacement without them would un-confirm it.
+		const tasks = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "task");
+		expect(tasks).toHaveLength(1);
+		expect(tasks[0]?.ts).toBe(rows[0]?.ts);
+		expect(tasks[0]?.images).toEqual(["data:image/png;base64,QUJD"]);
+		expect(tasks[0]?.files).toEqual([".cline/uploads/notes.txt"]);
+	});
+
+	it("puts them on a follow-up row too, and keeps them once the transcript carries it", async () => {
+		const { core, store, agent } = streamSetup({ transcript: [] });
+		await agent.startTask({ text: "the prompt" });
+
+		await agent.sendInput("sess-1", "and a picture", {
+			images: ["data:image/png;base64,QUJD"],
+			files: [".cline/uploads/notes.txt"],
+		});
+		// What the runtime persists for the follow-up: the same blocks the projection reads back.
+		core.transcript = [
+			entry("user", "the prompt"),
+			entry("user", [
+				{ type: "text", text: "and a picture" },
+				{ type: "image", mediaType: "image/png", data: "QUJD" },
+				{ type: "file", path: ".cline/uploads/notes.txt", content: "hello" },
+			]),
+		];
+		await agent.flush();
+
+		const feedback = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "user_feedback");
+		expect(feedback).toHaveLength(1);
+		expect(feedback[0]?.text).toBe("and a picture");
+		expect(feedback[0]?.images).toEqual(["data:image/png;base64,QUJD"]);
+		expect(feedback[0]?.files).toEqual([".cline/uploads/notes.txt"]);
+	});
+});
+
 describe("the partial-message channel", () => {
 	it("sends streamed rows down the channel instead of re-patching the snapshot", async () => {
 		const published: HostClineMessage[][] = [];

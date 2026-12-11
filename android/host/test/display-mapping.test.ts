@@ -44,6 +44,59 @@ describe("projectDisplayMessages", () => {
 		expect(messages.map((m) => m.type)).toEqual(["say", "say", "say"]);
 	});
 
+	it("carries a user message's attachments on its row, rebuilt as the composer sent them", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", [
+					textBlock("look at this"),
+					{ type: "image", mediaType: "image/png", data: "QUJD" },
+					{ type: "file", path: ".cline/uploads/notes.txt", content: "hello" },
+				]),
+			],
+			opts,
+		);
+
+		// The data URL is rebuilt from `mediaType` + `data` byte-identical to what the page composed:
+		// that equality is what confirms the page's optimistic copy of the send, and the row renders
+		// the attachments underneath the text.
+		expect(messages[0]?.say).toBe("task");
+		expect(messages[0]?.images).toEqual(["data:image/png;base64,QUJD"]);
+		expect(messages[0]?.files).toEqual([".cline/uploads/notes.txt"]);
+	});
+
+	it("puts a later user message's attachments on its feedback row", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "first"),
+				entry("user", [textBlock("and this too"), { type: "image", mimeType: "image/jpeg", data: "JA==" }]),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "user_feedback"]);
+		expect(messages[1]?.images).toEqual(["data:image/jpeg;base64,JA=="]);
+		expect(messages[1]?.files).toBeUndefined();
+	});
+
+	it("keeps tool results' media out of user rows", () => {
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", [
+					textBlock("here is what you found"),
+					{ type: "tool_result", tool_use_id: "c1", content: [{ type: "text", text: "x" }] },
+					{ type: "image", mediaType: "image/png", data: "QUJD" },
+				]),
+			],
+			opts,
+		);
+
+		// Tool results are role "user" in the canonical history but are not user input; media in them
+		// belongs to the tool, never to the row that confirms a submission.
+		expect(messages).toHaveLength(1);
+		expect(messages[0]?.images).toBeUndefined();
+		expect(messages[0]?.files).toBeUndefined();
+	});
+
 	it("renders the completion tool as a completion row and marks the turn finished", () => {
 		const projected = projectDisplayMessages(
 			[

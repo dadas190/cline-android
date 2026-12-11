@@ -24,6 +24,10 @@ class FakeAgent implements AgentClient {
 	/** prove a follow-up survives the session behind it dying. */
 	canContinue = false;
 	continued: Array<[string, string]> = [];
+	/** The attachments handed over with each `sendInput`, positionally parallel to `sent`. */
+	sentAttachments: Array<{ images?: string[]; files?: string[] } | undefined> = [];
+	/** The attachments handed over with each `continueStoredSession`, positionally parallel to `continued`. */
+	continuedAttachments: Array<{ images?: string[]; files?: string[] } | undefined> = [];
 	/** `editMessageAndRegenerate` inputs, in call order. */
 	edits: EditAndRegenerateInput[] = [];
 	failNextEdit: Error | null = null;
@@ -75,7 +79,7 @@ class FakeAgent implements AgentClient {
 	currentSessionId(): string | null {
 		return this.liveSessionId;
 	}
-	async sendInput(sessionId: string, text: string): Promise<void> {
+	async sendInput(sessionId: string, text: string, attachments?: { images?: string[]; files?: string[] }): Promise<void> {
 		if (this.failNextSend) {
 			const error = this.failNextSend;
 			this.failNextSend = null;
@@ -83,12 +87,14 @@ class FakeAgent implements AgentClient {
 		}
 		this.phaseAtSend = this.observePhase?.();
 		this.sent.push([sessionId, text]);
+		this.sentAttachments.push(attachments);
 	}
-	async continueStoredSession(id: string, text: string): Promise<string> {
+	async continueStoredSession(id: string, text: string, attachments?: { images?: string[]; files?: string[] }): Promise<string> {
 		if (!this.canContinue) {
 			throw new Error(`no stored session ${id}`);
 		}
 		this.continued.push([id, text]);
+		this.continuedAttachments.push(attachments);
 		return `sess-reopened-${this.continued.length}`;
 	}
 	async abortTask(sessionId: string): Promise<void> {
@@ -295,6 +301,26 @@ describe("TaskService lifecycle", () => {
 		expect(bridge.store.get().turnState).toMatchObject({ phase: "streaming" });
 	});
 
+	it("hands a follow-up's attachments to the agent with the text", async () => {
+		const { agent, call } = setup();
+		agent.liveSessionId = "sess-mid-turn";
+
+		await call("askResponse", {
+			responseType: "messageResponse",
+			text: "look at this",
+			images: ["data:image/png;base64,QUJD"],
+			files: [".cline/uploads/notes.txt"],
+		});
+
+		// The row the agent puts on screen for the message carries the attachments, and that row is
+		// what confirms the page's optimistic copy of the submission — dropping them here leaves the
+		// copy on screen as a second copy of the prompt for the rest of the conversation.
+		expect(agent.sent).toEqual([["sess-mid-turn", "look at this"]]);
+		expect(agent.sentAttachments).toEqual([
+			{ images: ["data:image/png;base64,QUJD"], files: [".cline/uploads/notes.txt"] },
+		]);
+	});
+
 	it("fails visibly when a follow-up cannot be delivered", async () => {
 		const { frames, bridge, agent, call } = setup();
 		await call("newTask", { text: "hi" });
@@ -392,6 +418,25 @@ describe("TaskService.askResponse over a conversation whose session died", () =>
 		expect(agent.continued).toEqual([["sess-1", "and then?"]]);
 		expect(frameFor(frames, "r-reopen")?.error).toBeUndefined();
 		expect(bridge.store.get().turnState).toMatchObject({ phase: "streaming" });
+	});
+
+	it("reopens the conversation with its attachments, not just its text", async () => {
+		const { agent, call } = setup();
+		await call("newTask", { text: "hi" });
+		agent.canContinue = true;
+		agent.failNextSend = new Error("session not found");
+
+		await call("askResponse", {
+			responseType: "messageResponse",
+			text: "and then?",
+			images: ["data:image/png;base64,QUJD"],
+			files: [".cline/uploads/notes.txt"],
+		});
+
+		expect(agent.continued).toEqual([["sess-1", "and then?"]]);
+		expect(agent.continuedAttachments).toEqual([
+			{ images: ["data:image/png;base64,QUJD"], files: [".cline/uploads/notes.txt"] },
+		]);
 	});
 
 	it("does not reopen a conversation just to deliver an approval press", async () => {

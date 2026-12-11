@@ -92,8 +92,12 @@ export interface AgentClient {
 	 * adopt it from the first session event they see.
 	 */
 	currentSessionId?(): string | null;
-	/** Sends a follow-up prompt or an approval response into a running session. */
-	sendInput(sessionId: string, text: string): Promise<void>;
+	/**
+	 * Sends a follow-up prompt or an approval response into a running session. Attachments, when the
+	 * message carries any, ride along so the runtime sees them and the row put on screen for the
+	 * message carries them too — the page confirms its optimistic copy against that row.
+	 */
+	sendInput(sessionId: string, text: string, attachments?: { images?: string[]; files?: string[] }): Promise<void>;
 	/** Aborts the in-flight work; the session stays alive and can be resumed. */
 	abortTask(sessionId: string): Promise<void>;
 	/** Stops the session for good. */

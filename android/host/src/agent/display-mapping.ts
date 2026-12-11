@@ -171,6 +171,16 @@ export interface HostClineMessage {
 	say?: string;
 	ask?: string;
 	text?: string;
+	/**
+	 * Attachments a user-authored row (`task` / `user_feedback`) renders with, in the spelling the
+	 * composer sent them: data URLs for images, paths for files.
+	 *
+	 * They must ride on the row: the webview clears its optimistic copy of a submission only against
+	 * a row whose text, images and files all match (`sameOptimisticMessage` in `pendingResponse.ts`),
+	 * and a row without them leaves that copy on screen as a second copy of the prompt.
+	 */
+	images?: string[];
+	files?: string[];
 	partial?: boolean;
 	seq?: number;
 	epoch?: number;
@@ -291,6 +301,13 @@ interface ContentBlock {
 	tool_use_id?: string;
 	is_error?: boolean;
 	content?: unknown;
+	/** `image` — the runtime stores a parsed data URL as `mediaType` + `data`. */
+	mediaType?: string;
+	/** The same block under the wire spelling some translators emit. */
+	mimeType?: string;
+	data?: string;
+	/** `file` — the path the attachment was submitted under. */
+	path?: string;
 }
 
 /** Normalizes `content` (a plain string or an array of blocks) into typed blocks. */
@@ -322,6 +339,10 @@ function readBlocks(content: unknown): ContentBlock[] {
 			...(typeof record.tool_use_id === "string" ? { tool_use_id: record.tool_use_id } : {}),
 			...(record.is_error === true ? { is_error: true } : {}),
 			...("content" in record ? { content: record.content } : {}),
+			...(typeof record.mediaType === "string" ? { mediaType: record.mediaType } : {}),
+			...(typeof record.mimeType === "string" ? { mimeType: record.mimeType } : {}),
+			...(typeof record.data === "string" ? { data: record.data } : {}),
+			...(typeof record.path === "string" ? { path: record.path } : {}),
 		});
 	}
 	return blocks;
@@ -514,6 +535,37 @@ export function usageRowText(metrics: MessageMetricsLike | undefined): string | 
 }
 
 /**
+ * The attachments a user message carries, rebuilt in the spelling the composer sent them: image
+ * blocks as the data URLs the runtime parsed into `mediaType` + `data`, file blocks as the paths
+ * they were submitted under. Byte-identical on purpose — a user row confirms the webview's
+ * optimistic copy of the same submission only when text, images and files all match
+ * (`sameOptimisticMessage` in `pendingResponse.ts`), and the row renders what was attached.
+ *
+ * A message whose content carries tool results is not user input: the media in it belongs to the
+ * tool, never to a user row (same rule as `hasAttachmentBlocks` in `user-message-mapping.ts`).
+ */
+function readUserAttachments(blocks: readonly ContentBlock[]): { images: string[]; files: string[] } {
+	const images: string[] = [];
+	const files: string[] = [];
+	for (const block of blocks) {
+		if (block.type === "tool_result" || block.type === "tool-result") {
+			return { images: [], files: [] };
+		}
+		if (block.type === "image") {
+			const mediaType = block.mediaType ?? block.mimeType;
+			if (mediaType && typeof block.data === "string") {
+				images.push(`data:${mediaType};base64,${block.data}`);
+			}
+			continue;
+		}
+		if (block.type === "file" && typeof block.path === "string" && block.path.length > 0) {
+			files.push(block.path);
+		}
+	}
+	return { images, files };
+}
+
+/**
  * Project a session display transcript into webview rows.
  *
  * Blocks are walked in document order — a turn interleaves narration, reasoning, tool calls and
@@ -638,6 +690,11 @@ export function projectDisplayMessages(
 			lastTs = metadataTs;
 		}
 
+		const blocks = readBlocks(source.content);
+		// Collected once, before the walk: `flushText` can run before the walk reaches an image or
+		// file block (text first, attachments after), and the user row still has to carry them.
+		const attachments = role === "user" ? readUserAttachments(blocks) : { images: [], files: [] };
+
 		let textRun: string[] = [];
 		const flushText = (): void => {
 			const text = textRun.join("\n");
@@ -661,7 +718,14 @@ export function projectDisplayMessages(
 			taskRowEmitted = true;
 			// A new turn starts here: whatever the previous one ended with is no longer current.
 			completionInFinalTurn = false;
-			emit((ts) => ({ ts, type: "say", say, text: shown }));
+			emit((ts) => ({
+				ts,
+				type: "say",
+				say,
+				text: shown,
+				...(attachments.images.length > 0 ? { images: attachments.images } : {}),
+				...(attachments.files.length > 0 ? { files: attachments.files } : {}),
+			}));
 
 		};
 
@@ -685,7 +749,7 @@ export function projectDisplayMessages(
 			emit((ts) => ({ ts, type: "say", say: "reasoning", text }));
 		};
 
-		for (const block of readBlocks(source.content)) {
+		for (const block of blocks) {
 			switch (block.type) {
 				case "text":
 					// Thinking above a paragraph belongs to the row above it, so close that run first.

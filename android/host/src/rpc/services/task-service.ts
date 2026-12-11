@@ -306,9 +306,16 @@ export class TaskService {
 	}
 
 	/** `AskResponseRequest`: an approval button or a typed answer to a pending ask. */
-	async askResponse(request: { responseType?: string; text?: string; images?: string[] }): Promise<Record<string, never>> {
+	async askResponse(request: { responseType?: string; text?: string; images?: string[]; files?: string[] }): Promise<Record<string, never>> {
 		const responseType = request?.responseType;
 		const text = request?.text;
+		// The follow-up's attachments in the shape the agent port takes, omitted when empty the way
+		// the request itself leaves them out. The row the agent puts on screen carries them, which is
+		// what confirms the page's optimistic copy of this submission.
+		const attachments = {
+			...(request.images?.length ? { images: request.images } : {}),
+			...(request.files?.length ? { files: request.files } : {}),
+		};
 
 		// An approval/question in flight owns the reply. `resolvePending` returns false for a
 		// typed message (the prompt stays open) so its text still falls through to the agent as
@@ -331,9 +338,7 @@ export class TaskService {
 			if (stored && agent.continueStoredSession && text?.trim()) {
 				this.deps.tracker.turnStarted();
 				try {
-					const continued = await agent.continueStoredSession(stored, text, {
-						...(request.images?.length ? { images: request.images } : {}),
-					});
+					const continued = await agent.continueStoredSession(stored, text, attachments);
 					this.sessionId = continued;
 					this.deps.onSessionChange?.(continued);
 				} catch (error) {
@@ -370,7 +375,7 @@ export class TaskService {
 			this.deps.tracker.turnStarted();
 		}
 		try {
-			await agent.sendInput(session, text ?? "");
+			await agent.sendInput(session, text ?? "", attachments);
 			this.deps.log?.(`follow-up handed to session ${session}`);
 			return {};
 		} catch (error) {
@@ -389,7 +394,7 @@ export class TaskService {
 				agent,
 				[session, this.deps.openedSessionId?.()],
 				text ?? "",
-				request.images,
+				attachments,
 			);
 			if (reopened) {
 				return {};
@@ -412,7 +417,7 @@ export class TaskService {
 		agent: AgentClient,
 		candidates: Array<string | null | undefined>,
 		text: string,
-		images?: string[],
+		attachments?: { images?: string[]; files?: string[] },
 	): Promise<string | null> {
 		if (!text.trim() || !agent.continueStoredSession) {
 			return null;
@@ -424,9 +429,7 @@ export class TaskService {
 			}
 			tried.add(candidate);
 			try {
-				const continued = await agent.continueStoredSession(candidate, text, {
-					...(images?.length ? { images } : {}),
-				});
+				const continued = await agent.continueStoredSession(candidate, text, attachments);
 				this.sessionId = continued;
 				this.deps.onSessionChange?.(continued);
 				this.deps.log?.(`follow-up reopened conversation ${continued}`);
