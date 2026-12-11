@@ -53,14 +53,14 @@ vi.mock("./ServersToggleModal", () => ({ default: () => <div data-testid="mcp-to
 
 const PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgo="
 
-function renderTextArea(selectedImages: string[] = []) {
+function renderTextArea(selectedImages: string[] = [], onSend = vi.fn()) {
 	const setSelectedImages = vi.fn()
 	render(
 		<ChatTextArea
 			activeQuote={null}
 			inputValue=""
 			onSelectFilesAndImages={vi.fn()}
-			onSend={vi.fn()}
+			onSend={onSend}
 			placeholderText="Type a message"
 			selectedFiles={[]}
 			selectedImages={selectedImages}
@@ -71,7 +71,7 @@ function renderTextArea(selectedImages: string[] = []) {
 			shouldDisableFilesAndImages={false}
 		/>,
 	)
-	return { textarea: screen.getByPlaceholderText("Type a message"), setSelectedImages }
+	return { textarea: screen.getByPlaceholderText("Type a message"), setSelectedImages, onSend }
 }
 
 function pasteImage(target: HTMLElement) {
@@ -184,5 +184,92 @@ describe("ChatTextArea image attachments vs. model capability", () => {
 		renderTextArea()
 
 		expect(screen.queryByTestId("images-unsupported-notice")).not.toBeInTheDocument()
+	})
+})
+
+describe("ChatTextArea Enter key", () => {
+	beforeEach(() => {
+		mocks.supportsImages = true
+		mocks.cloudState = {}
+		// `ClineAndroid` is what the app injects, and nothing else sets it, so this is the whole switch
+		// between "a keyboard with a Shift" and "a phone".
+		delete (window as unknown as { ClineAndroid?: unknown }).ClineAndroid
+	})
+
+	it("sends on Enter where there is a keyboard to hold Shift with", () => {
+		const { textarea, onSend } = renderTextArea()
+
+		// `false` is the event being cancelled, which is what stops the textarea inserting its own line.
+		expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false)
+		expect(onSend).toHaveBeenCalledTimes(1)
+	})
+
+	it("leaves Enter to insert a new line on an Android host", () => {
+		;(window as unknown as { ClineAndroid: unknown }).ClineAndroid = { postMessage: vi.fn() }
+		const { textarea, onSend } = renderTextArea()
+
+		// Not cancelled: the default action is what puts the new line in, and a soft keyboard's return key
+		// has no Shift to send with, so sending here is what made multi-line prompts go out half-written.
+		expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(true)
+		expect(onSend).not.toHaveBeenCalled()
+	})
+
+	it("still sends on Ctrl+Enter from a hardware keyboard paired with the phone", () => {
+		;(window as unknown as { ClineAndroid: unknown }).ClineAndroid = { postMessage: vi.fn() }
+		const { textarea, onSend } = renderTextArea()
+
+		expect(fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true })).toBe(false)
+		expect(onSend).toHaveBeenCalledTimes(1)
+	})
+
+	it("still makes a new line on Android while the composer is disabled", () => {
+		;(window as unknown as { ClineAndroid: unknown }).ClineAndroid = { postMessage: vi.fn() }
+		const onSend = vi.fn()
+		const setSelectedImages = vi.fn()
+		render(
+			<ChatTextArea
+				activeQuote={null}
+				inputValue=""
+				onSelectFilesAndImages={vi.fn()}
+				onSend={onSend}
+				placeholderText="Type a message"
+				selectedFiles={[]}
+				selectedImages={[]}
+				sendingDisabled
+				setInputValue={vi.fn()}
+				setSelectedFiles={vi.fn()}
+				setSelectedImages={setSelectedImages}
+				shouldDisableFilesAndImages={false}
+			/>,
+		)
+
+		// A turn is streaming, so the send button is out of action — Enter has to stay the new-line key
+		// here too, or the next message cannot be typed at all while the agent works.
+		expect(fireEvent.keyDown(screen.getByPlaceholderText("Type a message"), { key: "Enter" })).toBe(true)
+		expect(onSend).not.toHaveBeenCalled()
+	})
+
+	it("does not send on a plain Enter while the composer is disabled", () => {
+		const onSend = vi.fn()
+		const setSelectedImages = vi.fn()
+		render(
+			<ChatTextArea
+				activeQuote={null}
+				inputValue=""
+				onSelectFilesAndImages={vi.fn()}
+				onSend={onSend}
+				placeholderText="Type a message"
+				selectedFiles={[]}
+				selectedImages={[]}
+				sendingDisabled
+				setInputValue={vi.fn()}
+				setSelectedFiles={vi.fn()}
+				setSelectedImages={setSelectedImages}
+				shouldDisableFilesAndImages={false}
+			/>,
+		)
+
+		expect(fireEvent.keyDown(screen.getByPlaceholderText("Type a message"), { key: "Enter" })).toBe(false)
+		expect(onSend).not.toHaveBeenCalled()
 	})
 })

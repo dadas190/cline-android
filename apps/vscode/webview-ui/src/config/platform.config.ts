@@ -135,6 +135,21 @@ export const PLATFORM_CONFIG: PlatformConfig = {
 	supportsTerminalMentions: selectedConfig.supportsTerminalMentions,
 }
 
+/**
+ * True when this page is running under the Android app's host.
+ *
+ * `PLATFORM_CONFIG.type` cannot answer this: the Android build reuses the `standalone` platform, which
+ * is not Android's alone, and `__PLATFORM__` is fixed at build time. The bridge object is what
+ * `MainActivity` injects and nothing else does, so it is the only runtime answer — the same test
+ * `useSystemBackNavigation` makes before offering Back a workspace chooser.
+ *
+ * Anything that has to behave differently on a phone asks here: a soft keyboard has no Shift and its
+ * return key means "new line", which is what the composer would otherwise read as "send".
+ */
+export function isAndroidHost(): boolean {
+	return typeof window !== "undefined" && window.ClineAndroid !== undefined
+}
+
 type MessageEncoding = "none" | "json"
 
 // Function types for platform-specific behaviors

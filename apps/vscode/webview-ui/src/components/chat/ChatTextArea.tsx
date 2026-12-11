@@ -16,6 +16,7 @@ import SlashCommandMenu from "@/components/chat/SlashCommandMenu"
 import Thumbnails from "@/components/common/Thumbnails"
 import { getModeSpecificFields } from "@/components/settings/utils/providerUtils"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { isAndroidHost } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { usePlatform } from "@/context/PlatformContext"
 import { useNormalizedApiConfiguration } from "@/hooks/useNormalizedApiConfiguration"
@@ -596,7 +597,13 @@ const ChatTextArea = forwardRef<HTMLTextAreaElement, ChatTextAreaProps>(
 
 				// Safari does not support InputEvent.isComposing (always false), so we need to fallback to keyCode === 229 for it
 				const isComposing = isSafari ? event.nativeEvent.keyCode === 229 : (event.nativeEvent?.isComposing ?? false)
-				if (event.key === "Enter" && !event.shiftKey && !isComposing) {
+				// On a phone the keyboard's return key *is* the newline key, and there is no Shift to send
+				// with — so sending on Enter put every multi-line prompt on the wire half-written, with no
+				// way left to type the rest of it. Enter falls through to the textarea's own new-line
+				// behaviour here and the send button sends; Ctrl/Cmd+Enter keeps a shortcut for a hardware
+				// keyboard, which a phone can also be paired with.
+				const enterSends = !isAndroidHost() || event.ctrlKey || event.metaKey
+				if (enterSends && event.key === "Enter" && !event.shiftKey && !isComposing) {
 					event.preventDefault()
 
 					if (!sendingDisabled) {
