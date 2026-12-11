@@ -766,7 +766,12 @@ This file is the secret sauce for working effectively in this codebase. It captu
   (backspace / enter / emoji / menu) over the page — **it eats the next Back press**; tap an empty area to dismiss it first.
   (3) `adb shell input keyevent` itself costs ~1–2 s, so grepping logcat immediately after the call can precede the app's own
   log lines; wait a beat after the command returns. Tap coordinates must be measured in the screencap's own pixel space
-  (1080×2400 here) — `uiautomator dump` does not produce a file on this emulator, so there is no text-based locator fallback.
+  (1080×2400 here). `adb exec-out uiautomator dump /dev/tty` **does** work — writing to a path on the device does not, which
+  is what made this look impossible earlier; read the dump off stdout instead. adb and the emulator are installed but are not
+  on this box's `PATH`: they live in `/root/cline/platform-tools` and `/root/cline/emulator`. The AVD is `cline` (android-34,
+  x86_64, `/dev/kvm` available), boots in ~25 s, and the host has ~8 GiB with two gradle daemons resident — enough that a
+  1536 MB AVD got its qemu **OOM-killed** mid-verification once, so boot it with `-memory 1200` and run `./gradlew --stop`
+  first. There is no text-based locator fallback beyond that dump.
 - **The requirements checker is testable without breaking anything: `adb shell pm revoke ai.cline.host
   com.termux.permission.RUN_COMMAND`.** The picker then renders the "Termux is not ready" card (with *Grant permission* /
   *Open permission settings* / *Open Termux*), greys the Termux row with its reason, and degrades the distro group.
