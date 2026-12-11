@@ -48,6 +48,7 @@ const setup = (deps: {
 	openFile?: (path: string) => void | Promise<void>;
 	root?: string;
 	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
+	openLocalFile?: (path: string) => void | Promise<void>;
 }) => {
 	const frames: HostOutbound[] = [];
 	const opened: string[] = [];
@@ -55,6 +56,7 @@ const setup = (deps: {
 	registerFileService(router, {
 		...(deps.openFile ? { openFile: deps.openFile } : {}),
 		...(deps.stageImage ? { stageImage: deps.stageImage } : {}),
+		...(deps.openLocalFile ? { openLocalFile: deps.openLocalFile } : {}),
 		workspaceRoot: () => deps.root ?? ROOT,
 	});
 
@@ -140,19 +142,25 @@ describe("FileService file-open RPCs", () => {
 describe("FileService/openImage", () => {
 	// "hello" — the bytes only need to be real enough to compare after decoding.
 	const DATA_URL = "data:image/png;base64,aGVsbG8=";
-
+	// Where staging puts them: Termux's temp directory on the phone, not the workspace — the bytes came from the
+	// phone, and an SSH workspace has nowhere local to put them.
+	const PHONE_TMP = "/data/data/com.termux/files/usr/tmp";
 	const stagedOf = (staged: { fileName: string; bytes: number[] }[], index: number) =>
-		`${ROOT}/.cline/uploads/open-images/${staged[index]?.fileName}`;
+		`${PHONE_TMP}/cline-open-images/${staged[index]?.fileName}`;
 
-	it("stages the decoded image and opens the staged path", async () => {
+	it("stages the decoded image on the phone and opens that path directly", async () => {
 		const opened: string[] = [];
+		const mappedOpenCalls: string[] = [];
 		const staged: { fileName: string; bytes: number[] }[] = [];
 		const { call } = setup({
-			openFile: (path) => void opened.push(path),
+			// The mapped opener must not see the staged path: it is a phone path, and mapping it against an SSH or
+			// proot workspace would refuse or rewrite it.
+			openFile: (path) => void mappedOpenCalls.push(path),
 			stageImage: async (fileName, data) => {
 				staged.push({ fileName, bytes: [...data] });
 				return stagedOf(staged, staged.length - 1);
 			},
+			openLocalFile: (path) => void opened.push(path),
 		});
 
 		await call("openImage", DATA_URL);
@@ -161,13 +169,14 @@ describe("FileService/openImage", () => {
 		expect(staged[0]?.bytes).toEqual([...Buffer.from("hello")]);
 		expect(staged[0]?.fileName).toMatch(/^temp_image_\d+\.png$/);
 		expect(opened).toEqual([stagedOf(staged, 0)]);
+		expect(mappedOpenCalls).toEqual([]);
 	});
 
 	it("refuses anything that is not an image data URI, like the desktop does", async () => {
 		const opened: string[] = [];
 		const { call, errorOf } = setup({
-			openFile: (path) => void opened.push(path),
-			stageImage: async () => `${ROOT}/nope`,
+			stageImage: async () => `${PHONE_TMP}/nope`,
+			openLocalFile: (path) => void opened.push(path),
 		});
 
 		const frame = await call("openImage", "https://example.com/a.png");
@@ -181,7 +190,7 @@ describe("FileService/openImage", () => {
 		const { call, errorOf } = setup({
 			stageImage: async (fileName) => {
 				staged.push(fileName);
-				return `${ROOT}/nope`;
+				return `${PHONE_TMP}/nope`;
 			},
 		});
 
@@ -193,7 +202,7 @@ describe("FileService/openImage", () => {
 
 	it("explains itself when this build cannot stage images", async () => {
 		const opened: string[] = [];
-		const { call, errorOf } = setup({ openFile: (path) => void opened.push(path) });
+		const { call, errorOf } = setup({ openLocalFile: (path) => void opened.push(path) });
 
 		const frame = await call("openImage", DATA_URL);
 
@@ -201,19 +210,20 @@ describe("FileService/openImage", () => {
 		expect(errorOf(frame)).toContain("cannot open images");
 	});
 
-	it("explains itself when this build has no file opener, after staging", async () => {
+	it("explains itself when this build has no phone channel, without staging anything", async () => {
 		const staged: string[] = [];
 		const { call, errorOf } = setup({
 			stageImage: async (fileName) => {
 				staged.push(fileName);
-				return `${ROOT}/.cline/uploads/open-images/${fileName}`;
+				return `${PHONE_TMP}/cline-open-images/${fileName}`;
 			},
 		});
 
 		const frame = await call("openImage", DATA_URL);
 
-		expect(staged).toHaveLength(1);
-		expect(errorOf(frame)).toContain("cannot open files");
+		// Checked up front: bytes staged for a viewer that cannot open them would just accumulate in Termux's tmp.
+		expect(staged).toEqual([]);
+		expect(errorOf(frame)).toContain("cannot open images");
 	});
 
 	it("refuses an image past the ceiling the uploads already carry", async () => {

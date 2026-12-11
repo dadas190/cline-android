@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { createFileOpener, openCommandFor } from "../src/exec/open-file";
+import { createFileOpener, createRawOpener, openCommandFor } from "../src/exec/open-file";
 import type { ExecutionBackend, ExecutionTargetProfile } from "../src/exec/types";
 
 function profile(overrides: Partial<ExecutionTargetProfile>): ExecutionTargetProfile {
@@ -132,5 +132,50 @@ describe("createFileOpener", () => {
 
 	test("answers clearly when this build has no execution target at all", async () => {
 		await expect(createFileOpener({ backend: () => undefined })("/tmp/x")).rejects.toThrow(/no execution target/);
+	});
+});
+
+describe("createRawOpener", () => {
+	const STAGED = "/data/data/com.termux/files/usr/tmp/cline-open-images/temp_image_1700000000000.png";
+
+	test("hands a phone-local path to the viewer without any profile mapping", async () => {
+		const deviceCalls: string[] = [];
+		const device = fakeBackend(profile({ kind: "termux" }), deviceCalls);
+
+		await createRawOpener({ backend: () => device, device: () => device })(STAGED);
+
+		expect(deviceCalls).toEqual([`termux-open '${STAGED}'`]);
+	});
+
+	test("opens a staged phone path even when the workspace is a remote one", async () => {
+		// The regression this opener exists for: an SSH workspace's paths are refused by `openCommandFor`, but a
+		// staged image was never a workspace path — the bytes came from the phone and are staged on it.
+		const calls: string[] = [];
+		const remote = fakeBackend(profile({ kind: "ssh", ssh: { host: "build-box" } }), calls);
+
+		await createRawOpener({ backend: () => remote })(STAGED);
+
+		expect(calls).toEqual([`termux-open '${STAGED}'`]);
+	});
+
+	test("turns a failing termux-open into an error carrying Termux's own first line", async () => {
+		const device: ExecutionBackend = {
+			...fakeBackend(profile({ kind: "termux" }), []),
+			exec: async () => ({
+				stdout: "",
+				stderr: "no activity found to handle intent\n",
+				exitCode: 1,
+				truncated: false,
+				durationMs: 0,
+			}),
+		};
+
+		await expect(createRawOpener({ backend: () => device })(STAGED)).rejects.toThrow(
+			"no activity found to handle intent",
+		);
+	});
+
+	test("answers clearly when this build has no channel to open with", async () => {
+		await expect(createRawOpener({ backend: () => undefined })(STAGED)).rejects.toThrow(/no execution target/);
 	});
 });

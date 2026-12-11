@@ -10,8 +10,9 @@
  * The third door is `openImage`, the desktop's data-URI image reveal
  * (`apps/vscode/src/core/controller/file/openImage.ts`): a thumbnail tap — composer preview, task card, user row,
  * browser-session screenshot, mermaid preview — hands the page's base64 image with no path behind it, so the bytes
- * are staged first. Desktop drops them in `os.tmpdir()`; here they go where `termux-open` can resolve them, the
- * execution target, through `stageImage`.
+ * are staged first. Desktop drops them in `os.tmpdir()` and opens that without consulting the project; so does this
+ * host, in Termux's temp directory, through `stageImage` + `openLocalFile` — the bytes came from the phone, so they
+ * are staged on the phone, whatever kind of workspace the project is.
  *
  * Why this exists: with the methods unregistered, every tap on a filename rejected with
  * "No handler for FileService/openFileRelativePath" and the page swallowed it, so the affordance looked broken. An
@@ -31,12 +32,19 @@ export interface FileOpenDeps {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Put bytes the page handed us — the data-URL image a thumbnail tap carries — somewhere a viewer can read, and
-	 * answer with the absolute target path. Desktop drops those in `os.tmpdir()`; this device's opener only resolves
-	 * paths on the execution target, so the boot wiring stages them through the transport the "+" picker writes
-	 * with. Omit it and `openImage` answers that this build cannot, like every other missing door here.
+	 * Put bytes the page handed us — the data-URL image a thumbnail tap carries — somewhere the phone's viewer can
+	 * read, and answer with that absolute phone path. The bytes never lived in the workspace (they came from the
+	 * phone), so staging consults the workspace root not at all: an SSH workspace has nowhere local to put them, and
+	 * a proot guest path means nothing to `termux-open` anyway. Omit it and `openImage` answers that this build
+	 * cannot, like every other missing door here.
 	 */
 	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
+	/**
+	 * Open a phone-local path — what `stageImage` produced — with the device's viewer, with no profile mapping: the
+	 * path never passed through the workspace, so there is nothing to map. Omit it and `openImage` answers that this
+	 * build cannot open images.
+	 */
+	openLocalFile?: (absolutePath: string) => void | Promise<void>;
 	/**
 	 * The workspace relative paths resolve against. This must be the same value the rows were shortened against
 	 * (`primaryWorkspaceRoot`), or a tap on `src/a.ts` looks for the file in the wrong place.
@@ -84,10 +92,14 @@ export async function openImage(value: string | undefined, deps: FileOpenDeps): 
 	if (!deps.stageImage) {
 		throw new Error("This build cannot open images: no way to stage a data-URL image where a viewer can read it.");
 	}
-	// Staged files accumulate under `<workspace>/.cline/uploads/open-images/` the way desktop's temp images
-	// accumulate in its tmpdir: a viewer opens them asynchronously, so nothing here may delete one early.
+	if (!deps.openLocalFile) {
+		throw new Error("This build cannot open images: no phone channel to hand a staged path to.");
+	}
+	// Staged files accumulate under Termux's temp directory the way desktop's accumulate in its tmpdir: a viewer
+	// opens them asynchronously, so nothing here may delete one early.
 	const staged = await deps.stageImage(`temp_image_${Date.now()}.${format}`, data);
-	return openPath(staged, { method: "openImage", relativeToRoot: false }, deps);
+	await deps.openLocalFile(staged);
+	return {};
 }
 
 /** Resolve the request to an absolute target path and open it. Exported for tests of the resolution rules. */

@@ -36,7 +36,7 @@ import {
 } from "./agent/provider-config";
 import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createTargetPatchFileSystem, type ApplyPatchExecutorFactory } from "./exec/patch-fs";
-import { createFileOpener } from "./exec/open-file";
+import { createFileOpener, createRawOpener } from "./exec/open-file";
 import { posixPath } from "./exec/shell";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
@@ -375,6 +375,12 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	 * viewer, so it has to run on the phone even when the project lives inside a distro or on another machine.
 	 */
 	let deviceBackend: TermuxRunCommandBackend | null = null;
+	/**
+	 * Writes to Termux's own filesystem, unbound to the workspace root. Phone-local staging needs this: image-tap
+	 * bytes come from the phone, and an SSH workspace's root is a path on another machine, so `termux-open`'s file
+	 * cannot be held to it. Only ever written through `stageImageOnPhone`.
+	 */
+	let termuxFiles: TermuxRunCommandBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
 	/** The loopback transfer route for the active workspace, or null when this target has none. */
@@ -405,6 +411,37 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 					}
 				: {}),
 		};
+	}
+
+	/**
+	 * Where staged image taps go: Termux's temp directory, probed once per host. `TMPDIR` when the shell sets it,
+	 * `$PREFIX/tmp` when it does not — both are the phone's own filesystem, which is where the bytes already are.
+	 */
+	let termuxTempDirCache: string | null = null;
+	async function stageImageOnPhone(fileName: string, data: Uint8Array): Promise<string> {
+		const writer = termuxFiles;
+		if (!writer) {
+			throw new Error("Cannot open the image: no phone channel is attached, so there is nowhere to stage it.");
+		}
+		let dir = termuxTempDirCache;
+		if (!dir) {
+			// Escaped `$`s: the shell needs the literal `${TMPDIR:-$PREFIX/tmp}`, and an unescaped `${…}` here
+			// would be a JavaScript template interpolation instead.
+			const result = await writer.exec({
+				command: `printf %s "\${TMPDIR:-\$PREFIX/tmp}"`,
+				timeoutMs: 10_000,
+			});
+			dir = result.stdout?.trim();
+			if (!dir || result.exitCode !== 0) {
+				throw new Error(
+					`Cannot stage the image: Termux would not say where its temp directory is (exit code ${result.exitCode}).`,
+				);
+			}
+			termuxTempDirCache = dir;
+		}
+		const absolute = posixPath.join(dir, "cline-open-images", fileName);
+		await writer.writeBytes(absolute, data);
+		return absolute;
 	}
 
 	const host: AndroidHost = createAndroidHost({
@@ -445,30 +482,17 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			log: (message) => log("info", `[file] ${message}`),
 		}),
 		// Tapping an image thumbnail hands `FileService/openImage` the page's data URL with no path behind it, so the
-		// bytes get staged where the opener can resolve them: the same transport and directory the "+" picker writes
-		// with, under an `open-images` subfolder. Desktop uses `os.tmpdir()`; this device's viewer only reads the
-		// execution target, and an SSH target would mean copying a picture to a server to open it on the phone —
-		// refused before a byte travels.
-		stageImage: async (fileName: string, data: Uint8Array): Promise<string> => {
-			const active = backend;
-			const root = workspaceRoot;
-			if (!active || !root) {
-				throw new Error(
-					"Cannot open the image: no workspace is attached, so there is nowhere on this device to stage it.",
-				);
-			}
-			if (active.profile.kind === "ssh") {
-				const where = active.profile.ssh?.host ? `on ${active.profile.ssh.host}` : "on the SSH server";
-				throw new Error(`Cannot open the image: the workspace ${root} lives ${where}, not on this phone.`);
-			}
-			const target = uploadTarget();
-			if (!target) {
-				throw new Error("Cannot open the image: this target has no write route.");
-			}
-			const absolute = posixPath.join(root, UPLOAD_DIRECTORY, "open-images", fileName);
-			await target.writeBytes(absolute, data);
-			return absolute;
-		},
+		// bytes get staged on the phone — Termux's temp directory, in an `open-images` subfolder — and opened there.
+		// This is desktop's `os.tmpdir()` arrangement: the bytes came from the phone, an SSH workspace has nowhere
+		// local to put them, and a proot guest path means nothing to the viewer anyway.
+		stageImage: (fileName: string, data: Uint8Array) => stageImageOnPhone(fileName, data),
+		// The staged path is a phone path, so it skips the profile mapping `createFileOpener` applies to workspace
+		// paths: `termux-open` is handed exactly what staging produced.
+		openLocalFile: createRawOpener({
+			backend: () => backend ?? undefined,
+			device: () => deviceBackend ?? backend ?? undefined,
+			log: (message) => log("info", `[file] ${message}`),
+		}),
 		// The `@` menu in the chat input lists this workspace through the same transport every tool call uses, so a
 		// mention resolves to a path the tools can actually open. Read lazily: the router exists before a workspace
 		// does, and until one is attached the menu says there is nothing to search rather than showing an empty tree.
@@ -531,6 +555,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// so it must run on the phone even when the project lives in a distro or on another machine, and a bulk transfer
 		// addresses a distro's container path, which means nothing once you are inside the chroot.
 		const rawTermux = new TermuxRunCommandBackend({ profile, channel: termuxChannel });
+		// Same channel, no workspace-root enforcement: phone-local staging writes land in Termux's temp directory,
+		// which is inside no workspace root — see the `termuxFiles` declaration.
+		termuxFiles = new TermuxRunCommandBackend({ profile, channel: termuxChannel, enforceWorkspace: false });
 		const targetChannel = createTargetChannel(termuxChannel, targetTransport);
 		/**
 		 * The workspace transport with no bulk route of its own: the runner a mover uses to finish its work. An SFTP write
@@ -757,7 +784,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				log("warn", `[mcp] dispose failed: ${String(error)}`);
 			}
 			await host.dispose();
-			for (const target of [backend, deviceBackend]) {
+			for (const target of [backend, deviceBackend, termuxFiles]) {
 				if (!target) {
 					continue;
 				}

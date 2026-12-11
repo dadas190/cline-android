@@ -80,25 +80,49 @@ export function createFileOpener(deps: FileOpenerDeps): (absolutePath: string) =
 			deps.log?.(`refusing to open ${absolutePath}: ${plan.error}`);
 			throw new Error(plan.error);
 		}
-		// The phone runs it, not the workspace: for a distro or a remote host this is the one command that must leave
-		// the transport, because its whole job is to hand a file to Android.
-		const runner = deps.device?.() ?? backend;
-
-		let result;
-		try {
-			result = await runner.exec({ command: plan.command, timeoutMs: OPEN_TIMEOUT_MS });
-		} catch (error) {
-			// Termux refusing the channel (its setup gates) lands here, and its own message is the useful one.
-			throw new Error(`Could not open ${absolutePath}: ${messageOf(error)}`);
-		}
-
-		if (result.exitCode !== 0) {
-			const reason = firstLine(result.stderr) || firstLine(result.stdout) || `exit code ${result.exitCode}`;
-			deps.log?.(`termux-open failed for ${absolutePath}: ${reason}`);
-			throw new Error(`Could not open ${absolutePath}: ${reason}`);
-		}
+		await execOpen(deps.device?.() ?? backend, plan.command, absolutePath, deps.log);
 		deps.log?.(`opened ${plan.shownAs ?? absolutePath}`);
 	};
+}
+
+/**
+ * Open a path that already lives on the phone - a staged image tap - with the device's viewer. No profile mapping:
+ * `termux-open` is handed exactly what it is given, which is what a path the workspace knows nothing about needs.
+ * Desktop's counterpart stages image bytes to its own tmpdir and opens that without consulting the project, and an
+ * SSH workspace has nowhere local to put them anyway, so image taps skip the mapping entirely.
+ */
+export function createRawOpener(deps: FileOpenerDeps): (absolutePath: string) => Promise<void> {
+	return async (absolutePath: string): Promise<void> => {
+		const runner = deps.device?.() ?? deps.backend();
+		if (!runner) {
+			throw new Error(
+				`Cannot open ${absolutePath}: this host has no execution target, and there is no phone channel to open with.`,
+			);
+		}
+		await execOpen(runner, `termux-open ${shq(absolutePath)}`, absolutePath, deps.log);
+	};
+}
+
+/** The one command every opener ends at, with the refusals it must turn into sentences. */
+async function execOpen(
+	runner: ExecutionBackend,
+	command: string,
+	absolutePath: string,
+	log?: FileOpenerDeps["log"],
+): Promise<void> {
+	let result;
+	try {
+		result = await runner.exec({ command, timeoutMs: OPEN_TIMEOUT_MS });
+	} catch (error) {
+		// Termux refusing the channel (its setup gates) lands here, and its own message is the useful one.
+		throw new Error(`Could not open ${absolutePath}: ${messageOf(error)}`);
+	}
+
+	if (result.exitCode !== 0) {
+		const reason = firstLine(result.stderr) || firstLine(result.stdout) || `exit code ${result.exitCode}`;
+		log?.(`termux-open failed for ${absolutePath}: ${reason}`);
+		throw new Error(`Could not open ${absolutePath}: ${reason}`);
+	}
 }
 
 function messageOf(error: unknown): string {

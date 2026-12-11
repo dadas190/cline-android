@@ -149,11 +149,17 @@ export interface BootServiceHooks {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Stages a data-URL image for `FileService/openImage` and answers with the absolute target path (see
+	 * Stages a data-URL image for `FileService/openImage` on the phone (Termux's temp directory — the bytes came
+	 * from the phone, whatever kind of workspace this is) and answers with that absolute phone path (see
 	 * `rpc/services/file-service.ts`). Optional for the same reason as the three above: without it the tap answers
 	 * that this build cannot open images.
 	 */
 	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
+	/**
+	 * Opens a phone-local path with the device's viewer, no profile mapping — see `host.ts`. Optional for the same
+	 * reason: without it the tap answers that this build cannot open images.
+	 */
+	openLocalFile?: (absolutePath: string) => void | Promise<void>;
 	/**
 	 * The execution target the chat input's `@` menu searches, plus the workspace root to search. Read lazily and
 	 * nullable: the router is wired before a workspace exists, and until one does the menu answers why it has
@@ -223,6 +229,7 @@ export function registerBootServices(
 		copyToClipboard,
 		openFile,
 		stageImage,
+		openLocalFile,
 		workspaceListing,
 		uploads,
 		providerListings,
@@ -579,6 +586,7 @@ export function registerBootServices(
 	registerFileService(router, {
 		...(openFile ? { openFile } : {}),
 		...(stageImage ? { stageImage } : {}),
+		...(openLocalFile ? { openLocalFile } : {}),
 		workspaceRoot: () => primaryWorkspaceRoot(store.get()),
 		log: (message) => logger.warn(`[file] ${message}`),
 	});
