@@ -57,11 +57,6 @@ export interface TransferBridge {
 	stage(name: string, dataBase64: string): TransferSlot | null;
 	/** Open a slot for the target to upload into, holding no bytes yet. */
 	receive(): TransferSlot | null;
-	/**
-	 * Open a slot whose pushed body streams straight to `destPath` on disk instead of into memory — the unlimited
-	 * direction. Null when this build cannot serve (no loopback server attached) or from before the callback.
-	 */
-	receiveTo?(destPath: string): TransferSlot | null;
 	/** The uploaded text once the command that pushed it has finished, or null if nothing arrived. */
 	takeText(slot: string): string | null;
 	/** Same, as base64 — for a caller that needs bytes rather than characters. */
@@ -234,8 +229,11 @@ export function bulkFetchScript(slot: TransferSlot, source: string): string {
 		`p=${shq(source)}`,
 		`[ -f "$p" ] || { ${frameError("not_found")}; exit 0; }`,
 		`command -v curl >/dev/null 2>&1 || { ${frameError("unsupported")}; exit 0; }`,
+		// The size is counted before the push so the frame carries a plain variable: frameEmit refuses a field with a
+		// command substitution in it, dynamic content being exactly what a frame must not carry.
+		`n=$(wc -c < "$p" | tr -d '[:space:]')`,
 		`${curlBase(FETCH_MAX_TIME_S)} -o /dev/null -T "$p" ${shq(slot.url)} || { ${frameError("channel_unavailable")}; exit 0; }`,
-		frameEmit([`sent=$(wc -c < "$p" | tr -d '[:space:]')`]),
+		frameEmit([`sent=$n`]),
 	].join("\n");
 }
 

@@ -5,6 +5,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { startHost, type NativeBridge } from "../src/javet-entry";
+import { FRAME_ERROR_PREFIX, FRAME_META_PREFIX } from "../src/exec/shell";
 import type { HostOutbound } from "../src/protocol";
 import type { ClineCoreLike } from "../src/agent/cline-core-adapter";
 import type { CoreCreateOptions } from "../src/agent/core-factory";
@@ -219,5 +220,155 @@ describe("startHost", () => {
 		host.receive(grpcRequest("state", "getExtensionState", {}, "req-after"));
 
 		expect(frames().some((frame) => frame.grpc_response?.request_id === "req-after")).toBe(false);
+	});
+});
+
+/**
+ * The streamed attachment doors: a tap on a filename or a thumbnail reaches the Kotlin bridge through one session
+ * API, and which transport carries the bytes depends on where the workspace lives. These pin that choice — a sink
+ * slot and one curl for Termux and its distros, the streaming sftp fetch for a remote machine, chunked pushes for an
+ * image — against the same fake shell and target the rest of this file uses.
+ */
+describe("tapped attachments stream by workspace kind", () => {
+	/** The sessions the Kotlin side would answer, recording every call the wiring makes. */
+	const makeStreams = (dest = "/data/data/ai.cline.host/files/cline-attachments/tapped.bin") => {
+		const calls: string[] = [];
+		const streams: NonNullable<NativeBridge["attachmentStreams"]> = {
+			begin: (_sessionId, fileName, mime) => {
+				calls.push(`begin:${fileName}:${mime}`);
+				return JSON.stringify({ dest });
+			},
+			sink: (destPath) => {
+				calls.push(`sink:${destPath}`);
+				return JSON.stringify({ slot: "tok", url: "http://127.0.0.1:9/tok", sizeBytes: 0 });
+			},
+			push: (_sessionId, base64) => {
+				calls.push(`push:${base64}`);
+				return "";
+			},
+			end: () => {
+				calls.push("end");
+				return "";
+			},
+			abort: () => {
+				calls.push("abort");
+				return "";
+			},
+		};
+		return { calls, streams };
+	};
+
+	/** A Termux channel that answers every command with the frame the fetch script's curl would have printed. */
+	const fetchShell = (commands: string[], stdout = `${FRAME_META_PREFIX}sent=4\n`) => ({
+		runCommand: async (request: { command: string }) => {
+			commands.push(request.command);
+			return { stdout, stderr: "", exitCode: 0 };
+		},
+	});
+
+	test("a tapped file on Termux streams through a sink slot and closes into the viewer", async () => {
+		const { calls, streams } = makeStreams();
+		const commands: string[] = [];
+		const { native } = makeBridge();
+		const host = await startHost({
+			bridge: { ...native, attachmentStreams: streams },
+			shell: fetchShell(commands),
+			target,
+		});
+
+		host.receive(grpcRequest("FileService", "openFile", { value: `${target.workspaceRoot}/big.bin` }, "req-open"));
+		await waitFor(() => calls.includes("end") || calls.includes("abort"));
+
+		expect(calls[0]).toBe("begin:big.bin:application/octet-stream");
+		expect(calls[1]).toBe("sink:/data/data/ai.cline.host/files/cline-attachments/tapped.bin");
+		expect(commands).toHaveLength(1);
+		expect(commands[0]).toContain("curl");
+		expect(commands[0]).toContain("big.bin");
+		expect(commands[0]).toContain("http://127.0.0.1:9/tok");
+		expect(calls.at(-1)).toBe("end");
+
+		await host.dispose();
+	});
+
+	test("a distro's guest path is translated to its Termux-side location before the curl runs", async () => {
+		const { calls, streams } = makeStreams();
+		const commands: string[] = [];
+		const { native } = makeBridge();
+		const host = await startHost({
+			bridge: { ...native, attachmentStreams: streams },
+			shell: fetchShell(commands),
+			target: { kind: "termux-proot", workspaceRoot: "/root/work", prootDistro: "alpine" },
+		});
+
+		host.receive(grpcRequest("FileService", "openFile", { value: "/root/work/big.bin" }, "req-proot"));
+		await waitFor(() => calls.includes("end") || calls.includes("abort"));
+
+		expect(calls.at(-1)).toBe("end");
+		expect(commands[0]).toContain("containers/alpine/rootfs");
+		expect(commands[0]).toContain("big.bin");
+
+		await host.dispose();
+	});
+
+	test("a tapped file on a remote workspace streams over sftp instead of loopback", async () => {
+		const { calls, streams } = makeStreams();
+		const commands: string[] = [];
+		const fetched: [string, string][] = [];
+		const { native } = makeBridge();
+		const host = await startHost({
+			bridge: { ...native, attachmentStreams: streams },
+			shell: fetchShell(commands),
+			target: { kind: "ssh", workspaceRoot: "/home/u/work", ssh: { host: "example", user: "u" } },
+			sftp: {
+				read: async () => ({ dataBase64: "", sizeBytes: 0 }),
+				write: async () => ({ bytesWritten: 0 }),
+				fetch: async (path: string, dest: string) => {
+					fetched.push([path, dest]);
+					return { bytesWritten: 4 };
+				},
+			},
+		});
+
+		host.receive(grpcRequest("FileService", "openFile", { value: "/home/u/work/big.bin" }, "req-ssh"));
+		await waitFor(() => calls.includes("end") || calls.includes("abort"));
+
+		expect(fetched).toEqual([["/home/u/work/big.bin", "/data/data/ai.cline.host/files/cline-attachments/tapped.bin"]]);
+		// Loopback is never consulted for a remote machine: it cannot dial the phone.
+		expect(commands).toEqual([]);
+		expect(calls.at(-1)).toBe("end");
+
+		await host.dispose();
+	});
+
+	test("a fetch that answers with a framed error aborts the session instead of opening a half file", async () => {
+		const { calls, streams } = makeStreams();
+		const { native } = makeBridge();
+		const host = await startHost({
+			bridge: { ...native, attachmentStreams: streams },
+			shell: { runCommand: async () => ({ stdout: `${FRAME_ERROR_PREFIX}not_found`, stderr: "", exitCode: 0 }) },
+			target,
+		});
+
+		host.receive(grpcRequest("FileService", "openFile", { value: `${target.workspaceRoot}/gone.bin` }, "req-gone"));
+		await waitFor(() => calls.includes("abort"));
+
+		expect(calls.at(-1)).toBe("abort");
+
+		await host.dispose();
+	});
+
+	test("an image tap pushes its own base64 in and closes the same session", async () => {
+		const { calls, streams } = makeStreams();
+		const { native } = makeBridge();
+		const host = await startHost({ bridge: { ...native, attachmentStreams: streams }, shell, target });
+
+		host.receive(grpcRequest("FileService", "openImage", { value: "data:image/png;base64,aGVsbG8=" }, "req-img"));
+		await waitFor(() => calls.includes("end") || calls.includes("abort"));
+
+		expect(calls[0]).toMatch(/^begin:temp_image_\d+\.png:image\/png$/);
+		expect(calls).toContain("push:aGVsbG8=");
+		expect(calls.at(-1)).toBe("end");
+
+		await host.dispose();
 	});
 });

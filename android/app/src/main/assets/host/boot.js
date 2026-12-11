@@ -152,14 +152,6 @@
 			receive: function () {
 				return parseSlot(native.openSlot("read"));
 			},
-			// The streaming direction: a slot whose pushed body lands on disk instead of in memory. Undefined on
-			// app builds from before the callback, and callers fall back to the buffered slot with its ceiling.
-			receiveTo:
-				typeof native.receiveAttachmentSink === "function"
-					? function (destPath) {
-							return parseSlot(native.receiveAttachmentSink(destPath));
-						}
-					: undefined,
 			takeText: function (slot) {
 				return native.takeSlotText(slot);
 			},
