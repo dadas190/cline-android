@@ -92,9 +92,9 @@ export function buildAndroidToolPolicies(
 
 /** Structural mirror of `BasicLogger` from `@cline/shared`. */
 export interface CoreLogger {
-	debug(message: string): void;
-	log(message: string): void;
-	error?(message: string): void;
+	debug(message: string, metadata?: unknown): void;
+	log(message: string, metadata?: unknown): void;
+	error?(message: string, metadata?: unknown): void;
 }
 
 /** Forward one core log line to the host (Logcat through Javet's captured `console`). */
@@ -122,14 +122,48 @@ export interface CoreCreateOptions {
 	capabilities: CoreCapabilities;
 }
 
+/** Cap for one serialized metadata object, so a single diagnostic cannot swallow the log. */
+const METADATA_LOG_LIMIT = 1_500;
+
+/**
+ * The SDK passes structured diagnostics as a second argument (`BasicLogger.debug(message, metadata)`):
+ * a compaction's token counts, budget and skip reasons all live there, never in the message. Logcat is
+ * a string-only channel, and a sink that accepted only the message dropped every one of them — every
+ * `[debug]` line arrived as a label with no numbers, which is why compaction could run badly on a
+ * device and be impossible to diagnose from its logs. Serialize the object onto the line instead.
+ */
+function formatLogMetadata(metadata: unknown): string {
+	if (metadata === undefined || metadata === null) {
+		return "";
+	}
+	let serialized: string;
+	try {
+		// The replacer keeps `error: new Error(...)` metadata readable: JSON.stringify would
+		// otherwise flatten every Error to `{}`, the one payload most worth seeing.
+		serialized =
+			typeof metadata === "string"
+				? metadata
+				: (JSON.stringify(metadata, (_key, value) =>
+					value instanceof Error ? `${value.name}: ${value.message}` : value,
+			  ) ?? String(metadata));
+	} catch {
+		// Circular or otherwise unserializable: the string form is still better than losing the line.
+		serialized = String(metadata);
+	}
+	if (serialized.length > METADATA_LOG_LIMIT) {
+		serialized = `${serialized.slice(0, METADATA_LOG_LIMIT)}…[truncated ${serialized.length - METADATA_LOG_LIMIT} chars]`;
+	}
+	return ` ${serialized}`;
+}
+
 function toCoreLogger(sink?: CoreLogSink): CoreLogger | undefined {
 	if (!sink) {
 		return undefined;
 	}
 	return {
-		debug: (message) => sink(`[debug] ${message}`),
-		log: (message) => sink(message),
-		error: (message) => sink(`[error] ${message}`),
+		debug: (message, metadata) => sink(`[debug] ${message}${formatLogMetadata(metadata)}`),
+		log: (message, metadata) => sink(`${message}${formatLogMetadata(metadata)}`),
+		error: (message, metadata) => sink(`[error] ${message}${formatLogMetadata(metadata)}`),
 	};
 }
 

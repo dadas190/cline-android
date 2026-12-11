@@ -199,6 +199,27 @@ describe("buildCoreCreateOptions", () => {
 		expect("logger" in withoutSink).toBe(false);
 	});
 
+	it("carries the SDK's structured log metadata onto the sink line", () => {
+		// The SDK logs its compaction diagnostics as `debug(message, metadata)`; a sink that only took the
+		// message turned every one of them into a label with no numbers, which is why compaction could run
+		// badly on a device and be impossible to diagnose from its logs.
+		const { interactions, executors } = setup();
+		const lines: string[] = [];
+		const withSink = buildCoreCreateOptions({ executors, interactions, log: (message) => lines.push(message) });
+		withSink.logger?.log("Context compaction completed", { strategy: "agentic", tokensSaved: 1200 });
+		withSink.logger?.debug("Context compaction diagnostics", { requestInputTokens: 9000 });
+		withSink.logger?.error?.("Failed to persist session compaction state", { error: new Error("disk full") });
+		expect(lines[0]).toBe('Context compaction completed {"strategy":"agentic","tokensSaved":1200}');
+		expect(lines[1]).toBe('[debug] Context compaction diagnostics {"requestInputTokens":9000}');
+		expect(lines[2]).toContain("[error] Failed to persist session compaction state");
+		expect(lines[2]).toContain("disk full");
+
+		// A cyclic metadata object must not throw into the SDK's logging call.
+		const cyclic: Record<string, unknown> = {};
+		cyclic.self = cyclic;
+		expect(() => withSink.logger?.debug("cyclic", cyclic)).not.toThrow();
+	});
+
 	it("lets a caller override a policy without dropping the wildcard", () => {
 		const { interactions, executors } = setup();
 		const options = buildCoreCreateOptions({
