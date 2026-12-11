@@ -4,7 +4,6 @@ import android.util.Log
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -96,7 +95,7 @@ class McpOAuthListener {
 		var lastError: Exception? = null
 		for (port in ports) {
 			try {
-				bound = Listening(id, ServerSocket(port, 4, InetAddress.getByName(LOOPBACK)), callbackPath, expectedState)
+				bound = Listening(id, LoopbackSockets.bind(port, 4), callbackPath, expectedState)
 				break
 			} catch (error: Exception) {
 				lastError = error
@@ -110,7 +109,7 @@ class McpOAuthListener {
 		}
 		val listening = bound
 		listeners[id] = listening
-		Log.i(TAG, "$id: listening on http://$LOOPBACK:${listening.server.localPort}$callbackPath")
+		Log.i(TAG, "$id: listening on http://${LoopbackSockets.LOOPBACK}:${listening.server.localPort}$callbackPath")
 		workers.execute { acceptLoop(listening) }
 
 		if (timeoutMs > 0) {
@@ -165,7 +164,7 @@ class McpOAuthListener {
 	private fun handle(listening: Listening, connection: Socket) {
 		try {
 			val peer = connection.inetAddress
-			if (peer == null || !peer.isLoopbackAddress) {
+			if (!LoopbackSockets.isLoopback(peer)) {
 				Log.w(TAG, "${listening.id}: refused a redirect from ${peer?.hostAddress}")
 				return
 			}
@@ -292,7 +291,6 @@ class McpOAuthListener {
 
 	private companion object {
 		private const val TAG = "ClineMcpOAuth"
-		private const val LOOPBACK = "127.0.0.1"
 		private const val DEFAULT_CALLBACK_PATH = "/mcp/oauth/callback"
 
 		/** Only used when JS asks for no budget; its own wait is five minutes and it always asks. */

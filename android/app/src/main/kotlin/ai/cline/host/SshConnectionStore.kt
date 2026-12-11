@@ -15,7 +15,8 @@ class SshConnectionStore(context: Context) {
 	private val prefs = context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
 	/** In the order the user added them; the newest goes on top because that is the one they just made. */
-	fun all(): List<SshConnection> = readList(prefs.getString(CONNECTIONS_KEY, null))
+	fun all(): List<SshConnection> =
+		JsonRecords.list(prefs.getString(CONNECTIONS_KEY, null), TAG, "saved ssh connections", SshConnection::fromJson)
 
 	fun get(id: String): SshConnection? = all().firstOrNull { it.id == id }
 
@@ -40,19 +41,6 @@ class SshConnectionStore(context: Context) {
 		}
 		prefs.edit().putString(CONNECTIONS_KEY, JSONArray(remaining.map { it.toJson() }).toString()).apply()
 		return true
-	}
-
-	private fun readList(json: String?): List<SshConnection> {
-		if (json.isNullOrBlank()) {
-			return emptyList()
-		}
-		return try {
-			val array = JSONArray(json)
-			(0 until array.length()).mapNotNull { SshConnection.fromJson(array.optJSONObject(it)) }
-		} catch (error: Exception) {
-			android.util.Log.w(TAG, "saved ssh connections are not readable: ${error.message}")
-			emptyList()
-		}
 	}
 
 	companion object {

@@ -232,37 +232,11 @@ class NativeSshCommandClient(
 		executor.shutdownNow()
 	}
 
-	/** What the host asked for, or why it cannot run. Never throws: a malformed request is an error string, not an exception. */
-	private class Prepared(val command: String, val timeoutMs: Long, val error: String?)
-
-	private fun prepare(requestJson: String): Prepared {
-		val request = try {
-			JSONObject(requestJson)
-		} catch (error: Exception) {
-			return Prepared("", 0, "malformed command request: ${error.message}")
-		}
-		val command = request.optString("command", "")
-		if (command.isEmpty()) {
-			return Prepared("", 0, "command request had no command")
-		}
-		// The ssh transport folds cwd and env into the script itself, so this normally adds nothing. It is here for a
-		// caller that hands them as fields instead — which is what Termux's channel does — because dropping them would
-		// run the command in the login directory rather than the workspace the agent believes it is in.
-		val script = buildString {
-			request.optJSONObject("env")?.let { env ->
-				env.keys().forEach { key ->
-					append("export ").append(key).append("=").append(TermuxRunCommandClient.shq(env.optString(key))).append("; ")
-				}
-			}
-			request.optString("cwd").takeIf { it.isNotEmpty() }?.let { cwd ->
-				append("cd ").append(TermuxRunCommandClient.shq(cwd)).append(" || exit ").append(CWD_UNREACHABLE_EXIT).append("; ")
-			}
-			append(command)
-		}
-		return Prepared(script, request.optLong("timeoutMs", TermuxRunCommandClient.DEFAULT_TIMEOUT_MS.toLong()), null)
-	}
-
-	private companion object {
+	/**
+	 * `internal` rather than `private` so [CommandClientTest] can pin the composition without an ssh server to talk to;
+	 * nothing outside this module can see it either way.
+	 */
+	internal companion object {
 		const val TAG = "ClineSshCommands"
 
 		/** Separate from the command tag so `logcat -s ClineSftp` answers "how fast did that file move?". */
@@ -270,6 +244,43 @@ class NativeSshCommandClient(
 
 		/** Matches `CWD_UNREACHABLE_EXIT` in the host's transport: "this workspace path is wrong". */
 		const val CWD_UNREACHABLE_EXIT = 68
+
+		/** What the host asked for, or why it cannot run. Never throws: a malformed request is an error string, not an exception. */
+		internal class Prepared(val command: String, val timeoutMs: Long, val error: String?)
+
+		/**
+		 * The request JSON into the script that will run — or the sentence saying why it cannot run.
+		 *
+		 * Stateless, so it lives in the companion: this is the whole composition contract of a remote command (cwd and
+		 * env folded in, every interpolation quoted exactly once), and the one part of this client that can be verified
+		 * without an ssh server to talk to.
+		 */
+		internal fun prepare(requestJson: String): Prepared {
+			val request = try {
+				JSONObject(requestJson)
+			} catch (error: Exception) {
+				return Prepared("", 0, "malformed command request: ${error.message}")
+			}
+			val command = request.optString("command", "")
+			if (command.isEmpty()) {
+				return Prepared("", 0, "command request had no command")
+			}
+			// The ssh transport folds cwd and env into the script itself, so this normally adds nothing. It is here for a
+			// caller that hands them as fields instead — which is what Termux's channel does — because dropping them would
+			// run the command in the login directory rather than the workspace the agent believes it is in.
+			val script = buildString {
+				request.optJSONObject("env")?.let { env ->
+					env.keys().forEach { key ->
+						append("export ").append(key).append("=").append(TermuxRunCommandClient.shq(env.optString(key))).append("; ")
+					}
+				}
+				request.optString("cwd").takeIf { it.isNotEmpty() }?.let { cwd ->
+					append("cd ").append(TermuxRunCommandClient.shq(cwd)).append(" || exit ").append(CWD_UNREACHABLE_EXIT).append("; ")
+				}
+				append(command)
+			}
+			return Prepared(script, request.optLong("timeoutMs", TermuxRunCommandClient.DEFAULT_TIMEOUT_MS.toLong()), null)
+		}
 
 		/** The payload JS reads back; `truncated` only appears when output was actually cut. */
 		private fun SshCommandResult.toJson(): String {

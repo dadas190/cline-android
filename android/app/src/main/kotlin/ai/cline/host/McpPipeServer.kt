@@ -3,10 +3,8 @@ package ai.cline.host
 import android.util.Log
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
@@ -55,7 +53,6 @@ class McpPipeServer {
 	}
 
 	private val pipes = ConcurrentHashMap<String, Pipe>()
-	private val random = SecureRandom()
 
 	/** Hands bytes / the close back to JS. Set by [ClineHostEngine] once a runtime exists to call into. */
 	@Volatile
@@ -72,8 +69,8 @@ class McpPipeServer {
 	fun open(id: String): String {
 		close(id)
 		return try {
-			val listening = ServerSocket(0, 4, InetAddress.getByName(LOOPBACK))
-			val pipe = Pipe(id, listening, token())
+			val listening = LoopbackSockets.bind(0, 4)
+			val pipe = Pipe(id, listening, LoopbackSockets.token(TOKEN_BYTES))
 			pipes[id] = pipe
 			Thread({ acceptLoop(pipe) }, "cline-mcp-$id").apply {
 				isDaemon = true
@@ -128,7 +125,7 @@ class McpPipeServer {
 		}
 		try {
 			val peer = connection.inetAddress
-			if (peer == null || !peer.isLoopbackAddress) {
+			if (!LoopbackSockets.isLoopback(peer)) {
 				Log.w(TAG, "${pipe.id}: refused a dial-in from ${peer?.hostAddress}")
 				return
 			}
@@ -174,12 +171,6 @@ class McpPipeServer {
 		}
 	}
 
-	private fun token(): String {
-		val bytes = ByteArray(TOKEN_BYTES)
-		random.nextBytes(bytes)
-		return bytes.joinToString("") { "%02x".format(it) }
-	}
-
 	/**
 	 * Read the token line without a [java.io.BufferedReader], which would swallow the protocol bytes that follow it into
 	 * its own buffer and hand the JSON-RPC stream to nobody.
@@ -204,7 +195,6 @@ class McpPipeServer {
 
 	private companion object {
 		private const val TAG = "ClineMcpPipe"
-		private const val LOOPBACK = "127.0.0.1"
 
 		/**
 		 * The JDK codec rather than `android.util.Base64`. Both exist on device (`minSdk` 26), but only this one works in a

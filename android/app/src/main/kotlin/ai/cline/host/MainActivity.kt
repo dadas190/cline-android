@@ -825,7 +825,7 @@ class MainActivity : AppCompatActivity() {
 		val requested = intent?.getStringExtra("cline_probe") ?: return
 		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {
 			Log.w(TAG, "cline_probe ignored: not a debuggable build")
-			return;
+			return
 		}
 		// Named probes because `adb shell am start --es ...` re-parses its arguments through the
 		// device shell, which mangles any script with parentheses in it. Anything else is passed
@@ -858,7 +858,7 @@ class MainActivity : AppCompatActivity() {
 		Log.i(TAG, "host probe requested: $probe")
 		if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {
 			Log.w(TAG, "cline_host_probe ignored: not a debuggable build")
-			return;
+			return
 		}
 		android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
 			engine?.debugProbe(probe)

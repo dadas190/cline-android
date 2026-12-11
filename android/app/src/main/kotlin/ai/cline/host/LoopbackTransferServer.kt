@@ -1,15 +1,13 @@
 package ai.cline.host
 
-import android.util.Base64
 import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 
@@ -47,7 +45,6 @@ class LoopbackTransferServer {
 	}
 
 	private val slots = ConcurrentHashMap<String, Slot>()
-	private val random = SecureRandom()
 
 	@Volatile private var server: ServerSocket? = null
 	@Volatile private var acceptThread: Thread? = null
@@ -63,7 +60,7 @@ class LoopbackTransferServer {
 	 */
 	fun stage(name: String, base64: String): String {
 		val bytes = try {
-			Base64.decode(base64, Base64.DEFAULT)
+			DECODER.decode(base64)
 		} catch (error: IllegalArgumentException) {
 			return errorJson("the payload was not valid base64")
 		}
@@ -82,7 +79,7 @@ class LoopbackTransferServer {
 	/** The uploaded body as base64, for a caller that needs bytes rather than characters. */
 	fun takeBase64(slot: String): String {
 		val bytes = takeBytes(slot) ?: return ""
-		return Base64.encodeToString(bytes, Base64.NO_WRAP)
+		return ENCODER.encodeToString(bytes)
 	}
 
 	/** Stop answering this token. The host calls it the moment the command that used it returns. */
@@ -107,7 +104,7 @@ class LoopbackTransferServer {
 
 	private fun putSlot(slot: Slot, name: String): String {
 		purgeExpired()
-		val token = token()
+		val token = LoopbackSockets.token(TOKEN_BYTES)
 		slots[token] = slot
 		val listener = ensureStarted() ?: return errorJson("could not start the transfer listener on loopback")
 		return JSONObject()
@@ -115,7 +112,7 @@ class LoopbackTransferServer {
 			// The name is only for the far side's temp file and its log lines. It never goes in the URL, so a filename
 			// carrying a quote or a path cannot change what the target's curl is asked to do.
 			.put("name", name)
-			.put("url", "http://127.0.0.1:${listener.localPort}/$token")
+			.put("url", "http://${LoopbackSockets.LOOPBACK}:${listener.localPort}/$token")
 			.put("sizeBytes", slot.staged?.size ?: 0)
 			.toString()
 	}
@@ -125,13 +122,13 @@ class LoopbackTransferServer {
 		server?.let { return if (it.isClosed) null else it }
 		if (stopping) return null
 		return try {
-			val opened = ServerSocket(0, 16, InetAddress.getByName(LOOPBACK))
+			val opened = LoopbackSockets.bind(0, 16)
 			server = opened
 			acceptThread = Thread({ acceptLoop(opened) }, "cline-transfer").apply {
 				isDaemon = true
 				start()
 			}
-			Log.i(TAG, "transfer listener on 127.0.0.1:${opened.localPort}")
+			Log.i(TAG, "transfer listener on ${LoopbackSockets.LOOPBACK}:${opened.localPort}")
 			opened
 		} catch (error: IOException) {
 			Log.w(TAG, "cannot bind a loopback listener; bulk transfers are unavailable", error)
@@ -162,7 +159,7 @@ class LoopbackTransferServer {
 
 	private fun serve(connection: Socket) {
 		val peer = connection.inetAddress
-		if (peer == null || !peer.isLoopbackAddress) {
+		if (!LoopbackSockets.isLoopback(peer)) {
 			Log.w(TAG, "refused transfer request from ${peer?.hostAddress}: not loopback")
 			return
 		}
@@ -226,12 +223,6 @@ class LoopbackTransferServer {
 		for ((token, slot) in slots) {
 			if (slot.expiresAtMs < now) slots.remove(token)
 		}
-	}
-
-	private fun token(): String {
-		val bytes = ByteArray(12)
-		random.nextBytes(bytes)
-		return bytes.joinToString("") { "%02x".format(it) }
 	}
 
 	/**
@@ -298,7 +289,17 @@ class LoopbackTransferServer {
 
 	private companion object {
 		const val TAG = "ClineTransfer"
-		const val LOOPBACK = "127.0.0.1"
+
+		/**
+		 * The JDK codec rather than `android.util.Base64`, for the reason [McpPipeServer] documents: `android.util.Base64`
+		 * is a stub in the unit-test android.jar, so slot bytes would be vacuous in a test. The decoder is the tolerant
+		 * MIME variant (what `Base64.DEFAULT` meant); the encoder does not wrap lines (what `Base64.NO_WRAP` meant).
+		 */
+		private val ENCODER: Base64.Encoder = Base64.getEncoder()
+		private val DECODER: Base64.Decoder = Base64.getMimeDecoder()
+
+		/** Slot tokens are 12 random bytes, hex-encoded: unguessable, and short enough to ride in a URL. */
+		private const val TOKEN_BYTES = 12
 		/** Long enough for a slow target to start curl, short enough that a forgotten token stops being an offer. */
 		const val SLOT_TTL_MS = 60_000L
 		const val SOCKET_TIMEOUT_MS = 30_000
