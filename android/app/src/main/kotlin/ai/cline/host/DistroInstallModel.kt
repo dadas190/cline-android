@@ -80,9 +80,9 @@ object DistroInstallModel {
 		return buildString {
 			append("proot-distro install ")
 			if (name.isNotEmpty()) {
-				append("-n ").append(TermuxRunCommandClient.shq(name)).append(' ')
+				append("-n ").append(shq(name)).append(' ')
 			}
-			append(TermuxRunCommandClient.shq(image.trim()))
+			append(shq(image.trim()))
 		}
 	}
 

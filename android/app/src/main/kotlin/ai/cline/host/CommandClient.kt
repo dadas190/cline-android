@@ -271,15 +271,15 @@ class NativeSshCommandClient(
 			val script = buildString {
 				request.optJSONObject("env")?.let { env ->
 					env.keys().forEach { key ->
-						append("export ").append(key).append("=").append(TermuxRunCommandClient.shq(env.optString(key))).append("; ")
+						append("export ").append(key).append("=").append(shq(env.optString(key))).append("; ")
 					}
 				}
 				request.optString("cwd").takeIf { it.isNotEmpty() }?.let { cwd ->
-					append("cd ").append(TermuxRunCommandClient.shq(cwd)).append(" || exit ").append(CWD_UNREACHABLE_EXIT).append("; ")
+					append("cd ").append(shq(cwd)).append(" || exit ").append(CWD_UNREACHABLE_EXIT).append("; ")
 				}
 				append(command)
 			}
-			return Prepared(script, request.optLong("timeoutMs", TermuxRunCommandClient.DEFAULT_TIMEOUT_MS.toLong()), null)
+			return Prepared(script, request.optLong("timeoutMs", DEFAULT_COMMAND_TIMEOUT_MS), null)
 		}
 
 		/** The payload JS reads back; `truncated` only appears when output was actually cut. */
@@ -295,3 +295,15 @@ class NativeSshCommandClient(
 		}
 	}
 }
+
+/**
+ * Quote a string for POSIX shells: `it's` becomes `'it'\''s'`.
+ *
+ * Shared by every [CommandClient] that folds caller-supplied values into a script line, and by
+ * the screens that compose probe commands. It lived on Termux's client until the Termux path was
+ * removed; [NativeSshCommandClient.prepare] and [LocalProotCommandClient] go through it now.
+ */
+internal fun shq(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+/** The default command budget in milliseconds — the number every client falls back to. */
+internal const val DEFAULT_COMMAND_TIMEOUT_MS = 30_000L

@@ -1,0 +1,13 @@
+This directory contains vendored third-party binaries.
+
+proot v5.5.0 (25dc6a3134891f98a79f57ce1c2c1b23ff15cad1)
+  Copyright the proot authors. Licensed GPL-2.0-or-later (see
+  proot-COPYING-GPL2). Source: https://github.com/proot-me/proot (tag v5.5.0).
+  The app runs it as a separate exec'd process from filesDir; it is not
+  linked into the app. Rebuild with tools/proot/build.sh.
+
+libtalloc 2.5.0 (statically linked into the proot binary above)
+  Copyright the Samba Team. Licensed LGPL-3.0-or-later (see talloc-LICENSE).
+  Source: https://download.samba.org/pub/talloc/talloc-2.5.0.tar.gz (sha256 912afa237510ae542a7733998eb18a12bcda35ab6729c8e2ddb43e8d0ebab007).
+
+Build environment: NDK 28.2.13676358, target API 26. See BUILD-INFO.

@@ -47,7 +47,7 @@ class DistroInstallModelTest {
 		// anyway, because validation is the part that changes over time and quoting is the layer that should not have to be
 		// right for a wrong value to stay harmless. Both halves are pinned here.
 		assertTrue(DistroInstallModel.problem("alpine:latest", "david's-box") != null)
-		assertEquals("'it'\\''s'", TermuxRunCommandClient.shq("it's"))
+		assertEquals("'it'\\''s'", shq("it's"))
 	}
 
 	@Test

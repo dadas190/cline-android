@@ -168,6 +168,14 @@ dependencies {
 	implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
 	/**
+	 * Tarball extraction for the in-app distro store ([DistroStore]): curated rootfs archives are
+	 * `.tar.gz`, and the Docker-OCI puller behind [DistroSearchModel] will need the same tar
+	 * reader for image layers. The gzip/tar paths used here are pure Java with no transitive
+	 * dependencies; XZ support (if a curated source ever needs it) would add `org.tukaani:xz`.
+	 */
+	implementation("org.apache.commons:commons-compress:1.26.1")
+
+	/**
 	 * Unit tests for the loopback pipe server (`McpPipeServerTest`).
 	 *
 	 * `org.json` is here because `McpPipeServer` builds its `{port, token}` answer with `JSONObject`, and the copy in the

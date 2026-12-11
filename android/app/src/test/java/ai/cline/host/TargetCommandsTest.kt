@@ -47,7 +47,7 @@ class TargetCommandsTest {
 		assertEquals(script, unquote(wrapped.removePrefix(prefix)))
 	}
 
-	/** Undo [TermuxRunCommandClient.shq]: the outer quotes come off and every `'\''` becomes one `'`. */
+	/** Undo [shq]: the outer quotes come off and every `'\''` becomes one `'`. */
 	private fun unquote(value: String): String {
 		assertTrue("a wrapped script is always single-quoted: $value", value.startsWith("'") && value.endsWith("'"))
 		return value.substring(1, value.length - 1).replace("'\\''", "'")
@@ -134,7 +134,7 @@ class TargetCommandsTest {
 	fun theHostSideQuotingIsExactlyTheShellEscape() {
 		// `shq` is the single quoting primitive every composed script goes through, so a bug in it is a bug in all of
 		// them at once — pinned directly, not only through rendered scripts.
-		assertEquals("'plain'", TermuxRunCommandClient.shq("plain"))
+		assertEquals("'plain'", shq("plain"))
 		assertEquals("'it'\\''s'", TermuxRunCommandClient.shq("it's"))
 		assertEquals("''", TermuxRunCommandClient.shq(""))
 		// The composition of the two: quote the escape and it is still one argument.

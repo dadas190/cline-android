@@ -196,7 +196,5 @@ object TargetCommands {
 		}
 		return trimmed.substringBeforeLast('/').ifEmpty { "/" }
 	}
-
-	private fun shq(value: String): String = TermuxRunCommandClient.shq(value)
 }
 

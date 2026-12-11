@@ -11,3 +11,6 @@ local.properties
 # Staged build artifacts live under app/build/generated/assets (see the Sync tasks in
 # app/build.gradle.kts), which `build/` already ignores. Nothing generated may sit inside
 # src/main/assets — a committed file there can be deleted by a Sync task.
+
+# proot cross-build cache (tools/proot/build.sh)
+tools/proot/.cache/

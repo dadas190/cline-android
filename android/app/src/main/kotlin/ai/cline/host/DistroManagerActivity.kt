@@ -734,7 +734,7 @@ class DistroManagerActivity : AppCompatActivity() {
 			)
 			.setPositiveButton("Copy the command") { _, _ ->
 				handOver(
-					"proot-distro remove " + TermuxRunCommandClient.shq(distro),
+					"proot-distro remove " + shq(distro),
 					"Copied. Run it in Termux to delete $distro, then come back — this list refreshes itself.",
 				)
 			}

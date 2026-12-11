@@ -79,7 +79,7 @@ object DistroSearchModel {
 		if (problem(query) != null) {
 			return null
 		}
-		return "proot-distro search --quiet --limit $REQUEST_LIMIT -- ${TermuxRunCommandClient.shq(query.trim())}"
+		return "proot-distro search --quiet --limit $REQUEST_LIMIT -- ${shq(query.trim())}"
 	}
 
 	/**

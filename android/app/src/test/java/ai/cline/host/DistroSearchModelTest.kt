@@ -41,7 +41,7 @@ class DistroSearchModelTest {
 		for (query in listOf("rust", "a'; reboot; '", "\$(whoami)", "--limit 1 x")) {
 			assertEquals(
 				"proot-distro search --quiet --limit ${DistroSearchModel.REQUEST_LIMIT} -- " +
-					TermuxRunCommandClient.shq(query),
+					shq(query),
 				DistroSearchModel.commandFor(query),
 			)
 		}

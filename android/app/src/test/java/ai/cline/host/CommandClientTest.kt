@@ -20,7 +20,7 @@ class CommandClientTest {
 		val prepared = NativeSshCommandClient.prepare("""{"command":"ls -la"}""")
 		assertNull(prepared.error)
 		assertEquals("ls -la", prepared.command)
-		assertEquals(TermuxRunCommandClient.DEFAULT_TIMEOUT_MS.toLong(), prepared.timeoutMs)
+		assertEquals(DEFAULT_COMMAND_TIMEOUT_MS, prepared.timeoutMs)
 	}
 
 	@Test
