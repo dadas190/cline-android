@@ -20,7 +20,7 @@ import {
 } from "../src/rpc/services/file-upload";
 import type { HostInbound, HostOutbound } from "../src/protocol";
 
-const ROOT = "/data/data/com.termux/files/home/proj";
+const ROOT = "/data/data/ai.cline.host/files/proj";
 const UPLOAD_DIR = `${ROOT}/${UPLOAD_DIRECTORY}`;
 
 describe("sanitizeUploadName", () => {

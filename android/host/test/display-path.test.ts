@@ -16,7 +16,7 @@ import {
 } from "../src/agent/display-path";
 import { buildToolRow, toolRowPayload } from "../src/agent/tool-row";
 
-const ROOT = "/data/data/com.termux/files/home/proj";
+const ROOT = "/data/data/ai.cline.host/files/proj";
 
 describe("toDisplayPath", () => {
 	it("shortens a path inside the workspace to the part a phone screen can show", () => {
@@ -24,8 +24,8 @@ describe("toDisplayPath", () => {
 	});
 
 	it("leaves a path outside the workspace absolute, so it does not look like a project file", () => {
-		expect(toDisplayPath("/data/data/com.termux/files/home/AGENTS.md", ROOT)).toBe(
-			"/data/data/com.termux/files/home/AGENTS.md",
+		expect(toDisplayPath("/data/data/ai.cline.host/files/AGENTS.md", ROOT)).toBe(
+			"/data/data/ai.cline.host/files/AGENTS.md",
 		);
 	});
 

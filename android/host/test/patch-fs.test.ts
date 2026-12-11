@@ -12,7 +12,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ShellChannel } from "../src/exec/channel";
 import { createTargetPatchFileSystem } from "../src/exec/patch-fs";
-import { TermuxRunCommandBackend } from "../src/exec/termux";
+import { ShellChannelBackend } from "../src/exec/shell-backend";
 import type { ExecutionTargetProfile } from "../src/exec/types";
 import { makeBackend, TEST_WORKSPACE } from "./support/harness";
 import { FakeTarget } from "./support/minishell";
@@ -23,12 +23,12 @@ function decode(bytes: Uint8Array | undefined): string {
 	return bytes === undefined ? "" : new TextDecoder().decode(bytes);
 }
 
-/** A target whose shell answers nonzero to everything, the way a read-only mount or a dead Termux does. */
-function brokenBackend(): TermuxRunCommandBackend {
+/** A target whose shell answers nonzero to everything, the way a read-only mount or a dead target does. */
+function brokenBackend(): ShellChannelBackend {
 	const profile: ExecutionTargetProfile = {
 		id: "broken",
 		name: "Broken (test)",
-		kind: "termux",
+		kind: "proot",
 		workspaceRoot: TEST_WORKSPACE,
 		createdAtMs: 0,
 		updatedAtMs: 0,
@@ -37,7 +37,7 @@ function brokenBackend(): TermuxRunCommandBackend {
 		name: "broken",
 		run: async () => ({ stdout: "", stderr: "Read-only file system", exitCode: 1 }),
 	};
-	return new TermuxRunCommandBackend({ profile, channel });
+	return new ShellChannelBackend({ profile, channel });
 }
 
 describe("createTargetPatchFileSystem", () => {
@@ -90,16 +90,16 @@ describe("createTargetPatchFileSystem", () => {
 
 	it("refuses anything outside the workspace before composing a command", async () => {
 		const target = new FakeTarget();
-		target.write("/data/data/com.termux/files/home/.ssh/authorized_keys", "ssh-ed25519 AAAA\n");
+		target.write("/root/other/authorized_keys", "ssh-ed25519 AAAA\n");
 		const patchFs = createTargetPatchFileSystem(makeBackend(target));
 
-		await expect(patchFs.readFile("/data/data/com.termux/files/home/.ssh/authorized_keys")).rejects.toThrow(
+		await expect(patchFs.readFile("/root/other/authorized_keys")).rejects.toThrow(
 			/outside the workspace root/,
 		);
 		await expect(patchFs.remove("/etc/passwd")).rejects.toThrow(/outside the workspace root/);
 		await expect(patchFs.mkdirp("/data/local/tmp")).rejects.toThrow(/outside the workspace root/);
 
-		// Rejected here rather than in the target: nothing was ever sent to Termux.
+		// Rejected here rather than in the target: nothing was ever sent to the target.
 		expect(target.execCalls).toBe(0);
 	});
 

@@ -1,19 +1,19 @@
 /**
- * Behavioural tests for Termux reads. These do not assert on command strings —
+ * Behavioural tests for shell-channel reads. These do not assert on command strings —
  * they run the composed scripts through `FakeTarget`, a POSIX-subset
  * interpreter, so quoting bugs and off-by-one ranges fail here rather than on a
  * device.
  */
 
 import { describe, expect, test } from "bun:test";
-import { TermuxRunCommandBackend } from "../src/exec/termux";
+import { ShellChannelBackend } from "../src/exec/shell-backend";
 import { ExecutionTargetError } from "../src/exec/types";
 import { FakeTarget } from "./support/minishell";
 import { TEST_WORKSPACE, makeBackend } from "./support/harness";
 
 const SAMPLE = "line one\nline two\nline three\n";
 
-describe("TermuxRunCommandBackend.exec", () => {
+describe("ShellChannelBackend.exec", () => {
 	test("returns stdout, exit code and duration for a plain command", async () => {
 		const target = new FakeTarget();
 		const backend = makeBackend(target);
@@ -36,12 +36,12 @@ describe("TermuxRunCommandBackend.exec", () => {
 		expect(result.stdout.trim()).toBe("here");
 	});
 
-	test("surfaces a refusal from Termux as channel_unavailable", async () => {
-		const refused = new TermuxRunCommandBackend({
+	test("surfaces a refused command as channel_unavailable", async () => {
+		const refused = new ShellChannelBackend({
 			profile: {
 				id: "t",
-				name: "Termux",
-				kind: "termux",
+				name: "Distro",
+				kind: "proot",
 				workspaceRoot: "/",
 				createdAtMs: 0,
 				updatedAtMs: 0,
@@ -58,7 +58,7 @@ describe("TermuxRunCommandBackend.exec", () => {
 	});
 });
 
-describe("TermuxRunCommandBackend.readText", () => {
+describe("ShellChannelBackend.readText", () => {
 	test("reads a whole file and reports the line count", async () => {
 		const target = new FakeTarget();
 		target.write(`${TEST_WORKSPACE}/notes.md`, SAMPLE);

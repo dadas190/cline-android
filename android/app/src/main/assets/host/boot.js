@@ -109,59 +109,9 @@
 
 	const workspaceTransport = createWorkspaceTransport();
 
-	/** Run a shell request where the project lives: Termux, its distro, or the configured SSH host. */
+	/** Run a shell request where the project lives: an in-app distro guest, or the configured SSH host. */
 	function runProjectCommand(request) {
 		return runCommand(workspaceTransport.wrap(request));
-	}
-
-	/* ---------------------------------------------------------------- bulk transfer
-
-	 * A file that travels through the command channel travels as base64 inside shell commands: one RUN_COMMAND per
-	 * ~72 KiB, strictly sequential, so an 8 MB attachment was over a hundred round trips of visible nothing. The app can
-	 * instead hold the bytes on 127.0.0.1 and let the target's own curl take them in one command (LoopbackTransferServer.kt
-	 * on one side, exec/transfer.ts on the other). This is the seam between them.
-	 *
-	 * Every call answers synchronously — registering a slot and reading back bytes that already arrived are local work —
-	 * which is what lets the fs shim's synchronous reads use it too. The method names must match the JavetCallbackContext
-	 * names in ClineNativeBridge.kt exactly; an absent one means an app build with no listener, and the host keeps
-	 * chunking rather than failing. Pinned by test/boot-host-options.test.ts.
-	 */
-	function parseSlot(json) {
-		try {
-			const parsed = JSON.parse(json);
-			// Kotlin answers `{error}` when it could not stage (bad base64, oversized, or no listener could be bound).
-			if (!parsed || parsed.error || !parsed.slot || !parsed.url) return null;
-			return parsed;
-		} catch (error) {
-			return null;
-		}
-	}
-
-	function createTransferBridge() {
-		const names = ["stageBytes", "openSlot", "takeSlotText", "takeSlotBase64", "dropSlot"];
-		for (const name of names) {
-			if (typeof native[name] !== "function") {
-				native.log("warn", "[boot] no transfer listener in this app build (" + name + " absent); large files will chunk through commands");
-				return undefined;
-			}
-		}
-		return {
-			stage: function (name, dataBase64) {
-				return parseSlot(native.stageBytes(name, dataBase64));
-			},
-			receive: function () {
-				return parseSlot(native.openSlot("read"));
-			},
-			takeText: function (slot) {
-				return native.takeSlotText(slot);
-			},
-			takeBase64: function (slot) {
-				return native.takeSlotBase64(slot);
-			},
-			drop: function (slot) {
-				native.dropSlot(slot);
-			},
-		};
 	}
 
 	/* ---------------------------------------------------------------- sftp transfer
@@ -1709,15 +1659,13 @@
 						native.copyText(text);
 					},
 					// `openFile` is deliberately NOT passed. A tapped filename names a file on the execution target —
-					// Termux's private storage, which no Uri the app can mint resolves and which Chrome's `file://`
-					// guard refuses — so a Kotlin round trip could not open it either. The host answers both FileService
-					// open RPCs itself through `termux-open` (see android/host/src/exec/open-file.ts); overriding that
-					// would mean adding an option here, a Kotlin method, and nothing the host cannot already do.
+					// app-private storage inside an in-app distro, which no Uri the app can mint resolves yet and which
+					// Chrome's `file://` guard refuses; on an SSH workspace it is not even on this phone. The host answers
+					// both FileService open RPCs itself through the workspace backend (see
+					// android/host/src/exec/open-file.ts); overriding that would mean adding an option here, a Kotlin
+					// method, and nothing the host cannot already do.
 					shell: { runCommand: runCommand },
 					target: paths.targetJson ? JSON.parse(paths.targetJson) : undefined,
-					// Bulk file transfer over loopback (see "bulk transfer" above). Undefined on an app build with no
-					// listener, and then the host keeps using chunked writes — a slower path, not a broken one.
-					transfer: createTransferBridge(),
 					// SFTP for a workspace on another machine (see "sftp transfer" above). Undefined on an app build with
 					// no sftp client, and then that workspace keeps the chunked path it always had.
 					sftp: createSftpBridge(),

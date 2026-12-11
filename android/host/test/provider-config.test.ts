@@ -70,7 +70,7 @@ describe("parseProviderSelection", () => {
 describe("buildTurnConfig", () => {
 	const deps = (selection: HostProviderSelection | undefined) => ({
 		selection: () => selection,
-		workspaceRoot: "/data/data/com.termux/files/home/cline-workspace",
+		workspaceRoot: "/data/data/ai.cline.host/files/cline-workspace",
 	});
 
 	it("passes provider fields both at the top level and in providerConfig", () => {
@@ -86,8 +86,8 @@ describe("buildTurnConfig", () => {
 				apiKey: SELECTION.apiKey,
 				baseUrl: SELECTION.baseUrl,
 			},
-			cwd: "/data/data/com.termux/files/home/cline-workspace",
-			workspaceRoot: "/data/data/com.termux/files/home/cline-workspace",
+			cwd: "/data/data/ai.cline.host/files/cline-workspace",
+			workspaceRoot: "/data/data/ai.cline.host/files/cline-workspace",
 			enableTools: true,
 			mode: "act",
 		});
@@ -169,7 +169,7 @@ describe("buildTurnConfig", () => {
 			...deps(SELECTION),
 			systemPrompt: (context) => `prompt for ${context.workspaceRoot} in ${context.mode}`,
 		})();
-		expect(withPrompt.systemPrompt).toBe("prompt for /data/data/com.termux/files/home/cline-workspace in act");
+		expect(withPrompt.systemPrompt).toBe("prompt for /data/data/ai.cline.host/files/cline-workspace in act");
 		expect(buildTurnConfig({ ...deps(SELECTION), systemPrompt: () => "" })()).not.toContainKey("systemPrompt");
 	});
 

@@ -9,8 +9,8 @@
  *   the frame shape;
  * - inbound frames arrive through `receive(raw)`, which accepts the WebView's JSON text or an
  *   already-parsed object;
- * - tool execution is injected as a `TermuxRunCommandBridge` implemented in Kotlin over the
- *   `com.termux.RUN_COMMAND` intent, so no shell code lives in JS;
+ * - tool execution is injected as a `CommandBridge` implemented in Kotlin — which routes each request to the client
+ *   the chosen workspace named (an in-app proot distro, or this app's own SSH client) — so no shell code lives in JS;
  * - the SDK core is injected as a factory rather than imported, so this package builds and tests without
  *   the SDK's dependency tree. Until a core bundle is staged on the device the app runs with UI and tools
  *   wired but no agent, and task RPCs answer with a clear "no agent client attached". This is not blocked on
@@ -37,15 +37,14 @@ import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createTargetPatchFileSystem, type ApplyPatchExecutorFactory } from "./exec/patch-fs";
 import { createFileOpener } from "./exec/open-file";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
-import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
+import { createAppCommandChannel, type CommandBridge } from "./exec/channel";
 import {
 	createTargetChannel,
 	createTargetTransport,
 	type TargetDescriptor,
 	type TargetTransport,
 } from "./exec/target-transport";
-import { TermuxRunCommandBackend } from "./exec/termux";
-import type { TransferBridge } from "./exec/transfer";
+import { ShellChannelBackend } from "./exec/shell-backend";
 import { createBulkMover, describeBulkRoute } from "./exec/bulk-route";
 import type { SftpBridge } from "./exec/sftp";
 import type { UploadTarget } from "./rpc/services/file-upload";
@@ -86,9 +85,9 @@ export type {
 export { createHttpBridge } from "./net/http-bridge";
 export type { HttpBridge, HttpBridgeNative, HttpBridgeOptions } from "./net/http-bridge";
 
-// boot.js builds the fs shim's workspace transport from this: the shim reads `.clinerules` and skills through Termux
-// directly rather than through a tool backend, so it needs the same wrapping `startHost` gives the backend. It can only
-// reach it as an export of *this* module — `src/index.ts` re-exports target-transport too, which is why checking there
+// boot.js builds the fs shim's workspace transport from this: the shim reads `.clinerules` and skills through the app's
+// command channel directly rather than through a tool backend, so it needs the same wrapping `startHost` gives the
+// backend. It can only reach it as an export of *this* module — `src/index.ts` re-exports target-transport too, which is why checking there
 // proves nothing: the bundle Javet loads is built from this file (see `entryPoints` in esbuild.mjs). Without it boot.js
 // died with "hostModule.createTargetTransport is not a function" and no workspace could boot at all.
 export { createTargetTransport } from "./exec/target-transport";
@@ -111,20 +110,14 @@ export interface HostStartOptions {
 	bridge: NativeBridge;
 	/** Version, platform id and workspace root shown to / used by the reused webview. */
 	seed?: HostStateSeed;
-	/** Kotlin's Termux RUN_COMMAND bridge; omit for a host with no shell access. */
-	shell?: TermuxRunCommandBridge;
+	/** Kotlin's command bridge (routed per workspace kind); omit for a host with no shell access. */
+	shell?: CommandBridge;
 	/**
 	 * Where commands run: the workspace the user picked, and what kind of place it is. Only meaningful together with
-	 * `shell`, because all three kinds are reached through Termux — a proot distro lives inside it, and an SSH host is
-	 * reached with the `ssh` binary installed in it. See `exec/target-transport.ts`.
+	 * `shell`, because both kinds are reached through it — an in-app distro by Kotlin's proot client, an SSH host by
+	 * this app's own SSH client. See `exec/target-transport.ts`.
 	 */
 	target?: TargetDescriptor & { id?: string; name?: string };
-	/**
-	 * Bulk file transfer, supplied by boot.js when the app carries a loopback listener (`ClineNative.stageBytes` and its
-	 * four siblings). With it, an attached file or a large read costs one command on the target; without it both travel
-	 * as base64 inside shell commands — one round trip per 72 KiB, which on an 8 MB pick reads as the app hanging.
-	 */
-	transfer?: TransferBridge;
 	/**
 	 * The app's own SFTP client (`ClineNative.beginSftp`), supplied by boot.js whenever the build binds it.
 	 *
@@ -229,7 +222,7 @@ export interface HostStartOptions {
 	 * while its reads and writes land on this workspace's execution target (`exec/patch-fs.ts`).
 	 *
 	 * Without it `apply_patch` is disabled by policy rather than falling through to the SDK's `node:fs` implementation —
-	 * which on Android would either fail against paths it cannot open or, worse for a Termux workspace, write somewhere
+	 * which on Android would either fail against paths it cannot open or, worse for a distro workspace, write somewhere
 	 * the user will never look. It also matters for model routing: GPT/Codex/OpenAI sessions disable `editor` in favour
 	 * of `apply_patch`, so a host with neither has no file-writing tool at all.
 	 */
@@ -286,10 +279,11 @@ export interface HostEntryPoint {
 /** The workspace the app chose, as an execution profile. Names come from the picker; kinds drive the transport. */
 function defaultProfile(target: TargetDescriptor & { id?: string; name?: string }): ExecutionTargetProfile {
 	const now = Date.now();
-	const kind = target.kind ?? "termux";
+	// A descriptor without a kind never gets here: `createTargetTransport` refuses it before a profile is built.
+	const kind = target.kind ?? "proot";
 	const profile: ExecutionTargetProfile = {
 		id: target.id ?? `workspace-${kind}`,
-		name: target.name ?? (kind === "termux" ? "Termux" : `${kind} workspace`),
+		name: target.name ?? (kind === "proot" ? (target.prootDistro || "distro workspace") : "ssh workspace"),
 		kind,
 		workspaceRoot: target.workspaceRoot ?? "",
 		createdAtMs: now,
@@ -352,15 +346,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	// Declared above the host because the RPC layer is wired first and reads both lazily: nothing can run a tool or
 	// tap a filename until boot returns, and by then the target exists — or this device has no shell, which the file
 	// opener reports rather than swallowing.
-	let backend: TermuxRunCommandBackend | null = null;
-	/**
-	 * Termux itself, with no transport in front of it. One thing needs this: `termux-open` hands a file to an Android
-	 * viewer, so it has to run on the phone even when the project lives inside a distro or on another machine.
-	 */
-	let deviceBackend: TermuxRunCommandBackend | null = null;
+	let backend: ShellChannelBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
-	/** The loopback transfer route for the active workspace, or null when this target has none. */
+	/** The bulk route for the active workspace, or null when this target has none. */
 	let bulkMover: BulkMover | null = null;
 
 	/**
@@ -368,9 +357,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	 * plus a forced bulk write for a payload too big to be worth chunking.
 	 *
 	 * Both routes end in the same place — `writeBytes` picks the mover itself above the direct-transfer size — so an
-	 * upload cannot drift from what a patch does. A distro's bulk write runs on the **raw** Termux channel because its
-	 * destination is the container's location on Termux's own filesystem; handing that script to `proot-distro login`
-	 * would look for a guest path that is not there.
+	 * upload cannot drift from what a patch does.
 	 */
 	function uploadTarget(): UploadTarget | null {
 		const active = backend;
@@ -418,13 +405,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// The two things only the app can do, handed to the RPCs that ask for them.
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
-		// Opening a file is not something the app can do with a Uri of its own: the file lives on the execution
-		// target, under Termux's storage. The opener asks Termux (`termux-open`) when a tap actually happens.
+		// Opening a file is not something the app can do with a Uri of its own yet: the file lives on the execution
+		// target — in app-private storage for a distro, on another machine for SSH. The opener says exactly that when
+		// a tap happens; the built-in viewer that changes it is scheduled (see `exec/open-file.ts`).
 		openFile: createFileOpener({
 			backend: () => backend ?? undefined,
-			// Where `termux-open` runs. For a Termux workspace this is the same channel the tools use; for a distro or
-			// a remote host it is deliberately not — see `exec/open-file.ts`.
-			device: () => deviceBackend ?? backend ?? undefined,
 			log: (message) => log("info", `[file] ${message}`),
 		}),
 		// The `@` menu in the chat input lists this workspace through the same transport every tool call uses, so a
@@ -483,22 +468,19 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 
 	if (options.shell && options.target && targetTransport) {
 		const profile = defaultProfile(options.target);
-		const termuxChannel = createTermuxChannel(options.shell);
+		const appChannel = createAppCommandChannel(options.shell);
 		workspaceRoot = profile.workspaceRoot;
-		// Bare Termux, no transport in front of it. Two things need that: `termux-open` hands a file to an Android viewer
-		// so it must run on the phone even when the project lives in a distro or on another machine, and a bulk transfer
-		// addresses a distro's container path, which means nothing once you are inside the chroot.
-		const rawTermux = new TermuxRunCommandBackend({ profile, channel: termuxChannel });
-		const targetChannel = createTargetChannel(termuxChannel, targetTransport);
+		const targetChannel = createTargetChannel(appChannel, targetTransport);
 		/**
 		 * The workspace transport with no bulk route of its own: the runner a mover uses to finish its work. An SFTP write
 		 * stages bytes on the server and then needs one command there to check and rename them; handing that back through
 		 * the real backend would re-enter the mover, so it comes to this instance instead.
 		 */
-		const targetRunner = new TermuxRunCommandBackend({ profile, channel: targetChannel });
+		const targetRunner = new ShellChannelBackend({ profile, channel: targetChannel });
 		/**
-		 * The bulk route for this workspace: loopback slots for Termux and its distros, SFTP for a machine reached
-		 * through this app's own ssh session, or null when neither is available (see `exec/bulk-route.ts`).
+		 * The bulk route for this workspace: SFTP for a machine reached through this app's own ssh session, or null
+		 * when there is none (see `exec/bulk-route.ts` — an in-app distro has no bulk route in this build, so large
+		 * files there page base64 through the command channel).
 		 *
 		 * One mover, consulted by every read and write above the direct-transfer size — patching a file, reading one
 		 * through the fs shim, saving an attachment. A target it cannot serve keeps the chunked path because that is its
@@ -506,20 +488,15 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		 */
 		bulkMover = createBulkMover({
 			profile,
-			...(options.transfer ? { transfer: options.transfer } : {}),
 			...(options.sftp ? { sftp: options.sftp } : {}),
-			rawExec: (request) => rawTermux.exec(request),
 			targetExec: (request) => targetRunner.exec(request),
 			log: (message) => log("info", `[transfer] ${message}`),
 		});
-		backend = new TermuxRunCommandBackend({
+		backend = new ShellChannelBackend({
 			profile,
 			channel: targetChannel,
 			...(bulkMover ? { bulk: bulkMover } : {}),
 		});
-		// `termux-open` runs on the phone whatever kind of workspace this is. For a Termux workspace both backends share
-		// one channel; for any other, `rawTermux` is the phone's own shell.
-		deviceBackend = targetTransport.kind === "termux" ? backend : rawTermux;
 		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);
 		// Said once per workspace, because "why did that 3 MB attachment take forty seconds?" is otherwise unanswerable
 		// from Logcat: the route decides the cost, and only this line says which one was in force.
@@ -684,7 +661,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		/**
 		 * Debug probe: write a large file into the workspace through the same path `editor` uses, then read it back byte for
 		 * byte. Asked for from logcat as `probe=writebig` (see `ClineHostEngine`); see `exec/write-check.ts` for why only a
-		 * device can answer it — the chunking, dash parsing and argv ceiling that could break it are all Termux-side.
+		 * device can answer it — the chunking, shell parsing and argv ceiling that could break it all live on the delivery side.
 		 */
 		writeCheck: (sizeBytes?: number, verifyViaShim?: WriteCheckOptions["verifyViaShim"]) =>
 			runWriteCheck(backend, workspaceRoot, { sizeBytes, ...(verifyViaShim ? { verifyViaShim } : {}) }),
@@ -705,12 +682,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				log("warn", `[mcp] dispose failed: ${String(error)}`);
 			}
 			await host.dispose();
-			for (const target of [backend, deviceBackend]) {
-				if (!target) {
-					continue;
-				}
+			if (backend) {
 				try {
-					await target.dispose();
+					await backend.dispose();
 				} catch (error) {
 					log("warn", `[host] execution target dispose failed: ${String(error)}`);
 				}

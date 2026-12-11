@@ -1,9 +1,14 @@
 # In-app proot: dropping Termux, owning the guest, and a terminal
 
-Status: **Phase 0 and Phase 1 done** (2026-12-11). proot v5.5.0 cross-compiles for both ABIs and runs a
+Status: **Phase 0, 1 and 2 done** (2026-12-11). proot v5.5.0 cross-compiles for both ABIs and runs a
 real Alpine rootfs on the API 34 x86_64 emulator; `ProotRuntime`, `DistroStore` and
-`LocalProotCommandClient` are implemented with 27 unit tests (suite: 146, all green). Phase 2 (wire the
-kind through, delete Termux) is next. Phase 0 decisions recorded at the end of this document.
+`LocalProotCommandClient` are implemented with 27 unit tests. Phase 2 deleted Termux from the host: a
+workspace is now one of two kinds — a distro rootfs this app owns, or a machine reached over the app's own
+SSH client — and the picker, the folder browser, the launch gate and the distro manager all speak that pair.
+The distro manager installs in-app (curated catalog, progress, cancel, checksum verification) instead of
+building a `proot-distro` line for another app to paste. Suite: 121 Kotlin unit tests and 1196 host tests,
+all green; a real distro boot is still to be confirmed on a device. Phase 3 (registry search, pinned
+checksums) and Phase 4 (terminal) remain. Phase 0 decisions recorded at the end of this document.
 
 ## Why
 
@@ -237,11 +242,13 @@ requirements UI lose every Termux card/permission flow; delete `TermuxRunCommand
 the `<queries>`, the receiver. `FolderPickerActivity` keeps working through the seam (its tests ride along).
 
 **Phase 3 — distro manager v2 (3–4 days).**
-In-app install replaces copy-to-Termux: curated tiles (Alpine/Ubuntu, arch-gated by `Build.SUPPORTED_ABIS`) +
-Docker Hub search (`DistroSearchModel` survives; its backend becomes the OCI puller) + custom image/rootfs-URL
-field; progress UI (bytes, cancel, sha256 verify, extract); remove/rename; `proot-distro list -q` replaced by
-`DistroStore` listing everywhere (picker rows, readiness, boot.js kind checks). Optional "essentials" bootstrap
-(ca-certificates/curl/git) through the command client with progress.
+In-app install replaces copy-to-Termux (**landed early in Phase 2**: curated tiles arch-gated by
+`Build.SUPPORTED_ABIS`, progress, cancel, sha256 verify through `DistroStore.install`, remove). What is left:
+Docker Hub / registry search — `DistroSearchModel` was deleted with the Termux package search it queried, and
+its replacement must pull over OCI so an image can be verified rather than merely fetched — plus a custom
+image/rootfs-URL field, rename, and an optional "essentials" bootstrap (ca-certificates/curl/git) through the
+command client with progress. Checksums are pinned per ABI in `DistroInstallModel.OFFERS`; a registry route
+needs the same property, which is why search waits for it.
 
 **Phase 4 — terminal (3–4 days, parallelisable with Phase 3).**
 PTY C helper + CMake `externalNativeBuild` (both ABIs, 16 KB page alignment); vendored xterm.js; `TerminalActivity`

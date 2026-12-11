@@ -8,6 +8,7 @@ import { startHost, type NativeBridge } from "../src/javet-entry";
 import type { HostOutbound } from "../src/protocol";
 import type { ClineCoreLike } from "../src/agent/cline-core-adapter";
 import type { CoreCreateOptions } from "../src/agent/core-factory";
+import type { TargetDescriptor } from "../src/exec/target-transport";
 
 function makeBridge() {
 	const sent: string[] = [];
@@ -36,7 +37,7 @@ function grpcRequest(service: string, method: string, message: Record<string, un
 }
 
 const shell = { runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }) };
-const target = { workspaceRoot: "/data/data/com.termux/files/home/work" };
+const target: TargetDescriptor = { kind: "proot", prootDistro: "alpine", workspaceRoot: "/root/work" };
 
 /** The six port methods the adapter actually calls, recording what each turn was handed. */
 function fakeCore(starts: Array<Record<string, unknown>>): ClineCoreLike {

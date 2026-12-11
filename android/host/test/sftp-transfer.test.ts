@@ -315,7 +315,7 @@ describe("sftp failure messages", () => {
 	});
 
 	it("says a workspace has no route, not that the build is old", () => {
-		// `unsupported` now comes from two places — a Termux workspace with no ssh session of ours, and a client closed
+		// `unsupported` now comes from two places — a workspace whose route was never attached, and a client closed
 		// before its transfer ran — and neither means "reinstall the app".
 		expect(sftpFailure("unsupported", "Reading /srv/app/x").message).toContain("no sftp route attached");
 	});
@@ -327,7 +327,10 @@ describe("sftp failure messages", () => {
 		const here = dirname(fileURLToPath(import.meta.url));
 		const kotlinDir = join(here, "../../app/src/main/kotlin/ai/cline/host");
 		const sent = new Set<string>();
-		for (const file of ["CommandClient.kt", "NativeSsh.kt", "TermuxRunCommandClient.kt"]) {
+		// The three Kotlin clients that can put an sftp code on the wire: the shared framing, the ssh session, and the
+		// in-app proot runtime. (`TermuxRunCommandClient` used to be in this list; it is gone, and a list that names a
+		// file the repo no longer has fails here rather than quietly checking less.)
+		for (const file of ["CommandClient.kt", "NativeSsh.kt", "LocalProotCommandClient.kt"]) {
 			const source = readFileSync(join(kotlinDir, file), "utf8");
 			for (const match of source.matchAll(/(?:sftpErrorJson|SftpFailure)\(\s*"([a-z_]+)"/g)) {
 				if (match[1]) {
@@ -352,7 +355,7 @@ describe("sftp failure messages", () => {
 	});
 });
 
-const profileFor = (kind: "termux" | "ssh" | "termux-proot", ssh?: { delivery?: "native" | "termux"; connectionId?: string }) => ({
+const profileFor = (kind: "proot" | "ssh", ssh?: { delivery?: string; connectionId?: string }) => ({
 	id: "w1",
 	name: "W",
 	kind,
@@ -378,24 +381,17 @@ function loopbackBridge(): TransferBridge & { staged: string[] } {
 }
 
 describe("bulk route selection", () => {
-	it("serves Termux and a distro over loopback slots", async () => {
-		const bridge = loopbackBridge();
-		// The fake shell has no curl, and `transfer.test.ts` already covers those scripts command for command. What this
-		// test is about is which route a profile gets, and that it stages its payload with the app rather than inlining it.
-		const exec = async (): Promise<ExecResult> => ({
-			stdout: "CLINE_META\twritten=4\n",
-			stderr: "",
-			exitCode: 0,
-			truncated: false,
-			durationMs: 1,
-		});
+	it("leaves an in-app distro on the chunked path — this build has no bulk route for it", () => {
+		// The loopback slot server still exists (`transfer.ts` covers it command for command), but nothing is wired to
+		// fetch from a guest yet: the fetch script needs a `curl` the minirootfs does not ship, and a mover that throws
+		// on a missing tool is worse than the chunked path that always works. See `exec/bulk-route.ts`.
+		const target = new FakeTarget();
+		const shell = shellExec(target);
 
-		const mover = createBulkMover({ profile: profileFor("termux"), transfer: bridge, rawExec: exec });
+		const mover = createBulkMover({ profile: profileFor("proot"), sftp: fakeSftp(target), targetExec: shell.exec });
 
-		expect(mover).not.toBeNull();
-		expect(describeBulkRoute(profileFor("termux"), mover)).toContain("loopback");
-		await mover?.write(FILE, bytesOf("body"));
-		expect(bridge.staged).toHaveLength(1);
+		expect(mover).toBeNull();
+		expect(describeBulkRoute(profileFor("proot"), mover)).toContain("chunked");
 	});
 
 	it("serves a remote workspace on the app's own connection over sftp", async () => {
@@ -404,21 +400,11 @@ describe("bulk route selection", () => {
 		const shell = shellExec(target);
 		const profile = profileFor("ssh", { delivery: "native", connectionId: "conn-1" });
 
-		const mover = createBulkMover({ profile, sftp, rawExec: shell.exec, targetExec: shell.exec });
+		const mover = createBulkMover({ profile, sftp, targetExec: shell.exec });
 
 		expect(describeBulkRoute(profile, mover)).toContain("sftp");
 		await mover?.write(FILE, bytesOf("remote body"));
 		expect(textOf(target.read(FILE))).toBe("remote body");
-	});
-
-	it("leaves an ssh workspace delivered by Termux's own ssh binary on the chunked path", () => {
-		const target = new FakeTarget();
-		const shell = shellExec(target);
-		// The app holds no credential for this connection, so there is nothing to sftp with — and building a mover that
-		// would throw instead of chunking is how a working workspace becomes a broken one.
-		const profile = profileFor("ssh", { delivery: "termux" });
-
-		expect(createBulkMover({ profile, sftp: fakeSftp(target), rawExec: shell.exec, targetExec: shell.exec })).toBeNull();
 	});
 
 	it("says why an ssh workspace with native delivery still has no bulk route", () => {
@@ -427,7 +413,7 @@ describe("bulk route selection", () => {
 		const shell = shellExec(target);
 		const profile = profileFor("ssh", { delivery: "native", connectionId: "conn-1" });
 
-		const mover = createBulkMover({ profile, rawExec: shell.exec, targetExec: shell.exec, log: (m) => messages.push(m) });
+		const mover = createBulkMover({ profile, targetExec: shell.exec, log: (m) => messages.push(m) });
 
 		expect(mover).toBeNull();
 		expect(messages.join(" ")).toContain("sftp");

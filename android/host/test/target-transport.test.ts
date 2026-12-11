@@ -1,10 +1,10 @@
 /**
- * Where a command actually lands once the workspace is a distro or a remote box.
+ * Where a command actually lands once the workspace is an in-app distro or a remote box.
  *
  * These assert on the delivered command line rather than on behaviour, because that line *is* the behaviour: a `cwd`
- * that survives wrapping makes Termux try to enter a path that only exists in the guest, and an unquoted host is
- * someone else's shell. The payload cases re-parse the composed line with a POSIX splitter so a quoting mistake fails
- * here instead of on a device running half a command.
+ * that survives wrapping makes the app's command layer try to enter a path that only exists in the guest or on the
+ * remote host, and an unquoted host is someone else's shell. The payload cases re-parse the composed line with a POSIX
+ * splitter so a quoting mistake fails here instead of on a device running half a command.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -14,7 +14,6 @@ import {
 	createTargetChannel,
 	createTargetTransport,
 	isTransientSshFailure,
-	prootRootfsPath,
 } from "../src/exec/target-transport";
 import { ExecutionTargetError } from "../src/exec/types";
 
@@ -84,68 +83,34 @@ function deliveredScript(wrappedCommand: string): string {
 }
 
 describe("createTargetTransport", () => {
-	test("leaves a Termux workspace exactly as it was, cwd and env included", () => {
-		const transport = createTargetTransport({ kind: "termux", workspaceRoot: "/home/claude/app" });
-		const wrapped = transport.wrap({ command: "echo hi", cwd: "/home/claude/app", env: { PATH: "/usr/bin" } });
-
-		expect(wrapped).toEqual({ command: "echo hi", cwd: "/home/claude/app", env: { PATH: "/usr/bin" } });
-		expect(transport.describe()).toBe("Termux (/home/claude/app)");
-	});
-
-	test("treats a missing target as Termux rather than failing the boot", () => {
-		expect(createTargetTransport(null).kind).toBe("termux");
-		expect(createTargetTransport(undefined).wrap({ command: "pwd" }).command).toBe("pwd");
-	});
-
-	test("prefixes the distro launcher and hands the script to sh, not to a login shell", () => {
-		const transport = createTargetTransport({ kind: "termux-proot", prootDistro: "debian" });
+	test("folds the workspace cd and the script into one bare script for the guest", () => {
+		const transport = createTargetTransport({ kind: "proot", prootDistro: "debian", workspaceRoot: "/root/app" });
 		const wrapped = transport.wrap({ command: "make test", cwd: "/root/app" }).command;
 
-		expect(shellArgs(wrapped).slice(0, 6)).toEqual(["proot-distro", "login", "debian", "--", "sh", "-c"]);
-		expect(deliveredScript(wrapped)).toBe(
+		// No launcher line, no `sh -c` of its own: the Kotlin side (`ProotRuntime.buildArgv`) is the `sh -c` boundary
+		// for a guest, and wrapping here would only add a shell layer inside the one already running it.
+		expect(wrapped).toBe(
 			`cd '/root/app' || { printf 'cline: cannot enter workspace %s\\n' '/root/app' >&2; exit ${CWD_UNREACHABLE_EXIT}; }\nmake test`,
 		);
+		expect(transport.describe()).toBe("in-app distro debian (/root/app)");
 	});
 
-	test("runs as the chosen guest user when one is configured", () => {
-		const transport = createTargetTransport({ kind: "termux-proot", prootDistro: "alpine", prootUser: "build" });
+	test("names a configured guest user in the description, though the runtime runs the guest as its fake root", () => {
+		const transport = createTargetTransport({ kind: "proot", prootDistro: "alpine", prootUser: "build" });
 
-		expect(shellArgs(transport.wrap({ command: "id" }).command).slice(0, 8)).toEqual([
-			"proot-distro",
-			"login",
-			"alpine",
-			"--user",
-			"build",
-			"--",
-			"sh",
-			"-c",
-		]);
+		expect(transport.describe()).toBe("in-app distro alpine as build");
 	});
 
-	test("never prompts, fails fast, and takes no tty over ssh", () => {
-		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "build-box.example.com" } });
-		const args = shellArgs(transport.wrap({ command: "ls" }).command);
-
-		expect(args[0]).toBe("ssh");
-		expect(args).toContain("BatchMode=yes");
-		expect(args).toContain("ConnectTimeout=10");
-		expect(args).toContain("-T");
-		// The host is an argument of its own: a value containing a space could otherwise become two.
-		expect(args).toContain("build-box.example.com");
-		// The far side runs `sh -c <script>`, so a fish or csh login shell cannot break the script.
-		expect(deliveredScript(lastArg(args))).toContain("ls");
+	test("refuses kinds this build cannot run, including the two it used to", () => {
+		// A saved workspace from before the in-app runtime is migrated on the Kotlin side (WorkspaceProfile.fromJson);
+		// anything still arriving here under an old name must fail loudly rather than boot half a host.
+		expect(() => createTargetTransport(null)).toThrow(ExecutionTargetError);
+		expect(() => createTargetTransport(undefined)).toThrow(ExecutionTargetError);
+		expect(() => createTargetTransport({ kind: "termux" as never })).toThrow(/cannot run/);
+		expect(() => createTargetTransport({ kind: "termux-proot" as never })).toThrow(/cannot run/);
 	});
 
-	test("keeps a non-default port and user out of the host field", () => {
-		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "10.0.0.8", port: 2222, user: "dev" } });
-		const args = shellArgs(transport.wrap({ command: "pwd" }).command);
-
-		expect(args[args.indexOf("-p") + 1]).toBe("2222");
-		expect(args).toContain("dev@10.0.0.8");
-		expect(transport.describe()).toBe("ssh dev@10.0.0.8:2222");
-	});
-
-	test("hands the script to the app's own client when the connection is delivered natively", () => {
+	test("hands the script to the app's own ssh client, with no host on it", () => {
 		const transport = createTargetTransport({
 			kind: "ssh",
 			workspaceRoot: "/srv/app",
@@ -164,26 +129,25 @@ describe("createTargetTransport", () => {
 		expect(transport.describe()).toBe("ssh dev@10.0.0.8:2222 (in-app client)");
 	});
 
-	test("leaves an ssh target with no delivery on Termux's ssh binary", () => {
-		// Every SSH workspace saved before the in-app client existed carries no `delivery`, and its key is the one in
-		// Termux's `~/.ssh`. Defaulting those to the app's own (not yet authorized) client would switch them all off.
+	test("treats an ssh target with no delivery as native — the only route this build has", () => {
 		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
 
-		expect(shellArgs(transport.wrap({ command: "pwd" }).command)[0]).toBe("ssh");
+		expect(shellArgs(transport.wrap({ command: "pwd" }).command).slice(0, 2)).toEqual(["sh", "-c"]);
 	});
 
-	test("refuses an ssh delivery that is neither of the two names", () => {
-		// A typo here would otherwise send a remote script to the phone, or a local one to a socket. Read from JSON
-		// rather than written as a literal: this is what a hand-edited target file can hold, and TypeScript cannot be
-		// allowed to pretend the value is impossible just because its own type says so.
+	test("refuses the delivery route this build no longer has", () => {
+		// Read from JSON rather than written as literals: this is what a hand-edited or stale target file can hold,
+		// and TypeScript cannot be allowed to pretend the values are impossible just because its types say so.
+		const termuxDelivery = JSON.parse('{"kind":"ssh","ssh":{"host":"box","delivery":"termux"}}');
 		const mislabeled = JSON.parse('{"kind":"ssh","ssh":{"host":"box","delivery":"natve"}}');
 
+		expect(() => createTargetTransport(termuxDelivery)).toThrow(/no longer exists/);
 		expect(() => createTargetTransport(mislabeled)).toThrow(ExecutionTargetError);
 	});
 
 	test("refuses a distro name that is not a name, rather than passing it to a shell", () => {
 		for (const prootDistro of ["debian; rm -rf /", "$(id)", "deb'ian", "-x"]) {
-			expect(() => createTargetTransport({ kind: "termux-proot", prootDistro })).toThrow(ExecutionTargetError);
+			expect(() => createTargetTransport({ kind: "proot", prootDistro })).toThrow(ExecutionTargetError);
 		}
 	});
 
@@ -200,22 +164,20 @@ describe("createTargetTransport", () => {
 	});
 
 	test("names the missing field, because 'unsupported' alone sends people to the wrong setting", () => {
-		expect(() => createTargetTransport({ kind: "termux-proot" })).toThrow(/distro name/);
+		expect(() => createTargetTransport({ kind: "proot" })).toThrow(/distro name/);
 		expect(() => createTargetTransport({ kind: "ssh" })).toThrow(/needs a host/);
 	});
 });
 
 describe("the wrapped payload", () => {
 	test("carries a command containing single quotes to the far side unchanged", () => {
-		const tricky = `printf '%s\\n' 'it'"'"'s here'`;
-		for (const target of [
-			{ kind: "termux-proot" as const, prootDistro: "debian" },
-			{ kind: "ssh" as const, ssh: { host: "box" } },
-		]) {
-			const transport = createTargetTransport({ ...target, workspaceRoot: "/root/app" });
-
-			expect(deliveredScript(transport.wrap({ command: tricky }).command)).toEndWith(tricky);
-		}
+		const tricky = `printf '%s\\n' 'it'\"'\"'s here'`;
+		// The in-app distro: the bare folded script *is* the payload — Kotlin's buildArgv hands it to the guest's `sh -c`.
+		const proot = createTargetTransport({ kind: "proot", prootDistro: "debian", workspaceRoot: "/root/app" });
+		expect(proot.wrap({ command: tricky }).command).toEndWith(tricky);
+		// SSH: the script travels inside one `sh -c` argument.
+		const ssh = createTargetTransport({ kind: "ssh", ssh: { host: "box" }, workspaceRoot: "/root/app" });
+		expect(deliveredScript(ssh.wrap({ command: tricky }).command)).toEndWith(tricky);
 	});
 
 	test("enters the workspace as its own statement, so every line of a multi-line script runs there", () => {
@@ -228,17 +190,17 @@ describe("the wrapped payload", () => {
 	});
 
 	test("turns env entries into export lines and drops a key that is not an identifier", () => {
-		const transport = createTargetTransport({ kind: "termux-proot", prootDistro: "debian" });
-		const script = deliveredScript(transport.wrap({ command: "true", env: { CI: "1", "BAD-KEY": "x" } }).command);
+		const transport = createTargetTransport({ kind: "proot", prootDistro: "debian" });
+		const script = transport.wrap({ command: "true", env: { CI: "1", "BAD-KEY": "x" } }).command;
 
 		expect(script).toContain("export CI='1'");
 		expect(script).not.toContain("BAD-KEY");
 	});
 
-	test("leaves no cwd or env on the command Termux is handed", () => {
-		// Both are folded into the script. Passing them through as well would make the Termux layer try to enter a path
-		// that exists only in the guest or on the remote host, and it refuses before anything runs.
-		const proot = createTargetTransport({ kind: "termux-proot", prootDistro: "debian" });
+	test("leaves no cwd or env fields on the command the channel is handed", () => {
+		// Both are folded into the script. Passing them through as well would make the app's command layer try to enter
+		// a path that exists only in the guest or on the remote host, and it refuses before anything runs.
+		const proot = createTargetTransport({ kind: "proot", prootDistro: "debian" });
 		const ssh = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
 
 		expect(proot.wrap({ command: "true", cwd: "/root/app", env: { A: "b" } })).toEqual({ command: expect.any(String) });
@@ -247,12 +209,6 @@ describe("the wrapped payload", () => {
 });
 
 describe("createTargetChannel", () => {
-	test("returns the very same channel for a Termux workspace", () => {
-		const { channel } = recordingChannel();
-
-		expect(createTargetChannel(channel, createTargetTransport({ kind: "termux" }))).toBe(channel);
-	});
-
 	test("keeps the timeout while wrapping what runs, and names itself after the target", async () => {
 		const { channel, requests } = recordingChannel();
 		const wrapped = createTargetChannel(channel, createTargetTransport({ kind: "ssh", ssh: { host: "box" } }));
@@ -266,8 +222,19 @@ describe("createTargetChannel", () => {
 			throw new Error("the channel underneath was never asked to run anything");
 		}
 		expect(sent.timeoutMs).toBe(1234);
-		expect(sent.command.startsWith("ssh ")).toBe(true);
+		expect(sent.command.startsWith("sh -c ")).toBe(true);
 		expect(sent.cwd).toBeUndefined();
+	});
+
+	test("hands the guest script through unwrapped, because the guest's sh is already the boundary", async () => {
+		const { channel, requests } = recordingChannel();
+		const wrapped = createTargetChannel(channel, createTargetTransport({ kind: "proot", prootDistro: "alpine" }));
+
+		await wrapped.run({ command: "ls", timeoutMs: 999 });
+
+		expect(wrapped.name).toBe("fake:proot");
+		expect(requests[0]?.command).toBe("ls");
+		expect(requests[0]?.timeoutMs).toBe(999);
 	});
 
 	test("forwards dispose to the channel underneath it", async () => {
@@ -282,58 +249,11 @@ describe("createTargetChannel", () => {
 			},
 		};
 
-		await createTargetChannel(channel, createTargetTransport({ kind: "termux-proot", prootDistro: "debian" })).dispose?.();
+		await createTargetChannel(channel, createTargetTransport({ kind: "proot", prootDistro: "debian" })).dispose?.();
 
 		expect(disposed).toBe(true);
 	});
-});
-
-describe("prootRootfsPath", () => {
-	test("maps a guest path onto where Termux can read it", () => {
-		// proot-distro 5.x keeps each container at `<containers>/<name>/rootfs`; an older installed-rootfs tree does
-		// not exist on a current install, so mapping into one pointed at nothing.
-		expect(prootRootfsPath("debian", "/root/app/notes.md")).toBe(
-			"/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/app/notes.md",
-		);
-	});
-
-	test("refuses to invent a path when the distro is missing or its name is not one", () => {
-		expect(prootRootfsPath(undefined, "/root/app")).toBeUndefined();
-		expect(prootRootfsPath("bad distro", "/root/app")).toBeUndefined();
-		expect(prootRootfsPath("debian", "relative/path")).toBeUndefined();
-	});
-});
-
-describe("the identity file of a saved connection", () => {
-	/** The key the app generated for one saved connection, where Termux's `ssh` can read it. */
-	const connectionKey = "/data/data/com.termux/files/home/.ssh/cline-work-7";
-
-	test("is passed to ssh, which would never pick it up on its own", () => {
-		// One key per saved connection (`cline-<id>`) is not a name ssh offers by default — it tries `~/.ssh/id_*`
-		// and whatever an agent holds. Without `-i`, a key the picker's test just authorized stays invisible to work,
-		// which reads as "the test works but every command fails".
-		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "box", user: "root", identityFile: connectionKey } });
-		const args = shellArgs(transport.wrap({ command: "ls" }).command);
-
-		expect(args[args.indexOf("-i") + 1]).toBe(connectionKey);
-	});
-
-	test("is left out when the connection has none, so ssh uses its own defaults", () => {
-		const transport = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
-
-		expect(shellArgs(transport.wrap({ command: "ls" }).command)).not.toContain("-i");
-	});
-
-	test("refuses a path that could be someone else's shell", () => {
-		const build = (identityFile: string) => () =>
-			createTargetTransport({ kind: "ssh", ssh: { host: "box", identityFile } }).wrap({ command: "true" });
-
-		expect(build("/home/root key")).toThrow(ExecutionTargetError);
-		expect(build("/home/key; rm -rf /")).toThrow(ExecutionTargetError);
-	});
-});
-
-describe("a dropped ssh handshake", () => {
+});describe("a dropped ssh handshake", () => {
 	const kexReset = { stdout: "", exitCode: 255, stderr: "kex_exchange_identification: read: Connection reset by peer" };
 	const sshTarget = createTargetTransport({ kind: "ssh", ssh: { host: "box" } });
 

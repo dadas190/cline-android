@@ -1,17 +1,18 @@
 /**
  * A byte pipe to a process the app started on the execution target — the transport a stdio MCP server needs.
  *
- * **Why a socket instead of the command channel.** `com.termux.RUN_COMMAND` is one-way and one-shot: a script goes in an
- * argv string, and stdout/stderr arrive buffered, once, when the process exits (see `android/docs/background-execution.md`).
+ * **Why a socket instead of the command channel.** The command channel is one-way and one-shot: a script goes in an argv
+ * string, and stdout/stderr arrive buffered, once, when the process exits (see `android/docs/background-execution.md`).
  * MCP needs the opposite — a request, then its response, forever, with neither side allowed to close. So the bytes go the
- * other way round: this app binds a loopback socket, and the target *dials in* to it. That direction works from stock
- * Termux because bash there has `/dev/tcp` built in, and it works from a proot guest by dialing from native bash and
- * handing the connected socket to the guest runtime as stdin/stdout — a guest needs no `/dev/tcp` of its own.
+ * other way round: this app binds a loopback socket, and the target *dials in* to it. A distro on this phone dials from
+ * native bash and hands the connected socket to the guest runtime as stdin/stdout, so the guest needs no `/dev/tcp` of its
+ * own; a remote machine dials its own loopback, which is why an SSH workspace needs the phone's port reachable from there
+ * and gets no pipe unless it is.
  *
  * ```text
  * app    : ServerSocket(0) on 127.0.0.1  <-- one accepted connection per server
  *            token line first, then JSON-RPC both ways
- * Termux : bash -lc 'exec 3<>/dev/tcp/127.0.0.1/<port>; printf TOKEN >&3; exec proot-distro login <d> -- node x.js <&3 >&3'
+ * target : bash -lc 'exec 3<>/dev/tcp/127.0.0.1/<port>; printf TOKEN >&3; exec node x.js <&3 >&3'
  * ```
  *
  * Three things follow from that shape and are load-bearing:
@@ -20,8 +21,8 @@
  *   probing a number inside it races every other socket on the device, and a fixed number can be squatted by any app.
  * - **The token is the only thing between a loopback listener and this server's traffic.** Any app on the phone can dial
  *   another app's loopback port, so nothing is honored until the expected first line arrives, and the socket closes if it
- *   does not. The token rides in the command line, which Termux can see — the same trust boundary a desktop stdio server
- *   lives inside: whatever can run your commands can already read what they pipe.
+ *   does not. The token rides in the command line, which whatever runs the command can see — the same trust boundary a
+ *   desktop stdio server lives inside: whatever can run your commands can already read what they pipe.
  * - **Closing the socket is the kill.** EOF is how a well-behaved server exits; `SIGKILL` after that is the app's job, and
  *   only of the pid it launched.
  */
@@ -77,8 +78,22 @@ export interface TargetPipe {
 	close(reason?: string): void;
 }
 
-/** Where a server's stderr goes when logging is on. Stdout is the protocol channel, so stderr has nowhere else to go. */
-export function pipeLogPath(name: string, home = "/data/data/com.termux/files/home"): string {
+/**
+ * Where a server's stderr goes when logging is on. Stdout is the protocol channel, so stderr has nowhere else to go.
+ *
+ * The home is the app's own: `boot.js` points `process.env.HOME` at the directory this runtime may write to, and a log
+ * under a home that does not exist is a log that is never written. The literal is only the last resort for a host started
+ * outside the app — and it is this app's files directory, not another app's, because there is no other app to borrow a
+ * home from any more.
+ */
+const APP_FILES_DIR = "/data/data/ai.cline.host/files";
+
+/** {@link pipeLogPath}'s home when the caller does not name one: the writable home if there is one, the app's own if not. */
+function defaultLogHome(): string {
+	return process.env.HOME?.trim() || APP_FILES_DIR;
+}
+
+export function pipeLogPath(name: string, home = defaultLogHome()): string {
 	// Slashes are already gone, but a name of ".." would otherwise produce "...log" — a hidden file that no one would ever
 	// open looking for a server's stderr. Leading dots become a dash so every log is visible with its server's name.
 	const safe = name.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^\.+/, "-");

@@ -1,32 +1,25 @@
 /**
  * Which bulk route a workspace gets, decided once when its backend is built.
  *
- * Three targets, two routes:
- *
- *  - **Termux and its distros** fetch bytes over loopback from the app's own HTTP slot server (`transfer.ts`): one
- *    command whatever the size, because the target can dial `127.0.0.1`.
- *  - **A workspace on another machine** cannot dial the phone, so its bytes move over SFTP on the ssh session the app
- *    already authenticated (`sftp.ts`).
- *  - **No route at all** — an app build with neither half attached, or an SSH workspace whose commands run through
- *    Termux's `ssh` binary rather than this app's client. That answers `null`, which is a routing decision made here and
- *    only here: the backend then keeps paging base64 through the command channel because that is its only path.
+ *  - **A workspace on another machine** moves bytes over SFTP on the ssh session the app
+ *    already authenticated (`sftp.ts`) — one operation whatever the size.
+ *  - **An in-app distro** has no bulk route in this build: the loopback slot server exists (`transfer.ts`), but the
+ *    fetch script needs a `curl` the guest is not guaranteed to have (Alpine's minirootfs ships none), and a mover
+ *    that throws on a missing tool is worse than the chunked path that always works. Large files there page base64
+ *    through the command channel until the guest-side fetch lands (plan Phase 5).
  *
  * A mover that *tried* and failed never returns null — it throws. Falling back to chunking after a real failure would
  * turn a one-second error into a two-minute hang with a wrong answer at the end.
  */
 
 import { createSftpMover, type SftpBridge } from "./sftp";
-import { createLoopbackMover, type TransferBridge } from "./transfer";
 import type { BulkMover, ExecResult, ExecutionTargetProfile } from "./types";
 
-/** A command runner: `rawExec` is bare Termux (where a distro's container path is a real path), `targetExec` the workspace transport. */
+/** A command runner: `targetExec` runs where the workspace lives. */
 export interface BulkRouteDeps {
 	profile: ExecutionTargetProfile;
-	/** The app's loopback slot store (`native.stageBytes` and its siblings), when this build carries one. */
-	transfer?: TransferBridge;
 	/** The app's SFTP client (`native.beginSftp`), when this build carries one. */
 	sftp?: SftpBridge;
-	rawExec(request: { command: string; timeoutMs?: number }): Promise<ExecResult>;
 	targetExec?(request: { command: string; timeoutMs?: number }): Promise<ExecResult>;
 	log?: (message: string) => void;
 }
@@ -57,15 +50,7 @@ export function createBulkMover(deps: BulkRouteDeps): BulkMover | null {
 		}
 		return createSftpMover({ sftp: deps.sftp, exec: deps.targetExec, ...(deps.log ? { log: deps.log } : {}) });
 	}
-	if (!deps.transfer) {
-		return null;
-	}
-	return createLoopbackMover({
-		bridge: deps.transfer,
-		profile: deps.profile,
-		exec: (request) => deps.rawExec(request),
-		...(deps.log ? { log: deps.log } : {}),
-	});
+	return null;
 }
 
 /** What `createBulkMover` picked, for the one line of Logcat that says how this workspace moves files. */

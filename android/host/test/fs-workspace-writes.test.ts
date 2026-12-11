@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { setRemoteFsReader } from "../src/shims/fs-promises-impl";
 import { mkdirSync, promises, renameSync, rmSync, unlinkSync, writeFileSync } from "../src/shims/fs";
 
-const ROOT = "/data/data/com.termux/files/home/cline-workspace";
+const ROOT = "/data/data/ai.cline.host/files/cline-workspace";
 
 // `promises` is a `Record<string, unknown>` on purpose (it mirrors whatever `node:fs` exports), so name the entries
 // under test before calling them — same convention as `fs-promises-remote.test.ts`.

@@ -65,7 +65,7 @@ describe("the webview's inline-diff contract", () => {
 	});
 
 	it("sends rows that satisfy that gate, for both edit and create", () => {
-		const root = "/data/data/com.termux/files/home/proj";
+		const root = "/data/data/ai.cline.host/files/proj";
 		const edit = JSON.parse(buildToolRow("editor", { path: `${root}/a.ts`, old_text: "x", new_text: "y" }, 1, "ask", root).text ?? "{}");
 		const created = JSON.parse(buildToolRow("write_to_file", { path: `${root}/b.ts`, content: "hello" }, 2, "say", root).text ?? "{}");
 

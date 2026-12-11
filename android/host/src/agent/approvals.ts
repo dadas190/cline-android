@@ -50,7 +50,7 @@ export interface AskCoordinatorDeps {
 	shouldAutoApprove?: (toolName: string) => boolean;
 	/**
 	 * The workspace root tool rows are displayed against, so a prompt about
-	 * `/data/data/com.termux/files/home/proj/src/a.ts` reads as `src/a.ts`. Read per prompt rather than captured at
+	 * `/data/data/ai.cline.host/files/proj/src/a.ts` reads as `src/a.ts`. Read per prompt rather than captured at
 	 * construction: the profile can change between turns, and a stale root would shorten nothing.
 	 */
 	getCwd?: () => string | undefined;

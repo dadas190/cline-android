@@ -56,11 +56,6 @@ class FolderPickerActivity : AppCompatActivity() {
 
 		val chosen = WorkspaceTarget.fromIntent(intent, sshStore)
 		target = chosen
-		// A remote box is reached directly, so asking for Termux's permission here would only be noise — and one more
-		// dialog between the user and the folder they came for.
-		if (chosen !is WorkspaceTarget.Connection) {
-			RunCommandPermission.request(this)
-		}
 		setContentView(buildView())
 		attachAmbientGlitter()
 		if (chosen == null) {
@@ -147,7 +142,7 @@ class FolderPickerActivity : AppCompatActivity() {
 		currentPath = path
 		pathView.text = path
 		if (!commands.ready(workspace)) {
-			setStatus(TERMUX_MISSING, ScreenUi.ERROR)
+			setStatus(TARGET_NOT_READY, ScreenUi.ERROR)
 			renderListing(emptyList())
 			return
 		}
@@ -292,9 +287,16 @@ class FolderPickerActivity : AppCompatActivity() {
 		/** The folder the user picked, on [android.app.Activity.RESULT_OK]. */
 		const val EXTRA_PATH = "cline.path"
 
-		private const val TERMUX_MISSING =
-			"Termux cannot run commands right now, so nothing can be listed. Install Termux and open it once, grant " +
-				"Cline its RUN_COMMAND permission, and set allow-external-apps=true in ~/.termux/termux.properties."
+		/**
+		 * Why a target cannot list anything, in the words a screen shows.
+		 *
+		 * Both ways this happens now are recoverable by the user, and neither is this app's fault: the distro was
+		 * removed under "Manage Linux distros", or the SSH connection was forgotten under "Manage SSH connections". A
+		 * browser that only said "cannot list" would send someone looking for a bug that is really a missing workspace.
+		 */
+		private const val TARGET_NOT_READY =
+			"This workspace cannot run commands right now, so nothing can be listed. Its distro may have been removed, " +
+				"or its SSH connection forgotten — open the workspace picker and choose one that is still there."
 
 		fun intent(context: Context, target: WorkspaceTarget, initialPath: String?): Intent =
 			WorkspaceTarget.putOn(Intent(context, FolderPickerActivity::class.java), target)

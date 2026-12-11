@@ -1,19 +1,20 @@
 /**
  * Opening a file for the user.
  *
- * Every path the transcript shows lives on the execution target — under Termux's private storage — so the app cannot
- * build an Android `content://` Uri for it: that would mean reading bytes it has no right to. `termux-open` is the
- * sanctioned door. It ships with Termux, resolves the path where the file actually is, and asks Android for the
- * registered viewer or editor, which is exactly what tapping a filename should do.
+ * Every path the transcript shows lives on the execution target — inside an in-app distro's rootfs, which is
+ * app-private storage, or on another machine altogether — so a tap cannot simply hand a path to Android's viewer.
+ * Both cases have an honest answer in this build, and this file gives it instead of a tap that appears to do nothing:
  *
- * That route inherits every gate the shell has — the RUN_COMMAND permission, Termux's `allow-external-apps` setting,
- * and Termux having been opened at least once (see README, "Termux setup"). All of them fail loudly rather than
- * quietly: `exec` throws when Termux refuses the command, and a missing viewer or file comes back as a nonzero exit
- * with the reason on stderr. Both reach the page as an error frame instead of a tap that appears to do nothing.
+ *  - **An in-app distro's file** does exist on this phone, but under a path no other app (and no Android viewer) can
+ *    read. Handing it over means the app opening its own storage through a `content://` Uri — the FileProvider route
+ *    the plan schedules; until then the tap says exactly that.
+ *  - **A remote file** has no local existence at all, and inventing a path for it would only produce a confusing
+ *    "no app can open this" where the truth is "the file is not on this device".
+ *
+ * The failure is loud by design: `exec` throws when the target refuses the command, and a missing viewer or file comes
+ * back as a nonzero exit with the reason. Both reach the page as an error frame instead of silence.
  */
 
-import { prootRootfsPath } from "./target-transport";
-import { shq } from "./shell";
 import type { ExecutionBackend, ExecutionTargetProfile } from "./types";
 
 /** A tap should feel instant; a chooser that has not appeared by then is not going to. */
@@ -26,22 +27,16 @@ export interface FileOpenerDeps {
 	 * this build has no shell at all.
 	 */
 	backend(): ExecutionBackend | undefined;
-	/**
-	 * Termux itself, where `termux-open` must run. Omit it and the workspace backend is used, which is correct exactly
-	 * when the workspace *is* Termux — for a distro or a remote host, running the open command through the transport
-	 * would ask the guest (or someone else's server) to raise an Android viewer.
-	 */
-	device?(): ExecutionBackend | undefined;
 	log?: (message: string) => void;
 }
 
 /**
  * The command that shows this file on the phone, or why it cannot be shown.
  *
- * A proot workspace's paths are guest paths, and a guest path means nothing to an Android viewer — but the same bytes
- * do exist under Termux's home, at the rootfs location, so the open command names that instead. An SSH workspace's
- * file has no local existence at all, and inventing a path for it would only produce a confusing "no app can open
- * this" where the truth is "the file is not on this device".
+ * A proot workspace's paths are guest paths inside app-private storage: real bytes on this phone, but nowhere an
+ * Android viewer can read them yet (see the file header). An SSH workspace's file has no local existence at all, and
+ * inventing a path for it would only produce a confusing "no app can open this" where the truth is "the file is not on
+ * this device".
  */
 export function openCommandFor(
 	profile: ExecutionTargetProfile,
@@ -50,19 +45,15 @@ export function openCommandFor(
 	if (profile.kind === "ssh") {
 		const where = profile.ssh?.host ? `on ${profile.ssh.host}` : "on the SSH server";
 		return {
-			error: `${absolutePath} lives ${where}, not on this phone, so there is nothing for Android to open. Fetch it with scp in Termux first.`,
+			error: `${absolutePath} lives ${where}, not on this phone, so there is nothing for Android to open. Copy it off the server first (for example with scp from your own machine).`,
 		};
 	}
-	if (profile.kind === "termux-proot") {
-		const hostPath = prootRootfsPath(profile.prootDistro, absolutePath);
-		if (!hostPath) {
-			return {
-				error: `Cannot open ${absolutePath}: this workspace's distro is not configured, so its guest path cannot be mapped to a file Termux can read.`,
-			};
-		}
-		return { command: `termux-open ${shq(hostPath)}`, shownAs: hostPath };
-	}
-	return { command: `termux-open ${shq(absolutePath)}` };
+	return {
+		error:
+			`${absolutePath} is inside the "${profile.prootDistro ?? "distro"}" workspace, which lives in this app's private storage — ` +
+			"no viewer on Android can read it there yet. Opening files from an in-app distro arrives with the built-in file viewer; " +
+			"until then, copy the file out of the workspace or work with it in the chat.",
+	};
 }
 
 /** Hand a path to the device's registered viewer/editor. Throws with what went wrong when it cannot. */
@@ -80,21 +71,21 @@ export function createFileOpener(deps: FileOpenerDeps): (absolutePath: string) =
 			deps.log?.(`refusing to open ${absolutePath}: ${plan.error}`);
 			throw new Error(plan.error);
 		}
-		// The phone runs it, not the workspace: for a distro or a remote host this is the one command that must leave
-		// the transport, because its whole job is to hand a file to Android.
-		const runner = deps.device?.() ?? backend;
+		// The phone runs it, not the workspace: an open command hands a file to Android, which is the one job the
+		// execution target itself cannot do.
+		const runner = backend;
 
 		let result;
 		try {
 			result = await runner.exec({ command: plan.command, timeoutMs: OPEN_TIMEOUT_MS });
 		} catch (error) {
-			// Termux refusing the channel (its setup gates) lands here, and its own message is the useful one.
+			// The target refusing the channel lands here, and its own message is the useful one.
 			throw new Error(`Could not open ${absolutePath}: ${messageOf(error)}`);
 		}
 
 		if (result.exitCode !== 0) {
 			const reason = firstLine(result.stderr) || firstLine(result.stdout) || `exit code ${result.exitCode}`;
-			deps.log?.(`termux-open failed for ${absolutePath}: ${reason}`);
+			deps.log?.(`open failed for ${absolutePath}: ${reason}`);
 			throw new Error(`Could not open ${absolutePath}: ${reason}`);
 		}
 		deps.log?.(`opened ${plan.shownAs ?? absolutePath}`);

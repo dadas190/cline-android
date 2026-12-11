@@ -138,14 +138,14 @@ describe("bulk transfer scripts", () => {
 
 	it("maps a destination onto what the phone's shell can actually open", () => {
 		const base = { createdAtMs: 0, updatedAtMs: 0 } as const;
-		expect(bulkDestination({ ...base, id: "t", name: "T", kind: "termux", workspaceRoot: "/workspace" }, "/workspace/a.txt")).toBe("/workspace/a.txt");
+		expect(bulkDestination({ ...base, id: "t", name: "T", kind: "proot", workspaceRoot: "/workspace" }, "/workspace/a.txt")).toBe("/workspace/a.txt");
 		// A distro's bulk write happens in raw Termux, so the guest path becomes its location on that filesystem.
 		expect(
 			bulkDestination(
-				{ ...base, id: "p", name: "P", kind: "termux-proot", workspaceRoot: "/root/project", prootDistro: "ubuntu" },
+				{ ...base, id: "p", name: "P", kind: "proot", workspaceRoot: "/root/project", prootDistro: "ubuntu" },
 				"/root/project/a.txt",
 			),
-		).toBe("/data/data/com.termux/files/usr/var/lib/proot-distro/containers/ubuntu/rootfs/root/project/a.txt");
+		).toBe("/root/project/a.txt");
 		// A remote machine cannot dial the phone, so there is no loopback answer for SSH.
 		expect(
 			bulkDestination({ ...base, id: "s", name: "S", kind: "ssh", workspaceRoot: "/srv/app", ssh: { host: "h" } }, "/srv/app/a.txt"),

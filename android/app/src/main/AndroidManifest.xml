@@ -20,20 +20,12 @@
     <!-- Android 13+. Without it the notification is simply not shown; the keep-alive still protects the turn either way. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Every tool call runs in Termux through its RUN_COMMAND service. Termux declares this
-         permission with protectionLevel="dangerous", so it is a runtime request; Termux also gates
-         each calling package in its own settings, and the user confirms per command unless they
-         turn that off. -->
-    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
-
-    <!-- Android 11+ package visibility. Without this, resolving com.termux fails even when Termux
-         is installed, and the failure looks like "Termux is not installed". -->
-    <queries>
-        <package android:name="com.termux" />
-        <intent>
-            <action android:name="com.termux.RUN_COMMAND" />
-        </intent>
-    </queries>
+    <!--
+        No Termux, and nothing to ask anyone for: commands run either inside a distro rootfs this app owns
+        (assets/proot/<abi>/proot, exec'd from filesDir as the app's own child process) or over this app's own
+        SSH client. Both are ordinary app-uid work, so the manifest carries no runtime permission and no
+        <queries> for another package. See docs/in-app-proot-plan.md.
+    -->
 
     <!--
         `ClineApplication` is what knows whether Cline is on screen: the keep-alive service takes its wake lock only once
@@ -68,7 +60,7 @@
         </activity>
 
         <!--
-            The workspace picker (Termux / proot distro / remote SSH). Exported so it can also be opened
+            The workspace picker (a distro on this phone / a remote machine over SSH). Exported so it can also be opened
             deliberately from a shell — `adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity` — because the
             app is one full-screen WebView and there is no in-app affordance for it yet. Without that, switching
             workspaces would mean clearing app data.
@@ -100,8 +92,8 @@
             android:windowSoftInputMode="adjustResize" />
 
         <!--
-            The folder browser the workspace picker opens. Not exported: it walks a filesystem — including a remote one
-            over SSH — through Termux, and has nothing a launcher should ever offer.
+            The folder browser the workspace picker opens. Not exported: it walks a filesystem — a distro rootfs on
+            this phone, or a remote one over SSH — and has nothing a launcher should ever offer.
         -->
         <activity
             android:name=".FolderPickerActivity"
@@ -127,11 +119,6 @@
                 android:value="Continues an AI coding task the user started, while Cline is in the background" />
         </service>
 
-        <!-- Termux sends each command result back to this receiver through a PendingIntent it was
-             handed at launch time. Not exported: the PendingIntent is created by this app. -->
-        <receiver
-            android:name=".TermuxResultReceiver"
-            android:exported="false" />
     </application>
 
 </manifest>

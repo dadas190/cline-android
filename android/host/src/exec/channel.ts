@@ -2,9 +2,10 @@
  * The low-level "run one shell command on a target" abstraction every
  * `ExecutionBackend` is built on.
  *
- * Keeping this narrow is what lets the Termux transport (a one-shot Android
- * broadcast implemented in Kotlin) and the SSH transport (a real exec channel)
- * share all of the file/search logic above them.
+ * Keeping this narrow is what lets the app's command channel (a bridge into
+ * Kotlin, which routes each request to the client the chosen workspace named —
+ * an in-app proot distro or this app's own SSH client) and every composition
+ * above it share all of the file/search logic.
  */
 
 import {
@@ -31,7 +32,7 @@ export interface ShellChannelResponse {
 	exitCode: number;
 	/** Set when the transport cut stdout/stderr at its own ceiling. */
 	truncated?: boolean;
-	/** The target refused or could not be reached (e.g. Termux revoked consent). */
+	/** The target refused or could not be reached (e.g. the distro it needs is gone). */
 	unavailable?: boolean;
 }
 
@@ -66,11 +67,13 @@ export interface ShellChannel {
 }
 
 /**
- * The object the Android host injects into the Javet runtime for Termux
- * execution. Implemented in Kotlin over the `com.termux.RUN_COMMAND` intent;
- * tests substitute a scripted fake.
+ * The object the Android host injects into the Javet runtime as the app's
+ * command channel. Implemented in Kotlin: `ClineNativeBridge` hands each
+ * request to whichever [CommandClient] the chosen workspace named (an in-app
+ * proot distro, or this app's own SSH client); tests substitute a scripted
+ * fake.
  */
-export interface TermuxRunCommandBridge {
+export interface CommandBridge {
 	runCommand(request: {
 		command: string;
 		cwd?: string;
@@ -81,7 +84,7 @@ export interface TermuxRunCommandBridge {
 		stderr: string;
 		exitCode: number;
 		truncated?: boolean;
-		/** Kotlin's word for "Termux refused or is not there" — see `__clineSettleCommand` in `boot.js`. */
+		/** Kotlin's word for "the target refused or is not there" — see `__clineSettleCommand` in `boot.js`. */
 		unavailable?: boolean;
 	}>;
 }
@@ -89,10 +92,11 @@ export interface TermuxRunCommandBridge {
 /**
  * Launch a detached job on `run`, which must be the level the job itself runs at, and report whether it came up.
  *
- * Shared by both Termux channels because they differ only in what they hand over: bare Termux passes the command with
- * its `&`/`nohup` removed, a distro workspace passes the whole `proot-distro login …` line so the task starts above the
- * guest rather than inside it. Getting that level wrong is not a slower path but a dead job — proot kills everything
- * below it when the command that started it exits (see `exec/detach.ts`).
+ * Shared by every channel that can start one. The level matters: a job launched *inside* a workspace that reaps
+ * everything below it when the launching command exits is a dead job, however the launch was phrased (see
+ * `exec/detach.ts`). The in-app proot channel does not reap — upstream proot leaves its tracees running when the
+ * tracer exits — so there the guest *is* the right level and the launch travels through the same transport as
+ * everything else.
  */
 export async function launchDetachedOn(
 	run: (request: ShellChannelRequest) => Promise<ShellChannelResponse>,
@@ -115,8 +119,8 @@ export async function launchDetachedOn(
 	return parseDetachedProbe(answer.stdout, paths);
 }
 
-/** Build a `ShellChannel` from the Kotlin Termux bridge. */
-export function createTermuxChannel(bridge: TermuxRunCommandBridge): ShellChannel {
+/** Build a `ShellChannel` from the app's command bridge. */
+export function createAppCommandChannel(bridge: CommandBridge): ShellChannel {
 	const send = async (request: ShellChannelRequest): Promise<ShellChannelResponse> => {
 		const result = await bridge.runCommand({
 			command: request.command,
@@ -134,13 +138,15 @@ export function createTermuxChannel(bridge: TermuxRunCommandBridge): ShellChanne
 	};
 
 	return {
-		name: "termux-run-command",
+		name: "app-command",
 		run: (request) => send(request),
 
 		/**
-		 * The launch and its probe both go out on this channel, which is Termux's own shell — dispatching a launch
-		 * inside a guest instead would put it back under proot's `--kill-on-exit`, the very thing that killed every
-		 * backgrounded command before this existed.
+		 * Start a job that outlives this call — on a distro workspace, **inside the guest**, which is the level the job
+		 * itself runs at: this app bundles upstream proot, which leaves its tracees running when the tracer exits (the
+		 * `--kill-on-exit` reaper that made every backgrounded job die inside a `proot-distro` workspace was a
+		 * Termux-fork extension, and it is not here). The launch therefore travels through the same transport as
+		 * everything else, and the probe asks at that same level where the pid file lives.
 		 */
 		launchDetached: (request) =>
 			launchDetachedOn(send, detachedJobBody(request.command), {

@@ -17,7 +17,7 @@
  *
  * - **Containment.** `backend.exec()` takes an arbitrary script and checks no paths, so every operation here re-checks
  *   containment under `workspaceRoot` — the same rule `assertPath` applies to the typed methods. A patch naming
- *   `/data/data/com.termux/files/home/.ssh/authorized_keys` is refused before a command is composed.
+ *   `/data/data/ai.cline.host/files/.ssh/authorized_keys` is refused before a command is composed.
  * - **Honest failures.** A read that fails for a reason other than "not there" (transport down, permission denied) throws
  *   rather than returning null: the engine treats null as "no such file", and an ADD would then overwrite a file it only
  *   failed to read.

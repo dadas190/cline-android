@@ -12,7 +12,7 @@ import { RpcRouter } from "../src/rpc/router";
 import { openPath, registerFileService, resolveOpenTarget } from "../src/rpc/services/file-service";
 import type { HostInbound, HostOutbound } from "../src/protocol";
 
-const ROOT = "/data/data/com.termux/files/home/proj";
+const ROOT = "/data/data/ai.cline.host/files/proj";
 
 describe("resolveOpenTarget", () => {
 	it("resolves a workspace-relative path against the workspace", () => {
@@ -23,8 +23,8 @@ describe("resolveOpenTarget", () => {
 	it("takes an absolute path at face value, including one outside the workspace", () => {
 		// The read card legitimately points at files outside the project (a home-directory AGENTS.md), and the
 		// desktop opens those from the same RPC.
-		expect(resolveOpenTarget("/data/data/com.termux/files/home/AGENTS.md", ROOT, false)).toBe(
-			"/data/data/com.termux/files/home/AGENTS.md",
+		expect(resolveOpenTarget("/data/data/ai.cline.host/files/AGENTS.md", ROOT, false)).toBe(
+			"/data/data/ai.cline.host/files/AGENTS.md",
 		);
 	});
 

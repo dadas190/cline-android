@@ -2,7 +2,7 @@
  * Paths as the transcript should show them.
  *
  * The model and the execution target speak absolute paths, and on Termux that means something like
- * `/data/data/com.termux/files/home/proj/src/a.ts` — forty-odd characters of prefix before any real name, repeated on
+ * `/data/data/ai.cline.host/files/proj/src/a.ts` — forty-odd characters of prefix before any real name, repeated on
  * every row of a chat built for a six-inch screen. `apps/vscode/src/sdk/message-translator.ts` has the same problem on
  * desktop and solves it by relativizing to the workspace before the row is built; this is that function ported, so the
  * phone shows `src/a.ts`. A path outside the workspace keeps its absolute form: a file that does not belong to the

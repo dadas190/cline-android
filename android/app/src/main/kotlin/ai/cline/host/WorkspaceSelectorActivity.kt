@@ -1,13 +1,9 @@
 package ai.cline.host
 
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Color
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
@@ -21,47 +17,26 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * Where Cline runs its commands, chosen once and remembered.
+ * Where commands run: a Linux distro inside this app, or a machine reached over SSH.
  *
- * It is a separate Activity rather than a screen inside the WebView because the reused webview knows nothing about
- * Android execution targets — every change there has to be made in shared code and mirrored by an RPC (see
- * `host/test/rpc-surface-parity.test.ts`) — and this decision exists precisely because the host must know the target
- * before the runtime starts.
+ * Two groups of rows, one section header each, because they fail in different ways and the difference is the whole point of
+ * the screen. A distro row is about *this phone* — whether a rootfs is on disk and whether this device's ABI has a proot
+ * build in the APK — and it can be fixed here, by installing one. An SSH row is about *a machine somewhere else* — whether
+ * this phone's key is accepted — and it can only be fixed on that machine or in the connection manager. Grouping them
+ * together under one heading would make a dead rootfs and a revoked key look like the same problem.
  *
- * The list is what actually exists, not a form to fill in: the SSH connections saved in [SshConnectionStore] first, then
- * this phone — Termux and the distros `proot-distro list` reports inside it. Installing a distro or saving a host happens
- * in [DistroManagerActivity] and [SshConnectionsActivity], which is why each group ends in a "Manage …" action.
+ * Every row is tappable even when it cannot be chosen: a greyed tile opens a sheet explaining what is missing and what to
+ * do about it, because a disabled control with no explanation is the most common way a user ends up reinstalling an app
+ * where its text lives. The one-line fact of a blocker is always on screen, and a row a blocker disables opens the same
+ * sheet when tapped, so a dead end explains itself instead of merely existing. The action that leaves the screen sits in a
+ * sticky footer above the keyboard, because it used to sit below a status line that grew with every warning — which is how
+ * "Use this workspace" ended up off-screen on a small phone exactly when something had gone wrong.
  *
- * SSH leads because it asks for nothing: connecting, authorizing a key and running commands all happen inside this app
- * ([NativeSsh]), so a phone with no Termux at all can still work on a remote project. Working *on the phone* is what
- * needs Termux, and that is one group among others rather than a gate over the whole screen: when Termux cannot run a
- * command its rows grey out while the remote rows above stay selectable ([Requirements] decides which of the three layers
- * failed). A Termux that is simply absent gets nothing louder than [termuxTip] — one line that opens its release page —
- * because on a fresh device that is the first screen everyone sees, and a card about an app the visitor has not decided to
- * install buries the workspaces that do work. A Termux that is installed and refusing (no grant, `allow-external-apps`
- * off, never opened) keeps its card in [renderRequirements], because that fix is a Settings toggle or a command to paste
- * and there is nowhere else to put it. Hiding an unavailable option would leave someone hunting for the workspace they
- * know is configured, and a disabled control with no explanation reads as a broken app.
- *
- * Views are built in code, as in [MainActivity]: the app carries no layout XML and no Material dependency, only
- * appcompat, so plain widgets on a dark surface are what matches the rest of the app. The layout is deliberately tight — one
- * label per group, one line per option, no prose between them — because this screen is a switch between places that already
- * exist, and people come back to it more than once.
- *
- * What explains a problem never takes space on the list itself. An unmet requirement is one chip ([ScreenUi.issueChip]) —
- * glyph, one line, chevron — and tapping it opens [DetailSheet] with the full sentence, the command and the fix buttons. The
- * tiering that decides *whether* a chip appears at all is in [PickerStatus], where it can be tested; what moved here is only
- * where its text lives. Two things make that trade safe rather than a way of hiding bugs: the one-line fact of a blocker is
- * always on screen, and a row a blocker disables opens the same sheet when tapped, so a dead end explains itself instead of
- * merely existing. The action that leaves the screen sits in a sticky footer above the keyboard, because it used to sit below
- * a status line that grew with every warning — which is how "Use this workspace" ended up off-screen on a small phone exactly
- * when something had gone wrong.
+ * There is deliberately no third group and no fallback. A workspace whose distro is missing gets no command client at all
+ * rather than something that looks like it works; [WorkspaceReadiness] and [ClineHostEngine] are the two places that policy
+ * is enforced, and this screen is where the user learns about it.
  */
 class WorkspaceSelectorActivity : AppCompatActivity() {
 
@@ -79,24 +54,18 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		private var celebrateOnCreate = false
 
 		/**
-		 * Why this screen was opened when there is something to say: Termux went away, the SSH connection behind the stored
-		 * workspace was forgotten, the host refused to start it. Shown as the status line so the picker reads as the answer
-		 * to a problem rather than a random detour on the way into a chat — [MainActivity] sets it.
+		 * Why this screen was opened when there is something to say: a distro was deleted, the SSH connection behind the
+		 * stored workspace was forgotten, the host refused to start it. Shown as the status line so the picker reads as the
+		 * answer to a problem rather than a random detour on the way into a chat — [MainActivity] sets it.
 		 */
 		const val EXTRA_REASON = "ai.cline.host.extra.WORKSPACE_REASON"
-
-		/** How long to wait after a Termux package broadcast before re-probing — one install sends several. */
-		private const val PACKAGE_SETTLE_MS = 700L
-
-		/** How often [termuxPoll] re-reads Android while a blocker is on screen. Reads only; never a command. */
-		private const val TERMUX_POLL_MS = 2_000L
 
 		/**
 		 * How dim the text of an unavailable row gets.
 		 *
-		 * Not [ScreenUi.setEnabled]'s whole-view alpha: a greyed tile must stay tappable so it can explain itself, and at 0.4
-		 * the alert glyph and the border dimmed with the words, which is what made the old rows read as a dead app rather
-		 * than a step to take.
+		 * Not [ScreenUi.setEnabled]'s whole-view alpha: a greyed tile must stay tappable so it can explain itself, and at
+		 * 0.4 the alert glyph and the border dimmed with the words, which is what made the old rows read as a dead app
+		 * rather than a step to take.
 		 */
 		private const val DISABLED_TEXT_ALPHA = 0.55f
 	}
@@ -105,131 +74,33 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	private val sshStore by lazy { SshConnectionStore(this) }
 
 	/**
-	 * Assigned in `onCreate`, not as a property initializer: an Activity's base context does not exist until Android
-	 * attaches it, and constructing the runner (which reads `applicationContext`) any earlier crashes with a null
-	 * `getApplicationContext()` before the screen has drawn a single frame.
-	 */
-	private lateinit var runner: TermuxUiRunner
-
-	/**
-	 * Runs a command on whichever target a row names — Termux for the phone rows, [NativeSsh] for a saved connection.
+	 * The one place distro commands are asked for on this screen.
 	 *
-	 * The picker used to send everything through [runner], `ssh` included, which meant a phone without Termux could not
-	 * browse a remote folder or create a project on one. This is the same split the runtime makes ([CommandClient]), so
-	 * what the screen proves when it says "reachable" is how an agent will actually reach it.
+	 * Shared with the engine on purpose: it holds a [LocalProotCommandClient] per distro and an SSH connection per saved
+	 * host, so what this screen proves works is what the runtime will do later. A screen that rolled its own probe would be
+	 * testing something the app never runs.
 	 */
 	private lateinit var commands: WorkspaceCommands
 
 	/** What is highlighted right now; rebuilt rather than mutated, because the rows change when a distro is installed. */
-	private var selection: WorkspaceTarget = WorkspaceTarget.Termux
+	private var selection: WorkspaceTarget? = null
 
 	private var connections: List<SshConnection> = emptyList()
 
+	/** Installed distros, read fresh from [DistroStore] on every resume — the manager screen can change them while away. */
+	private var distros: List<DistroInfo> = emptyList()
+
 	/**
-	 * What Termux reported about itself: which optional packages exist and which distros are installed.
+	 * Per saved connection, whether this phone's key authenticates it. Absent means "not probed yet".
 	 *
-	 * [Requirements.Environment.UNKNOWN] until the probe answers, which is what keeps the distro and SSH groups grey at
-	 * first paint instead of offering an option this screen has not yet proved works.
+	 * Dropped on every resume: whether a key still gets in is a live fact, and the reason someone comes back to this screen
+	 * is usually that they just changed it — a password entered in the manager, a server switched back on. Holding the old
+	 * verdicts is what a re-check button existed for.
 	 */
-	private var environment = Requirements.Environment.UNKNOWN
-
-	/** Why nothing can run *on this phone*, or [TermuxBlocker.NONE]. The remote rows do not hang off it. */
-	private var blocker: TermuxBlocker = TermuxBlocker.NONE
-
-	/** The command's own complaint, shown under the blocker's sentence so a failure is not reduced to a guess. */
-	private var blockerDetail = ""
+	private var sshHealth: Map<String, ConnectionHealth> = emptyMap()
 
 	/** Why [MainActivity] opened this screen, when there was something to explain. See [restateReason]. */
 	private var launchReason: String? = null
-
-	/** Main-thread clock for the package watcher below; everything on this screen settles on the main thread. */
-	private val handler = Handler(Looper.getMainLooper())
-
-	/** Whether [termuxChanges] is registered — `onResume` can run again without an intervening pause. */
-	private var watcherRegistered = false
-
-	/**
-	 * Termux being installed, replaced, or removed while this screen is open.
-	 *
-	 * `onResume` re-probes, which covers the install done in another app and reported when the user comes back. It does not
-	 * cover a package that changes while someone is standing here — and that is now a path this card itself opens: tap
-	 * "Uninstall this Termux", confirm in Android's sheet, and the screen would otherwise go on insisting that the build it
-	 * just lost is too old.
-	 *
-	 * Every direction arrives in practice: ADDED, CHANGED and REMOVED each reached this receiver on an API 35 emulator. The
-	 * reason it has to exist is that nothing else did — `onResume` was the only other re-probe, so a package that changed
-	 * while this screen stayed open (the uninstall sheet this card opens, an install started from a download notification)
-	 * left it asserting whatever was true when the screen first drew itself. [lookAtTermuxAgain] debounces the burst;
-	 * [termuxPoll] is the cheap net for a re-check that has to be skipped because a probe already owns Termux's runner.
-	 */
-	private val termuxChanges = object : BroadcastReceiver() {
-
-		override fun onReceive(context: Context, intent: Intent) {
-			if (intent.data?.schemeSpecificPart != TermuxRunCommandClient.TERMUX_PACKAGE) {
-				return
-			}
-			Log.i(TAG, "package broadcast ${intent.action}; re-reading Termux")
-			// One install arrives as a burst — ADDED, then one or more CHANGED — and the environment probe is a command
-			// against Termux's single runner, so react once, after the burst settles.
-			handler.removeCallbacks(onPackageChange)
-			handler.postDelayed(onPackageChange, PACKAGE_SETTLE_MS)
-		}
-	}
-
-	/** What Android said at the last full check; [lookAtTermuxAgain] compares against this instead of re-probing blindly. */
-	private var lastLocalBlocker: TermuxBlocker? = null
-
-	/** The broadcast's debounced hop into [lookAtTermuxAgain]. */
-	private val onPackageChange = Runnable { lookAtTermuxAgain("broadcast") }
-
-	/**
-	 * Re-read Android's view of Termux and act only if it moved.
-	 *
-	 * Both the broadcast and [termuxPoll] come through here so neither can stampede: a probe already in flight is left
-	 * alone (the next tick sees the change anyway, so skipping loses nothing), and an unchanged answer costs three
-	 * PackageManager reads rather than another command against Termux's one-at-a-time runner.
-	 */
-	private fun lookAtTermuxAgain(reason: String) {
-		if (checking || working) {
-			return
-		}
-		val local = Requirements.localBlocker(
-			runner.termuxInstalled,
-			runner.permissionGranted,
-			RunCommandPermission.declaration(this).askable,
-		)
-		if (local == lastLocalBlocker) {
-			return
-		}
-		Log.i(TAG, "Termux changed ($reason): ${lastLocalBlocker?.name ?: "nothing missing"} -> ${local?.name ?: "nothing missing"}")
-		checkRequirements()
-	}
-
-	/**
-	 * The safety net behind [termuxChanges].
-	 *
-	 * While this screen shows a blocker it re-reads Android every couple of seconds — three cheap reads and never a Termux
-	 * command, so it cannot collide with the single runner, and it stops as soon as the rows go live. [lookAtTermuxAgain]
-	 * keeps it quiet: an unchanged answer does nothing. It is here for what a broadcast cannot settle by itself — a change
-	 * that lands while a probe is in flight has to be skipped, and without a second look the card would go on saying what
-	 * was true before it.
-	 */
-	private val termuxPoll = object : Runnable {
-
-		override fun run() {
-			// No resumed-check here: `onPause` removes this callback, so a tick can only ever land while the screen is up.
-			if (blocker != TermuxBlocker.NONE) {
-				lookAtTermuxAgain("poll")
-			}
-			handler.postDelayed(this, TERMUX_POLL_MS)
-		}
-	}
-
-	/** True while the environment probe is in flight; see [readyToChoose] for why that greys the screen out. */
-	private var checking = false
-
-	/** Per saved connection, whether this phone's key authenticates it. Absent means "not probed yet". */
-	private var sshHealth: Map<String, ConnectionHealth> = emptyMap()
 
 	/** The path this screen prefilled, so a probe replaces its own suggestion but never something the user typed. */
 	private var lastPrefill: String? = null
@@ -242,20 +113,14 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	/** The line above the confirm button that names what is about to be used: `Alpine · /root/code`. */
 	private lateinit var destinationView: TextView
 
-	/**
-	 * The detail sheet currently open, if any.
-	 *
-	 * Owned here rather than left to float, because Android throws when a popup outlives its window — `onPause` must close
-	 * it — and because [renderOptions] rebuilds the views a sheet is anchored to. See [pendingRepaint].
-	 */
+	/** The open detail sheet, if any. Held so [onPause] can dismiss it: a popup whose window goes away throws. */
 	private var openSheet: PopupWindow? = null
 
 	/**
-	 * A repaint requested while [openSheet] was showing, folded up until it closes.
+	 * Whether a repaint is owed because state changed while a sheet was open.
 	 *
-	 * This screen repaints on a two-second poll whenever a blocker is up — the exact condition under which someone has a
-	 * sheet open and is reading it. Rebuilding `optionsContainer` underneath would yank the list around mid-sentence (and
-	 * leave the popup anchored to a detached view), so the tick sets this flag and the dismiss flushes it.
+	 * A sheet covers the rows it would repaint, so repainting under it is wasted work — and worse, rebuilding the rows
+	 * detaches the very view the sheet is anchored to.
 	 */
 	private var pendingRepaint = false
 
@@ -265,29 +130,18 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	/** The workspace actually in use, so its row can carry a "Current" pill instead of a paragraph saying the same. */
 	private var currentChoice: WorkspaceTarget? = null
 
-	/** The folder that will become the workspace: browsed on the target, or this screen's own suggestion. */
+	/** The folder that will become the workspace root; null until chosen or suggested. */
 	private var selectedRoot: String? = null
 
-	/** The box that opens the browser; [rootPathView] is the folder it currently names. */
 	private lateinit var rootButton: LinearLayout
-
 	private lateinit var rootPathView: TextView
 	private lateinit var statusView: TextView
 	private lateinit var useButton: Button
-
-	/**
-	 * The Cline mark in the header — and the only control Sparkle mode has anywhere in the app.
-	 *
-	 * Ten presses of it close together turn the pink theme on; ten more put the grey back ([ConsecutiveTaps] holds the run).
-	 * Nothing announces it: no menu entry, no long-press, no tooltip. That is what makes it an easter egg rather than a
-	 * setting — and it is why the mark keeps its plain look and gets no ripple either, since a highlight would advertise it.
-	 */
-	private var logoView: ImageView? = null
+	private lateinit var logoView: ImageView
 
 	/** The presses so far in this run; a gap longer than [Glitter.TAP_WINDOW_MS] starts a new one. */
 	private val logoTaps = ConsecutiveTaps()
 
-	/** The browser screen hands the chosen path back here; it never touches [lastPrefill], so a probe cannot erase it. */
 	private val folderBrowser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
 		val picked = result.data?.getStringExtra(FolderPickerActivity.EXTRA_PATH)?.trim()?.trimEnd('/')
 		if (result.resultCode == RESULT_OK && !picked.isNullOrBlank()) {
@@ -300,157 +154,56 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
-		runner = TermuxUiRunner(this)
 		commands = WorkspaceCommands(this)
 		setContentView(buildView())
 		installBackNavigation()
-		// Ask on open, not only from the card's button: on a fresh install this is the screen that decides whether
-		// anything can run, and answering one dialog is cheaper than reading a card about it. [MainActivity] holds its
-		// own request back while this screen is up so the two do not answer each other with no dialog at all.
-		//
-		// Conditional on Android being able to answer at all: with no Termux installed nothing declares `RUN_COMMAND`, and
-		// `requestPermissions` then replies instantly with a denial and no dialog — a "grant stalled" report on a screen
-		// whose tip already says "install Termux". Nothing waits for it: the same call goes out from the card's button
-		// once there is a Termux to ask about.
-		if (RunCommandPermission.declaration(this).askable) {
-			RunCommandPermission.request(this)
-		}
-		// Open on what was used last so switching back to a distro or a remote box is one tap — and show the folder that
-		// workspace actually uses rather than suggesting a new one over it.
-		store.active()?.let { active ->
-			selection = choiceOf(active)
-			currentChoice = selection
-			active.workspaceRoot.takeIf { it.startsWith("/") }?.let { root -> selectedRoot = root.trimEnd('/') }
-			updateRootRow()
-		}
-		launchReason = intent.getStringExtra(EXTRA_REASON)?.takeIf { it.isNotBlank() }
-		restateReason()
-		// Last, over a finished view tree: the glitter layer covers the whole window, and this is also where a flip that
-		// came from the logo gets its fireworks (see [onLogoTapped] for why they cannot fire at the tap).
 		attachGlitter()
-	}
-
-	/**
-	 * Ten presses of the mark, close together, put the app in pink — and ten more take it out again.
-	 *
-	 * The flip is followed by `recreate()` rather than a repaint because every native colour is read while views are being
-	 * built: [ScreenUi] hands out finished drawables and [DetailSheet] tints glyphs at construction, so there is no hook
-	 * that would recolour what is already on screen. Rebuilding this one Activity covers the picker, and whatever opened it
-	 * re-reads the theme itself — [MainActivity.onResume] for the page behind, its own `onCreate` for the surface under it.
-	 *
-	 * The fireworks cannot fire from here: `recreate()` throws this view tree away mid-celebration. So the intent travels in
-	 * [celebrateOnCreate] and [attachGlitter] spends it once the new instance has a decor to paint on, which is also why the
-	 * burst appears over a freshly pink screen rather than fading one out of grey.
-	 */
-	private fun onLogoTapped() {
-		if (!logoTaps.tap(SystemClock.elapsedRealtime())) {
-			return
-		}
-		val on = Glitter.toggle(this)
-		Log.i(TAG, "the logo gesture turned sparkle mode ${if (on) "on" else "off"}")
-		celebrateOnCreate = true
-		recreate()
-	}
-
-	/**
-	 * Put the glitter overlay over this window: ambient sparkle while Sparkle mode is on, plus the fireworks if the logo has
-	 * just set it off.
-	 *
-	 * [attachAmbientGlitter] hangs it on the decor view rather than in a slot of [buildView]'s column, because the effect has
-	 * to reach the sticky confirm bar as well as the scrolling list — and hanging it there means no layout change anywhere in
-	 * the picker. That helper is also what tints the status bar, which the picker used to leave at the platform default: a
-	 * plum screen with a black band along the top was what the first device run showed.
-	 */
-	private fun attachGlitter() {
-		val celebrate = celebrateOnCreate
-		celebrateOnCreate = false
-		attachAmbientGlitter(celebrate = celebrate)
+		launchReason = intent.getStringExtra(EXTRA_REASON)
+		refresh()
 	}
 
 	/**
 	 * Re-read on every visit: a distro installed or a host saved in the manager screens must be pickable the moment the
 	 * user comes back, and a distro removed elsewhere must disappear from here.
+	 *
+	 * This used to be a package broadcast plus a two-second poll, because the thing being watched lived in another app.
+	 * Both distros and SSH connections now live in this app's own storage, so a resume is the only signal needed — there is
+	 * no background process that can change them behind this screen's back.
 	 */
 	override fun onResume() {
 		super.onResume()
-		registerTermuxWatcher()
-		handler.removeCallbacks(termuxPoll)
-		handler.postDelayed(termuxPoll, TERMUX_POLL_MS)
 		connections = sshStore.all()
+		distros = DistroStore(this).installed()
 		currentChoice = store.active()?.let { choiceOf(it) }
-		// Whether this phone's key still gets in is a live fact, and the reason someone comes back to this screen is
-		// usually that they just fixed it somewhere else — a password entered in the manager, a server switched back on.
-		// Dropping the verdicts lets the probes below ask again; holding onto them is what a re-check button existed for.
 		sshHealth = emptyMap()
-		renderOptions()
-		val target = selection
-		// The folder suggestion needs a command (ask the target for its home), and Termux answers one at a time — so it
-		// runs *after* the environment probe rather than beside it. Firing both on resume used to make the second come back
-		// "Another command is still running." as a red error line on a screen nobody had touched yet.
-		checkRequirements {
-			if (target == WorkspaceTarget.Termux) {
-				// Through setPrefill, not setText: what this screen suggests has to be recorded as a suggestion, or the next
-				// choice cannot replace it and switching from Termux to a distro or a remote host leaves the old path in the
-				// box (which is exactly what happened when this line wrote straight into the field).
-				setPrefill(ClineHostEngine.DEFAULT_WORKSPACE_ROOT)
-			} else {
-				prefillPath(target)
-			}
+		// Keep a choice that still exists; otherwise open on the best thing available, and on nothing at all when there is
+		// nothing. Picking for the user here would silently answer "where should Cline work?" before they asked.
+		if (selection?.let { targetReady(it) } != true) {
+			selection = currentChoice?.takeIf { targetReady(it) } ?: firstAvailable()
 		}
+		refresh()
+		selection?.let { prefillPath(it) }
 		// Last, so a probe that has its own thing to say wins: [restateReason] only fills a blank status line, and the
 		// blocker a fresh probe found is better news than the sentence this screen was opened with.
 		restateReason()
+		probeConnections(0)
 	}
 
-	/** Stop listening: a picker nobody is looking at has no business reacting to installs, and Android wants it gone. */
+	/** Stop the sheet; nothing here reacts to the outside world while paused. */
 	override fun onPause() {
 		super.onPause()
 		// A popup whose window goes away does not vanish quietly, it throws; and a sheet left anchored to a detached chip
-		// would point at nothing when the user comes back. Whatever the poll stacked up while it was open repaints on its own
-		// dismiss callback.
+		// would point at nothing when the user comes back. Whatever changed while it was open repaints on its own dismiss
+		// callback, via [pendingRepaint].
 		DetailSheet.dismiss(openSheet)
-		if (watcherRegistered) {
-			unregisterReceiver(termuxChanges)
-			watcherRegistered = false
-		}
-		handler.removeCallbacks(termuxPoll)
-		handler.removeCallbacks(onPackageChange)
-	}
-
-	/**
-	 * Start listening for Termux coming and going. See [termuxChanges] for why resume alone is not enough.
-	 *
-	 * `RECEIVER_NOT_EXPORTED` states the flag Android 14+ requires, and it is the honest choice: every action on the filter
-	 * is a protected system broadcast, so nothing outside the system can send one, while an exported receiver would be an
-	 * invitation to fake an install into this screen.
-	 */
-	private fun registerTermuxWatcher() {
-		if (watcherRegistered) {
-			return
-		}
-		val filter = IntentFilter().apply {
-			addAction(Intent.ACTION_PACKAGE_ADDED)
-			addAction(Intent.ACTION_PACKAGE_REMOVED)
-			addAction(Intent.ACTION_PACKAGE_CHANGED)
-			// No PACKAGE_FULLY_REPLACED / PACKAGE_REPLACED: the first is not public at this compileSdk, and both are covered
-			// anyway — a reinstall sends ADDED (with or without the replacing extra), and PACKAGE_REPLACED only ever goes to
-			// the app that was replaced, never to an onlooker like us.
-			addDataScheme("package")
-		}
-		ContextCompat.registerReceiver(this, termuxChanges, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-		watcherRegistered = true
 	}
 
 	override fun onDestroy() {
 		if (::commands.isInitialized) {
 			commands.dispose()
 		}
-		if (::runner.isInitialized) {
-			runner.dispose()
-		}
 		super.onDestroy()
 	}
-
 	private fun buildView(): View {
 		val context = this
 		val column = LinearLayout(context).apply {
@@ -507,10 +260,10 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 					anchor = anchor,
 					title = "Two ways to work",
 					body =
-						"Cline reads files, runs git and executes commands in one place at a time — either a machine you " +
-							"reach over SSH, or this phone through Termux.\n\nConversations, settings and history stay the " +
-							"same whichever you pick; only where commands run changes. The workspace in use is marked on its " +
-							"row.",
+						"Cline reads files, runs git and executes commands in one place at a time — either a Linux distro " +
+							"installed inside this app, or a machine you reach over SSH.\n\nConversations, settings and " +
+							"history stay the same whichever you pick; only where commands run changes. The workspace in use " +
+							"is marked on its row.",
 					tone = ScreenUi.MUTED,
 				)
 			},
@@ -520,8 +273,8 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		optionsContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 		column.addView(optionsContainer)
 
-		// Where an unmet requirement is named — below the options, because it belongs to one group (this phone) and putting it
-		// on top made the whole screen look switched off when only part of it was. One line each; the rest is a tap away.
+		// Where an unmet requirement is named — below the options, because it belongs to one group (this phone) and putting
+		// it on top made the whole screen look switched off when only part of it was. One line each; the rest is a tap away.
 		requirementsContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 		column.addView(requirementsContainer)
 
@@ -530,8 +283,8 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				label = "Project folder",
 				infoBody =
 					"Where commands start. Tap to browse the target and pick a folder; Cline creates it if it is not there " +
-						"yet.\n\nEach workspace keeps its own folder: a Termux path is not a distro path, and neither is a " +
-						"remote one, so choosing a different machine starts you on a fresh suggestion.",
+						"yet.\n\nEach workspace keeps its own folder: a distro path is not a remote one, so choosing a " +
+						"different machine starts you on a fresh suggestion.",
 			),
 		)
 		rootButton = browseButton(context)
@@ -575,12 +328,11 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			addView(footer)
 		}
 	}
-
 	/**
 	 * Rebuild the chips and the option list. Cheap, and it keeps rows, glyphs, footer and notes from drifting apart.
 	 *
-	 * Deferred while a detail sheet is open — see [pendingRepaint] — because this runs on a two-second poll whenever a
-	 * blocker is showing, which is precisely when someone is reading the sheet that explains it.
+	 * Deferred while a detail sheet is open — see [pendingRepaint] — because rebuilding the rows detaches the very view the
+	 * sheet is anchored to, and a sheet that points at nothing is worse than a stale row.
 	 */
 	private fun renderOptions() {
 		if (openSheet?.isShowing == true) {
@@ -592,12 +344,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		renderRequirements()
 		optionsContainer.removeAllViews()
 		// Browsing and "prepare the folder" both run a command on the chosen target, so the folder control follows that
-		// row's state rather than whether Termux works: a remote row is usable on a phone with no Termux at all.
-		ScreenUi.setEnabled(rootButton, targetReady(selection))
+		// row's state rather than whether this phone can run a distro at all: a remote row is usable with no rootfs on disk.
+		ScreenUi.setEnabled(rootButton, selection?.let { targetReady(it) } == true)
 
 		/*
-		 * Remote first. It is the one option that installs nothing — this app connects, authorizes its own key and runs
-		 * the command — so leading with it means a fresh device shows a working path instead of an install checklist.
+		 * Remote first. It is the one option that installs nothing — this app connects, authorizes its own key and runs the
+		 * command — so leading with it means a fresh device shows a working path instead of an install checklist.
 		 */
 		optionsContainer.addView(
 			sectionHeader(
@@ -607,8 +359,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				},
 				infoBody =
 					"Cline connects this itself: it makes the phone a key, signs in with the host's password once, and uses " +
-						"that key from then on.\n\nNothing has to be installed for this route — a phone without Termux can " +
-						"still work on a remote project.",
+						"that key from then on.\n\nNothing has to be installed on the phone for this route.",
 			),
 		)
 		if (connections.isEmpty()) {
@@ -645,76 +396,51 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				)
 			}
 		}
-		/*
-		 * The way into the connection manager lives in that header rather than under the rows: on a fresh phone this section
-		 * is only an empty state, and describing a thing with no visible way to do it is worse than saying it twice — but a
-		 * full-height `Button` per group was also a good part of why the screen ran off the bottom. The label changes because
-		 * with nothing saved, "manage" is not what the next tap is.
-		 *
-		 * There is deliberately no separate "check again" control: the probes run when this screen appears and again after any
-		 * action, and the manager behind that link already tests each host on demand.
-		 */
 
 		/*
-		 * This phone as one group: Termux is where commands run, and a proot-distro userspace is a choice inside it
-		 * rather than a destination of its own. Splitting them into two sections made the screen read as three ways to
-		 * work when there are two, and pushed the SSH rows off the first screen.
+		 * This phone, as a list of distros rather than a list of ways to work. There is no Termux row any more: commands
+		 * run inside these rootfs directly, so the group is exactly what is installed plus the way to install more.
 		 */
 		optionsContainer.addView(
 			sectionHeader(
-				label = "On this phone",
-				trailing = if (checking) ScreenUi.spinner(context, sizeDp = 16) else null,
+				label = "Linux distro on this phone",
 				infoBody =
-					"Commands run inside Termux; a Linux distro is a choice within it rather than somewhere else to " +
-						"connect.\n\nCline installs nothing here by itself. Anything that changes the phone is copied for you " +
-						"to paste into Termux, where its download and any questions it asks are visible.",
+					"A distro is a small Linux system Cline downloads into its own storage and runs commands inside with " +
+						"proot — it is where `node`, `git` and a package manager live for phone workspaces.\n\nNothing is " +
+						"installed on the phone outside this app, and no permission is needed to run a command.",
 			),
 		)
-		val phoneUsable = localReady
-		optionsContainer.addView(
-			optionTile(
-				choice = WorkspaceTarget.Termux,
-				title = "Termux",
-				subtitle = ClineHostEngine.DEFAULT_WORKSPACE_ROOT,
-				icon = R.drawable.ic_terminal,
-				enabled = phoneUsable,
-				detailIdPrefix = "termux:",
-				trailing = phoneBlockGlyph(phoneUsable),
-			),
-		)
-		when {
-			// The header's spinner is the whole message while the probe runs; a line under it would say the same thing twice.
-			checking -> Unit
-			// No rows and no extra line: there is nothing to list without proot-distro, and its chip says what installs it.
-			!environment.prootDistro -> Unit
-			else -> for (distro in environment.distros) {
+		if (distros.isEmpty()) {
+			optionsContainer.addView(emptyRow("Nothing installed yet."))
+		} else {
+			for (distro in distros) {
+				val choice = WorkspaceTarget.Distro(distro.name)
+				val enabled = targetReady(choice)
 				optionsContainer.addView(
 					optionTile(
-						choice = WorkspaceTarget.Distro(distro),
-						title = distro,
-						subtitle = "Linux user-space inside Termux",
+						choice = choice,
+						title = distro.name,
+						subtitle = distro.meta.source.ifBlank { "Linux user-space inside Cline" },
 						icon = R.drawable.ic_terminal,
-						enabled = phoneUsable,
-						detailIdPrefix = "termux:",
-						trailing = phoneBlockGlyph(phoneUsable),
+						enabled = enabled,
+						detailIdPrefix = distroBlocker(distro),
+						trailing = if (enabled) {
+							null
+						} else {
+							ScreenUi.statusIcon(context, R.drawable.ic_alert, ScreenUi.ERROR, blockerTitle(distroBlocker(distro)))
+						},
 					),
 				)
 			}
 		}
-		if (environment.prootDistro) {
-			optionsContainer.addView(
-				ScreenUi.linkButton(context, "+ Manage Linux distros") {
-					startActivity(Intent(context, DistroManagerActivity::class.java))
-				},
-			)
-		}
-		if (termuxAbsent) {
-			optionsContainer.addView(termuxTip(context))
-		}
+		optionsContainer.addView(
+			ScreenUi.linkButton(context, if (distros.isEmpty()) "+ Install a distro" else "+ Manage Linux distros") {
+				startActivity(Intent(context, DistroManagerActivity::class.java))
+			},
+		)
 
 		updateFooter()
 	}
-
 	/**
 	 * One selectable option as a tile: kind glyph, name, one line of substance, status mark on the right.
 	 *
@@ -724,9 +450,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 *  - The tile is never Android-disabled. It has to keep receiving taps so a dead end can open its own explanation, which
 	 *    means dimming applies to the text column only: a full-strength alert glyph inside a plain border still reads as
 	 *    *"there is a reason here"*, whereas 40%-alpha everything did not.
-	 *  - The reason is not printed inside the row. With four phone rows and one blocker, an inline hint said the same sentence
-	 *    four times and pushed the SSH options off the first screen. The glyph carries the verdict at a glance, and
-	 *    [detailIdPrefix] names the chip whose sheet explains it.
+	 *  - The reason is not printed inside the row. With several distro rows and one blocker, an inline hint said the same
+	 *    sentence once per row and pushed the SSH options off the first screen. The glyph carries the verdict at a glance,
+	 *    and [detailIdPrefix] names the chip whose sheet explains it.
 	 */
 	private fun optionTile(
 		choice: WorkspaceTarget,
@@ -792,7 +518,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		tile.addView(text, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 		trailing?.let { tile.addView(it) }
 		// The whole row spoken as one thing: the pill and the glyphs are decoration next to this sentence, because a
-		// screen-reader user should not have to assemble "alpine", "Current", "Linux user-space inside Termux" from three
+		// screen-reader user should not have to assemble "alpine", "Current", "Linux user-space inside Cline" from three
 		// stops into the single fact a sighted read gives in a glance.
 		tile.contentDescription =
 			listOfNotNull(
@@ -848,28 +574,6 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		action?.let { header.addView(it) }
 		return header
 	}
-
-	/**
-	 * The mark on a phone row that cannot be used: an alert whose words name the build, not just the failure.
-	 *
-	 * For sighted users this is confirmation of what the dimmed tile already said; for TalkBack it is the whole message, so
-	 * it carries [Requirements.shortMessage] — and for the wrong-build case, the thing someone has to hear before hunting for
-	 * a Settings toggle that cannot exist ([termuxWrongBuild]).
-	 *
-	 * A Termux that is simply **absent** gets no glyph. Red means *this phone is refusing you*; what it means here is that an
-	 * app nobody has decided to want yet is missing, and the tiering in [PickerStatus] keeps that state quiet for exactly one
-	 * reason — this is the first screen every new device sees, and a red mark on the group it cannot use yet buries the SSH
-	 * rows that work today. The one-line tip under the group carries it instead, in the accent colour, with the install route.
-	 */
-	private fun phoneBlockGlyph(phoneUsable: Boolean): View? {
-		if (phoneUsable || checking || termuxAbsent) {
-			return null
-		}
-		val description =
-			if (termuxWrongBuild) "This Termux is too old for Cline" else Requirements.shortMessage(blocker)
-		return ScreenUi.statusIcon(this, R.drawable.ic_alert, ScreenUi.ERROR, description)
-	}
-
 	/** One muted line for a group with nothing in it: the empty state, without the paragraph that used to follow it. */
 	private fun emptyRow(text: String): View {
 		val context = this
@@ -899,192 +603,24 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			).apply { leftMargin = ScreenUi.dp(context, 8) }
 		}
 
-	private fun select(choice: WorkspaceTarget) {
-		if (choice == selection) {
-			return
-		}
-		selection = choice
-		// A folder browsed on another target means nothing here — a Termux path is not a distro path, and neither is a
-		// remote one — so drop it and let the new target suggest its own.
-		if (lastPrefill == null) {
-			selectedRoot = null
-			updateRootRow()
-		}
-		renderOptions()
-		prefillPath(choice)
-	}
-
 	/**
-	 * Whether commands can run *on this phone* right now.
+	 * The chips under the options: one per unmet requirement, blockers first.
 	 *
-	 * False while the probe is in flight as well as when it failed: an option offered before its target has been checked
-	 * can be tapped, and a tap that turns into "cannot enter workspace" costs more than a second of dimmed rows. The probe
-	 * answers in well under a second on a working device, so this is rarely noticed — only when something is wrong, which
-	 * is exactly when it matters. It says nothing about the remote rows above: those never go through Termux.
-	 */
-	private val localReady: Boolean get() = !checking && blocker == TermuxBlocker.NONE
-
-	/**
-	 * Whether the row currently chosen can be acted on.
+	 * Which states earn a chip at all is [PickerStatus]'s decision — including the ones that earn none, where the empty
+	 * group's own "+ Install a distro" link is the whole message. That rule lives there so it can be tested; this turns the
+	 * list into pills and wires each one to its sheet.
 	 *
-	 * Deliberately about the *choice*, not about Termux: a saved connection is decided by its own health, so a phone that
-	 * has never installed Termux can still browse a remote folder and confirm a remote workspace while the environment
-	 * probe says Termux is missing. Everything that runs inside Termux waits on it.
-	 */
-	private val readyToChoose: Boolean get() = targetReady(selection)
-
-	/**
-	 * Whether the row behind [choice] could run a command — the only gate this screen applies to its own controls.
-	 *
-	 * A saved connection needs nothing from Termux: [NativeSsh] holds its own key and opens its own socket, so a device
-	 * that has never installed Termux can still browse a remote folder, create the project and confirm the workspace.
-	 * Everything else runs inside Termux and waits on it.
-	 */
-	private fun targetReady(choice: WorkspaceTarget): Boolean = when (choice) {
-		is WorkspaceTarget.Connection -> sshHealth[choice.connection.id] != ConnectionHealth.BROKEN
-		else -> localReady
-	}
-
-	/**
-	 * Whether Termux is not on this phone at all, as opposed to installed and unusable.
-	 *
-	 * The distinction decides how loud the screen gets, because the two states have different audiences: a visitor who has
-	 * never installed Termux is being told about an app they have not decided to want, so [termuxTip] under its own group is
-	 * the whole message and [PickerStatus] gives them no chip. Someone whose phone already has it and still cannot work is in
-	 * a state they believe is fine — that one needs the red chip and its sheet ([termuxWrongBuild]).
-	 */
-	private val termuxAbsent: Boolean get() = blocker == TermuxBlocker.NOT_INSTALLED
-
-	/**
-	 * A Termux that predates Cline's commands: installed, visible, and declaring nothing Cline can be granted.
-	 *
-	 * `com.termux.permission.RUN_COMMAND` has to be declared by an installed package before Android has anything to ask
-	 * about, and the copy of Termux still on the Google Play Store is a snapshot from before it existed. From here that is
-	 * indistinguishable from having nothing installed, except that the user can see Termux on their home screen — so this gets
-	 * the red chip with the release page in its sheet, rather than a tip about installing something they already have.
-	 */
-	private val termuxWrongBuild: Boolean get() = blocker == TermuxBlocker.PERMISSION_UNAVAILABLE
-
-	/**
-	 * The whole of what this screen says about a missing Termux: one line, one destination.
-	 *
-	 * A link rather than a card because installing an app is a decision, not a step in choosing a workspace — the SSH rows
-	 * above work without it, and someone who does want the phone as their machine only needs pointing at the release page.
-	 * The rows stay greyed rather than hidden, so what they would install into is visibly the thing switched off, and
-	 * [onResume] re-probes when they come back from the browser with it installed.
-	 */
-	private fun termuxTip(context: Context): View =
-		ScreenUi.linkButton(context, "Tip: Install Termux to work directly on your phone") {
-			RequirementFixes.openUrl(context, Requirements.TERMUX_GITHUB)
-		}
-
-	/** The short reason shown in the status line when an action is refused; the fix's buttons live in the chip's sheet. */
-	private fun blockedHint(): String = if (checking) {
-		"Checking what Termux can do…"
-	} else {
-		Requirements.shortMessage(blocker)
-	}
-
-	/**
-	 * Ask Termux what it can do, then decide what this screen is allowed to offer.
-	 *
-	 * One command answers three questions — is Termux taking orders, which optional packages are installed, and which
-	 * distros exist — and a failure is classified rather than displayed raw, because "proot-distro: not found" and "Termux
-	 * has never been opened" need different buttons.
-	 *
-	 * [afterProbe] runs on every path, including the blocked ones, so the folder suggestion can never fire while this
-	 * command still owns Termux's one-at-a-time runner.
-	 *
-	 * No caller passes a flag: a check is a check. It happens on resume, on a package broadcast, and on the poll that runs
-	 * while a card is up — see [termuxChanges] and [termuxPoll] — so nothing needs to ask for one by hand.
-	 */
-	private fun checkRequirements(afterProbe: () -> Unit = {}) {
-		val declaration = RunCommandPermission.declaration(this)
-		val local = Requirements.localBlocker(
-			runner.termuxInstalled,
-			runner.permissionGranted,
-			// Without this the screen calls "no dialog can appear" a grant that has not been given yet, and offers a
-			// Grant button forever. See [RunCommandPermission.declaration].
-			declaration.askable,
-		)
-		// What the poll compares the next read against. Recorded here, at the one place that computes it, so a change is
-		// never missed by a second caller deciding the same thing independently.
-		lastLocalBlocker = local
-		if (local != null) {
-			settleRequirements(local, localDetail(local), onDone = afterProbe)
-			return
-		}
-		checking = true
-		renderOptions()
-		runner.run(Requirements.environmentProbe(), Requirements.PROBE_TIMEOUT_MS) { output ->
-			val parsed = Requirements.parseEnvironment(output)
-			if (parsed == null) {
-				settleRequirements(
-					Requirements.diagnose(runner.termuxInstalled, runner.permissionGranted, output),
-					output.detail(),
-					onDone = afterProbe,
-				)
-				return@run
-			}
-			checking = false
-			blocker = TermuxBlocker.NONE
-			blockerDetail = ""
-			environment = parsed
-			renderOptions()
-			// Health checks are background work: the folder suggestion is what the user came here for, so it goes first
-			// and the connection probes follow once it has finished.
-			afterProbe()
-			probeConnections(0)
-		}
-	}
-
-	/**
-	 * The evidence a locally-decided blocker can back itself up with, or nothing.
-	 *
-	 * Only the wrong-build card needs it. Its advice is "run a different Termux install", and whether that happened is
-	 * readable from the installed package's version and timestamp — the same two numbers Android weighs when it refuses an
-	 * update over a signature mismatch. The other blockers settled here either get their explanation from the screen's own
-	 * tip under the phone rows or from the probe command, not from PackageManager.
-	 */
-	private fun localDetail(found: TermuxBlocker): String {
-		if (found != TermuxBlocker.PERMISSION_UNAVAILABLE) {
-			return ""
-		}
-		val install = runner.install
-		return Requirements.wrongBuildEvidence(
-			install?.let { "${it.versionName}, updated ${updateLabel(it.lastUpdateAt)}" },
-		)
-	}
-
-	/** `19 Nov, 15:41` — short enough for one line of a card, precise enough to tell two installs apart. */
-	private fun updateLabel(epochMs: Long): String =
-		SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(epochMs))
-
-	private fun settleRequirements(found: TermuxBlocker, detail: String, onDone: () -> Unit) {
-		checking = false
-		blocker = found
-		blockerDetail = detail
-		environment = Requirements.Environment.UNKNOWN
-		renderOptions()
-		onDone()
-	}
-
-	/**
-	 * The chips under the options: one per unmet requirement, required ones first.
-	 *
-	 * Which states earn a chip at all is [PickerStatus]'s decision — including the two that earn none (a probe in flight, and
-	 * a Termux that was never installed, where [termuxTip] is the whole message). That rule lives there so it can be tested;
-	 * this turns the list into pills and wires each one to its sheet.
+	 * Both inputs are synchronous: the ABI and the rootfs list are read from disk, and a broken host is only broken once
+	 * [probeConnections] has an answer. There is no "still looking" state to render, which is why this needs no spinner of
+	 * its own the way the old phone probe did.
 	 */
 	private fun renderRequirements() {
 		val context = this
 		requirementsContainer.removeAllViews()
 		issues = PickerStatus.issues(
-			blocker = blocker,
-			checking = checking,
-			environment = environment,
+			prootSupported = ProotRuntime.deviceAbi() != null,
+			distroCount = distros.size,
 			brokenHosts = connections.filter { sshHealth[it.id] == ConnectionHealth.BROKEN }.map { it.destination() },
-			detail = blockerDetail,
 		)
 		for (issue in issues) {
 			requirementsContainer.addView(
@@ -1101,13 +637,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 
 	private fun issueGlyph(issue: PickerIssue): Int =
 		if (issue.tone == IssueTone.BLOCKER) R.drawable.ic_alert else R.drawable.ic_info
-
 	/**
 	 * Open the sheet behind a chip — or behind a row that a blocker switched off.
 	 *
-	 * [idPrefix] is how a greyed tile finds its explanation: `termux:` for anything in the phone group, `ssh-key:` for a
-	 * connection whose key was refused. When no chip matches there is nothing to explain yet — the probe is still in flight —
-	 * so the status line says that instead of opening an empty sheet.
+	 * [idPrefix] is how a greyed tile finds its explanation: `distro:` for anything in the phone group, `ssh-key:` for a
+	 * connection whose key was refused. When no chip matches there is nothing to explain — the row is greyed for a reason
+	 * this screen has no wording for — so the status line says that instead of opening an empty sheet.
 	 */
 	private fun openDetailFor(anchor: View, idPrefix: String?) {
 		val issue = idPrefix?.let { prefix -> issues.firstOrNull { it.id.startsWith(prefix) } }
@@ -1119,11 +654,29 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * Show one issue in full: its sentence, the command if it has one, and the buttons that fix it.
+	 * Which chip explains this distro being unusable, or null when it is usable.
+	 *
+	 * An ABI with no proot build in the APK greys out *every* row and is explained by one chip, so all of them point at
+	 * that chip rather than each claiming a different reason. A rootfs deleted on disk — which [DistroStore.installed] can
+	 * still list, since it reads the index and not the files — points at the "nothing installed" notice instead.
+	 */
+	private fun distroBlocker(distro: DistroInfo): String? = when {
+		ProotRuntime.deviceAbi() == null -> "proot:abi"
+		!commands.ready(WorkspaceTarget.Distro(distro.name)) -> "distro:none"
+		else -> null
+	}
+
+	/** The sheet's title for a chip id, which is what a greyed row's glyph says out loud. */
+	private fun blockerTitle(idPrefix: String?): String =
+		issues.firstOrNull { issue -> idPrefix != null && issue.id.startsWith(idPrefix) }?.title
+			?: "Not available on this phone"
+
+	/**
+	 * Show one issue in full: its sentence and the buttons that fix it.
 	 *
 	 * The window is tracked rather than fired and forgotten — [onPause] has to close it, and [renderOptions] defers itself
-	 * while it is open (see [pendingRepaint]). Dismissing flushes whatever the poll stacked up in the meantime, so a sheet
-	 * that was open through an install being fixed shows the truth the moment it is closed and reopened.
+	 * while it is open (see [pendingRepaint]). Dismissing flushes whatever changed in the meantime, so a sheet that was
+	 * open through an install shows the truth the moment it is closed and reopened.
 	 */
 	private fun showIssueSheet(anchor: View, issue: PickerIssue) {
 		openSheet?.takeIf { it.isShowing }?.dismiss()
@@ -1133,8 +686,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			body = issue.body,
 			icon = issueGlyph(issue),
 			tone = issueColor(issue),
-			code = issue.command,
-			actions = issue.fixes.map { fix -> SheetAction(fix.label) { applyFix(fix, packageOf(issue)) } },
+			actions = issue.fixes.map { fix -> SheetAction(fix.label) { applyFix(fix) } },
 			onDismiss = {
 				openSheet = null
 				if (pendingRepaint) {
@@ -1145,52 +697,228 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		)
 	}
 
-	/** The package a chip is about, or null when the command its fix copies comes from the blocker instead. */
-	private fun packageOf(issue: PickerIssue): TermuxPackage? =
-		TermuxPackage.entries.firstOrNull { "package:${it.command}" == issue.id }
-
 	/**
-	 * Do what a detail sheet's button asked — all of which mean leaving this app for something only the user can do.
+	 * Do what a detail sheet's button asked — each one opens the screen that can actually fix the thing it names.
 	 *
-	 * There is nothing to tap to make this screen look again: returning here re-runs the whole check ([onResume]), and a
-	 * package that changes while the screen is open is caught by [termuxChanges]. So no button repeats the probe.
+	 * There is nothing to tap to make this screen look again: coming back re-reads both lists ([onResume]), and a distro
+	 * installed or a connection saved in those screens is exactly what changes this one. So no button re-checks anything.
 	 */
-	private fun applyFix(fix: Fix, pkg: TermuxPackage?) {
+	private fun applyFix(fix: Fix) {
 		when (fix) {
-			// A request that did not go out has to say so: Android refuses to ask twice inside a breath, and once it has
-			// remembered a refusal it answers without any dialog — either way the tap would otherwise look dead. Already
-			// granted is its own case, or a stale card would be answered with a refusal message.
-			Fix.GRANT_PERMISSION -> when {
-				RunCommandPermission.isGranted(this) -> checkRequirements()
-				!RunCommandPermission.request(this) -> permissionStalled()
-			}
-			Fix.OPEN_PERMISSION_SETTINGS -> RequirementFixes.openPermissionSettings(this)
-			Fix.OPEN_TERMUX -> RequirementFixes.openTermux(this)
-			// The wrong-build card's two steps in order. This app cannot uninstall or replace another package, so Android's
-			// own confirmation removes the old one and the release page supplies the new one — and removing has to come
-			// first, because a current APK cannot be installed over a different signing key. [termuxChanges] notices either
-			// landing and repaints the screen, which is why neither button needs a re-check beside it.
-			Fix.UNINSTALL_TERMUX -> RequirementFixes.uninstallTermux(this)
-			Fix.INSTALL_TERMUX_APK -> RequirementFixes.openUrl(this, Requirements.TERMUX_GITHUB)
-			// Every command that changes something is handed over rather than run: Termux only reports a `RUN_COMMAND`
-			// when the process exits, so a Cline-driven install is a silent screen for minutes, and the same line pasted
-			// into Termux shows its download. A card with a package on it copies that package's `pkg install`; without one
-			// this is the `allow-external-apps` blocker, whose command is the fix.
-			Fix.COPY_COMMAND -> {
-				RequirementFixes.copyAndOpenTermux(this, pkg?.installCommand ?: Requirements.EXTERNAL_APPS_COMMAND)
-				setStatus("Copied. Run it in Termux — this chip clears itself when you come back.", ScreenUi.MUTED)
-			}
+			Fix.OPEN_DISTRO_MANAGER -> startActivity(Intent(this, DistroManagerActivity::class.java))
 			Fix.OPEN_SSH_MANAGER -> startActivity(Intent(this, SshConnectionsActivity::class.java))
 		}
 	}
 
+	/** The short reason shown in the status line when an action is refused; the fix's buttons live in the chip's sheet. */
+	private fun blockedHint(): String = when {
+		selection == null -> "Nothing can run yet — install a distro or save an SSH connection, then choose one."
+		!targetReady(selection) -> "That option is not available on this phone yet. Tap its row to see what is missing."
+		else -> "Wait for the check that is already running to finish."
+	}
+
+	private fun select(choice: WorkspaceTarget) {
+		if (choice == selection) {
+			return
+		}
+		selection = choice
+		// A folder browsed on another target means nothing here — a distro path is not a remote path — so drop it and let
+		// the new target suggest its own.
+		if (lastPrefill == null) {
+			selectedRoot = null
+			updateRootRow()
+		}
+		renderOptions()
+		prefillPath(choice)
+	}
+
+	/**
+	 * Whether the row behind [choice] could run a command — the only gate this screen applies to its own controls.
+	 *
+	 * A saved connection needs nothing from this phone: [NativeSsh] holds its own key and opens its own socket, so a device
+	 * with no rootfs at all can still browse a remote folder, create the project and confirm the workspace. A distro waits
+	 * on both its files and a proot build for this ABI, which is the same question [WorkspaceCommands.ready] asks the
+	 * engine — deliberately the same code path, so a row that looks usable here is usable at runtime.
+	 */
+	private fun targetReady(choice: WorkspaceTarget?): Boolean = when (choice) {
+		null -> false
+		is WorkspaceTarget.Connection -> sshHealth[choice.connection.id] != ConnectionHealth.BROKEN
+		is WorkspaceTarget.Distro -> commands.ready(choice)
+	}
+
+	/** Whether the row currently chosen can be acted on. Deliberately about the *choice*, not about this phone. */
+	private val readyToChoose: Boolean get() = targetReady(selection)
+
+	/** What to open on when nothing has been chosen: a distro that can run, failing that the first saved connection. */
+	private fun firstAvailable(): WorkspaceTarget? =
+		distros.firstOrNull { commands.ready(WorkspaceTarget.Distro(it.name)) }?.let { WorkspaceTarget.Distro(it.name) }
+			?: connections.firstOrNull()?.let { WorkspaceTarget.Connection(it) }
+	/** Refuse an action the current choice cannot support, naming the gate that is shut instead of failing silently. */
+	private fun guardBlocked(): Boolean {
+		if (readyToChoose) {
+			return false
+		}
+		setStatus(selectionProblem() ?: blockedHint(), ScreenUi.ERROR)
+		return true
+	}
+
+	/**
+	 * Why the currently selected row cannot be used, or null when it can.
+	 *
+	 * Only SSH has a per-row failure that outlives the screen's own reading of the world — a distro row is greyed by the
+	 * same facts [WorkspaceCommands.ready] uses — but this is written as a `when` so the next one (a distro whose login
+	 * fails, say) lands here rather than in a second place that decides whether [confirm] may run.
+	 */
+	private fun selectionProblem(): String? =
+		when (val choice = selection) {
+			null -> "Choose a workspace first: install a distro or save an SSH connection, then pick one."
+			is WorkspaceTarget.Connection ->
+				if (sshHealth[choice.connection.id] == ConnectionHealth.BROKEN) {
+					"${choice.connection.destination()} does not accept this phone's key. Authorize it under “Manage SSH " +
+						"connections”, or choose another workspace."
+				} else {
+					null
+				}
+			is WorkspaceTarget.Distro -> if (readyToChoose) null else blockedHint()
+		}
+
+	private fun beginWork(message: String) {
+		working = true
+		updateFooter()
+		setStatus(message, ScreenUi.MUTED)
+	}
+
+	private fun endWork() {
+		working = false
+		updateFooter()
+	}
+
+	/** Re-read everything the screen shows. Cheap, and it keeps rows, chips, glyphs and footer from drifting apart. */
+	private fun refresh() {
+		renderOptions()
+	}
+
+	/**
+	 * The sticky footer: what is about to be used, and whether it can be used yet.
+	 *
+	 * The summary exists because the folder row scrolls away above the fold on a phone with two distros and a chip, while
+	 * the button that commits that folder stays fixed at the bottom — without it, confirming means trusting something you
+	 * cannot currently see. It ellipsises from the front for the same reason the path does: the tail is the part worth
+	 * checking.
+	 */
+	private fun updateFooter() {
+		if (!::useButton.isInitialized) {
+			return
+		}
+		useButton.isEnabled = !working && readyToChoose && !selectedRoot.isNullOrBlank()
+		val root = selectedRoot.orEmpty().trim().trimEnd('/')
+		destinationView.text = if (root.isEmpty()) label(selection) else "${label(selection)} · $root"
+		destinationView.setTextColor(ScreenUi.MUTED)
+	}
+	private fun confirm() {
+		if (working) {
+			setStatus("Wait for the check that is already running to finish.", ScreenUi.MUTED)
+			return
+		}
+		val choice = selection
+		if (choice == null) {
+			setStatus(selectionProblem().orEmpty(), ScreenUi.ERROR)
+			return
+		}
+		if (guardBlocked()) {
+			return
+		}
+		// The row can have been switched off since it was chosen — a distro deleted in the manager, a key revoked on the
+		// server — while this screen still shows it selected. Saving it anyway would boot a workspace whose every command
+		// fails, which is exactly what the greyed-out row exists to prevent.
+		selectionProblem()?.let { problem ->
+			setStatus(problem, ScreenUi.ERROR)
+			return
+		}
+		val root = selectedRoot.orEmpty().trim().trimEnd('/')
+		if (root.isEmpty()) {
+			setStatus("Choose a folder for this workspace first.", ScreenUi.ERROR)
+			return
+		}
+		val profile = profileFor(choice, root)
+		profile.problem()?.let { problem ->
+			setStatus(problem, ScreenUi.ERROR)
+			return
+		}
+		// Creating the folder here is what turns "picked a path" into a choice checked end to end: it goes through the same
+		// transport the runtime will use (`TargetCommands.ensureFolder`), over ssh or inside the distro. A missing directory
+		// would otherwise surface later as exit 68 on every tool call.
+		beginWork("Preparing $root on ${label(choice)}…")
+		commands.run(choice, TargetCommands.ensureFolder(choice, root)) { output ->
+			endWork()
+			if (!output.ok) {
+				setStatus(
+					"$root is not usable on ${label(choice)}: " +
+						output.detail().ifBlank { "the command exited with ${output.exitCode}" },
+					ScreenUi.ERROR,
+				)
+				return@run
+			}
+			store.saveActive(profile)
+			setResult(RESULT_OK)
+			finish()
+		}
+	}
+
+	/** The profile each row stands for, once a folder has been chosen on it. */
+	private fun profileFor(choice: WorkspaceTarget, root: String): WorkspaceProfile =
+		when (choice) {
+			is WorkspaceTarget.Distro ->
+				WorkspaceProfile(
+					id = "workspace-proot-${choice.name}",
+					name = choice.name,
+					kind = WorkspaceKind.PROOT,
+					workspaceRoot = root,
+					prootDistro = choice.name,
+				)
+			is WorkspaceTarget.Connection ->
+				WorkspaceProfile(
+					// The connection id rides along so [MainActivity] can notice the connection was forgotten and ask for
+					// another one, rather than booting a workspace with no key to authenticate with.
+					id = "workspace-ssh-${choice.connection.id}",
+					name = choice.connection.name,
+					kind = WorkspaceKind.SSH,
+					workspaceRoot = root,
+					sshConnectionId = choice.connection.id,
+					sshHost = choice.connection.host,
+					sshPort = choice.connection.port,
+					sshUser = choice.connection.user,
+				)
+		}
+
+	/**
+	 * The stored profile mapped back to a row, so the picker opens on the workspace actually in use.
+	 *
+	 * Null when the row it named is gone: a distro deleted in the manager, a connection forgotten. That is the case this
+	 * screen exists to explain, so it stays null and [onResume] picks something available instead of pretending the old
+	 * workspace is still there.
+	 */
+	private fun choiceOf(profile: WorkspaceProfile): WorkspaceTarget? =
+		when (profile.kind) {
+			WorkspaceKind.PROOT ->
+				profile.prootDistro?.let { name ->
+					distros.firstOrNull { it.name == name }?.let { WorkspaceTarget.Distro(it.name) }
+				}
+			WorkspaceKind.SSH ->
+				profile.sshConnectionId
+					?.let { id -> connections.firstOrNull { it.id == id }?.let { WorkspaceTarget.Connection(it) } }
+		}
+
+	/** The name a row is known by, in the footer and in every message about it. */
+	private fun label(choice: WorkspaceTarget?): String =
+		choice?.let { TargetCommands.label(it) } ?: "No workspace chosen"
 	/**
 	 * Ask each saved SSH connection, in turn, whether this phone's key gets in.
 	 *
 	 * Sequential so one switched-off box does not make three others wait behind it, and background because a dead host
 	 * spends its whole connect timeout saying so: rows repaint as answers arrive rather than the screen waiting on the
-	 * slowest one. Nothing here needs Termux — [NativeSsh.probe] opens its own socket — which is why the check still runs
-	 * on a phone that has never installed it.
+	 * slowest one. Nothing here needs anything installed on the phone — [NativeSsh] opens its own socket — which is why the
+	 * check runs on a device with no distro at all.
 	 */
 	private fun probeConnections(index: Int) {
 		if (working) {
@@ -1212,17 +940,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		}
 	}
 
-
 	/**
 	 * Suggest a folder that exists where the target is, rather than guessing one. The guest home inside a distro and the
 	 * remote home over SSH are both places this app cannot know, and a path that does not exist would make every tool call
 	 * fail with "cannot enter workspace" — an error that reads like a broken agent, not a wrong setting.
 	 */
 	private fun prefillPath(choice: WorkspaceTarget) {
-		if (choice == WorkspaceTarget.Termux) {
-			setPrefill(ClineHostEngine.DEFAULT_WORKSPACE_ROOT)
-			return
-		}
 		if (guardBlocked()) {
 			return
 		}
@@ -1234,13 +957,12 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				setStatus("", ScreenUi.MUTED)
 				setPrefill(if (home == "/") "/cline-workspace" else home.trimEnd('/') + "/cline-workspace")
 			} else {
-				// Two different failures wear the same face here: the box never answered, and it answered without a path
+				// Two different failures wear the same face here: the target never answered, and it answered without a path
 				// to be found. They call for different things from the user, and when the command says nothing at all the
 				// exit code is the only clue there is.
 				val why = output.detail().ifBlank { "the command exited ${output.exitCode ?: "?"} without any output" }
 				setStatus(
-					"${label(choice)} did not report a folder ($why). Tap the folder row to browse anyway, or type a " +
-						"path.",
+					"${label(choice)} did not report a folder ($why). Tap the folder row to browse anyway, or type a path.",
 					ScreenUi.ERROR,
 				)
 			}
@@ -1265,13 +987,13 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		rootPathView.text = if (root.isNullOrBlank()) "Choose a folder" else root
 		rootPathView.setTextColor(if (root.isNullOrBlank()) ScreenUi.MUTED else Color.WHITE)
 	}
-
 	/**
 	 * The project folder as a control rather than a line of text: folder glyph, path, and the word *Browse* with a chevron.
 	 *
-	 * A path with a chevron on the end read as part of the paragraph above it, and this is the only way onto a filesystem the
-	 * app cannot reach any other way (see [FolderPickerActivity]) — so it borrows the shape of a button: outlined, lifted off
-	 * the surface, rippled to its own corners. The path ellipsises from the front, because the tail is the part worth checking.
+	 * A path with a chevron on the end read as part of the paragraph above it, and this is the only way onto a filesystem
+	 * the app cannot reach any other way (see [FolderPickerActivity]) — so it borrows the shape of a button: outlined,
+	 * lifted off the surface, rippled to its own corners. The path ellipsises from the front, because the tail is the part
+	 * worth checking.
 	 */
 	private fun browseButton(context: Context): LinearLayout {
 		val path = TextView(context).apply {
@@ -1329,199 +1051,8 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 		if (guardBlocked()) {
 			return
 		}
-		folderBrowser.launch(FolderPickerActivity.intent(this, selection, selectedRoot))
-	}
-
-	private fun confirm() {
-		if (working) {
-			setStatus("Wait for the check that is already running to finish.", ScreenUi.MUTED)
-			return
-		}
-		if (guardBlocked()) {
-			return
-		}
-		// The row can have been switched off since it was chosen — a distro removed in Termux, a key revoked on the
-		// server — while this screen still shows it selected. Saving it anyway would boot a workspace whose every command
-		// fails, which is exactly what the greyed-out row exists to prevent.
-		selectionProblem()?.let { problem ->
-			setStatus(problem, ScreenUi.ERROR)
-			return
-		}
-		val root = selectedRoot.orEmpty().trim().trimEnd('/')
-		if (!root.startsWith("/")) {
-			setStatus("Choose a folder first — it is where commands start.", ScreenUi.ERROR)
-			return
-		}
-		val profile = profileFor(selection, root)
-		profile.problem()?.let { problem ->
-			setStatus(problem, ScreenUi.ERROR)
-			return
-		}
-		// Creating the folder here is what turns "picked a path" into a choice checked end to end: it goes through the same
-		// transport the runtime will use (`TargetCommands.ensureFolder`), over ssh or inside the distro. A missing
-		// directory would otherwise surface later as exit 68 on every tool call.
-		beginWork("Preparing $root on ${label(selection)}…")
-		commands.run(selection, TargetCommands.ensureFolder(selection, root)) { output ->
-			endWork()
-			if (!output.ok) {
-				setStatus(
-					"$root is not usable on ${label(selection)}: " +
-						output.detail().ifBlank { "the command exited with ${output.exitCode}" },
-					ScreenUi.ERROR,
-				)
-				return@run
-			}
-			store.saveActive(profile)
-			setResult(RESULT_OK)
-			finish()
-		}
-	}
-
-	/** The profile each row stands for, once a folder has been chosen on it. */
-	private fun profileFor(choice: WorkspaceTarget, root: String): WorkspaceProfile =
-		when (choice) {
-			WorkspaceTarget.Termux ->
-				WorkspaceProfile(
-					id = "workspace-termux",
-					name = "Termux on this phone",
-					kind = WorkspaceKind.TERMUX,
-					workspaceRoot = root,
-				)
-			is WorkspaceTarget.Distro ->
-				WorkspaceProfile(
-					id = "workspace-proot-${choice.name}",
-					name = choice.name,
-					kind = WorkspaceKind.PROOT,
-					workspaceRoot = root,
-					prootDistro = choice.name,
-				)
-			is WorkspaceTarget.Connection ->
-				WorkspaceProfile(
-					// The connection id rides along so [MainActivity] can notice the connection was forgotten and ask for
-					// a new workspace instead of booting against a host that is no longer configured.
-					id = "workspace-ssh-${choice.connection.id}",
-					name = choice.connection.name,
-					kind = WorkspaceKind.SSH,
-					workspaceRoot = root,
-					sshConnectionId = choice.connection.id,
-					sshHost = choice.connection.host,
-					sshPort = choice.connection.port,
-					sshUser = choice.connection.user,
-				)
-		}
-
-	/** The stored profile mapped back to a row, so the picker opens on the workspace actually in use. */
-	private fun choiceOf(profile: WorkspaceProfile): WorkspaceTarget =
-		when (profile.kind) {
-			WorkspaceKind.TERMUX -> WorkspaceTarget.Termux
-			WorkspaceKind.PROOT -> profile.prootDistro?.let { WorkspaceTarget.Distro(it) } ?: WorkspaceTarget.Termux
-			WorkspaceKind.SSH -> sshStore.get(profile.sshConnectionId.orEmpty())?.let { WorkspaceTarget.Connection(it) } ?: WorkspaceTarget.Termux
-		}
-
-	private fun label(choice: WorkspaceTarget): String = TargetCommands.label(choice)
-
-	/** Refuse an action the current choice cannot support, naming the gate that is shut instead of failing silently. */
-	private fun guardBlocked(): Boolean {
-		if (readyToChoose) {
-			return false
-		}
-		setStatus(selectionProblem() ?: blockedHint(), ScreenUi.ERROR)
-		return true
-	}
-
-	/**
-	 * Why the currently selected row cannot be used, or null when it can.
-	 *
-	 * Only SSH has a per-row failure that outlives the probe — everything else is decided by the group being available at
-	 * all — but this is written as a `when` so the next one (a distro whose login fails, say) lands here rather than in a
-	 * second place that decides whether [confirm] may run.
-	 */
-	private fun selectionProblem(): String? =
-		when (val choice = selection) {
-			is WorkspaceTarget.Connection ->
-				if (sshHealth[choice.connection.id] == ConnectionHealth.BROKEN) {
-					"${choice.connection.destination()} does not accept this phone's key. Authorize it under \"Manage SSH " +
-						"connections\", or choose another workspace."
-				} else {
-					null
-				}
-			else -> if (readyToChoose) null else blockedHint()
-		}
-
-	private fun beginWork(message: String) {
-		working = true
-		updateFooter()
-		setStatus(message, ScreenUi.MUTED)
-	}
-
-	private fun endWork() {
-		working = false
-		updateFooter()
-	}
-
-	/**
-	 * The sticky footer: what is about to be used, and whether it can be used yet.
-	 *
-	 * The summary exists because the folder row scrolls away above the fold on a phone with two distros and a chip, while the
-	 * button that commits that folder stays fixed at the bottom — without it, confirming means trusting something you cannot
-	 * currently see. It ellipsises from the front for the same reason the path does: the tail is the part worth checking.
-	 */
-	private fun updateFooter() {
-		if (!::useButton.isInitialized) {
-			return
-		}
-		useButton.isEnabled = !working && readyToChoose
-		val root = selectedRoot.orEmpty().trim().trimEnd('/')
-		destinationView.text = if (root.isEmpty()) label(selection) else "${label(selection)} · $root"
-		destinationView.setTextColor(ScreenUi.MUTED)
-	}
-
-	/**
-	 * Re-check after the permission dialog closes, whichever way it went.
-	 *
-	 * The grant is what the card's button asked for, and Termux can also revoke it while this screen is open; waiting for
-	 * a resume instead would leave the options grey on a device that is now ready. A refusal simply repaints the same
-	 * card — unless Android answered without showing a dialog at all, which is the one case where repainting is not an
-	 * answer and the user needs to be told where else to go.
-	 */
-	override fun onRequestPermissionsResult(
-		requestCode: Int,
-		permissions: Array<out String>,
-		grantResults: IntArray,
-	) {
-		super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-		val outcome = RunCommandPermission.resolve(this, requestCode, grantResults)
-		checkRequirements()
-		when (outcome) {
-			RunCommandPermission.Outcome.DENIED_WITHOUT_DIALOG -> permissionStalled()
-			RunCommandPermission.Outcome.GRANTED -> setStatus("Termux can run commands now.", ScreenUi.OK)
-			else -> Unit
-		}
-	}
-
-	/**
-	 * Explain a grant that could not be asked for, rather than repainting the card and waiting for another tap — unless
-	 * the screen already explained it, in which case say nothing.
-	 *
-	 * Android answers a `RUN_COMMAND` request with no dialog once it has remembered a refusal, or when no installed app
-	 * declares the permission as a runtime one. Only the first is news here: a phone with nothing to ask about has already
-	 * greyed its phone rows and put a tip under them naming the Termux install that fixes it, so the paragraph went where
-	 * the workspace the user was choosing should be. [RequirementFixes.permissionStallMessage] decides which of the two
-	 * this is from the declaration, rather than this screen guessing.
-	 */
-	private fun permissionStalled() {
-		val declaration = RunCommandPermission.declaration(this)
-		val message = RequirementFixes.permissionStallMessage(declaration.askable)
-		if (message == null) {
-			Log.i(
-				TAG,
-				"RUN_COMMAND denial needs no message: declared by ${declaration.definingPackage ?: "no installed app"}, " +
-					"so the picker's Termux tip is the whole explanation",
-			)
-			return
-		}
-		Log.w(TAG, "RUN_COMMAND could not be requested: $message")
-		setStatus(message, ScreenUi.ERROR)
+		val choice = selection ?: return
+		folderBrowser.launch(FolderPickerActivity.intent(this, choice, selectedRoot))
 	}
 
 	/**
@@ -1530,9 +1061,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	 * This screen is the outermost level of the app's back stack: [MainActivity] routes a Back press here once the chat's
 	 * full-screen views and the conversation have been left, and it opens here first when no workspace has been chosen.
 	 * Nothing lies behind it that a user could go back to — with no active workspace `MainActivity` never starts an engine,
-	 * and with one that failed to boot, every command would be refused — so the press closes the task rather than
-	 * finishing this Activity and dropping the user onto a page with nothing running behind it. How that close is issued
-	 * depends on whether this screen happens to be the task's root, which [handleOnBackPressed] explains.
+	 * and with one that failed to boot, every command would be refused — so the press closes the task rather than finishing
+	 * this Activity and dropping the user onto a page with nothing running behind it. How that close is issued depends on
+	 * whether this screen happens to be the task's root, which the callback below explains.
 	 */
 	private fun installBackNavigation() {
 		onBackPressedDispatcher.addCallback(
@@ -1559,7 +1090,6 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			},
 		)
 	}
-
 	/**
 	 * Write the status line, with one exception: an empty message means "nothing to report", and while this screen was
 	 * opened for a reason, that reason is what belongs there instead of blank space. Probes clear the line on success (see
@@ -1579,9 +1109,9 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	/**
 	 * Put [launchReason] on the status line, but only while nothing else is being said there.
 	 *
-	 * This screen is normally a choice; when [MainActivity] opens it because the stored workspace stopped working, it is
-	 * the answer to a problem, and the sentence explaining that must not vanish on the next resume. A probe's own line wins
-	 * — it is fresher, and it names the live blocker rather than the reason someone pressed a button earlier.
+	 * This screen is normally a choice; when [MainActivity] opens it because the stored workspace stopped working, it is the
+	 * answer to a problem, and the sentence explaining that must not vanish on the next resume. A probe's own line wins — it
+	 * is fresher, and it names the live blocker rather than the reason someone pressed a button earlier.
 	 */
 	private fun restateReason() {
 		val reason = launchReason ?: return
@@ -1589,6 +1119,45 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			setStatus(reason, ScreenUi.MUTED)
 		}
 	}
+
+	/**
+	 * The logo gesture, which is Sparkle mode's only switch.
+	 *
+	 * The fireworks cannot fire from here: `recreate()` throws this view tree away mid-celebration. So the intent travels in
+	 * [celebrateOnCreate] and [attachGlitter] spends it once the new instance has a decor to paint on, which is also why the
+	 * burst appears over a freshly pink screen rather than fading one out of grey.
+	 */
+	private fun onLogoTapped() {
+		if (!logoTaps.tap(SystemClock.elapsedRealtime())) {
+			return
+		}
+		val on = Glitter.toggle(this)
+		Log.i(TAG, "the logo gesture turned sparkle mode ${if (on) "on" else "off"}")
+		celebrateOnCreate = true
+		recreate()
+	}
+
+	/**
+	 * Put the glitter overlay over this window: ambient sparkle while Sparkle mode is on, plus the fireworks if the logo has
+	 * just set it off.
+	 *
+	 * [attachAmbientGlitter] hangs it on the decor view rather than in a slot of [buildView]'s column, because the effect has
+	 * to reach the sticky confirm bar as well as the scrolling list — and hanging it there means no layout change anywhere in
+	 * the picker. That helper is also what tints the status bar, which the picker used to leave at the platform default: a
+	 * plum screen with a black band along the top was what the first device run showed.
+	 */
+	private fun attachGlitter() {
+		val celebrate = celebrateOnCreate
+		celebrateOnCreate = false
+		attachAmbientGlitter(celebrate = celebrate)
+	}
 }
 
-
+/**
+ * Whether a saved SSH connection has been checked, and what said so.
+ *
+ * Four states rather than a Boolean because "not checked yet" and "checked, and it worked" have to be different things on
+ * this screen: the first leaves a row selectable (a probe that never ran says nothing about the key), the second earns the
+ * green mark. [ConnectionHealth.CHECKING] is the spinner on a row whose answer is in flight.
+ */
+enum class ConnectionHealth { UNKNOWN, CHECKING, WORKING, BROKEN }

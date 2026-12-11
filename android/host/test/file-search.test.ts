@@ -28,7 +28,7 @@ import {
 } from "../src/rpc/services/file-search";
 import type { HostInbound, HostOutbound } from "../src/protocol";
 
-const ROOT = "/data/data/com.termux/files/home/proj";
+const ROOT = "/data/data/ai.cline.host/files/proj";
 
 describe("buildWorkspaceListingScript", () => {
 	it("lists the tree relative to a quoted root, pruned and capped", () => {

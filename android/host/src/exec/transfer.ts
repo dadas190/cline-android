@@ -14,14 +14,13 @@
  *     where the user expects their document. The temp still needs clearing (see `sweepScript`), because an app that is
  *     killed never gets to remove it.
  *  2. **The URL is never logged.** It carries the slot token; log the path and the size only.
- *  3. **A target that cannot reach loopback gets its own error.** `curl` is in Termux's bootstrap, so a missing one
- *     means something unusual (stripped install, a firewall app blocking loopback, a frozen peer) and the message has to
- *     say which — there is no slower path left to fall back to.
+ *  3. **A target that cannot fetch gets its own error.** A missing `curl` means something unusual (a stripped rootfs,
+ *     a firewall app blocking loopback, a frozen peer) and the message has to say which — there is no slower path left
+ *     to fall back to *inside this module*; callers that have one (the chunked command path) stay free to use it.
  */
 
 import { decodeBase64, encodeBase64 } from "./payload";
 import { frameError, frameEmit, parseFrame, shq } from "./shell";
-import { prootRootfsPath } from "./target-transport";
 import {
 	ExecutionTargetError,
 	type BulkMover,
@@ -65,7 +64,7 @@ export interface TransferBridge {
 	drop(slot: string): void;
 }
 
-/** The command runner this module needs — satisfied by `TermuxRunCommandBackend.exec`. */
+/** The command runner this module needs — satisfied by `ShellChannelBackend.exec`. */
 export interface TransferExec {
 	exec(request: { command: string; timeoutMs?: number }): Promise<ExecResult>;
 }
@@ -143,16 +142,14 @@ export function preserveModeLines(destination: TargetRef, tempPath: TargetRef): 
 }
 
 /**
- * Where a bulk write lands, in terms the *phone* understands.
+ * Where a bulk write lands, in terms the *fetching side* understands.
  *
- * A bulk transfer runs in raw Termux rather than through the workspace transport, so a distro's guest path must first
- * become its location on Termux's filesystem — which is also why the temp sits beside it: a rename stays atomic only
- * within one filesystem.
+ * This module is dormant in the current build (see `exec/bulk-route.ts` for why: the fetch script needs a `curl` the
+ * guest is not guaranteed to have). When a route is wired again, an in-app distro fetches over loopback from *inside
+ * the guest* — the guest shares the phone's network namespace — so its path needs no translation at all; a remote
+ * machine still has nothing loopback can reach.
  */
 export function bulkDestination(profile: ExecutionTargetProfile, path: string): string | undefined {
-	if (profile.kind === "termux-proot") {
-		return prootRootfsPath(profile.prootDistro, path);
-	}
 	if (profile.kind === "ssh") {
 		// Nothing loopback can reach: a remote machine cannot dial the phone. Native SFTP serves this target.
 		return undefined;
@@ -224,7 +221,7 @@ export function sweepScript(directory: string): string {
 
 /** What each framed failure from the scripts above means to a person, since there is no fallback to hide behind. */
 const TRANSFER_FAILURES: Partial<Record<ExecutionTargetErrorCode, string>> = {
-	unsupported: "Termux has no curl — install it there with: pkg install curl",
+	unsupported: "the target has no curl — on a distro, install it inside the guest (for example: apk add curl)",
 	channel_unavailable:
 		"the phone's transfer server could not be reached over loopback; a firewall app or a work-profile VPN can block it. Retry once, then check those.",
 	permission_denied: "the workspace directory would not accept the file",
@@ -359,13 +356,12 @@ export interface BulkMoverDeps extends TransferExec {
 /**
  * The loopback mover: slots the phone serves, fetched by curl on the target.
  *
- * Two things make this work for a distro without touching the guest. Every script runs on **bare Termux**, never inside
- * `proot-distro login`, and the guest path is translated to the container's location on Termux's own filesystem — so the
- * distro needs no curl, no coreutils, and no opinion about anything. That also means an SSH target simply has no route
- * here (a remote machine cannot dial the phone) and this factory returns `null`, leaving that workspace to SFTP.
- *
- * `deps.exec` must therefore be the **raw** Termux channel: handing a rootfs path to a transport that re-enters the
- * chroot would look for a guest path that is not there.
+ * Dormant in this build — `exec/bulk-route.ts` no longer wires it, because the fetch script needs a `curl` an in-app
+ * guest is not guaranteed to have (Alpine's minirootfs ships none) and a mover that throws on a missing tool is worse
+ * than the chunked path that always works. When it is wired again (plan Phase 5), the fetching side is the workspace
+ * itself: a guest shares the phone's network namespace, so it can dial `127.0.0.1` and its own paths need no
+ * translation. An SSH target simply has no route here (a remote machine cannot dial the phone) and this factory
+ * returns `null`, leaving that workspace to SFTP.
  */
 export function createLoopbackMover(deps: BulkMoverDeps): BulkMover | null {
 	if (bulkDestination(deps.profile, "/probe") === undefined) {

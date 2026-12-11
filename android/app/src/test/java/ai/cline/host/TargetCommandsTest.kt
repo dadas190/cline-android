@@ -9,29 +9,31 @@ import org.junit.Test
  * The scripts the native screens send to a workspace target, pinned the way a reviewer would read them.
  *
  * [TargetCommands] is the whole composition contract between the app and the far side — what runs, under which shell,
- * with which quoting — and none of it is observable from the phone's own tooling: the script travels as one argv
- * element through `proot-distro login … sh -c` or into an ssh session. So the only way to keep the composition honest
- * is to render it here and compare. The cases that matter are the ones where a value the user typed (a path, a folder
- * name, a distro name) meets the shell: an unescaped quote is an injection or a syntax error, and a name that fails the
- * `isDistroName` grammar must never be composed into a command line at all. The scripts also mirror
- * `android/host/src/exec/target-transport.ts`; the constants pinned here (`CLINE_NOT_A_DIRECTORY`, `CLINE_DIR `, exit 17,
- * exit 68) are the seams the host and the picker both read.
+ * with which quoting — and none of it is observable from the phone's own tooling: the script travels as one argv element
+ * into the proot runtime or an ssh session. So the only way to keep the composition honest is to render it here and
+ * compare. The cases that matter are the ones where a value the user typed (a path, a folder name, a distro name) meets
+ * the shell: an unescaped quote is an injection or a syntax error, and a name that fails the `isDistroName` grammar must
+ * never be composed into a command line at all. The scripts also mirror `android/host/src/exec/target-transport.ts`; the
+ * constants pinned here (`CLINE_NOT_A_DIRECTORY`, `CLINE_DIR `, exit 17, exit 68) are the seams the host and the picker
+ * both read.
+ *
+ * Two targets, because there are two kinds of workspace now. A distro receives the bare script — [LocalProotCommandClient]
+ * owns the proot invocation and its `sh -c` boundary — while an SSH target receives `sh -c '<script>'`, since the
+ * connection runs in-process through [NativeSsh] and there is no `ssh` command line left to build.
  */
 class TargetCommandsTest {
 
-	private val termux = WorkspaceTarget.Termux
 	private val distro = WorkspaceTarget.Distro("ubuntu")
 	private val remote = WorkspaceTarget.Connection(
 		SshConnection(id = "c1", name = "dev-box", host = "dev.example", user = "dev", port = 2201),
 	)
 
 	@Test
-	fun theThreeTargetsWrapTheSameScriptInTheirOwnShell() {
-		// Termux's own shell is the runtime: the script goes verbatim.
-		assertEquals("pwd", TargetCommands.wrap(termux, "pwd"))
-		// A distro is one `proot-distro login` plus a POSIX sh, because `proot-distro login` hands the rest to sh itself.
-		assertEquals("proot-distro login 'ubuntu' -- sh -c 'pwd'", TargetCommands.wrap(distro, "pwd"))
-		// SSH runs in-process, so what is composed is the remote shell invocation and nothing else — no `ssh` argv to build.
+	fun theTwoTargetsHandTheSameScriptToTheirOwnShell() {
+		// A distro gets the script verbatim: wrapping it here would ask the guest for `proot-distro`, which is not
+		// installed inside it.
+		assertEquals("pwd", TargetCommands.wrap(distro, "pwd"))
+		// SSH runs in-process, so what is composed is the remote shell invocation and nothing else.
 		assertEquals("sh -c 'pwd'", TargetCommands.wrap(remote, "pwd"))
 	}
 
@@ -41,9 +43,9 @@ class TargetCommandsTest {
 		// only thing between a workspace folder named `it's` and a shell syntax error on the far side. The round trip is
 		// the contract — unquoting what wrap produced must give back exactly the script that went in.
 		val script = "cd '/data/it'\\''s' && pwd"
-		val wrapped = TargetCommands.wrap(distro, script)
-		val prefix = "proot-distro login 'ubuntu' -- sh -c "
-		assertTrue("the distro is quoted as a word: $wrapped", wrapped.startsWith(prefix))
+		val wrapped = TargetCommands.wrap(remote, script)
+		val prefix = "sh -c "
+		assertTrue("the script is quoted as a word: $wrapped", wrapped.startsWith(prefix))
 		assertEquals(script, unquote(wrapped.removePrefix(prefix)))
 	}
 
@@ -55,8 +57,8 @@ class TargetCommandsTest {
 
 	@Test
 	fun theDistroNameGrammarRejectsWhatTheFarSideWouldMisread() {
-		// `isDistroName` guards what becomes part of a command line on the far side: proot-distro interpolates the name
-		// into its own commands, so a space, a quote or a semicolon must never reach it. This mirrors the `DISTRO_NAME`
+		// `isDistroName` guards what becomes part of a command line on the far side: the runtime interpolates the name
+		// into the proot argv, so a space, a quote or a semicolon must never reach it. This mirrors the `DISTRO_NAME`
 		// regex in `host/src/exec/target-transport.ts` — the two copies of one grammar.
 		val accepted = listOf("ubuntu", "debian-12", "almalinux_9", "fedora.40", "a", "A1._-x")
 		val rejected = listOf("", "-flag", " has space", "semi;colon", "dollar\$var", "quote'name", "back\\slash", "tab\there", "newline\n", "ünïcode", "x".repeat(65))
@@ -71,17 +73,20 @@ class TargetCommandsTest {
 	@Test
 	fun ensureFolderCreatesThenProvesItCanEnterTheWorkspace() {
 		assertEquals(
-			"mkdir -p '/data/data/ai.cline.host/files/home' && cd '/data/data/ai.cline.host/files/home' && pwd",
-			TargetCommands.ensureFolder(termux, "/data/data/ai.cline.host/files/home"),
+			"mkdir -p '/home/cline/code' && cd '/home/cline/code' && pwd",
+			TargetCommands.ensureFolder(distro, "/home/cline/code"),
 		)
 		// A root with a quote in it is escaped, not swallowed: the `mkdir` and the `cd` must see the same path.
-		val composed = TargetCommands.ensureFolder(termux, "/data/it's")
-		assertTrue("the quote is escaped: $composed", composed.startsWith("mkdir -p '/data/it'\\''s' && cd '/data/it'\\''s' && pwd"))
+		val composed = TargetCommands.ensureFolder(distro, "/data/it's")
+		assertTrue(
+			"the quote is escaped: $composed",
+			composed.startsWith("mkdir -p '/data/it'\\''s' && cd '/data/it'\\''s' && pwd"),
+		)
 	}
 
 	@Test
 	fun listDirectoriesWalksUpAndReportsWhatItListed() {
-		val script = TargetCommands.listDirectories(termux, "/home/cline/deep", false)
+		val script = TargetCommands.listDirectories(distro, "/home/cline/deep", false)
 		// The three markers the host and the picker parse out of the answer.
 		assertTrue(script.contains(TargetCommands.NOT_A_DIRECTORY))
 		assertTrue(script.contains(TargetCommands.RESOLVED_PREFIX))
@@ -95,7 +100,7 @@ class TargetCommandsTest {
 
 	@Test
 	fun createDirectoryRefusesAnExistingNameInsteadOfSucceedingQuietly() {
-		val script = TargetCommands.createDirectory(termux, "/home", "new")
+		val script = TargetCommands.createDirectory(distro, "/home", "new")
 		assertTrue("the refusal marker is there: $script", script.contains("already there"))
 		assertTrue("and its own exit code: $script", script.contains("exit 17"))
 		// The join is what keeps `/home//new` from ever being the path: the browser shows one slash.
@@ -122,10 +127,8 @@ class TargetCommandsTest {
 
 	@Test
 	fun labelAndKindSpeakTheSameVocabularyAsTheProfile() {
-		assertEquals("Termux", TargetCommands.label(termux))
 		assertEquals("ubuntu", TargetCommands.label(distro))
 		assertEquals("dev@dev.example:2201", TargetCommands.label(remote))
-		assertEquals(WorkspaceKind.TERMUX, TargetCommands.kind(termux))
 		assertEquals(WorkspaceKind.PROOT, TargetCommands.kind(distro))
 		assertEquals(WorkspaceKind.SSH, TargetCommands.kind(remote))
 	}
@@ -135,9 +138,9 @@ class TargetCommandsTest {
 		// `shq` is the single quoting primitive every composed script goes through, so a bug in it is a bug in all of
 		// them at once — pinned directly, not only through rendered scripts.
 		assertEquals("'plain'", shq("plain"))
-		assertEquals("'it'\\''s'", TermuxRunCommandClient.shq("it's"))
-		assertEquals("''", TermuxRunCommandClient.shq(""))
+		assertEquals("'it'\\''s'", shq("it's"))
+		assertEquals("''", shq(""))
 		// The composition of the two: quote the escape and it is still one argument.
-		assertEquals("'a'\\'''\\''b'", TermuxRunCommandClient.shq("a''b"))
+		assertEquals("'a'\\'''\\''b'", shq("a''b"))
 	}
 }

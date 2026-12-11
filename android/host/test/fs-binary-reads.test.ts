@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { setRemoteFsReader, type RemoteFsReader } from "../src/shims/fs-promises-impl";
 import { promises, readFileSync } from "../src/shims/fs";
 
-const ROOT = "/data/data/com.termux/files/home/cline-workspace";
+const ROOT = "/data/data/ai.cline.host/files/cline-workspace";
 const PNG = `${ROOT}/assets/logo.png`;
 /** The shim mirrors Node's loose `readFile` signature, so the shape is named once here rather than cast at every call. */
 const readFile = promises.readFile as (path: string, options?: unknown) => Promise<unknown>;

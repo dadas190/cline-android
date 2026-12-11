@@ -267,11 +267,7 @@ class MainActivity : AppCompatActivity() {
 				// execution target" with nothing in the chat to fix it — so the host stays unbuilt until there is an answer,
 				// and `recreate()` builds it once there is one. This is every launch now, not just the first: the stored
 				// workspace is a choice about where commands run, and people need to see it change when the thing it depends
-				// on changes (Termux uninstalled, an SSH connection forgotten).
-				//
-				// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
-				// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
-				// first-run "Grant permission" button ends up looking like it does nothing.
+				// on changes (a distro deleted, an SSH connection forgotten).
 				Log.i(TAG, "asking where to work before starting the host (${gate.reason ?: "every launch asks"})")
 				openWorkspacePicker(gate.reason)
 			}
@@ -279,8 +275,8 @@ class MainActivity : AppCompatActivity() {
 			is LaunchGate.BootWorkspace -> {
 				Log.i(TAG, "booting workspace ${gate.profile.id} — ${gate.reason}")
 				bootHost(gate.profile)
-				// Last, so it can never race the Run Command request inside [bootHost] for Android's one pending dialog.
-				// While the picker is up instead, this waits: that screen may be holding the request itself.
+				// Notifications are asked for after the host is up: the host is what the user came for, and a dialog in
+				// front of it would delay the first frame for something that changes nothing about whether a turn runs.
 				requestNotificationPermissionIfNeeded()
 			}
 		}
@@ -643,7 +639,7 @@ class MainActivity : AppCompatActivity() {
 	/**
 	 * Ask which workspace to run in; [workspacePicker] rebuilds the engine when an answer arrives.
 	 *
-	 * [reason] is shown on that screen when there is something to explain — a Termux that went away, an SSH connection
+	 * [reason] is shown on that screen when there is something to explain — a distro that was deleted, an SSH connection
 	 * that was forgotten — so the picker does not read as a random detour on the way into a chat the user expected.
 	 */
 	private fun openWorkspacePicker(reason: String? = null) {
@@ -697,10 +693,9 @@ class MainActivity : AppCompatActivity() {
 	/** Build the host for [workspace] and wire its frames to the page. */
 	private fun bootHost(workspace: WorkspaceProfile) {
 		val host = engine ?: ClineHostEngine(applicationContext).also { engine = it }
-		requestRunCommandPermissionIfNeeded()
-		// A stored workspace can still be unrunnable in ways the launch checks cannot see — a distro removed in Termux,
-		// a host that no longer resolves. The host says so at boot; rather than leave the app where every command fails,
-		// take the user back to the picker with what the host actually said.
+		// A stored workspace can still be unrunnable in ways the launch checks cannot see — a distro deleted while the
+		// app ran, a host that no longer resolves. The host says so at boot; rather than leave the app where every
+		// command fails, take the user back to the picker with what the host actually said.
 		host.onHostWarn = { message ->
 			if (message.contains(WORKSPACE_UNUSABLE)) {
 				Log.w(TAG, "the chosen workspace failed to start; asking for another one")
@@ -746,10 +741,10 @@ class MainActivity : AppCompatActivity() {
 				put("host", saved.host)
 				if (saved.port in 1..65535) put("port", saved.port)
 				if (saved.user.isNotBlank()) put("user", saved.user)
-				// The app delivers this workspace itself, over its own SSH client: no Termux, no `openssh` package, and no
-				// key file path to hand across — the key lives in this app's private storage and never leaves it.
+				// The app delivers this workspace itself, over its own SSH client: no other app, no `openssh` package, and
+				// no key file path to hand across — the key lives in this app's private storage and never leaves it.
 				// `connectionId` is what lets [ClineHostEngine] find that key; both fields are required for the native
-				// path, and without them the transport builds an `ssh` command line for Termux instead.
+				// path, and without them the engine has no connection to open and no commands to run.
 				put("delivery", "native")
 				put("connectionId", saved.id)
 			},
@@ -792,11 +787,7 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * Ask for notification permission — but only when nothing else is asking.
-	 *
-	 * Android keeps one pending permission request per app and answers the loser with a denial and no dialog, which is the
-	 * same trap that makes [requestRunCommandPermissionIfNeeded] ask first and alone. So this waits until Termux's grant is
-	 * settled; while that one is outstanding, notifications are asked for on a later launch instead.
+	 * Ask for notification permission.
 	 *
 	 * A denial costs nothing structural: [ClineForegroundService] still protects a minimized turn with the notification
 	 * hidden. What the user loses is the heads-up that says "Cline needs your approval", so a blocked task sits unnoticed
@@ -811,37 +802,11 @@ class MainActivity : AppCompatActivity() {
 		) {
 			return
 		}
-		if (!RunCommandPermission.isGranted(this)) {
-			Log.i(TAG, "notification permission waits: the Termux Run Command request has not settled yet")
-			return
-		}
 		ActivityCompat.requestPermissions(
 			this,
 			arrayOf(Manifest.permission.POST_NOTIFICATIONS),
 			NOTIFICATION_PERMISSION_REQUEST,
 		)
-	}
-
-	private fun requestRunCommandPermissionIfNeeded() {
-		if (RunCommandPermission.isGranted(this)) {
-			return
-		}
-		// Termux owns this permission: the system dialog appears, and Termux then asks the user to
-		// allow this package in its own settings. Commands fail with a clear message until then.
-		//
-		// Only worth asking when Android can answer. With no Termux installed nothing declares `RUN_COMMAND`, so the call
-		// returns an instant denial and this screen would toast about a refusal the user never saw; the workspace picker,
-		// which is where that device goes anyway, says the one useful thing instead — install Termux.
-		val declaration = RunCommandPermission.declaration(this)
-		if (!declaration.askable) {
-			Log.i(
-				TAG,
-				"Run Command request skipped: declared by ${declaration.definingPackage ?: "no installed app"}, " +
-					"so no dialog could appear",
-			)
-			return
-		}
-		RunCommandPermission.request(this)
 	}
 
 	override fun onRequestPermissionsResult(
@@ -850,20 +815,10 @@ class MainActivity : AppCompatActivity() {
 		grantResults: IntArray,
 	) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-		if (RunCommandPermission.resolve(this, requestCode, grantResults) ==
-			RunCommandPermission.Outcome.DENIED_WITHOUT_DIALOG &&
-			RunCommandPermission.declaration(this).askable
-		) {
-			// The chat has no room for a requirement card, and this screen cannot open the right settings page without
-			// pulling the user out of a conversation mid-thought. Say what is wrong in one line and let the workspace
-			// screen — Back, or the picker — carry the buttons that actually fix it. Only when a dialog was possible: an
-			// unaskable permission is not a refusal, and this screen has no Termux-install advice to give.
-			val message =
-				"Cline can't run commands: Android refused Termux's Run Command permission without asking again. " +
-					"Allow it under Settings → Apps → Cline → Permissions."
-			Log.w(TAG, message)
-			Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-		}
+		// Nothing to classify any more. The one permission this app asks for is notifications, and a refusal there
+		// changes nothing structural — the keep-alive service still protects a minimized turn, just quietly. Commands
+		// run inside this app's own process (a distro rootfs, or an ssh socket it opened), so there is no grant that
+		// can stop them and no dialog whose denial needs explaining here.
 	}
 
 	/**

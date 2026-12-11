@@ -13,7 +13,7 @@ export * from "./exec/payload";
 export * from "./exec/channel";
 export * from "./exec/target-transport";
 
-export * from "./exec/termux";
+export * from "./exec/shell-backend";
 export * from "./exec/tool-executors";
 export * from "./rpc/router";
 export * from "./rpc/host-state";

@@ -1,31 +1,30 @@
 package ai.cline.host
 
 import android.content.Context
-import android.content.pm.PackageManager
 
 /**
  * Whether a workspace that is already stored can still be run, and what [MainActivity] should do when Android creates it.
  *
  * Both questions live in one file because they are the same question asked twice: "is there somewhere Cline can actually
  * run commands right now?". The app used to answer it only for SSH — a profile whose saved connection had been forgotten
- * went back to the picker, while a Termux or distro profile booted unconditionally. Uninstall Termux and that stored
- * profile still looked valid: the app opened straight into a chat where every command failed, with nothing on screen
- * explaining why. So the cheap Android facts now decide it before the host is built, not after.
+ * went back to the picker, while a distro profile booted unconditionally. Delete a distro under "Manage Linux distros"
+ * and that stored profile still looked valid: the app opened straight into a chat where every command failed, with
+ * nothing on screen explaining why. So the cheap local facts now decide it before the host is built, not after.
  *
  * Deliberately pure: [problem] and [WorkspaceLaunch.decide] take plain booleans so they can be unit-tested without an
- * Activity, a Context or a PackageManager. [problemFor] is the thin Android edge that reads those facts.
+ * Activity, a Context or a filesystem. [problemFor] is the thin Android edge that reads those facts.
  */
 object WorkspaceReadiness {
 
 	/**
-	 * What Android says about the things a stored profile depends on.
+	 * What this phone's own storage says about the things a stored profile depends on.
 	 *
 	 * [sshConnectionSaved] only means anything for an SSH profile: whether the [SshConnection] the profile was built from
-	 * is still in [SshConnectionStore]. Everything else a profile needs — Termux, and inside it a distro — is covered by
-	 * [termuxInstalled] plus what the host reports when it boots.
+	 * is still in [SshConnectionStore]. [distroInstalled] only means anything for a distro profile: whether its rootfs is
+	 * still under `filesDir/proot/containers`. Both are cheap local reads — never a command against a target.
 	 */
 	data class Facts(
-		val termuxInstalled: Boolean,
+		val distroInstalled: Boolean = true,
 		val sshConnectionSaved: Boolean = true,
 	)
 
@@ -35,23 +34,23 @@ object WorkspaceReadiness {
 			return "No workspace has been chosen yet, so there is nowhere to run commands."
 		}
 		return when (profile.kind) {
-			// Termux is the whole execution path for both of these: its RUN_COMMAND service runs the command, and for a
-			// distro `proot-distro login` is what Termux runs. With the package gone there is nothing to ask.
-			WorkspaceKind.TERMUX, WorkspaceKind.PROOT ->
-				if (facts.termuxInstalled) {
-					null
-				} else if (profile.kind == WorkspaceKind.PROOT) {
-					"Termux is not installed — or has been switched off — and \"${profile.name}\" runs inside it, so this " +
-						"workspace cannot start. Install or enable Termux, or choose another workspace."
-				} else {
-					"Termux is not installed — or has been switched off — and this workspace runs its commands through it. " +
-						"Install or enable Termux, or choose another workspace."
+			WorkspaceKind.PROOT -> {
+				val distro = profile.prootDistro
+				when {
+					distro.isNullOrBlank() ->
+						"\"${profile.name}\" names no distro, so there is nothing to run commands in. Choose another " +
+							"workspace, or pick one under “Manage Linux distros”."
+					!facts.distroInstalled ->
+						"The distro \"${profile.name}\" is not installed on this phone any more, so this workspace cannot " +
+							"start. Install it again under “Manage Linux distros”, or choose another workspace."
+					else -> null
 				}
+			}
 			WorkspaceKind.SSH ->
 				// The profile carries its own copy of host/port/user, so it can outlive the connection it came from. That
-				// copy is enough to build a command line and not enough to authenticate: every call would die on a key
-				// this app no longer has. A profile with no connection id predates the id (or was hand-written) and uses
-				// Termux's own ~/.ssh, which this app cannot inspect — leave it alone.
+				// copy is enough to build a command and not enough to authenticate: every call would die on a key this
+				// app no longer has. A profile with no connection id was hand-written and has no key of its own to lose —
+				// leave it alone.
 				if (profile.sshConnectionId.isNullOrBlank() || facts.sshConnectionSaved) {
 					null
 				} else {
@@ -61,32 +60,21 @@ object WorkspaceReadiness {
 		}
 	}
 
-	/** [problem] with the facts read from Android: three cheap lookups, and never a command against Termux. */
+	/** [problem] with the facts read from this phone: two cheap lookups, and never a command against a target. */
 	fun problemFor(context: Context, profile: WorkspaceProfile?): String? = problem(profile, facts(context, profile))
 
-	/** Read [Facts] for [profile]. Only an SSH profile pays for the connection-store read. */
+	/** Read [Facts] for [profile]. Only the profile's own kind pays for its lookup. */
 	fun facts(context: Context, profile: WorkspaceProfile?): Facts {
 		val connectionId = profile?.sshConnectionId
 		return Facts(
-			termuxInstalled = termuxInstalled(context.packageManager),
+			distroInstalled =
+				profile?.prootDistro
+					?.takeIf { it.isNotBlank() }
+					?.let { DistroStore(context).rootfs(it) != null }
+					?: true,
 			sshConnectionSaved =
 				connectionId.isNullOrBlank() || SshConnectionStore(context).get(connectionId.orEmpty()) != null,
 		)
-	}
-
-	/**
-	 * Whether `com.termux` is there to run commands.
-	 *
-	 * `enabled`, not merely "the package resolves": a Termux the user switched off still answers `getPackageInfo` exactly
-	 * like an installed one — which is why `pm disable-user` does not simulate an uninstall for the picker's own checks —
-	 * but it will not take a `RUN_COMMAND`, so for this decision it is gone. Named to match
-	 * [TermuxRunCommandClient.isTermuxInstalled] rather than duplicating that call through a client that would also
-	 * register itself as the app's screen client just to ask a question Android answers for free.
-	 */
-	fun termuxInstalled(packageManager: PackageManager): Boolean = try {
-		packageManager.getApplicationInfo(TermuxRunCommandClient.TERMUX_PACKAGE, 0).enabled
-	} catch (error: PackageManager.NameNotFoundException) {
-		false
 	}
 }
 

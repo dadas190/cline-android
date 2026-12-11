@@ -1,12 +1,12 @@
 /**
- * Behavioural tests for Termux writes and byte reads.
+ * Behavioural tests for shell-channel writes and byte reads.
  */
 
 import { describe, expect, test } from "bun:test";
 import { FakeTarget } from "./support/minishell";
 import { TEST_WORKSPACE, makeBackend } from "./support/harness";
 
-describe("TermuxRunCommandBackend.writeBytes", () => {
+describe("ShellChannelBackend.writeBytes", () => {
 	test("round-trips unicode content exactly and cleans up temp files", async () => {
 		const target = new FakeTarget();
 		const backend = makeBackend(target);
@@ -52,7 +52,7 @@ describe("TermuxRunCommandBackend.writeBytes", () => {
 	});
 });
 
-describe("TermuxRunCommandBackend.readBytes", () => {
+describe("ShellChannelBackend.readBytes", () => {
 	test("pages large reads and reassembles them byte-exactly", async () => {
 		const target = new FakeTarget();
 		const path = `${TEST_WORKSPACE}/large.bin`;

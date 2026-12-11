@@ -23,7 +23,7 @@ import type {
 	ReadTextResult,
 } from "../src/exec/types";
 
-const ROOT = "/data/data/com.termux/files/home/cline-workspace";
+const ROOT = "/root/cline-workspace";
 
 interface FakeOptions {
 	/** Silently drop bytes off the end of what was written, as a truncated transfer would. */
@@ -39,16 +39,16 @@ class FakeTarget {
 	readonly commands: string[] = [];
 
 	readonly profile: ExecutionTargetProfile = {
-		id: "fake-termux",
+		id: "fake-app",
 		name: "Fake Termux",
-		kind: "termux",
+		kind: "proot",
 		workspaceRoot: ROOT,
 		createdAtMs: 0,
 		updatedAtMs: 0,
 	};
 
 	readonly capabilities: ExecutionTargetCapabilities = {
-		kind: "termux",
+		kind: "proot",
 		streaming: false,
 		persistentSession: false,
 		backgroundCommands: false,

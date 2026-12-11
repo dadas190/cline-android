@@ -57,12 +57,12 @@ class CommandClientTest {
 
 	@Test
 	fun theCwdGuardExitsTheTransportCodeWhenTheWorkspaceIsGone() {
-		val prepared = NativeSshCommandClient.prepare("""{"command":"ls","cwd":"/data/data/com termux/files/home"}""")
+		val prepared = NativeSshCommandClient.prepare("""{"command":"ls","cwd":"/data/data/ai.cline.host/files/home"}""")
 		assertNull(prepared.error)
 		// Exit 68 is `CWD_UNREACHABLE_EXIT` on both sides of the bridge: the host's transport reads it as "the workspace
 		// path is wrong", and this class must compose the same guard or a remote cwd that vanished would look like a
 		// command failure instead.
-		assertEquals("cd '/data/data/com termux/files/home' || exit 68; ls", prepared.command)
+		assertEquals("cd '/data/data/ai.cline.host/files/home' || exit 68; ls", prepared.command)
 	}
 
 	@Test

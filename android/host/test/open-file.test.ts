@@ -1,9 +1,9 @@
 /**
- * Opening a file depends on where the workspace is.
+ * Opening a file depends on where the workspace is — and in this build, on what the phone can honestly do about it.
  *
- * `termux-open` is an Android command, so it has to run on the phone even when the project lives in a distro or on
- * another machine — and a path that only exists on the far side must produce a sentence explaining that, not a
- * "no app can open this" for a file Android never sees.
+ * A distro's file lives in app-private storage no Android viewer can read yet, and a remote file is not on this phone
+ * at all. Both must produce a sentence explaining that, not a tap that appears to do nothing and not a "no app can open
+ * this" for a file Android never sees.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -14,8 +14,8 @@ function profile(overrides: Partial<ExecutionTargetProfile>): ExecutionTargetPro
 	return {
 		id: "w",
 		name: "workspace",
-		kind: "termux",
-		workspaceRoot: "/home/claude/app",
+		kind: "proot",
+		workspaceRoot: "/root/app",
 		createdAtMs: 0,
 		updatedAtMs: 0,
 		...overrides,
@@ -53,25 +53,19 @@ function fakeBackend(target: ExecutionTargetProfile, calls: string[]): Execution
 }
 
 describe("openCommandFor", () => {
-	test("names the file itself for a Termux workspace", () => {
-		expect(openCommandFor(profile({ kind: "termux" }), "/home/claude/app/notes.md")).toEqual({
-			command: `termux-open '/home/claude/app/notes.md'`,
-		});
+	test("says where a distro's file actually is, and why no viewer can read it yet", () => {
+		const plan = openCommandFor(profile({ kind: "proot", prootDistro: "alpine" }), "/root/app/notes.md");
+
+		expect("error" in plan).toBe(true);
+		expect("error" in plan ? plan.error : "").toContain("/root/app/notes.md");
+		expect("error" in plan ? plan.error : "").toContain("alpine");
+		expect("error" in plan ? plan.error : "").toContain("private storage");
 	});
 
-	test("maps a distro's guest path to where Termux can read it, and says which path was shown", () => {
-		const plan = openCommandFor(profile({ kind: "termux-proot", prootDistro: "debian" }), "/root/app/notes.md");
+	test("says so when a distro workspace has no distro to name", () => {
+		const plan = openCommandFor(profile({ kind: "proot" }), "/root/app/notes.md");
 
-		expect(plan).toEqual({
-			command: `termux-open '/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/app/notes.md'`,
-			shownAs: "/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/app/notes.md",
-		});
-	});
-
-	test("says so when a distro workspace has no distro to map through", () => {
-		const plan = openCommandFor(profile({ kind: "termux-proot" }), "/root/app/notes.md");
-
-		expect("error" in plan && plan.error).toContain("distro is not configured");
+		expect("error" in plan && plan.error).toContain("private storage");
 	});
 
 	test("refuses to pretend a remote file is on the phone", () => {
@@ -83,26 +77,14 @@ describe("openCommandFor", () => {
 });
 
 describe("createFileOpener", () => {
-	test("runs the open command on the device, not through the workspace transport", async () => {
-		const projectCalls: string[] = [];
-		const deviceCalls: string[] = [];
-		const project = fakeBackend(profile({ kind: "termux-proot", prootDistro: "debian" }), projectCalls);
-		const device = fakeBackend(profile({ kind: "termux" }), deviceCalls);
-
-		await createFileOpener({ backend: () => project, device: () => device })("/root/app/notes.md");
-
-		expect(projectCalls).toEqual([]);
-		expect(deviceCalls).toHaveLength(1);
-		expect(deviceCalls[0]).toContain("containers/debian/rootfs/root/app/notes.md");
-	});
-
-	test("uses the workspace backend when there is no separate device one — the Termux case", async () => {
+	test("throws the explanatory sentence for a distro file, and never runs anything", async () => {
 		const calls: string[] = [];
-		const workspace = fakeBackend(profile({ kind: "termux" }), calls);
+		const workspace = fakeBackend(profile({ kind: "proot", prootDistro: "alpine" }), calls);
 
-		await createFileOpener({ backend: () => workspace })("/home/claude/app/notes.md");
-
-		expect(calls).toEqual([`termux-open '/home/claude/app/notes.md'`]);
+		await expect(createFileOpener({ backend: () => workspace })("/root/app/notes.md")).rejects.toThrow(
+			/private storage/,
+		);
+		expect(calls).toEqual([]);
 	});
 
 	test("throws the explanatory sentence for a remote file, and never runs anything", async () => {
@@ -111,23 +93,6 @@ describe("createFileOpener", () => {
 
 		await expect(createFileOpener({ backend: () => workspace })("/srv/app/notes.md")).rejects.toThrow(/not on this phone/);
 		expect(calls).toEqual([]);
-	});
-
-	test("turns a failing termux-open into an error carrying Termux's own first line", async () => {
-		const workspace: ExecutionBackend = {
-			...fakeBackend(profile({ kind: "termux" }), []),
-			exec: async () => ({
-				stdout: "",
-				stderr: "no activity found to handle intent\nextra noise\n",
-				exitCode: 1,
-				truncated: false,
-				durationMs: 0,
-			}),
-		};
-
-		await expect(createFileOpener({ backend: () => workspace })("/home/claude/app/x.pdf")).rejects.toThrow(
-			"no activity found to handle intent",
-		);
 	});
 
 	test("answers clearly when this build has no execution target at all", async () => {

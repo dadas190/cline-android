@@ -275,6 +275,10 @@ suite("MCP runtime against the real settings file", () => {
 
 
 	test("logStdioOutput puts stderr back in a file, and makes the directory first", async () => {
+		// The log path follows the runtime's home, so this pins it instead of inheriting the machine's.
+		const previousHome = process.env.HOME;
+		const appHome = "/data/data/ai.cline.host/files";
+		process.env.HOME = appHome;
 		writeFileSync(
 			settingsPath,
 			JSON.stringify({
@@ -304,11 +308,18 @@ suite("MCP runtime against the real settings file", () => {
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
 
+		// Restored before the assertions, so a failure here cannot leak a home into the next test in this file.
+		if (previousHome === undefined) {
+			delete process.env.HOME;
+		} else {
+			process.env.HOME = previousHome;
+		}
+
 		const script = launched[0] ?? "";
-		expect(script).toContain("2>>'/data/data/com.termux/files/home/.cline/mcp/ddgs.log'");
+		expect(script).toContain(`2>>'${appHome}/.cline/mcp/ddgs.log'`);
 		// Bash opens the redirect before exec'ing anything, so a directory that does not exist kills the launch with
 		// nothing written anywhere to explain it — which is why the mkdir rides along when logging is on.
-		expect(script).toContain("mkdir -p '/data/data/com.termux/files/home/.cline/mcp'");
+		expect(script).toContain(`mkdir -p '${appHome}/.cline/mcp'`);
 
 		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
 	});

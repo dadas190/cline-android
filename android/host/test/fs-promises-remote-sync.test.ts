@@ -24,7 +24,7 @@ import fsDefault, {
 	writeFileSync,
 } from "../src/shims/fs";
 
-const ROOT = "/data/data/com.termux/files/home/cline-workspace";
+const ROOT = "/data/data/ai.cline.host/files/cline-workspace";
 const RULES = `${ROOT}/.clinerules`;
 
 interface FakeTarget {

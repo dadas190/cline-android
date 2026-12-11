@@ -2,29 +2,25 @@
  * Starting a command so that it outlives the tool call that started it.
  *
  * The agent asks for this with plain shell syntax — `make &`, `nohup npm run dev`, `setsid python -m http.server` — and
- * on Android every one of those attempts died within a second of the call returning. Two separate reapers do it, and
- * neither is reachable from inside the command:
+ * on this app's channels the launch needs one shape: its **own** task, dispatched through the same transport as every
+ * other command, with a pid file written before the job's output is redirected. The answer then comes from a second,
+ * quick command that reads that pid file, because the launch task itself only answers when the job ends — far too late
+ * for a tool call.
  *
- *  - **A distro workspace reaps its whole tree.** Every command there runs under `proot-distro login <distro> -- sh -c …`,
- *    which starts `proot --kill-on-exit` (read out of `/proc/<pid>/args` on a device). proot traces everything below it
- *    and kills the lot when its main program exits, so `&`, `nohup`, `setsid` and `disown` all fail identically: they
- *    dodge SIGHUP and process-group signals, not a ptrace reaper. Measured on `emulator-5554` (API 35) — the child is
- *    alive for every second its launcher runs and gone in the snapshot taken the instant that launcher returns.
- *  - **A cached Termux gets frozen.** When Termux's task list empties it stops its own foreground service, and an app
- *    with nothing foreground left is frozen on Android 12+ (`com.termux` idles in `cpuset:/background`). A job that
- *    outlives its command is therefore also a job with nothing keeping Termux important.
+ * Why the guest is the right level for a distro workspace: this app bundles **upstream** proot (v5.5.0), which leaves
+ * its tracees running when the tracer exits — the `--kill-on-exit` reaper that made every backgrounded job die inside
+ * a `proot-distro` workspace was a Termux-fork extension, and it is not here. A job backgrounded inside the guest
+ * therefore outlives the command that started it, reparented to the guest's init, and one `kill` of the recorded pid
+ * reaches exactly what the user meant.
  *
- * Both disappear with the shape stdio MCP servers already use here (see `exec/pipe.ts`): the launch is its **own**
- * `RUN_COMMAND` task, dispatched at native level rather than inside the dying proot, and it stays alive as long as the
- * job does. While that task runs Termux has something foreground, so nothing freezes; and there is no parent shell
- * above the job for a reaper to sweep with. The one cost of that shape is that the task answers only when the job ends
- * — far too late for a tool call — so the answer comes instead from a second, quick command that reads the pid file the
- * launcher writes before it becomes the job.
+ * The honest gap, recorded for the plan's Phase 5 (`JobRegistry`): when Android caches this app, the cgroup freezer
+ * stops everything in its cgroup — job included — until the app is used again. Jobs survive normal use (the app is
+ * foreground or holding its keep-alive service through a turn); they do not survive a cached-app freeze yet.
  *
  * What this deliberately leaves out: a job registry, output polling, RPCs, UI. A detached job's output is an ordinary
- * file and `kill -0` / `tail` are ordinary commands, so the feature is usable the moment this lands. The honest gap is
- * the exit code — `exec` is what makes the recorded pid *be* the job (so a later `kill` reaches the thing the user
- * meant rather than a wrapper), and a process cannot write down its own status.
+ * file and `kill -0` / `tail` are ordinary commands, so the feature is usable the moment this lands. The other honest
+ * gap is the exit code — `exec` is what makes the recorded pid *be* the job (so a later `kill` reaches the thing the
+ * user meant rather than a wrapper), and a process cannot write down its own status.
  */
 
 import { randomBytes } from "node:crypto";
@@ -33,12 +29,12 @@ import { shq } from "./shell";
 /**
  * Where a detached job's log and pid file live.
  *
- * Termux's home, not the workspace: the launcher runs at native level (that is the whole point), so this path has to
- * mean one thing to it and one thing to the probe — and inside a distro guest `$HOME` is a bind mount of exactly this
- * directory, which makes most other candidates ambiguous. Outside the workspace also keeps a dev server's log out of
- * the user's `git status`, for the same reason MCP logs live in `~/.cline/mcp`.
+ * The guest's own root home, not the workspace: the launcher and the probe both run inside the guest at the level the
+ * job runs at, so this path has to mean one thing to both — and the in-app runtime always runs the guest as its fake
+ * root, which makes `/root` the one home that is always there. Outside the workspace also keeps a dev server's log out
+ * of the user's `git status`, for the same reason MCP logs live in `~/.cline/mcp`.
  */
-export const DETACHED_JOB_DIR = "/data/data/com.termux/files/home/.cline/jobs";
+export const DETACHED_JOB_DIR = "/root/.cline/jobs";
 
 /** How long to wait for the launcher to write its pid file before concluding it never started. */
 export const DETACHED_PROBE_WAIT_MS = 5_000;
@@ -75,7 +71,7 @@ export function detachedJobPaths(dir: string = DETACHED_JOB_DIR): DetachedPaths 
 	return { dir, logPath: `${dir}/${id}.log`, pidPath: `${dir}/${id}.pid` };
 }
 
-/** The budget the probe asks Termux for. */
+/** The budget the probe asks the target for. */
 export function detachedProbeTimeoutMs(waitMs: number = DETACHED_PROBE_WAIT_MS): number {
 	return waitMs + PROBE_TIMEOUT_SLACK_MS;
 }
@@ -165,17 +161,16 @@ export function detachedJobBody(command: string): string {
 /**
  * The task that carries a detached job: write the pid, then **become** the job.
  *
- * `exec` is load-bearing twice. It makes the recorded pid the job rather than a wrapper left holding it, and it keeps
- * the chain intact through `proot-distro login`, which execs its way to proot as well — so one `kill` reaches what the
- * user meant (verified on device: the launcher's pid is still the proot's pid minutes later).
+ * `exec` is load-bearing twice. It makes the recorded pid the job rather than a wrapper left holding it, and the guest
+ * shell's own `exec sh -c` chain means one `kill` reaches what the user meant.
  *
- * All three fds leave the pipe. Inheriting stdout or stderr is what keeps AppShell's gobblers from ever reaching EOF,
- * and a stdin inherited from a Binder pipe would hand the job SIGPIPE the moment it read.
+ * All three fds leave the pipe. Inheriting stdout or stderr is what keeps the caller's capture threads from ever
+ * reaching EOF, and a stdin inherited from the command's pipe would hand the job SIGPIPE the moment it read.
  *
- * **`mkdir` runs outside the braces, and that ordering is not cosmetic.** Bash opens a group's redirections before it
- * executes anything inside it, so putting `mkdir -p` in front of the pid write *within* the group meant bash tried to
+ * **`mkdir` runs outside the braces, and that ordering is not cosmetic.** A shell opens a group's redirections before it
+ * executes anything inside it, so putting `mkdir -p` in front of the pid write *within* the group meant the shell tried to
  * open a log file in a directory that did not exist yet: every detached launch died at once with
- * `/data/data/com.termux/files/home/.cline/jobs/<id>.log: No such file or directory` and no job directory created —
+ * `/root/.cline/jobs/<id>.log: No such file or directory` and no job directory created —
  * measured on device, and invisible in the tool result because nothing reads a background task's stderr.
  */
 export function detachedLauncherScript(jobBody: string, paths: DetachedPaths): string {
@@ -195,7 +190,7 @@ export function detachedLauncherScript(jobBody: string, paths: DetachedPaths): s
 /**
  * What to ask the target a moment later: did that launcher start, and is it still going?
  *
- * The pid file is the launcher's first act, so waiting for it separates "Termux has not started the task yet" from
+ * The pid file is the launcher's first act, so waiting for it separates "the target has not started the task yet" from
  * "the task ran and nothing came of it". Once the pid is gone there is nothing further to ask: a detached process never
  * reports its own exit code, so the log tail is the whole story.
  */

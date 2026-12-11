@@ -1,17 +1,16 @@
 /**
- * Termux execution backend — the primary Android target.
+ * The shell-channel execution backend — every target's file/search logic in one place.
  *
- * Everything here is built on one primitive: the `com.termux.RUN_COMMAND`
- * broadcast, which runs a single command inside Termux and returns stdout /
- * stderr / exit code through a broadcast result. Nothing of ours is installed in
- * Termux, so file reads, writes and searches are composed from POSIX shell plus
- * GNU coreutils that ship with Termux by default.
+ * Everything here is built on one primitive: a `ShellChannel` that runs a single
+ * composed script where the project lives and hands back stdout / stderr / exit
+ * code. Nothing of ours is installed on the target, so file reads, writes and
+ * searches are composed from POSIX shell plus coreutils the target already has.
  *
  * Three constraints shape this file:
  *  1. One-shot: no session survives a call, so cwd and env are passed every time.
- *  2. Binder-sized results: stdout is capped (`capabilities.maxOutputBytes`), so
+ *  2. Bounded results: stdout is capped (`capabilities.maxOutputBytes`), so
  *     reads page and outputs truncate rather than fail.
- *  3. `MAX_ARG_STRLEN`: the script we send is one argv string to `bash -c`, which
+ *  3. `MAX_ARG_STRLEN`: the script we send is one argv string to `sh -c`, which
  *     Linux caps at 128 KiB, so writes are chunked well below that.
  */
 
@@ -60,7 +59,7 @@ import {
 /** Bytes sniffed for NULs when deciding whether a file is binary. */
 const BINARY_SNIFF_BYTES = 8192;
 
-export interface TermuxBackendOptions {
+export interface ShellBackendOptions {
 	profile: ExecutionTargetProfile;
 	channel: ShellChannel;
 	maxOutputBytes?: number;
@@ -69,7 +68,8 @@ export interface TermuxBackendOptions {
 	/** Skip the workspace confinement check (used by the target-picker "test" action). */
 	enforceWorkspace?: boolean;
 	/**
-	 * The bulk route for this target, when it has one: loopback slots for Termux and a distro, SFTP for a remote host.
+	 * The bulk route for this target, when it has one: SFTP for a remote host, or a loopback slot where the target can
+	 * dial the phone.
 	 *
 	 * Injected rather than composed here because only the caller knows what the phone can reach — this file builds POSIX
 	 * scripts and knows nothing about where they are delivered. Without it the backend stays exactly what it was: every
@@ -78,7 +78,7 @@ export interface TermuxBackendOptions {
 	bulk?: BulkMover;
 }
 
-export class TermuxRunCommandBackend implements ExecutionBackend {
+export class ShellChannelBackend implements ExecutionBackend {
 	readonly profile: ExecutionTargetProfile;
 	readonly capabilities: ExecutionTargetCapabilities;
 
@@ -89,7 +89,7 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 	private rgAvailable?: boolean;
 	private disposed = false;
 
-	constructor(options: TermuxBackendOptions) {
+	constructor(options: ShellBackendOptions) {
 		this.profile = options.profile;
 		this.channel = options.channel;
 		this.bulk = options.bulk;
@@ -133,7 +133,7 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			throw new ExecutionTargetError(
 				"channel_unavailable",
 				response.stderr.trim() ||
-					"Termux refused the command. Is Termux installed, and did you allow this app in its prompt?",
+					"The app refused the command: its execution target is not available. Reopen the workspace, or check that the distro it needs is still installed.",
 				this.profile.id,
 			);
 		}
@@ -165,7 +165,7 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 			throw new ExecutionTargetError(
 				"channel_unavailable",
 				outcome.output?.trim() ||
-					"Termux refused the background launch. Is Termux installed, and did you allow this app in its prompt?",
+					"The app refused the background launch: its execution target is not available. Reopen the workspace, or check that the distro it needs is still installed.",
 				this.profile.id,
 			);
 		}
@@ -204,7 +204,7 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 		return {
 			stderr: [
 				`The background command never confirmed that it started: no pid file appeared within the launch window`,
-				outcome.output?.trim() ? `Termux said: ${outcome.output.trim()}` : "",
+				outcome.output?.trim() ? `The app said: ${outcome.output.trim()}` : "",
 			]
 				.filter((line) => line.length > 0)
 				.join("\n"),

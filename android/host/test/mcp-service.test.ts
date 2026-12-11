@@ -267,11 +267,11 @@ describe("adding a server", () => {
 		const frame = await call("addLocalMcpServer", {
 			serverName: "Echo",
 			command: " node ",
-			args: ["/data/data/com.termux/files/home/server.js"],
+			args: ["/data/data/ai.cline.host/files/server.js"],
 			env: { LOG_LEVEL: "debug" },
 		});
 
-		expect(calls).toEqual(["add Echo stdio node /data/data/com.termux/files/home/server.js"]);
+		expect(calls).toEqual(["add Echo stdio node /data/data/ai.cline.host/files/server.js"]);
 		const message = frame.grpc_response.message as { mcpServers: { name: string; transport: number }[] };
 		expect(message.mcpServers.map((server) => server.name)).toEqual(["Echo"]);
 	});

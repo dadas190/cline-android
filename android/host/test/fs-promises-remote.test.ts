@@ -10,7 +10,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { promises, setRemoteFsReader, type RemoteFsReader } from "../src/shims/fs-promises-impl";
 
-const ROOT = "/data/data/com.termux/files/home/cline-workspace";
+const ROOT = "/data/data/ai.cline.host/files/cline-workspace";
 const RULES = `${ROOT}/.clinerules`;
 
 interface FakeTarget {

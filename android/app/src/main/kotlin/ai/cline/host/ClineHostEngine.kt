@@ -44,17 +44,11 @@ class ClineHostEngine(private val context: Context) {
 	companion object {
 		private const val TAG = "ClineHost"
 
-		/**
-		 * Where commands run on the Termux side. It has to be a path *Termux* can write — this app's
-		 * private directory belongs to a different uid and would be invisible to the shell.
-		 */
-		const val DEFAULT_WORKSPACE_ROOT = "/data/data/com.termux/files/home/cline-workspace"
-
 		/** The bun-built host bundle, and the optional SDK core bundle (android/host/esbuild.mjs). */
 		private const val HOST_ASSET = "host/cline-host.cjs"
 		private const val CORE_ASSET = "host/cline-core.cjs"
 
-		/** Only one host runtime per process; Termux results arrive with no engine reference. */
+		/** Only one host runtime per process; two engines would fight over `active` and the settle globals. */
 		@Volatile
 		internal var active: ClineHostEngine? = null
 
@@ -68,8 +62,8 @@ class ClineHostEngine(private val context: Context) {
 
 		/**
 		 * Ceiling on a synchronous command (`ClineNative.runCommandSync`). Deliberately far below the async watchdog:
-		 * a caller that cannot await also cannot afford to have the host thread parked for 15+ seconds while Termux
-		 * is gone. `boot.js` treats the timeout as "not there" and lets the original fs error stand.
+		 * a caller that cannot await also cannot afford to have the host thread parked for 15+ seconds while the
+		 * target is gone. `boot.js` treats the timeout as "not there" and lets the original fs error stand.
 		 */
 		private const val SYNC_COMMAND_WAIT_MS = 6_000L
 
@@ -97,13 +91,6 @@ class ClineHostEngine(private val context: Context) {
 		 */
 		private const val HTTP_MAX_STREAMS = 4
 
-		/** Entry point for [TermuxResultReceiver], which runs on the main thread. */
-		fun routeTermuxResult(requestId: String, bundle: Bundle?) {
-			active?.routeResult(requestId, bundle)
-			// Screens run their own commands before an engine exists (the workspace picker has to, or nothing can boot),
-			// so a reply that is not the engine's still has to reach whoever asked for it.
-			TermuxRunCommandClient.routeToScreenClients(requestId, bundle)
-		}
 	}
 
 	private val hostThread = HandlerThread("cline-host").apply { start() }
@@ -111,17 +98,19 @@ class ClineHostEngine(private val context: Context) {
 	private val mainHandler = Handler(Looper.getMainLooper())
 
 	private var runtime: V8Runtime? = null
-	private var termux: TermuxRunCommandClient? = null
 
 	/**
-	 * What commands actually go through: Termux, or this app's own SSH client for the workspace that was picked.
+	 * What commands actually go through: an in-app proot distro ([LocalProotCommandClient]) or this app's own SSH
+	 * client ([NativeSshCommandClient]).
 	 *
-	 * Decided once, in [start], from the target the Activity was launched with — a workspace either runs on the phone or
-	 * on one saved connection, and nothing changes mid-session. Kept separate from [termux] because Termux's client is
-	 * also the thing the result receiver routes replies to; with an SSH workspace there is no such reply and that field
-	 * stays null.
+	 * Decided once, in [start], from the target the Activity was launched with — a workspace runs on exactly one of
+	 * those two, and nothing changes mid-session. Null means no execution target: tool calls then answer "no agent
+	 * client attached" rather than running somewhere unintended.
 	 */
 	private var commands: CommandClient? = null
+
+	/** The distro container [commands] runs in, so `dispose` can say which rootfs a session used. */
+	private var prootDistro: String? = null
 
 	/** The connection [commands] runs on, so [dispose] can close exactly that session and leave any other alone. */
 	private var sshConnectionId: String? = null
@@ -212,44 +201,28 @@ class ClineHostEngine(private val context: Context) {
 
 	/**
 	 * Boot the host. [targetJson] is the `target` argument of `startHost`
-	 * (`{ workspaceRoot, name?, kind? }`); pass null to run with no execution target, which leaves
+	 * (`{ workspaceRoot, name?, kind?, prootDistro? }`); pass null to run with no execution target, which leaves
 	 * tool calls unanswered and task RPCs answering "no agent client attached".
 	 */
 	fun start(seedJson: String, targetJson: String?, onFrame: (String) -> Unit) {
 		frameSink = onFrame
-		val connection = nativeSshTarget(targetJson)
-		if (connection == null) {
-			termux = TermuxRunCommandClient(
-				context = context,
-				postToHostThread = { task -> hostHandler.post(task) },
-				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
-				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
-			)
-			commands = termux
-		} else {
-			sshConnectionId = connection.id
-			commands = NativeSshCommandClient(
-				context = context,
-				connection = connection,
-				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
-				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
-			)
-			Log.i(TAG, "commands run on ${NativeSsh.describe(connection)} through the in-app ssh client (no Termux)")
-		}
+		commands = commandClientFor(targetJson)
 		hostHandler.post { bootstrap(seedJson, targetJson) }
 	}
 
 	/**
-	 * The saved connection this workspace must run on through the app's own SSH client, or null when commands belong
-	 * with Termux.
+	 * The [CommandClient] this workspace's scripts go to, or null when nothing can run them.
 	 *
-	 * Two conditions, both written by `MainActivity.targetJson`: the JS transport says the composed script is meant for a
-	 * socket (`ssh.delivery == "native"`) and it names the connection whose key to use. The pairing matters — the JS side
-	 * builds a bare `sh -c '<script>'` with no host on it precisely because this side knows where to send it, so trusting
-	 * one half without the other would run a remote script on the phone. A profile with no connection id (hand-written,
-	 * or from before keys were managed here) keeps Termux's own `~/.ssh`, which is what `delivery` says by default.
+	 * Two routes and nothing else: a distro this app owns (its rootfs is run by the vendored proot binary, with no
+	 * Termux and no ssh in the loop), or a machine reached over this app's own SSH client. The target JSON decides,
+	 * because `MainActivity.targetJson` is the only place that knows both the profile and the saved connection.
+	 *
+	 * A proot workspace whose distro is not installed — deleted under "Manage Linux distros", or never extracted —
+	 * gets **no client** rather than a fallback. Booting anyway would give the agent a chat where every command fails
+	 * with a transport error; [WorkspaceReadiness] is what keeps that workspace out of the launch in the first place,
+	 * and this is the second line of defence for the ones that slip through (a distro removed while the app ran).
 	 */
-	private fun nativeSshTarget(targetJson: String?): SshConnection? {
+	private fun commandClientFor(targetJson: String?): CommandClient? {
 		val json = targetJson?.takeIf { it.isNotBlank() }?.let { candidate ->
 			try {
 				JSONObject(candidate)
@@ -258,19 +231,68 @@ class ClineHostEngine(private val context: Context) {
 				null
 			}
 		} ?: return null
-		if (json.optString("kind") != "ssh") {
+		return when (json.optString("kind")) {
+			"ssh" -> nativeSshClient(json)
+			"proot" -> localProotClient(json)
+			else -> {
+				Log.w(TAG, "target names no kind this build can run; commands have nowhere to go")
+				null
+			}
+		}
+	}
+
+	/**
+	 * The in-app distro [json] names, or null when its rootfs is not on this phone.
+	 *
+	 * The rootfs lookup is the whole gate: [DistroStore.rootfs] only returns a directory that exists and holds a
+	 * `rootfs/`, so a half-extracted or deleted container cannot boot a guest that would fail on its first command.
+	 */
+	private fun localProotClient(json: JSONObject): CommandClient? {
+		val distro = json.optString("prootDistro").takeIf { it.isNotBlank() } ?: return null
+		val rootfs = DistroStore(context).rootfs(distro)
+		if (rootfs == null) {
+			Log.w(TAG, "workspace names the distro \"$distro\", which is not installed; no command client")
 			return null
 		}
+		prootDistro = distro
+		Log.i(TAG, "commands run inside the in-app distro \"$distro\" (proot, rootfs ${rootfs.absolutePath})")
+		return LocalProotCommandClient(
+			context = context,
+			runtime = ProotRuntime(context),
+			rootfs = rootfs,
+			onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
+			onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
+		)
+	}
+
+	/**
+	 * The saved connection this workspace runs on through the app's own SSH client, or null.
+	 *
+	 * Two conditions, both written by `MainActivity.targetJson`: the JS transport says the composed script is meant for
+	 * a socket (`ssh.delivery == "native"`) and it names the connection whose key to use. The pairing matters — the JS
+	 * side builds a bare `sh -c '<script>'` with no host on it precisely because this side knows where to send it, so
+	 * trusting one half without the other would run a remote script on the phone.
+	 */
+	private fun nativeSshClient(json: JSONObject): CommandClient? {
 		val ssh = json.optJSONObject("ssh") ?: return null
 		if (ssh.optString("delivery") != "native") {
+			Log.w(TAG, "ssh workspace names no native delivery; no command client")
 			return null
 		}
 		val connectionId = ssh.optString("connectionId").takeIf { it.isNotBlank() } ?: return null
 		val connection = SshConnectionStore(context).get(connectionId)
 		if (connection == null) {
 			Log.w(TAG, "target asks for native ssh on connection $connectionId, which is no longer saved")
+			return null
 		}
-		return connection
+		sshConnectionId = connection.id
+		Log.i(TAG, "commands run on ${NativeSsh.describe(connection)} through the in-app ssh client")
+		return NativeSshCommandClient(
+			context = context,
+			connection = connection,
+			onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
+			onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
+		)
 	}
 
 	private fun bootstrap(seedJson: String, targetJson: String?) {
@@ -654,21 +676,22 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/**
-	 * Run a Termux command and answer JS without releasing the host thread.
+	 * Run a command on the workspace's target and answer JS without releasing the host thread.
 	 *
 	 * This exists for one caller: `node:fs`'s **synchronous** API, which the SDK uses for workspace checks
 	 * (`existsSync`, `readFileSync`) that have no promise to await — see `host/src/shims/fs.ts` and
-	 * `installWorkspaceFsReader` in boot.js. Parking here is safe only because of this engine's threading: the result
-	 * comes back on the main thread (Termux's PendingIntent receiver) and the watchdog is posted to the main looper, so
-	 * both can run while the host thread waits; nothing else enters V8 concurrently, because every evaluation — frames
-	 * in, HTTP chunks, timer ticks — is itself posted to this thread.
+	 * `installWorkspaceFsReader` in boot.js. Parking here is safe only because of this engine's threading: the
+	 * command runs on the [CommandClient]'s own worker (a proot process, or an ssh channel) and settles through
+	 * [settleCommand] on the host thread, which is the thread doing the parking — so the two never collide, and
+	 * nothing else enters V8 concurrently, because every evaluation — frames in, HTTP chunks, timer ticks — is
+	 * itself posted to this thread.
 	 *
 	 * Reads only, and small ones: the wait is capped at [SYNC_COMMAND_WAIT_MS] precisely because a parked host thread
 	 * stalls the queue that carries the webview. Anything that writes belongs on the async command channel, where a
 	 * timeout is recoverable.
 	 *
 	 * @return `{ result: { stdout, stderr, exitCode, truncated? } }`, or `{ error: "…" }` — never an exception, so a
-	 * missing Termux degrades to "this path is not readable" rather than a JS throw inside a sync fs call.
+	 * target that never answers degrades to "this path is not readable" rather than a JS throw inside a sync fs call.
 	 */
 	private fun runCommandSync(requestJson: String): String {
 		val client = commands ?: return JSONObject().put("error", "no execution target is configured").toString()
@@ -685,7 +708,7 @@ class ClineHostEngine(private val context: Context) {
 			JSONObject().put("result", JSONObject(resultJson ?: "{}")).toString()
 		} catch (parseError: Exception) {
 			JSONObject()
-				.put("error", "Termux returned something that was not a command result: ${parseError.message}")
+				.put("error", "the target returned something that was not a command result: ${parseError.message}")
 				.toString()
 		}
 	}
@@ -700,10 +723,6 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	fun debugProbe(name: String) {
 		probes.run(name)
-	}
-
-	private fun routeResult(requestId: String, bundle: Bundle?) {
-		termux?.onResult(requestId, bundle) ?: Log.w(TAG, "result for $requestId had no client")
 	}
 
 	/** Stop the host and release the runtime. Safe to call more than once. */

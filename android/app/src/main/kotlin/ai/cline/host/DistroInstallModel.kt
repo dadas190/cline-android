@@ -1,91 +1,111 @@
 package ai.cline.host
 
 /**
- * One image offered on the distro screen: what gets installed, what to call it, and the one line that says why you would
- * pick it over the others.
+ * What this app can install, and where it comes from — the curated half of the distro manager.
  *
- * [tag] is deliberately qualitative rather than a byte count — sizes change with every image push, and a stale "48 MB"
- * reads as a promise. "smallest" and "largest" stay true across tags.
- */
-data class DistroSuggestion(val image: String, val label: String, val tag: String)
-
-/**
- * The install half of [DistroManagerActivity] as data: what is offered, whether a choice is usable, and the exact command
- * that choice produces.
+ * A rootfs is a tarball of a Linux `/`, and the only thing that makes one trustworthy is its checksum. So every entry here
+ * carries the URL *and* the digest the file must arrive as; [DistroStore.install] refuses an archive that does not match,
+ * which is the difference between "downloaded something" and "installed a system". The digests are the ones each publisher
+ * puts beside these very files — Alpine's per-file `.sha256`, Ubuntu's `SHA256SUMS` — recorded here so a transfer cannot
+ * talk an install into accepting something other than what was checked.
  *
- * Pulled out of the Activity for two reasons. The first is the one that matters: this file decides what reaches a shell,
- * and quoting and validation were previously only exercisable by tapping through a screen on an emulator. The second is the
- * flow itself — nothing may be copied before a distro has actually been chosen. The old screen prefilled the image field
- * with `ubuntu:24.04` and put a copy button under it, so one tap on entry handed over the largest download on the list
- * without anyone selecting anything. Here that state is not representable: [commandFor] answers null until an image is both
- * present and valid, and the screen has no copy control to show when it does.
+ * Deliberately small, and deliberately not a search. Installing used to mean handing a `proot-distro install` line to
+ * another app to paste, so the screen's whole job was building a string; now the app downloads the rootfs itself, and a
+ * catalog it can vouch for beats an open-ended query it cannot. Searching an image registry is Phase 3's job, over the OCI
+ * route the plan describes — when it lands an entry will carry a registry reference instead of a tarball URL and nothing
+ * else here has to change.
+ *
+ * [CONTAINER_NAME] is the one piece every caller shares: [DistroStore] uses it to decide whether a name may become a
+ * directory, and that rule has to stay a single regex rather than copies that can drift.
  */
 object DistroInstallModel {
-
-	/**
-	 * Images that exist for this device's architecture, smallest first so the cheap option is the one on the thumb.
-	 *
-	 * Anything typed into the advanced field goes to proot-distro unchanged, including a private registry reference or a
-	 * rootfs archive — these four are suggestions, not a whitelist.
-	 */
-	val SUGGESTIONS = listOf(
-		DistroSuggestion("alpine:latest", "Alpine Linux", "smallest · tens of MB"),
-		DistroSuggestion("debian:stable", "Debian", "mid-sized · what most guides assume"),
-		DistroSuggestion("ubuntu:24.04", "Ubuntu", "large · hundreds of MB"),
-		DistroSuggestion("opensuse/leap:15.6", "openSUSE Leap", "mid-sized · enterprise defaults"),
-	)
 
 	/** proot-distro's own rule for container names, enforced here so a bad name fails before a download starts. */
 	val CONTAINER_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-	/** Image references and rootfs URLs: no spaces, no shell metacharacters. Values are quoted regardless. */
-	val IMAGE = Regex("^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
+	/**
+	 * One architecture's archive: where it lives and what it must digest to.
+	 *
+	 * The two live together on purpose. A URL without its digest is an invitation to trust whatever answers; a digest
+	 * without its URL is a number nobody can check.
+	 */
+	data class DistroArtifact(val url: String, val sha256: String)
 
 	/**
-	 * Why this selection cannot be installed, in the words the screen shows, or null when it can.
+	 * One installable distro.
 	 *
-	 * Checked before anything is copied: a bad image reference should fail on this screen where it can be corrected, not
-	 * three minutes later in a Termux scrollback someone has to read.
+	 * [artifacts] is keyed by Android ABI rather than described by a URL template, because the publishers do not agree on
+	 * how to spell a machine: Alpine calls arm64 `aarch64` and x86_64 `x86_64`, Ubuntu calls them `arm64` and `amd64`. One
+	 * template per distro would have to be wrong for one of them, and a wrong template is a 404 minutes into a download —
+	 * or worse, a file for the wrong architecture that happens to exist. Keying by ABI also turns "can this phone run it?"
+	 * into a lookup instead of a guess.
 	 */
-	fun problem(image: String, containerName: String): String? {
-		val trimmed = image.trim()
-		if (trimmed.isEmpty()) {
-			return "Choose a distro above first — Cline will not pick one for you."
-		}
-		if (!IMAGE.matches(trimmed)) {
-			return "That is not something proot-distro can install. Use an image reference like ubuntu:24.04, " +
-				"ghcr.io/org/image:tag, or a URL to a rootfs archive — no spaces."
-		}
-		val name = containerName.trim()
-		if (name.isNotEmpty() && !CONTAINER_NAME.matches(name)) {
-			return "A container name must start with a letter or digit, and then contain only letters, digits, dot, " +
-				"dash and underscore."
-		}
-		return null
-	}
+	data class DistroOffer(
+		val name: String,
+		val label: String,
+		val detail: String,
+		val artifacts: Map<String, DistroArtifact>,
+	)
 
 	/**
-	 * The line proot-distro needs, quoted the way [TermuxRunCommandClient] would run it — or null while the selection is
-	 * unusable.
+	 * Everything offered, cheapest first so the small download is the one under the thumb.
 	 *
-	 * One value feeds both the preview on screen and the clipboard, so what a person reads before tapping *Copy* is
-	 * byte-for-byte what they paste. `null` rather than an exception: "nothing chosen yet" is the screen's normal first
-	 * state, not an error.
+	 * Alpine's minirootfs is a BusyBox user-space in about three megabytes: it boots, it has `apk`, and it is the smallest
+	 * thing that makes "run a command in a Linux distro on this phone" true. Ubuntu is here for the people who need glibc
+	 * and `apt`, at the cost of a few hundred megabytes on a metered connection.
 	 */
-	fun commandFor(image: String, containerName: String): String? {
-		if (problem(image, containerName) != null) {
-			return null
-		}
-		val name = containerName.trim()
-		return buildString {
-			append("proot-distro install ")
-			if (name.isNotEmpty()) {
-				append("-n ").append(shq(name)).append(' ')
-			}
-			append(shq(image.trim()))
-		}
-	}
+	val OFFERS = listOf(
+		DistroOffer(
+			name = "alpine",
+			label = "Alpine Linux",
+			detail = "smallest · BusyBox user-space, ~3 MB, `apk` for packages",
+			artifacts = mapOf(
+				"x86_64" to DistroArtifact(
+					url = "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz",
+					sha256 = "d4e6fd67dcf75e40c451560ac7265166c2b72a0f38ddc9aae756a7de3d1efa0c",
+				),
+				"arm64-v8a" to DistroArtifact(
+					url = "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/aarch64/alpine-minirootfs-3.20.3-aarch64.tar.gz",
+					sha256 = "041fa34a81788242df9e78fa69b97ab45b8ec47ddbf88864755610414a7bf3de",
+				),
+			),
+		),
+		DistroOffer(
+			name = "ubuntu",
+			label = "Ubuntu 24.04",
+			detail = "large · full glibc user-space, ~330 MB, `apt`",
+			artifacts = mapOf(
+				"x86_64" to DistroArtifact(
+					url = "https://cloud-images.ubuntu.com/wsl/releases/24.04/current/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz",
+					sha256 = "8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea",
+				),
+				"arm64-v8a" to DistroArtifact(
+					url = "https://cloud-images.ubuntu.com/wsl/releases/24.04/current/ubuntu-noble-wsl-arm64-wsl.rootfs.tar.gz",
+					sha256 = "fecec1d9b7b750c12c109edb49c13c1006f4a2efabb9b8bf341f11c4c9f2ef11",
+				),
+			),
+		),
+	)
 
-	/** Whether [image] is one of the four offered rows — what decides if the advanced field is "editing a suggestion". */
-	fun isSuggested(image: String): Boolean = SUGGESTIONS.any { it.image == image.trim() }
+	/** The ABIs this app's runtime is built for, and therefore the only ones an offer can serve. */
+	val SUPPORTED_ABIS: List<String> = ProotRuntime.SUPPORTED_ABIS
+
+	/** The offers this device can actually run, empty when its ABI has no proot build in the APK. */
+	fun offersFor(abi: String?): List<DistroOffer> =
+		if (abi == null) emptyList() else OFFERS.filter { abi in it.artifacts }
+
+	/** The archive [offer] serves for [abi], or null when this device's architecture has no such build. */
+	fun artifactFor(offer: DistroOffer, abi: String?): DistroArtifact? = abi?.let { offer.artifacts[it] }
+
+	/**
+	 * Why [name] cannot be a container, in the words a screen shows, or null when it can.
+	 *
+	 * Checked before anything is downloaded: a bad name should fail on this screen where it can be corrected, not minutes
+	 * later when the extraction reaches the rename.
+	 */
+	fun problem(name: String): String? =
+		if (CONTAINER_NAME.matches(name.trim())) null else DistroStore.nameProblem(name)
+
+	/** Whether [name] is one of the offers' own names — what decides if a row is the curated one or a leftover. */
+	fun isOffered(name: String): Boolean = OFFERS.any { it.name == name.trim() }
 }

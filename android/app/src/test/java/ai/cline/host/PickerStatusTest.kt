@@ -1,7 +1,6 @@
 package ai.cline.host
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -10,115 +9,90 @@ import org.junit.Test
  *
  * These rules used to live inside `renderRequirements` and could only be checked by booting an emulator into each state,
  * which is exactly how "four copies of the same paragraph above the workspaces" happened. The tiering is what the tests
- * defend: a blocker that goes quiet is worse than a tall card, but a chip for something optional that outranks a broken
- * Termux sends people fixing the wrong thing.
+ * defend: a blocker that goes quiet is worse than a tall card, but a chip for something optional that outranks the one
+ * thing that cannot be fixed sends people working on the wrong screen.
+ *
+ * There are far fewer of them now than there were. Commands needed four gates outside this app and each had its own row;
+ * a phone workspace now needs a distro this app installed itself, so the only states worth a chip are "none installed
+ * yet" (a notice, with the manager one tap away) and "this device cannot run a distro" (a blocker, with nothing to fix).
  */
 class PickerStatusTest {
 
-	private val complete = Requirements.Environment(prootDistro = true, distros = listOf("alpine"))
-	private val noProot = Requirements.Environment(prootDistro = false, distros = emptyList())
-
 	@Test
-	fun `nothing is claimed while the probe is still running`() {
-		assertTrue(
-			PickerStatus.issues(
-				blocker = TermuxBlocker.NONE,
-				checking = true,
-				environment = noProot,
-				brokenHosts = listOf("build.example:22 dev"),
-			).isEmpty(),
-		)
-	}
-
-	@Test
-	fun `a Termux that is absent gets no chip`() {
-		// The fresh-device screen. Its whole message is the picker's one-line tip; a card here buries the SSH rows that
-		// work without Termux, which is the tiering the README records.
-		assertTrue(
-			PickerStatus.issues(TermuxBlocker.NOT_INSTALLED, false, noProot, emptyList()).isEmpty(),
-		)
-	}
-
-	@Test
-	fun `an installed Termux that will not run commands gets one blocker with its buttons`() {
-		val issues = PickerStatus.issues(TermuxBlocker.PERMISSION_UNAVAILABLE, false, noProot, emptyList())
-		assertEquals(1, issues.size)
-		val issue = issues.single()
-		assertEquals(IssueTone.BLOCKER, issue.tone)
-		assertEquals("This Termux is too old for Cline", issue.title)
-		// The two steps in order: uninstall first, because a current APK cannot be installed over a different key.
-		assertEquals(listOf(Fix.UNINSTALL_TERMUX, Fix.INSTALL_TERMUX_APK), issue.fixes)
-		assertTrue(issue.body.contains("arm64-v8a"))
-	}
-
-	@Test
-	fun `the evidence gathered for the wrong-build verdict reaches its sheet`() {
-		val issues = PickerStatus.issues(
-			TermuxBlocker.PERMISSION_UNAVAILABLE,
-			false,
-			noProot,
-			emptyList(),
-			detail = "On this phone: 0.65-play, updated 19 Nov, 15:41",
-		)
-		assertTrue(issues.single().body.contains("0.65-play"))
-	}
-
-	@Test
-	fun `a permission that was refused keeps both routes out`() {
-		val issue = PickerStatus.issues(TermuxBlocker.PERMISSION, false, noProot, emptyList()).single()
-		// The dialog *and* the Settings page: once Android remembers "Don't allow", the button alone looks broken.
-		assertEquals(listOf(Fix.GRANT_PERMISSION, Fix.OPEN_PERMISSION_SETTINGS, Fix.OPEN_TERMUX), issue.fixes)
-		assertNull(issue.command)
-	}
-
-	@Test
-	fun `the one blocker fixed by pasting a command shows it`() {
-		val issue = PickerStatus.issues(TermuxBlocker.EXTERNAL_APPS, false, noProot, emptyList()).single()
-		assertEquals(Requirements.EXTERNAL_APPS_COMMAND, issue.command)
-	}
-
-	@Test
-	fun `an optional package is a notice carrying its own install line`() {
-		val issues = PickerStatus.issues(TermuxBlocker.NONE, false, noProot, emptyList())
-		assertEquals(1, issues.size)
-		val issue = issues.single()
+	fun `a fresh install is a notice, not a blocker`() {
+		// No distro yet is the normal first state, and the group's own "+ Manage Linux distros" action sits directly
+		// under it. Red would bury the SSH rows that work today.
+		val issue = PickerStatus.issues(prootSupported = true, distroCount = 0, brokenHosts = emptyList()).single()
+		assertEquals("distro:none", issue.id)
 		assertEquals(IssueTone.NOTICE, issue.tone)
-		assertEquals("proot-distro is not installed", issue.summary)
-		assertEquals("pkg install -y proot-distro", issue.command)
-		assertEquals(listOf(Fix.COPY_COMMAND), issue.fixes)
+		assertEquals("No distro installed yet", issue.summary)
+		assertEquals(listOf(Fix.OPEN_DISTRO_MANAGER), issue.fixes)
+		assertTrue(issue.body.contains("Manage Linux distros"))
+	}
+
+	@Test
+	fun `an installed distro says nothing`() {
+		assertTrue(PickerStatus.issues(prootSupported = true, distroCount = 2, brokenHosts = emptyList()).isEmpty())
+	}
+
+	@Test
+	fun `a device that cannot run a distro is the one blocker`() {
+		// Nothing the user can tap will fix this — the APK carries no proot build for this ABI — so it offers no button
+		// rather than a button that cannot help, and says what does still work.
+		val issue = PickerStatus.issues(prootSupported = false, distroCount = 0, brokenHosts = emptyList()).single()
+		assertEquals("proot:abi", issue.id)
+		assertEquals(IssueTone.BLOCKER, issue.tone)
+		assertTrue(issue.fixes.isEmpty())
+		assertTrue(issue.body.contains("arm64-v8a"))
+		assertTrue(issue.body.contains("SSH"))
+	}
+
+	@Test
+	fun `the blocker outranks everything else`() {
+		// A distro could not be installed and a host rejects the key, but neither is actionable on a device that cannot
+		// run a distro at all. One chip, pointing at the real ceiling.
+		val issues = PickerStatus.issues(prootSupported = false, distroCount = 0, brokenHosts = listOf("build.example:22 dev"))
+		assertEquals(listOf("proot:abi"), issues.map { it.id })
 	}
 
 	@Test
 	fun `every server that said no is one counted chip`() {
 		val issues = PickerStatus.issues(
-			TermuxBlocker.NONE,
-			false,
-			complete,
-			listOf("build.example:22 dev", "ci.example:2222 dev"),
+			prootSupported = true,
+			distroCount = 1,
+			brokenHosts = listOf("build.example:22 dev", "ci.example:2222 dev"),
 		)
 		assertEquals(1, issues.size)
-		assertEquals("2 servers reject this phone's key", issues.single().summary)
-		assertTrue(issues.single().body.contains("ci.example:2222"))
+		val issue = issues.single()
+		assertEquals("2 servers reject this phone's key", issue.summary)
+		assertEquals(IssueTone.NOTICE, issue.tone)
+		assertEquals(listOf(Fix.OPEN_SSH_MANAGER), issue.fixes)
+		assertTrue(issue.body.contains("ci.example:2222"))
 	}
 
 	@Test
-	fun `one required issue at a time`() {
-		// proot-distro cannot be answered while Termux itself is broken, and a chip for it would point at an install
-		// command that cannot work until the first thing is fixed.
-		val issues = PickerStatus.issues(TermuxBlocker.NEVER_OPENED, false, noProot, listOf("build.example:22 dev"))
-		assertEquals(listOf("termux:NEVER_OPENED"), issues.map { it.id })
+	fun `one broken host is still singular`() {
+		val issue = PickerStatus.issues(prootSupported = true, distroCount = 1, brokenHosts = listOf("build.example:22 dev")).single()
+		assertEquals("1 server rejects this phone's key", issue.summary)
+		assertEquals("One SSH connection cannot be used", issue.title)
 	}
 
 	@Test
 	fun `a healthy phone says nothing`() {
-		assertTrue(PickerStatus.issues(TermuxBlocker.NONE, false, complete, emptyList()).isEmpty())
+		assertTrue(PickerStatus.issues(prootSupported = true, distroCount = 1, brokenHosts = emptyList()).isEmpty())
 	}
 
 	@Test
 	fun `every summary fits a chip`() {
-		val states = TermuxBlocker.entries + listOf(TermuxBlocker.NONE)
-		for (blocker in states.distinct()) {
-			for (issue in PickerStatus.issues(blocker, false, noProot, listOf("build.example:22 dev"))) {
+		val states = listOf(
+			Triple(true, 0, emptyList()),
+			Triple(true, 1, emptyList()),
+			Triple(false, 0, emptyList()),
+			Triple(true, 0, listOf("build.example:22 dev")),
+			Triple(false, 2, listOf("a:22 dev", "b:22 dev", "c:22 dev")),
+		)
+		for ((supported, count, broken) in states) {
+			for (issue in PickerStatus.issues(supported, count, broken)) {
 				assertTrue(
 					"chip too long to ellipsise cleanly: ${issue.summary}",
 					issue.summary.length <= 44,

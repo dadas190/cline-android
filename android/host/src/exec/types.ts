@@ -3,18 +3,18 @@
  *
  * The agent runs on the phone inside the Javet Node runtime. Everything that
  * touches a real filesystem or a real shell happens behind `ExecutionBackend`,
- * which is implemented per target (Termux, Termux proot distro, SSH). No Cline
+ * which is implemented per target (an in-app proot distro, or SSH). No Cline
  * code is ever installed on an execution target: the backend speaks plain
  * shell plus coreutils.
  */
 
-export type ExecutionTargetKind = "termux" | "termux-proot" | "ssh";
+export type ExecutionTargetKind = "proot" | "ssh";
 
 /**
  * What a backend can actually do. Capabilities are advertised, not assumed, so
- * the tool layer can degrade instead of pretending. The Termux RUN_COMMAND
- * transport is one-shot: no streaming, no session state, and results come back
- * through a Binder-sized broadcast.
+ * the tool layer can degrade instead of pretending. The app's command channel
+ * is one-shot per call: no streaming, no session state, and every answer comes
+ * back whole through the bridge into Kotlin.
  */
 export interface ExecutionTargetCapabilities {
 	kind: ExecutionTargetKind;
@@ -38,17 +38,15 @@ export interface ExecutionTargetProfile {
 	kind: ExecutionTargetKind;
 	/** Absolute path on the *target* that the agent is allowed to work in. */
 	workspaceRoot: string;
-	/** proot-distro name, e.g. "ubuntu". Only for kind === "termux-proot". */
+	/** In-app distro container name (a [DistroStore] entry), e.g. "alpine". Only for kind === "proot". */
 	prootDistro?: string;
-	/** Guest user to run as; empty means the distro's default (root). */
+	/** Guest user to run as; empty means the distro's default (root). Only meaningful for kind === "proot". */
 	prootUser?: string;
 	/**
 	 * Only for kind === "ssh".
 	 *
-	 * Two routes exist and the profile has to say which one is in force, because they differ in what the *phone* can do:
-	 * `termux` (the default) hands each script to the `ssh` binary inside Termux, which authenticates with the keys and
-	 * `~/.ssh/config` the user set up there — nothing here holds a credential. `native` means this app connects itself
-	 * (`NativeSsh`, keyed per connection in app-private storage), identified by [connectionId]; the same two facts are
+	 * This app connects itself (`NativeSsh`, keyed per connection in app-private storage), identified by
+	 * [connectionId] — there is no other delivery route in this build. The same two facts are
 	 * what Kotlin checks before it will run a script over its own socket, and they decide whether large files can go
 	 * over SFTP rather than paged through the command channel (see `exec/bulk-route.ts`).
 	 */
@@ -56,7 +54,8 @@ export interface ExecutionTargetProfile {
 		host: string;
 		port?: number;
 		user?: string;
-		delivery?: "native" | "termux";
+		/** Always `"native"` in this build: the app's own SSH client is the only delivery. Kept as a field so a descriptor written by an older build validates instead of crashing. */
+		delivery?: string;
 		connectionId?: string;
 	};
 	createdAtMs: number;
@@ -176,7 +175,7 @@ export interface ExecutionBackend {
  * The state the caller saw when it read the file, so a write can be refused instead of overwriting.
  *
  * Patching in memory means writing the whole file back, and the window between reading it and writing it is two round
- * trips — seconds, where a desktop's is a millisecond. Anything that touched the file in that time (an editor in Termux,
+ * trips — seconds, where a desktop's is a millisecond. Anything that touched the file in that time (an editor in the guest,
  * a build regenerating it, another tool call) would otherwise be reverted silently. A write carrying these fields checks
  * them on the target inside the same command that renames the file into place, and fails with `changed_on_target`.
  */
@@ -189,7 +188,7 @@ export interface WriteExpectations {
 /**
  * Move a whole file between the phone and an execution target in one operation, whatever its size.
  *
- * Two implementations: loopback HTTP slots for Termux and its distros (`exec/transfer.ts`), and SFTP for a workspace on
+ * Two implementations: loopback HTTP slots for a target that can dial the phone (`exec/transfer.ts`), and SFTP for a workspace on
  * another machine. `null` answers "this target has no bulk route" — a routing decision made once per backend, never the
  * answer to a failed transfer. A mover that tried and failed throws, because silently paging a 20 MB file through
  * `RUN_COMMAND` as a consolation prize costs minutes and reads as the app hanging.
@@ -205,15 +204,14 @@ export interface BulkMover {
 }
 
 /**
- * Conservative defaults for the Termux RUN_COMMAND transport. The Binder
- * transaction buffer is shared and documented around 1 MB, and Termux returns
- * stdout/stderr as broadcast extras; 96 KiB keeps us clear of TransactionTooLarge
- * while still fitting useful command output. Override per profile once measured
- * on a device (see android/docs/FINDINGS.md).
+ * Conservative defaults for the app's command channel. The number is the one the
+ * channel was measured against on device; the Kotlin side enforces its own
+ * (larger) ceiling per client and reports `truncated` when it cuts. Override
+ * per profile once measured (see android/docs/FINDINGS.md).
  */
-export const TERMUX_MAX_OUTPUT_BYTES = 96 * 1024;
+export const CHANNEL_MAX_OUTPUT_BYTES = 96 * 1024;
 /** Base64 expands by 4/3, so the raw payload ceiling is 3/4 of the input budget. */
-export const TERMUX_MAX_INPUT_BYTES = 96 * 1024;
+export const CHANNEL_MAX_INPUT_BYTES = 96 * 1024;
 export const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 export const DEFAULT_FILE_READ_MAX_BYTES = 10 * 1024 * 1024;
 /** Guard against unbounded `find`/`grep` output eating the broadcast budget. */

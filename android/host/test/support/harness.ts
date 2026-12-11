@@ -4,7 +4,7 @@
  */
 
 import type { ShellChannel } from "../../src/exec/channel";
-import { TermuxRunCommandBackend } from "../../src/exec/termux";
+import { ShellChannelBackend } from "../../src/exec/shell-backend";
 import type { ExecutionTargetProfile } from "../../src/exec/types";
 import { FakeTarget } from "./minishell";
 
@@ -28,9 +28,9 @@ export function makeBackend(
 		/** Sees every script the backend generates (already unwrapped from `timeout … sh -c`), for syntax checks. */
 		onCommand?: (script: string) => void;
 	} = {},
-): TermuxRunCommandBackend {
+): ShellChannelBackend {
 	const channel: ShellChannel = {
-		name: "fake-termux",
+		name: "fake-app",
 		run: async (request) => {
 			const script = unwrapTimeout(request.command);
 			options.onCommand?.(script);
@@ -39,14 +39,14 @@ export function makeBackend(
 		},
 	};
 	const profile: ExecutionTargetProfile = {
-		id: "termux-test",
-		name: "Termux (test)",
-		kind: "termux",
+		id: "proot-test",
+		name: "Distro (test)",
+		kind: "proot",
 		workspaceRoot: options.workspaceRoot ?? TEST_WORKSPACE,
 		createdAtMs: 0,
 		updatedAtMs: 0,
 	};
-	return new TermuxRunCommandBackend({
+	return new ShellChannelBackend({
 		profile,
 		channel,
 		...(options.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),

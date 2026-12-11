@@ -6,16 +6,13 @@ import android.content.Intent
  * Where the native screens run a shell command.
  *
  * This is the picker's `Choice` lifted out of that Activity so [FolderPickerActivity] can be told about a target without
- * the two screens copying each other's `when`. The three cases are exactly the kinds a [WorkspaceProfile] can carry, and
- * they map onto [WorkspaceKind.wireName] — one vocabulary for "where do commands run", from the Intent extras down to the
+ * the two screens copying each other's `when`. The cases are exactly the kinds a [WorkspaceProfile] can carry, and they
+ * map onto [WorkspaceKind.wireName] — one vocabulary for "where do commands run", from the Intent extras down to the
  * profile written to disk.
  */
 sealed class WorkspaceTarget {
 
-	/** Termux's own shell: what `com.termux.RUN_COMMAND` gives us with nothing in between. */
-	object Termux : WorkspaceTarget()
-
-	/** A proot-distro userspace on this phone, reached through `proot-distro login`. */
+	/** A distro rootfs this app owns, run by its own proot binary ([ProotRuntime] + [LocalProotCommandClient]). */
 	data class Distro(val name: String) : WorkspaceTarget()
 
 	/** A machine reachable over SSH through a saved [SshConnection]. */
@@ -32,7 +29,6 @@ sealed class WorkspaceTarget {
 			when (target) {
 				is Distro -> intent.putExtra(EXTRA_DISTRO, target.name)
 				is Connection -> intent.putExtra(EXTRA_CONNECTION_ID, target.connection.id)
-				Termux -> Unit
 			}
 			return intent
 		}
@@ -40,14 +36,14 @@ sealed class WorkspaceTarget {
 		/**
 		 * Rebuild the target a screen was opened for.
 		 *
-		 * Null rather than a fallback to Termux: browsing a distro's filesystem with Termux's shell would list the wrong
-		 * tree and hand back a path that does not exist where the user meant, which is worse than the browser refusing to
-		 * open. A forgotten SSH connection lands here too — [SshConnectionStore.get] returns null for it.
+		 * Null rather than a fallback: browsing the wrong tree and handing back a path that does not exist where the
+		 * user meant is worse than the browser refusing to open. A forgotten SSH connection lands here too —
+		 * [SshConnectionStore.get] returns null for it — and so does a target written by a build before the in-app
+		 * runtime existed, which this screen can no longer honestly reach.
 		 */
 		fun fromIntent(intent: Intent?, sshStore: SshConnectionStore): WorkspaceTarget? {
 			val kind = intent?.getStringExtra(EXTRA_KIND) ?: return null
 			return when (kind) {
-				WorkspaceKind.TERMUX.wireName -> Termux
 				WorkspaceKind.PROOT.wireName ->
 					intent.getStringExtra(EXTRA_DISTRO)?.takeIf { TargetCommands.isDistroName(it) }?.let(::Distro)
 				WorkspaceKind.SSH.wireName ->
@@ -63,16 +59,17 @@ sealed class WorkspaceTarget {
  *
  * These scripts mirror `android/host/src/exec/target-transport.ts`, which does the same wrapping for the runtime: the
  * picker probes a home directory and creates the project folder, the browser lists directories and makes new ones, and
- * later the agent reads and writes files in that same folder. If the two drifted — say the browser forgot `proot-distro
- * login` — browsing would show Termux's tree while the workspace lives inside the guest, and the path handed back would
+ * the agent reads and writes files in that same folder. If the two drifted — say the browser forgot to enter the distro
+ * — browsing would show the app's own sandbox while the workspace lives in the guest, and the path handed back would
  * fail every tool call with "cannot enter workspace".
  *
  * Three constraints carried over from that file:
- *  1. **Nothing runs on the far side but a shell plus coreutils.** No helper binary; the scripts are plain POSIX so they
- *     travel as text through `proot-distro login … sh -c` and `ssh … '<script>'`.
+ *  1. **Nothing runs on the far side but a shell plus coreutils.** No helper binary; the scripts are plain POSIX, and
+ *     both targets hand them to a `sh -c` — the in-app distro's [LocalProotCommandClient] runs it under proot's own
+ *     `sh`, and [NativeSsh] runs it on an exec channel where the account's login shell could be fish.
  *  2. **Everything the user typed is data.** Paths, distro names and hosts are quoted (and distro names matched against
  *     an allow-pattern) before they reach a command line.
- *  3. **No bashisms.** A remote login shell can be dash, and `proot-distro login` hands the script to `sh`.
+ *  3. **No bashisms.** A remote login shell can be dash, and BusyBox `ash` is what a minirootfs has.
  */
 object TargetCommands {
 
@@ -82,7 +79,7 @@ object TargetCommands {
 	/** Prefix of the line that reports the directory actually listed, when the request had to walk up to it. */
 	const val RESOLVED_PREFIX = "CLINE_DIR "
 
-	/** proot-distro's name grammar, matching `DISTRO_NAME` in `host/src/exec/target-transport.ts`. */
+	/** The in-app runtime's name grammar, matching `DISTRO_NAME` in `host/src/exec/target-transport.ts`. */
 	private val DISTRO_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 	fun isDistroName(value: String): Boolean = DISTRO_NAME.matches(value)
@@ -90,7 +87,6 @@ object TargetCommands {
 	/** What to call this target in a sentence the user reads. */
 	fun label(target: WorkspaceTarget): String =
 		when (target) {
-			is WorkspaceTarget.Termux -> "Termux"
 			is WorkspaceTarget.Distro -> target.name
 			is WorkspaceTarget.Connection -> target.connection.destination()
 		}
@@ -98,7 +94,6 @@ object TargetCommands {
 	/** The kind a [WorkspaceProfile] records for this target. */
 	fun kind(target: WorkspaceTarget): WorkspaceKind =
 		when (target) {
-			is WorkspaceTarget.Termux -> WorkspaceKind.TERMUX
 			is WorkspaceTarget.Distro -> WorkspaceKind.PROOT
 			is WorkspaceTarget.Connection -> WorkspaceKind.SSH
 		}
@@ -106,19 +101,20 @@ object TargetCommands {
 	/**
 	 * Hand [script] to a POSIX shell where [target]'s files live.
 	 *
-	 * An SSH target gets the bare `sh -c '<script>'` and nothing else: the connection is executed in-process by
-	 * [NativeSsh], which already knows host, user, port and key, so there is no `ssh` command line to build here. That
-	 * also means the far side runs `sh` rather than whatever the account's login shell is — the same rule the runtime
-	 * transport follows in `host/src/exec/target-transport.ts`.
+	 * A distro gets the bare script: [LocalProotCommandClient] owns the proot invocation and its `sh -c` boundary, so
+	 * wrapping here would ask the guest for `proot-distro`, which is not installed in it. An SSH target gets the same
+	 * bare `sh -c '<script>'`: the connection is executed in-process by [NativeSsh], which already knows host, user,
+	 * port and key, so there is no `ssh` command line to build — and the far side runs `sh` rather than whatever the
+	 * account's login shell is, the same rule the runtime transport follows in
+	 * `host/src/exec/target-transport.ts`.
 	 */
 	fun wrap(target: WorkspaceTarget, script: String): String =
 		when (target) {
-			is WorkspaceTarget.Termux -> script
-			is WorkspaceTarget.Distro -> "proot-distro login " + shq(target.name) + " -- sh -c " + shq(script)
+			is WorkspaceTarget.Distro -> script
 			is WorkspaceTarget.Connection -> "sh -c " + shq(script)
 		}
 
-	/** Ask the target for its home directory; `pwd` runs there because both ssh and `proot-distro login` start in it. */
+	/** Ask the target for its home directory; `pwd` runs there because both proot and ssh start in it. */
 	fun homeProbe(target: WorkspaceTarget): String = wrap(target, "pwd")
 
 	/** Create the workspace folder on the target and prove it can be entered. */

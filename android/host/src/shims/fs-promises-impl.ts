@@ -73,7 +73,7 @@ function maybeCallback(args: unknown[], task: () => Promise<unknown>): unknown {
 
 /* ---------------------------------------------------------------- remote workspace reads
 
- * The default workspace lives inside Termux's app-private home (`/data/data/com.termux/files/home/...`), which belongs
+ * The default workspace lives inside the app's private home (`/data/data/ai.cline.host/files/...`), which belongs
  * to *another UID*. Every open from this process fails there — so `.clinerules`, skills, workflows and `AGENTS.md` were
  * all discovered as "not present" and silently ignored, with nothing in the log to say why.
  *

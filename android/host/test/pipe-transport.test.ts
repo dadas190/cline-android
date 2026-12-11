@@ -71,17 +71,30 @@ function scriptOf(launched: string[]): string {
 }
 
 describe("dialInScript", () => {
-	test("hands the socket to the runtime and nothing else", () => {
-		const script = dialInScript({ name: "echo", command: "node", args: ["/home/srv.js"], port: 41_234, token: "tok" });
+	/** The log path follows the runtime's home, so a test pins it rather than inheriting whatever machine ran it. */
+	const APP_HOME = "/data/data/ai.cline.host/files";
 
-		expect(script).toContain("exec 3<>/dev/tcp/127.0.0.1/41234");
-		expect(script.indexOf("printf %s 'tok")).toBeLessThan(script.indexOf(">&3"));
-		// `exec` in front of the runtime is what makes EOF reach the server: without it a bash stays in between, keeps the
-		// socket open, and the next connect finds a process that thinks it is still talking to someone.
-		expect(
-			script.endsWith("exec 'node' '/home/srv.js' <&3 >&3 2>>'/data/data/com.termux/files/home/.cline/mcp/echo.log'"),
-		).toBe(true);
-		expect(script).not.toContain("proot-distro");
+	test("hands the socket to the runtime and nothing else", () => {
+		const previousHome = process.env.HOME;
+		process.env.HOME = APP_HOME;
+		try {
+			const script = dialInScript({ name: "echo", command: "node", args: ["/home/srv.js"], port: 41_234, token: "tok" });
+
+			expect(script).toContain("exec 3<>/dev/tcp/127.0.0.1/41234");
+			expect(script.indexOf("printf %s 'tok")).toBeLessThan(script.indexOf(">&3"));
+			// `exec` in front of the runtime is what makes EOF reach the server: without it a bash stays in between, keeps the
+			// socket open, and the next connect finds a process that thinks it is still talking to someone.
+			expect(
+				script.endsWith(`exec 'node' '/home/srv.js' <&3 >&3 2>>'${APP_HOME}/.cline/mcp/echo.log'`),
+			).toBe(true);
+			expect(script).not.toContain("proot-distro");
+		} finally {
+			if (previousHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = previousHome;
+			}
+		}
 	});
 
 	test("runs the runtime inside the guest but dials from native bash", () => {
@@ -148,8 +161,25 @@ describe("dialInScript", () => {
 
 describe("pipeLogPath", () => {
 	test("keeps a server name out of the path", () => {
-		expect(pipeLogPath("..")).toBe("/data/data/com.termux/files/home/.cline/mcp/-.log");
-		expect(pipeLogPath("My Server (v2)")).toBe("/data/data/com.termux/files/home/.cline/mcp/My-Server--v2-.log");
+		expect(pipeLogPath("..", "/home/dev")).toBe("/home/dev/.cline/mcp/-.log");
+		expect(pipeLogPath("My Server (v2)", "/home/dev")).toBe("/home/dev/.cline/mcp/My-Server--v2-.log");
+	});
+	test("logs under the home this runtime may write to, not another app's", () => {
+		// boot.js points HOME at the app's filesDir. A default that names a home which does not exist writes nothing and
+		// says nothing, so the default has to follow the environment rather than a path baked into the source.
+		const previous = process.env.HOME;
+		try {
+			process.env.HOME = "/data/data/ai.cline.host/files";
+			expect(pipeLogPath("server")).toBe("/data/data/ai.cline.host/files/.cline/mcp/server.log");
+			delete process.env.HOME;
+			expect(pipeLogPath("server")).toBe("/data/data/ai.cline.host/files/.cline/mcp/server.log");
+		} finally {
+			if (previous === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = previous;
+			}
+		}
 	});
 });
 

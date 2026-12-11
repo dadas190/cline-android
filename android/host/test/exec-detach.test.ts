@@ -1,20 +1,21 @@
 /**
  * Whether a command that asks to run in the background really does.
  *
- * The device behaviour this encodes was measured, not assumed: inside a proot distro a `setsid`'d child is alive for
- * every second its launcher runs and gone in the snapshot taken the instant after (`proot --kill-on-exit`), which is why
- * `&`, `nohup`, `setsid` and `disown` all failed identically. The fix launches the job as its own task at native level —
- * so these tests are mostly about **which level a script was handed to, and what was never awaited**, neither of which
- * a fake that only answers commands can catch by accident.
+ * The device behaviour this encodes was measured, not assumed: inside a proot-distro workspace every backgrounded job
+ * died within a second of the call returning — that proot was a Termux fork that traced with `--kill-on-exit` and took
+ * its whole tree with it. The app bundles **upstream** proot (v5.5.0), which leaves tracees running when the tracer
+ * exits, so the job is launched as its own task **inside the guest** and survives the command that started it. These
+ * tests are mostly about **which level a script was handed to, and what was never awaited**, neither of which a fake
+ * that only answers commands can catch by accident.
  */
 
 import { describe, expect, test } from "bun:test";
 import {
-	createTermuxChannel,
+	type CommandBridge,
+	createAppCommandChannel,
 	type ShellChannel,
 	type ShellChannelRequest,
 	type ShellChannelResponse,
-	type TermuxRunCommandBridge,
 } from "../src/exec/channel";
 import {
 	detachedJobBody,
@@ -24,10 +25,10 @@ import {
 	wantsDetachedRun,
 } from "../src/exec/detach";
 import { createTargetChannel, createTargetTransport } from "../src/exec/target-transport";
-import { TermuxRunCommandBackend } from "../src/exec/termux";
+import { ShellChannelBackend } from "../src/exec/shell-backend";
 import { ExecutionTargetError, type ExecutionTargetProfile, type ExecutionTargetKind } from "../src/exec/types";
 
-function profile(kind: ExecutionTargetKind = "termux"): ExecutionTargetProfile {
+function profile(kind: ExecutionTargetKind = "proot"): ExecutionTargetProfile {
 	return {
 		id: `${kind}-test`,
 		name: kind,
@@ -51,14 +52,14 @@ function isLauncher(command: string): boolean {
 }
 
 /**
- * A Termux bridge that records every request and answers with `probeAnswer`.
+ * A bridge that records every request and answers with `probeAnswer`.
  *
- * The launcher's answer is withheld by default — a promise that never settles — because that is the real shape: Termux
- * replies when the job ends. Any test that completes has therefore proven the launch was not waited on.
+ * The launcher's answer is withheld by default — a promise that never settles — because that is the real shape: the
+ * channel replies when the job ends. Any test that completes has therefore proven the launch was not waited on.
  */
 function scriptedBridge(probeAnswer: string, options: { unavailable?: boolean; hangLaunch?: boolean } = {}) {
 	const sent: Sent[] = [];
-	const bridge: TermuxRunCommandBridge = {
+	const bridge: CommandBridge = {
 		runCommand(request) {
 			sent.push({
 				command: request.command,
@@ -66,17 +67,17 @@ function scriptedBridge(probeAnswer: string, options: { unavailable?: boolean; h
 				timeoutMs: request.timeoutMs,
 			});
 			if (options.hangLaunch !== false && isLauncher(request.command)) {
-				return new Promise<Awaited<ReturnType<TermuxRunCommandBridge["runCommand"]>>>(() => undefined);
+				return new Promise<Awaited<ReturnType<CommandBridge["runCommand"]>>>(() => undefined);
 			}
 			return Promise.resolve({
 				stdout: probeAnswer,
-				stderr: options.unavailable ? "Termux refused this app" : "",
+				stderr: options.unavailable ? "the distro is not available" : "",
 				exitCode: 0,
 				...(options.unavailable ? { unavailable: true } : {}),
 			});
 		},
 	};
-	return { sent, channel: createTermuxChannel(bridge) };
+	return { sent, channel: createAppCommandChannel(bridge) };
 }
 
 describe("wantsDetachedRun", () => {
@@ -148,7 +149,7 @@ describe("parseDetachedProbe", () => {
 			output: "boom",
 		});
 		expect(parseDetachedProbe("CLINE_DETACH unknown\n", paths).state).toBe("unknown");
-		// A Termux error page or a half-written line is not evidence of anything, so it is never read as "started".
+		// An error page or a half-written line is not evidence of anything, so it is never read as "started".
 		expect(parseDetachedProbe("", paths).state).toBe("unknown");
 		expect(parseDetachedProbe("bash: syntax error near `['", paths).state).toBe("unknown");
 	});
@@ -157,7 +158,7 @@ describe("parseDetachedProbe", () => {
 describe("a backgrounded run_commands call", () => {
 	test("answers from the probe without waiting for the job it started", async () => {
 		const { sent, channel } = scriptedBridge("CLINE_DETACH running 4242\n");
-		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+		const backend = new ShellChannelBackend({ profile: profile(), channel });
 
 		const result = await backend.exec({ command: "sleep 600 &" });
 
@@ -168,14 +169,14 @@ describe("a backgrounded run_commands call", () => {
 		// whole interface, and a model left guessing spends turns discovering that proot keeps the job alive behind it.
 		expect(result.stdout).toContain("kill -0 4242");
 		expect(result.stdout).toContain("and its children");
-		// The launcher's answer was withheld and the call still returned: that is the whole point of the shape.
+		// The launcher is fire-and-forget and the call still returned: that is the whole point of the shape.
 		expect(sent.filter((request) => isLauncher(request.command))).toHaveLength(1);
 		expect(sent.filter((request) => !isLauncher(request.command))).toHaveLength(1);
 	});
 
 	test("does not put a backgrounded job inside the timeout wrapper that would kill it", async () => {
 		const { sent, channel } = scriptedBridge("CLINE_DETACH running 9\n");
-		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+		const backend = new ShellChannelBackend({ profile: profile(), channel });
 
 		await backend.exec({ command: "npm run dev &", timeoutMs: 5_000 });
 
@@ -185,7 +186,7 @@ describe("a backgrounded run_commands call", () => {
 
 	test("shows the log when the job died immediately, because that is all there is to go on", async () => {
 		const { channel } = scriptedBridge("CLINE_DETACH exited 12\nsh: npm: not found\n");
-		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+		const backend = new ShellChannelBackend({ profile: profile(), channel });
 
 		const result = await backend.exec({ command: "nohup npm run dev" });
 
@@ -195,7 +196,7 @@ describe("a backgrounded run_commands call", () => {
 
 	test("turns a refusal into channel_unavailable rather than a job that never was", async () => {
 		const { channel } = scriptedBridge("", { unavailable: true });
-		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+		const backend = new ShellChannelBackend({ profile: profile(), channel });
 
 		const error = await backend.exec({ command: "sleep 600 &" }).catch((caught) => caught);
 		expect(error).toBeInstanceOf(ExecutionTargetError);
@@ -204,7 +205,7 @@ describe("a backgrounded run_commands call", () => {
 
 	test("leaves an ordinary command on the ordinary path, with its output", async () => {
 		const { sent, channel } = scriptedBridge("hello\n");
-		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+		const backend = new ShellChannelBackend({ profile: profile(), channel });
 
 		const result = await backend.exec({ command: "echo hello" });
 
@@ -215,39 +216,41 @@ describe("a backgrounded run_commands call", () => {
 });
 
 describe("where a distro job is launched", () => {
-	/** A raw Termux channel under a proot transport, recording what reached the phone's own shell. */
-	function distroSetup(probeAnswer: string): { sent: Sent[]; backend: TermuxRunCommandBackend } {
+	/** The app channel under a proot transport, recording what reached the guest. */
+	function distroSetup(probeAnswer: string): { sent: Sent[]; backend: ShellChannelBackend } {
 		const sent: Sent[] = [];
 		const raw: ShellChannel = {
-			name: "fake-termux",
+			name: "fake-app",
 			async run(request: ShellChannelRequest): Promise<ShellChannelResponse> {
 				sent.push({ command: request.command, timeoutMs: request.timeoutMs });
 				return { stdout: probeAnswer, stderr: "", exitCode: 0 };
 			},
 		};
-		const transport = createTargetTransport({ kind: "termux-proot", prootDistro: "alpine" });
-		const backend = new TermuxRunCommandBackend({
-			profile: profile("termux-proot"),
+		const transport = createTargetTransport({ kind: "proot", prootDistro: "alpine" });
+		const backend = new ShellChannelBackend({
+			profile: profile("proot"),
 			channel: createTargetChannel(raw, transport),
 		});
 		return { sent, backend };
 	}
 
-	test("starts the task above the guest, so proot's kill-on-exit cannot sweep it", async () => {
+	test("launches inside the guest, where upstream proot leaves the job running", async () => {
 		const { sent, backend } = distroSetup("CLINE_DETACH running 77\n");
 
 		const result = await backend.exec({ command: "node server.js &" });
 
 		expect(result.stdout).toContain("pid 77");
 		const launcher = sent.find((request) => isLauncher(request.command));
-		expect(launcher?.command).toContain("proot-distro login alpine -- sh -c");
 		expect(launcher?.command).toContain("node server.js");
+		// No launcher line, no `sh -c` of its own around the folded script: the guest's `sh -c` comes from
+		// `ProotRuntime.buildArgv` on the Kotlin side, so the launcher script is the bare guest command.
+		expect(launcher?.command).not.toContain("proot-distro");
 	});
 
-	test("keeps the background operator out of the guest, where it would kill the job", async () => {
-		// The `&` has to be gone before the command is wrapped for the distro: inside the guest it means "start this and
-		// let the shell exit", and a proot that exits takes its whole traced tree with it. This is the bug the device run
-		// caught — the tool said "running" and the pid was dead two seconds later.
+	test("keeps the background operator out of the job body, which exec would run in the foreground", async () => {
+		// `detachedJobBody` still strips the `&` and any `nohup`/`setsid`: `exec make &` backgrounds the exec instead
+		// of running the job, and keeping `setsid` would put its own fork between the pid we record and the process a
+		// later `kill` is meant to reach.
 		const { sent, backend } = distroSetup("CLINE_DETACH running 77\n");
 
 		await backend.exec({ command: "sleep 600 &" });
@@ -257,7 +260,7 @@ describe("where a distro job is launched", () => {
 		expect(launcher).not.toContain("sleep 600 &");
 	});
 
-	test("does the same for nohup, which would otherwise be run inside the guest too", async () => {
+	test("does the same for nohup, whose fork would break `kill` on the recorded pid", async () => {
 		const { sent, backend } = distroSetup("CLINE_DETACH running 78\n");
 
 		await backend.exec({ command: "nohup npm run dev" });
@@ -279,7 +282,7 @@ describe("where a distro job is launched", () => {
 				return { stdout: "", stderr: "", exitCode: 0 };
 			},
 		};
-		const ssh = new TermuxRunCommandBackend({
+		const ssh = new ShellChannelBackend({
 			profile: profile("ssh"),
 			channel: createTargetChannel(raw, createTargetTransport({ kind: "ssh", ssh: { host: "build-box" } })),
 		});
