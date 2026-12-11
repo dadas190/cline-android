@@ -37,6 +37,21 @@ jobs:
               with:
                   bun-version: "1.4.2"
 
+            # The RPC parity guard (`test/rpc-surface-parity.test.ts`) parses the webview's *generated*
+            # gRPC client — gitignored, so a fresh checkout carries none — to check that every method
+            # the page declares is either handled by this host or written down as unavailable. On CI it
+            # had been failing with "Missing .../grpc-client.ts" on every run. Generating the client
+            # needs the workspace install, which is also why this job no longer runs on the host
+            # package's dependencies alone.
+            - name: Install workspace dependencies
+              run: bun install
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Generate the webview gRPC client
+              working-directory: apps/vscode
+              run: bun run protos
+
             # `android/host` is deliberately not in the root workspaces (it pins its own deps and builds a bundle for
             # Javet's runtime), so it installs on its own — the same command `build-assets.sh` runs.
             - name: Install dependencies
@@ -54,8 +69,9 @@ jobs:
               working-directory: android
               run: ./host/node_modules/.bin/esbuild app/src/main/assets/host/boot.js --outfile=/dev/null
 
-            # The unit suite is the fast signal: shim contracts, generated shell, RPC services, executor behaviour. It needs
-            # nothing but this package's own dev dependencies.
+            # The unit suite is the fast signal: shim contracts, generated shell, RPC services, executor behaviour.
+            # Everything in it is self-contained except the parity guard, which reads the generated webview
+            # client — the two steps above exist for that file.
             - name: Run tests
               working-directory: android/host
               run: bun test
@@ -160,6 +176,13 @@ jobs:
               run: bun install
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            # The @cline/* packages point their package.json "types" at built dist/ files, and the
+            # webview-ui build runs `tsc -b` over apps/vscode/src, which imports them. On a fresh
+            # checkout none of that dist existed and the stage step below died on TS2307 "Cannot find
+            # module '@cline/llms'" — the install-then-build pattern ext-vscode-test.yml uses.
+            - name: Build the SDK
+              run: bun run build:sdk
 
             - name: Stage host and webview assets
               working-directory: android
