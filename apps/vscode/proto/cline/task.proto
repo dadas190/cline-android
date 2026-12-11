@@ -35,6 +35,9 @@ service TaskService {
   rpc toggleTaskFavorite(TaskFavoriteRequest) returns (Empty);
   // Gets filtered task history
   rpc getTaskHistory(GetTaskHistoryRequest) returns (TaskHistoryArray);
+  // Writes stored conversations to a JSON file for debugging: user messages, assistant messages
+  // (including reasoning blocks) and per-message usage metrics. Returns the path written.
+  rpc exportChatHistory(ExportChatHistoryRequest) returns (ExportChatHistoryResponse);
   // Sends a response to a previous ask operation
   rpc askResponse(AskResponseRequest) returns (Empty);
   // Edits a previous user message, truncates following conversation, and regenerates
@@ -93,6 +96,19 @@ message GetTaskHistoryRequest {
   int32 limit = 6;
   int32 offset = 7;
   bool cloud_only = 8;
+}
+
+// Request for writing stored conversations to disk for debugging.
+message ExportChatHistoryRequest {
+  // Session ids to export; empty exports every stored session.
+  repeated string session_ids = 1;
+}
+
+// Response for a chat history export: where the file landed and what it covered.
+message ExportChatHistoryResponse {
+  string path = 1;
+  int32 session_count = 2;
+  int32 message_count = 3;
 }
 
 // Response for task history

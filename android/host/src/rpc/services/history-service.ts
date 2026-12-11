@@ -8,8 +8,17 @@
  * leaves the welcome screen and the history screen disagreeing.
  */
 
+import { join } from "node:path";
+
 import type { AgentClient } from "../../agent/agent-client";
 import type { AskCoordinator } from "../../agent/approvals";
+import {
+	buildExportDocument,
+	defaultClineDir,
+	readStoredSessions,
+	sessionsDirFor,
+	writeExportDocument,
+} from "../../agent/chat-history-export";
 import {
 	queryHistory,
 	taskItemFromRecord,
@@ -38,6 +47,11 @@ export interface HistoryServiceDeps {
 	/** The session currently on screen, so deleting it can also clear it. */
 	currentSessionId?: () => string | null;
 	/**
+	 * Where the session store lives. Defaults to the boot layer's `CLINE_DIR`; exported for tests, which
+	 * point it at a fixture directory instead of the process environment.
+	 */
+	clineDir?: () => string | undefined;
+	/**
 	 * Reports that a stored conversation is now what the user is looking at, so the chat input can tell them
 	 * what happens if they type into it (see `TaskService.openedSessionId`).
 	 */
@@ -60,6 +74,11 @@ interface TaskFavoriteShape {
 	id?: string;
 	value?: string;
 	isFavorited?: boolean;
+}
+
+/** `ExportChatHistoryRequest` as JSON; an empty id list exports every stored session. */
+interface ExportChatHistoryShape {
+	sessionIds?: string[];
 }
 
 export class HistoryService {
@@ -247,6 +266,31 @@ export class HistoryService {
 		}
 		return { value: String(total) };
 	}
+
+	/**
+	 * Writes the stored conversations to a JSON file for debugging. Unlike the rest of this service, which
+	 * reads through the agent's in-memory records, the export reads the session files straight off disk: a
+	 * developer pulling the file wants the transcript as persisted — including reasoning blocks and usage —
+	 * not the projection the chat screen renders.
+	 */
+	async exportChatHistory(request?: ExportChatHistoryShape): Promise<{
+		path: string;
+		sessionCount: number;
+		messageCount: number;
+	}> {
+		const clineDir = this.deps.clineDir?.() ?? defaultClineDir();
+		if (!clineDir) {
+			throw new Error("exportChatHistory needs a CLINE_DIR to read the session store from");
+		}
+		const doc = buildExportDocument({
+			clineDir,
+			sessions: readStoredSessions(sessionsDirFor(clineDir), request?.sessionIds),
+		});
+		const path = writeExportDocument(join(clineDir, "exports"), doc);
+		const messageCount = doc.sessions.reduce((total, session) => total + session.messages.length, 0);
+		this.deps.log?.(`exported ${doc.sessions.length} session(s), ${messageCount} message(s) to ${path}`);
+		return { path, sessionCount: doc.sessions.length, messageCount };
+	}
 }
 
 export function registerHistoryService(router: RpcRouter, deps: HistoryServiceDeps): HistoryService {
@@ -258,6 +302,7 @@ export function registerHistoryService(router: RpcRouter, deps: HistoryServiceDe
 	router.registerUnary("TaskService", "deleteAllTaskHistory", () => service.deleteAllTaskHistory());
 	router.registerUnary("TaskService", "toggleTaskFavorite", (message) => service.toggleTaskFavorite(message));
 	router.registerUnary("TaskService", "getTotalTasksSize", () => service.getTotalTasksSize());
+	router.registerUnary("TaskService", "exportChatHistory", (message) => service.exportChatHistory(message));
 
 	return service;
 }

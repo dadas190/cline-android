@@ -1,5 +1,5 @@
 import { EmptyRequest, StringArrayRequest } from "@shared/proto/cline/common"
-import { GetTaskHistoryRequest, TaskFavoriteRequest, type TaskItem } from "@shared/proto/cline/task"
+import { ExportChatHistoryRequest, GetTaskHistoryRequest, TaskFavoriteRequest, type TaskItem } from "@shared/proto/cline/task"
 import { VSCodeTextField } from "@vscode/webview-ui-toolkit/react"
 import Fuse, { FuseResult } from "fuse.js"
 import { FunnelIcon } from "lucide-react"
@@ -7,6 +7,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { GroupedVirtuoso } from "react-virtuoso"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select"
+import { PLATFORM_CONFIG, PlatformType } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { useResolvedCloudStatuses } from "@/hooks/useResolvedCloudStatuses"
 import { TaskServiceClient } from "@/services/grpc-client"
@@ -53,6 +54,21 @@ const HistoryView = ({ onDone }: HistoryViewProps) => {
 
 	// Keep track of pending favorite toggle operations
 	const [pendingFavoriteToggles, setPendingFavoriteToggles] = useState<Record<string, boolean>>({})
+
+	const [exportStatus, setExportStatus] = useState<string | null>(null)
+	const handleExportHistory = useCallback(async () => {
+		setExportStatus("Exporting…")
+		try {
+			const response = await TaskServiceClient.exportChatHistory(
+				ExportChatHistoryRequest.create({ sessionIds: selectedItems }),
+			)
+			setExportStatus(
+				`Exported ${response.sessionCount} session(s), ${response.messageCount} message(s) to ${response.path}`,
+			)
+		} catch (error) {
+			setExportStatus(`Export failed: ${error instanceof Error ? error.message : String(error)}`)
+		}
+	}, [selectedItems])
 
 	// Load filtered task history with gRPC
 	const [tasks, setTasks] = useState<TaskItem[]>([])
@@ -541,6 +557,11 @@ const HistoryView = ({ onDone }: HistoryViewProps) => {
 					<Button className="flex-1" onClick={() => handleBatchHistorySelect(false)} variant="secondary">
 						Select None
 					</Button>
+					{PLATFORM_CONFIG.type === PlatformType.STANDALONE && (
+						<Button className="flex-1" onClick={handleExportHistory} variant="secondary">
+							Export
+						</Button>
+					)}
 				</div>
 				{selectedItems.length > 0 ? (
 					<Button
@@ -563,6 +584,7 @@ const HistoryView = ({ onDone }: HistoryViewProps) => {
 						Delete All History{totalTasksSize !== null ? ` (${formatSize(totalTasksSize)})` : ""}
 					</Button>
 				)}
+				{exportStatus !== null && <div className="px-1 pb-1 text-xs text-description break-all">{exportStatus}</div>}
 			</div>
 		</div>
 	)
