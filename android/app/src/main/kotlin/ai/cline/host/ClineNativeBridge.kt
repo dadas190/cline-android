@@ -43,6 +43,11 @@ class ClineNativeBridge(
 	 * crosses here.
 	 */
 	private val onOpenUrl: (url: String) -> Unit,
+	/**
+	 * Stores the bytes of a tapped attachment in the app's private storage and hands the file to Android's default
+	 * app for its type. Returns the sentence to show when no viewer took it, and "" when one did.
+	 */
+	private val onOpenAttachment: (dataBase64: String, fileName: String, mime: String) -> String,
 	/** Puts text on the device clipboard, for the copy button on a response or a code block. */
 	private val onCopyText: (text: String) -> Unit,
 	/**
@@ -183,6 +188,10 @@ class ClineNativeBridge(
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onOpenUrl(args.stringAt(0)) },
 			),
+			// A tapped attachment: its bytes and MIME type cross here, Kotlin stores the file in the app's private
+			// storage and raises Android's default app for that type. The string back is the sentence to show when
+			// nothing took it; "" means a viewer did.
+			stringResult("openAttachment") { args -> onOpenAttachment(args.stringAt(0), args.stringAt(1), args.stringAt(2)) },
 			JavetCallbackContext(
 				"copyText",
 				this,

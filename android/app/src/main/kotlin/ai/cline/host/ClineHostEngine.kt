@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import androidx.core.content.FileProvider
 import com.caoccao.javet.exceptions.JavetException
 import com.caoccao.javet.interop.V8Host
 import com.caoccao.javet.interop.V8Runtime
@@ -343,6 +344,7 @@ class ClineHostEngine(private val context: Context) {
 				onPauseHttp = { id -> pauseHttpRequest(id) },
 				onResumeHttp = { id -> resumeHttpRequest(id) },
 				onOpenUrl = { url -> openExternalUrl(url) },
+				onOpenAttachment = { dataBase64, fileName, mime -> openAttachmentLocally(dataBase64, fileName, mime) },
 				onCopyText = { text -> copyToClipboard(text) },
 				onTurnState = { phase, notify -> onTurnPhase(phase, notify) },
 				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
@@ -875,6 +877,40 @@ class ClineHostEngine(private val context: Context) {
 			} catch (error: Exception) {
 				Log.w(TAG, "nothing on this device can open $url: ${error.message}")
 			}
+		}
+	}
+
+	/**
+	 * Stores the bytes a tap brought — an attachment's base64 — in the app's private storage and hands the file to
+	 * Android's default app for its type: `ACTION_VIEW` through a [FileProvider] content URI, because a `file://` URI
+	 * crosses process boundaries nowhere since N, and a viewer app needs a grant either way. Returns "" when a viewer
+	 * took it, and the sentence to show when nothing did.
+	 */
+	private fun openAttachmentLocally(dataBase64: String, fileName: String, mime: String): String {
+		val safeName = File(fileName).name
+		if (safeName.isBlank() || safeName != fileName) {
+			return "refusing to store an attachment named \"$fileName\""
+		}
+		if (mime.isBlank()) {
+			return "refusing to open $safeName without a MIME type"
+		}
+		return try {
+			val dir = File(context.filesDir, "cline-attachments").apply { mkdirs() }
+			// A tap leaves a copy behind the way any viewer's cache does; a week is long enough to open twice.
+			val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+			dir.listFiles()?.forEach { old -> if (old.lastModified() < cutoff) old.delete() }
+			val target = File(dir, safeName)
+			target.writeBytes(Base64.decode(dataBase64, Base64.DEFAULT))
+			val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+			val intent =
+				Intent(Intent.ACTION_VIEW)
+					.setDataAndType(uri, mime)
+					.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+			mainHandler.post { context.startActivity(intent) }
+			""
+		} catch (error: Exception) {
+			Log.w(TAG, "could not open attachment $safeName: ${error.message}")
+			"Could not open $safeName: ${error.message ?: error.javaClass.simpleName}"
 		}
 	}
 

@@ -9,10 +9,9 @@
  *
  * The third door is `openImage`, the desktop's data-URI image reveal
  * (`apps/vscode/src/core/controller/file/openImage.ts`): a thumbnail tap — composer preview, task card, user row,
- * browser-session screenshot, mermaid preview — hands the page's base64 image with no path behind it, so the bytes
- * are staged first. Desktop drops them in `os.tmpdir()` and opens that without consulting the project; so does this
- * host, in Termux's temp directory, through `stageImage` + `openLocalFile` — the bytes came from the phone, so they
- * are staged on the phone, whatever kind of workspace the project is.
+ * browser-session screenshot, mermaid preview — hands the page's base64 image with no path behind it. Desktop opens
+ * it in its own preview tab; here the bytes meet a filename's fetched bytes at the same place: the app stores them
+ * in its private storage and raises Android's default app for the type, on every kind of workspace.
  *
  * Why this exists: with the methods unregistered, every tap on a filename rejected with
  * "No handler for FileService/openFileRelativePath" and the page swallowed it, so the affordance looked broken. An
@@ -27,24 +26,18 @@ import { MAX_UPLOAD_BYTES } from "./file-upload";
 
 export interface FileOpenDeps {
 	/**
-	 * Hand an absolute target-side path to the thing that can display it. Omit it and both RPCs answer with a
-	 * sentence instead of opening — see `exec/open-file.ts` for what a real host supplies.
+	 * Hand an absolute target-side path to the thing that can display it: today the wiring fetches the bytes off
+	 * the target and hands them to [openAttachment]. Omit it and both RPCs answer with a sentence instead of
+	 * opening.
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Put bytes the page handed us — the data-URL image a thumbnail tap carries — somewhere the phone's viewer can
-	 * read, and answer with that absolute phone path. The bytes never lived in the workspace (they came from the
-	 * phone), so staging consults the workspace root not at all: an SSH workspace has nowhere local to put them, and
-	 * a proot guest path means nothing to `termux-open` anyway. Omit it and `openImage` answers that this build
-	 * cannot, like every other missing door here.
+	 * Hands bytes and a MIME type to the phone's viewer for that type: the wiring stores them in the app's private
+	 * storage and raises `ACTION_VIEW` through a content URI, so a `.pdf` opens in the default PDF app and an image
+	 * in the default photo app. Both tapped doors end here — `openImage` with the data URL's own bytes, a tapped
+	 * filename with the bytes fetched from the workspace. Omit it and both say this build cannot open attachments.
 	 */
-	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
-	/**
-	 * Open a phone-local path — what `stageImage` produced — with the device's viewer, with no profile mapping: the
-	 * path never passed through the workspace, so there is nothing to map. Omit it and `openImage` answers that this
-	 * build cannot open images.
-	 */
-	openLocalFile?: (absolutePath: string) => void | Promise<void>;
+	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
 	/**
 	 * The workspace relative paths resolve against. This must be the same value the rows were shortened against
 	 * (`primaryWorkspaceRoot`), or a tap on `src/a.ts` looks for the file in the wrong place.
@@ -89,16 +82,12 @@ export async function openImage(value: string | undefined, deps: FileOpenDeps): 
 			`openImage was given ${mib(data.byteLength)} MiB of image; the ceiling is ${mib(MAX_UPLOAD_BYTES)} MiB.`,
 		);
 	}
-	if (!deps.stageImage) {
-		throw new Error("This build cannot open images: no way to stage a data-URL image where a viewer can read it.");
+	if (!deps.openAttachment) {
+		throw new Error("This build cannot open images: no way to hand the bytes to a viewer app.");
 	}
-	if (!deps.openLocalFile) {
-		throw new Error("This build cannot open images: no phone channel to hand a staged path to.");
-	}
-	// Staged files accumulate under Termux's temp directory the way desktop's accumulate in its tmpdir: a viewer
-	// opens them asynchronously, so nothing here may delete one early.
-	const staged = await deps.stageImage(`temp_image_${Date.now()}.${format}`, data);
-	await deps.openLocalFile(staged);
+	// The copy the viewer opens accumulates in the app's private storage the way desktop's accumulate in its tmpdir;
+	// the Kotlin side prunes old ones, so nothing here may delete one early.
+	await deps.openAttachment(`temp_image_${Date.now()}.${format}`, data, `image/${format}`);
 	return {};
 }
 

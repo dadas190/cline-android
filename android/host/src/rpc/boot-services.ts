@@ -149,17 +149,11 @@ export interface BootServiceHooks {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Stages a data-URL image for `FileService/openImage` on the phone (Termux's temp directory — the bytes came
-	 * from the phone, whatever kind of workspace this is) and answers with that absolute phone path (see
-	 * `rpc/services/file-service.ts`). Optional for the same reason as the three above: without it the tap answers
-	 * that this build cannot open images.
+	 * Hands attachment bytes and a MIME type to the phone's viewer for that type, see `host.ts` and
+	 * `rpc/services/file-service.ts`. Optional for the same reason as the three above: without it both tapped
+	 * doors answer that this build cannot open attachments.
 	 */
-	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
-	/**
-	 * Opens a phone-local path with the device's viewer, no profile mapping — see `host.ts`. Optional for the same
-	 * reason: without it the tap answers that this build cannot open images.
-	 */
-	openLocalFile?: (absolutePath: string) => void | Promise<void>;
+	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
 	/**
 	 * The execution target the chat input's `@` menu searches, plus the workspace root to search. Read lazily and
 	 * nullable: the router is wired before a workspace exists, and until one does the menu answers why it has
@@ -228,8 +222,7 @@ export function registerBootServices(
 		openExternal,
 		copyToClipboard,
 		openFile,
-		stageImage,
-		openLocalFile,
+		openAttachment,
 		workspaceListing,
 		uploads,
 		providerListings,
@@ -585,8 +578,7 @@ export function registerBootServices(
 	// worse than one that refuses.
 	registerFileService(router, {
 		...(openFile ? { openFile } : {}),
-		...(stageImage ? { stageImage } : {}),
-		...(openLocalFile ? { openLocalFile } : {}),
+		...(openAttachment ? { openAttachment } : {}),
 		workspaceRoot: () => primaryWorkspaceRoot(store.get()),
 		log: (message) => logger.warn(`[file] ${message}`),
 	});

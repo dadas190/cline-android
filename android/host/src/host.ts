@@ -75,21 +75,16 @@ export function createAndroidHost(options: {
 	/**
 	 * Shows a file the transcript named — a filename tapped in a diff header, or a read card's path. The path is
 	 * absolute on the execution target, where the file lives, so this is not something the app can do with a Uri of
-	 * its own; see `exec/open-file.ts` for what Android supplies. Omit it and both RPCs say this build cannot open
-	 * files, which beats a tap that fails inside the page.
+	 * its own; today the wiring fetches the bytes off the target and hands them to [openAttachment]. Omit it and
+	 * both RPCs say this build cannot open files, which beats a tap that fails inside the page.
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Stages a data-URL image (what an image-thumbnail tap carries) on the phone — Termux's temp directory, since
-	 * the bytes came from the phone — and answers with that absolute phone path, see `rpc/services/file-service.ts`.
-	 * Omit it and `openImage` says this build cannot open images, which beats a tap that fails inside the page.
+	 * Hands attachment bytes and a MIME type to the phone's viewer for that type, see
+	 * `rpc/services/file-service.ts`. Omit it and both tapped doors say this build cannot open attachments, which
+	 * beats a tap that fails inside the page.
 	 */
-	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
-	/**
-	 * Opens a phone-local path — what `stageImage` produced — with the device's viewer, no profile mapping (the
-	 * path never passed through the workspace). Omit it and `openImage` says this build cannot open images.
-	 */
-	openLocalFile?: (absolutePath: string) => void | Promise<void>;
+	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
 	/**
 	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
@@ -140,8 +135,7 @@ export function createAndroidHost(options: {
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
 		...(options.openFile ? { openFile: options.openFile } : {}),
-		...(options.stageImage ? { stageImage: options.stageImage } : {}),
-		...(options.openLocalFile ? { openLocalFile: options.openLocalFile } : {}),
+		...(options.openAttachment ? { openAttachment: options.openAttachment } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
 		...(options.providerModels ? { providerModels: options.providerModels } : {}),

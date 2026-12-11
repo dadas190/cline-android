@@ -47,16 +47,14 @@ describe("resolveOpenTarget", () => {
 const setup = (deps: {
 	openFile?: (path: string) => void | Promise<void>;
 	root?: string;
-	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
-	openLocalFile?: (path: string) => void | Promise<void>;
+	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
 }) => {
 	const frames: HostOutbound[] = [];
 	const opened: string[] = [];
 	const router = new RpcRouter((frame) => frames.push(frame));
 	registerFileService(router, {
 		...(deps.openFile ? { openFile: deps.openFile } : {}),
-		...(deps.stageImage ? { stageImage: deps.stageImage } : {}),
-		...(deps.openLocalFile ? { openLocalFile: deps.openLocalFile } : {}),
+		...(deps.openAttachment ? { openAttachment: deps.openAttachment } : {}),
 		workspaceRoot: () => deps.root ?? ROOT,
 	});
 
@@ -119,7 +117,7 @@ describe("FileService file-open RPCs", () => {
 	it("waits for an async opener and surfaces its failure", async () => {
 		const { call, errorOf } = setup({
 			openFile: async () => {
-				throw new Error("Could not open file: termux-open: No such file or directory");
+				throw new Error("Could not fetch /work/app/gone.ts: No such file or directory");
 			},
 		});
 		const frame = await call("openFile", `${ROOT}/gone.ts`);
@@ -142,94 +140,65 @@ describe("FileService file-open RPCs", () => {
 describe("FileService/openImage", () => {
 	// "hello" — the bytes only need to be real enough to compare after decoding.
 	const DATA_URL = "data:image/png;base64,aGVsbG8=";
-	// Where staging puts them: Termux's temp directory on the phone, not the workspace — the bytes came from the
-	// phone, and an SSH workspace has nowhere local to put them.
-	const PHONE_TMP = "/data/data/com.termux/files/usr/tmp";
-	const stagedOf = (staged: { fileName: string; bytes: number[] }[], index: number) =>
-		`${PHONE_TMP}/cline-open-images/${staged[index]?.fileName}`;
 
-	it("stages the decoded image on the phone and opens that path directly", async () => {
+	it("hands the decoded bytes and a MIME type to the phone's viewer", async () => {
+		const handed: { fileName: string; bytes: number[]; mime: string }[] = [];
 		const opened: string[] = [];
-		const mappedOpenCalls: string[] = [];
-		const staged: { fileName: string; bytes: number[] }[] = [];
 		const { call } = setup({
-			// The mapped opener must not see the staged path: it is a phone path, and mapping it against an SSH or
-			// proot workspace would refuse or rewrite it.
-			openFile: (path) => void mappedOpenCalls.push(path),
-			stageImage: async (fileName, data) => {
-				staged.push({ fileName, bytes: [...data] });
-				return stagedOf(staged, staged.length - 1);
+			// The path opener must not see the tap: the bytes arrived with it, there is no path to open.
+			openFile: (path) => void opened.push(path),
+			openAttachment: async (fileName, data, mime) => {
+				handed.push({ fileName, bytes: [...data], mime });
 			},
-			openLocalFile: (path) => void opened.push(path),
 		});
 
 		await call("openImage", DATA_URL);
 
-		expect(staged).toHaveLength(1);
-		expect(staged[0]?.bytes).toEqual([...Buffer.from("hello")]);
-		expect(staged[0]?.fileName).toMatch(/^temp_image_\d+\.png$/);
-		expect(opened).toEqual([stagedOf(staged, 0)]);
-		expect(mappedOpenCalls).toEqual([]);
+		expect(handed).toHaveLength(1);
+		expect(handed[0]?.bytes).toEqual([...Buffer.from("hello")]);
+		expect(handed[0]?.fileName).toMatch(/^temp_image_\d+\.png$/);
+		expect(handed[0]?.mime).toBe("image/png");
+		expect(opened).toEqual([]);
 	});
 
 	it("refuses anything that is not an image data URI, like the desktop does", async () => {
-		const opened: string[] = [];
+		const handed: string[] = [];
 		const { call, errorOf } = setup({
-			stageImage: async () => `${PHONE_TMP}/nope`,
-			openLocalFile: (path) => void opened.push(path),
+			openAttachment: async (fileName) => void handed.push(fileName),
 		});
 
 		const frame = await call("openImage", "https://example.com/a.png");
 
-		expect(opened).toEqual([]);
+		expect(handed).toEqual([]);
 		expect(errorOf(frame)).toContain("Invalid data URI format");
 	});
 
-	it("answers an empty request with a message instead of staging nothing", async () => {
-		const staged: string[] = [];
+	it("answers an empty request with a message instead of handing over nothing", async () => {
+		const handed: string[] = [];
 		const { call, errorOf } = setup({
-			stageImage: async (fileName) => {
-				staged.push(fileName);
-				return `${PHONE_TMP}/nope`;
-			},
+			openAttachment: async (fileName) => void handed.push(fileName),
 		});
 
 		const frame = await call("openImage", "   ");
 
-		expect(staged).toEqual([]);
+		expect(handed).toEqual([]);
 		expect(errorOf(frame)).toContain("no image to open");
 	});
 
-	it("explains itself when this build cannot stage images", async () => {
+	it("explains itself when this build cannot hand bytes to a viewer", async () => {
 		const opened: string[] = [];
-		const { call, errorOf } = setup({ openLocalFile: (path) => void opened.push(path) });
+		const { call, errorOf } = setup({ openFile: (path) => void opened.push(path) });
 
 		const frame = await call("openImage", DATA_URL);
 
 		expect(opened).toEqual([]);
-		expect(errorOf(frame)).toContain("cannot open images");
-	});
-
-	it("explains itself when this build has no phone channel, without staging anything", async () => {
-		const staged: string[] = [];
-		const { call, errorOf } = setup({
-			stageImage: async (fileName) => {
-				staged.push(fileName);
-				return `${PHONE_TMP}/cline-open-images/${fileName}`;
-			},
-		});
-
-		const frame = await call("openImage", DATA_URL);
-
-		// Checked up front: bytes staged for a viewer that cannot open them would just accumulate in Termux's tmp.
-		expect(staged).toEqual([]);
 		expect(errorOf(frame)).toContain("cannot open images");
 	});
 
 	it("refuses an image past the ceiling the uploads already carry", async () => {
 		const { call, errorOf } = setup({
-			stageImage: async () => {
-				throw new Error("must not stage past the ceiling");
+			openAttachment: async () => {
+				throw new Error("must not hand over past the ceiling");
 			},
 		});
 

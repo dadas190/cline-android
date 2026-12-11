@@ -36,8 +36,8 @@ import {
 } from "./agent/provider-config";
 import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createTargetPatchFileSystem, type ApplyPatchExecutorFactory } from "./exec/patch-fs";
-import { createFileOpener, createRawOpener } from "./exec/open-file";
-import { posixPath } from "./exec/shell";
+import { encodeBase64 } from "./exec/payload";
+import { mimeForFileName } from "./mime-types";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
 import {
@@ -108,6 +108,38 @@ export interface NativeBridge {
 	postToWebView(json: string): void;
 	/** Optional Logcat sink; without it, logs go to the runtime's captured console. */
 	log?(level: "info" | "warn" | "error", message: string): void;
+	/**
+	 * Stores attachment bytes (base64) in the app's private storage and hands the file to Android's default app for
+	 * the MIME type. Returns "" when a viewer took it and the sentence to show when none did; undefined on app
+	 * builds from before the callback, where both tapped doors say this build cannot open attachments.
+	 */
+	openAttachment?(dataBase64: string, fileName: string, mime: string): string;
+}
+
+/**
+ * The ceiling a tapped file may have: big enough for a scanned page, small enough that its base64 crosses the Javet
+ * bridge without eating the runtime's heap. The uploads ceiling (`MAX_UPLOAD_BYTES`) is the image-side twin.
+ */
+const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Both tapped doors end here: bytes in, one copy in the app's private storage, Android's default app for the type
+ * raised. The bridge answers with "" when a viewer took the file and with the sentence to show when none did.
+ */
+async function openAttachmentOnPhone(
+	bridge: NativeBridge,
+	fileName: string,
+	data: Uint8Array,
+	mime: string,
+): Promise<void> {
+	const handOff = bridge.openAttachment;
+	if (!handOff) {
+		throw new Error("This build cannot open attachments: the app build has no viewer hand-off.");
+	}
+	const error = handOff(encodeBase64(data), fileName, mime);
+	if (error) {
+		throw new Error(error);
+	}
 }
 
 export interface HostStartOptions {
@@ -370,17 +402,6 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	// tap a filename until boot returns, and by then the target exists — or this device has no shell, which the file
 	// opener reports rather than swallowing.
 	let backend: TermuxRunCommandBackend | null = null;
-	/**
-	 * Termux itself, with no transport in front of it. One thing needs this: `termux-open` hands a file to an Android
-	 * viewer, so it has to run on the phone even when the project lives inside a distro or on another machine.
-	 */
-	let deviceBackend: TermuxRunCommandBackend | null = null;
-	/**
-	 * Writes to Termux's own filesystem, unbound to the workspace root. Phone-local staging needs this: image-tap
-	 * bytes come from the phone, and an SSH workspace's root is a path on another machine, so `termux-open`'s file
-	 * cannot be held to it. Only ever written through `stageImageOnPhone`.
-	 */
-	let termuxFiles: TermuxRunCommandBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
 	/** The loopback transfer route for the active workspace, or null when this target has none. */
@@ -413,47 +434,6 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		};
 	}
 
-	/**
-	 * Where staged image taps go: Termux's temp directory, probed once per host. `TMPDIR` when the shell sets it,
-	 * `$PREFIX/tmp` when it does not — both are the phone's own filesystem, which is where the bytes already are.
-	 */
-	let termuxTempDirCache: string | null = null;
-	async function stageImageOnPhone(fileName: string, data: Uint8Array): Promise<string> {
-		// An SSH workspace's files live on the far side, and the phone has no viewer app for them: `termux-open`
-		// does not exist there, and staging would only leak the bytes into that machine's temp directory. The page
-		// shows the tap enlarged in-app instead, so say so before a byte travels.
-		const active = backend;
-		if (active?.profile.kind === "ssh") {
-			const where = active.profile.ssh?.host ? `on ${active.profile.ssh.host}` : "on the SSH server";
-			throw new Error(
-				`Cannot open the image in an external viewer: the workspace ${active.profile.workspaceRoot} lives ${where}, not on this phone.`,
-			);
-		}
-		const writer = termuxFiles;
-		if (!writer) {
-			throw new Error("Cannot open the image: no phone channel is attached, so there is nowhere to stage it.");
-		}
-		let dir = termuxTempDirCache;
-		if (!dir) {
-			// Escaped `$`s: the shell needs the literal `${TMPDIR:-$PREFIX/tmp}`, and an unescaped `${…}` here
-			// would be a JavaScript template interpolation instead.
-			const result = await writer.exec({
-				command: `printf %s "\${TMPDIR:-\$PREFIX/tmp}"`,
-				timeoutMs: 10_000,
-			});
-			dir = result.stdout?.trim();
-			if (!dir || result.exitCode !== 0) {
-				throw new Error(
-					`Cannot stage the image: Termux would not say where its temp directory is (exit code ${result.exitCode}).`,
-				);
-			}
-			termuxTempDirCache = dir;
-		}
-		const absolute = posixPath.join(dir, "cline-open-images", fileName);
-		await writer.writeBytes(absolute, data);
-		return absolute;
-	}
-
 	const host: AndroidHost = createAndroidHost({
 		transport,
 		seed: options.seed ?? {},
@@ -482,27 +462,32 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// The two things only the app can do, handed to the RPCs that ask for them.
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
-		// Opening a file is not something the app can do with a Uri of its own: the file lives on the execution
-		// target, under Termux's storage. The opener asks Termux (`termux-open`) when a tap actually happens.
-		openFile: createFileOpener({
-			backend: () => backend ?? undefined,
-			// Where `termux-open` runs. For a Termux workspace this is the same channel the tools use; for a distro or
-			// a remote host it is deliberately not — see `exec/open-file.ts`.
-			device: () => deviceBackend ?? backend ?? undefined,
-			log: (message) => log("info", `[file] ${message}`),
-		}),
-		// Tapping an image thumbnail hands `FileService/openImage` the page's data URL with no path behind it, so the
-		// bytes get staged on the phone — Termux's temp directory, in an `open-images` subfolder — and opened there.
-		// This is desktop's `os.tmpdir()` arrangement: the bytes came from the phone, an SSH workspace has nowhere
-		// local to put them, and a proot guest path means nothing to the viewer anyway.
-		stageImage: (fileName: string, data: Uint8Array) => stageImageOnPhone(fileName, data),
-		// The staged path is a phone path, so it skips the profile mapping `createFileOpener` applies to workspace
-		// paths: `termux-open` is handed exactly what staging produced.
-		openLocalFile: createRawOpener({
-			backend: () => backend ?? undefined,
-			device: () => deviceBackend ?? backend ?? undefined,
-			log: (message) => log("info", `[file] ${message}`),
-		}),
+		// A tapped filename: fetch its bytes off the execution target over the same transport every tool call uses —
+		// so a distro's guest path and an SSH server's path both resolve — then hand them to the phone's viewer for
+		// their type. Nothing about the workspace's location survives the fetch; the viewer never sees a target path.
+		openFile: async (absolutePath: string): Promise<void> => {
+			const active = backend;
+			if (!active) {
+				throw new Error(
+					`Cannot open ${absolutePath}: this host has no execution target, and files live on the target rather than in the app.`,
+				);
+			}
+			let bytes: Uint8Array;
+			try {
+				bytes = await active.readBytes(absolutePath, MAX_ATTACHMENT_BYTES);
+			} catch (error) {
+				throw new Error(
+					`Could not fetch ${absolutePath} (the ceiling for a tapped file is ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB): ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+			}
+			const fileName = absolutePath.split("/").pop() || absolutePath;
+			await openAttachmentOnPhone(options.bridge, fileName, bytes, mimeForFileName(fileName));
+		},
+		// An image tap arrives as bytes the page already holds; the viewer hand-off is the one a filename ends at.
+		openAttachment: (fileName: string, data: Uint8Array, mime: string) =>
+			openAttachmentOnPhone(options.bridge, fileName, data, mime),
 		// The `@` menu in the chat input lists this workspace through the same transport every tool call uses, so a
 		// mention resolves to a path the tools can actually open. Read lazily: the router exists before a workspace
 		// does, and until one is attached the menu says there is nothing to search rather than showing an empty tree.
@@ -561,13 +546,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		const profile = defaultProfile(options.target);
 		const termuxChannel = createTermuxChannel(options.shell);
 		workspaceRoot = profile.workspaceRoot;
-		// Bare Termux, no transport in front of it. Two things need that: `termux-open` hands a file to an Android viewer
-		// so it must run on the phone even when the project lives in a distro or on another machine, and a bulk transfer
-		// addresses a distro's container path, which means nothing once you are inside the chroot.
+		// Bare Termux, no transport in front of it: a bulk transfer addresses a distro's container path, which means
+		// nothing once you are inside the chroot.
 		const rawTermux = new TermuxRunCommandBackend({ profile, channel: termuxChannel });
-		// Same channel, no workspace-root enforcement: phone-local staging writes land in Termux's temp directory,
-		// which is inside no workspace root — see the `termuxFiles` declaration.
-		termuxFiles = new TermuxRunCommandBackend({ profile, channel: termuxChannel, enforceWorkspace: false });
 		const targetChannel = createTargetChannel(termuxChannel, targetTransport);
 		/**
 		 * The workspace transport with no bulk route of its own: the runner a mover uses to finish its work. An SFTP write
@@ -596,9 +577,6 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			channel: targetChannel,
 			...(bulkMover ? { bulk: bulkMover } : {}),
 		});
-		// `termux-open` runs on the phone whatever kind of workspace this is. For a Termux workspace both backends share
-		// one channel; for any other, `rawTermux` is the phone's own shell.
-		deviceBackend = targetTransport.kind === "termux" ? backend : rawTermux;
 		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);
 		// Said once per workspace, because "why did that 3 MB attachment take forty seconds?" is otherwise unanswerable
 		// from Logcat: the route decides the cost, and only this line says which one was in force.
@@ -794,7 +772,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				log("warn", `[mcp] dispose failed: ${String(error)}`);
 			}
 			await host.dispose();
-			for (const target of [backend, deviceBackend, termuxFiles]) {
+			for (const target of [backend]) {
 				if (!target) {
 					continue;
 				}

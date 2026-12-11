@@ -558,13 +558,14 @@ none of them needed new webview code — the reused page already had the rendere
   applied at each call site.
 - **Tapping a filename opens it.** `FileService/openFile` and `openFileRelativePath` (`rpc/services/file-service.ts`)
   resolve against `primaryWorkspaceRoot` — the same value the rows were shortened against, which is why both sides read
-  it out of `HostStateStore` rather than each holding a copy — and hand the absolute path to `exec/open-file.ts`, which
-  runs `termux-open`. The app cannot build a `content://` Uri for these files: they live in Termux's private storage, not
-  the app's, so Termux is the only thing that can ask Android for a viewer. That inherits Termux's three setup gates (see
-  *Termux* above), and all of them fail loudly here — an error frame naming the reason, never a tap that looks ignored. A
-  relative path that walks out of the workspace is refused: the row that displayed it claimed the file belonged to the
-  project, and on this host the opener runs with the app's own rights on the device, so "the transcript asked for it" is
-  not a permission. Absolute paths are taken as given, because a read card legitimately points at a home-directory
+  it out of `HostStateStore` rather than each holding a copy — and the wiring then fetches the bytes off the execution
+  target over the same transport every tool call uses and hands them, with a MIME type, to the Kotlin bridge's
+  `openAttachment`: one copy in the app's private storage, then `ACTION_VIEW` through a `FileProvider` content URI, so
+  Android raises the default app for that type — a PDF in the PDF app, an image in the photo app. Nothing about the
+  workspace's location survives the fetch, so an SSH server's file and a distro's guest path open the same way, and no
+  Termux setup gate stands between a tap and a viewer. A relative path that walks out of the workspace is refused: the
+  row that displayed it claimed the file belonged to the project, and fetching bytes for a path outside it would be
+  laundering that claim. Absolute paths are taken as given, because a read card legitimately points at a home-directory
   `AGENTS.md` and the desktop opens those from the same RPC.
 
 `test/tool-row-parity.test.ts` guards the mapping all of this rides on: it parses the desktop's `sdkToolToClineSayTool`
@@ -913,14 +914,15 @@ Things that are deliberate, and easy to undo by accident:
   and a motd or a `.bashrc` that echoes corrupts a frame parsed byte for byte. Hence `-T` as well: no tty, no CRLF.
 - **Never prompt.** `BatchMode=yes` plus `ConnectTimeout`: a password or host-key question inside `RUN_COMMAND` has no
   terminal to answer on, so the command would hang until Termux's watchdog killed it.
-- **`termux-open` is not wrapped.** Opening a file raises an Android viewer, so it runs on the phone: for a distro the
-  guest path is translated into that container's rootfs (`$PREFIX/var/lib/proot-distro/containers/<distro>/rootfs/…`,
-  proot-distro 5.x), and for SSH the host says plainly that the file is not on this device rather than inventing a path.
-  See `exec/open-file.ts` (`openCommandFor`).
+- **Tapped files are fetched, not handed a path.** Opening one used to mean `termux-open` on the phone, which no
+  server-side "device" channel has; now the bytes cross the transport like any tool result and the Kotlin bridge stores
+  them and raises Android's default app (`openAttachment`, `ClineHostEngine.openAttachmentLocally`). The distro rootfs
+  translation (`$PREFIX/var/lib/proot-distro/containers/<distro>/rootfs/…`, proot-distro 5.x) survives only for bulk
+  transfers out of a guest, where the destination really is a Termux-side path.
 - **The fs shim follows the workspace.** `boot.js` builds the same transport from `targetJson` and routes the shim's
   reads through `runProjectCommand`, because `.clinerules` and skills live where the project does. `runCommand` itself
-  stays raw for the `termux-open` reason above — which is why both exist side by side, pinned by
-  `test/boot-host-options.test.ts`.
+  stays raw because a bulk transfer out of a guest addresses a Termux-side path the target channel cannot see — which is
+  why both exist side by side, pinned by `test/boot-host-options.test.ts`.
 
 Kotlin side: `WorkspaceProfile` (the descriptor and its validation), `WorkspaceStore` (SharedPreferences — readable
 before a runtime exists, unlike the host's own JSON state), `SshConnection` + `SshConnectionStore` (saved hosts, no secret
@@ -1486,8 +1488,8 @@ that from adb needs the approval probes in the table earlier, since every tool a
   *every* write failed and the model fell back to `printf`; see **two filesystems** for why no test caught it.
   **Reading an edit is now possible, too**: approval and transcript rows carry workspace-relative paths (the Termux prefix no
   longer eats the line before the filename), edits render as an inline `DiffEditRow` (`backgroundEditEnabled` defaults on —
-  rendering only, nothing executes on it), and tapping a filename opens it through `termux-open`, failing with a reason when
-  Termux's setup gates are closed rather than looking ignored. None of that needed new webview code; see
+  rendering only, nothing executes on it), and tapping a filename fetches its bytes and hands them to Android's default
+  app for the type, failing with a reason rather than looking ignored. None of that needed new webview code; see
   **Reviewing an edit** above. It is unit- and bundle-tested only — nobody has looked at the diff view on a screen yet.
 - **MCP host integration landed for remote servers** (see **MCP on a phone**): `McpService` is live over an
   `InMemoryMcpManager` whose transport is the bridged `fetch`, the server list is the same `cline_mcp_settings.json` every
@@ -1506,7 +1508,7 @@ that from adb needs the approval probes in the table earlier, since every tool a
   alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes
   are now proven on device, the rest of that surface is not; and an on-device pass at the review surface above, where the
   checks are two things a unit test cannot make: that a diff fits a phone screen once paths are relative, and that
-  `termux-open` actually raises a viewer for a workspace file.
+  a tapped file actually raises the default app for its type.
 
 ## Bulk file transfer over loopback
 

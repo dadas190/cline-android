@@ -1656,6 +1656,16 @@
 							}
 							native.postToWebView(json);
 						},
+						// A tapped attachment: bytes and MIME type cross here, Kotlin stores the file in the app's
+						// private storage and raises Android's default app for that type. The string back is the
+						// sentence to show when nothing took it; "" means a viewer did. An app build from before this
+						// callback leaves it undefined and the host says so instead of failing silently.
+						openAttachment:
+							typeof native.openAttachment === "function"
+								? function (dataBase64, fileName, mime) {
+										return native.openAttachment(dataBase64, fileName, mime);
+									}
+								: undefined,
 						log: function (level, message) {
 							native.log(level, message);
 						},

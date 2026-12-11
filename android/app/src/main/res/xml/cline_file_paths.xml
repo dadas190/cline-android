@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only directory a tapped attachment is ever stored in (ClineHostEngine.openAttachmentLocally); the FileProvider
+     grant in the manifest exposes nothing else to a viewer app. -->
+<paths>
+    <files-path name="cline-attachments" path="cline-attachments/" />
+</paths>

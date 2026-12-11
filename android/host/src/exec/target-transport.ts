@@ -503,10 +503,11 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
  * and the guest root is the `rootfs` directory inside it. Read off a device rather than assumed: that path holds
  * `cache`, `containers`, `locks` and `sessions`, while upstream documents the older `installed-rootfs/<name>` tree as
  * something it re-roots into this layout on restore. The base used to be `files/home/usr/.../installed-rootfs`, which
- * exists on no install — so anything naming a distro path through it (see `exec/open-file.ts`) pointed at nothing.
+ * exists on no install — so anything naming a distro path through it pointed at nothing.
  *
- * Only one thing needs this: opening a file for the user has to name it where Android's viewer can read it, and inside
- * the guest there is nothing that can hand a file to Android.
+ * What needs this: transferring a file out of a guest (`exec/transfer.ts`) has to name it where the phone can read
+ * it. A tapped file no longer does — its bytes are fetched over the transport, which already speaks guest paths,
+ * and the viewer hand-off happens on the phone with a copy.
  */
 export const PROOT_CONTAINERS_DIR = "/data/data/com.termux/files/usr/var/lib/proot-distro/containers";
 
