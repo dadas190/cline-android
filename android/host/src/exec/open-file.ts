@@ -50,7 +50,7 @@ export function openCommandFor(
 	if (profile.kind === "ssh") {
 		const where = profile.ssh?.host ? `on ${profile.ssh.host}` : "on the SSH server";
 		return {
-			error: `${absolutePath} lives ${where}, not on this phone, so there is nothing for Android to open. Fetch it with scp in Termux first.`,
+			error: `${absolutePath} lives ${where}, not on this phone, so there is nothing for Android to open. Fetch it off the server first, e.g. with scp.`,
 		};
 	}
 	if (profile.kind === "termux-proot") {

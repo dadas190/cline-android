@@ -419,6 +419,16 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	 */
 	let termuxTempDirCache: string | null = null;
 	async function stageImageOnPhone(fileName: string, data: Uint8Array): Promise<string> {
+		// An SSH workspace's files live on the far side, and the phone has no viewer app for them: `termux-open`
+		// does not exist there, and staging would only leak the bytes into that machine's temp directory. The page
+		// shows the tap enlarged in-app instead, so say so before a byte travels.
+		const active = backend;
+		if (active?.profile.kind === "ssh") {
+			const where = active.profile.ssh?.host ? `on ${active.profile.ssh.host}` : "on the SSH server";
+			throw new Error(
+				`Cannot open the image in an external viewer: the workspace ${active.profile.workspaceRoot} lives ${where}, not on this phone.`,
+			);
+		}
 		const writer = termuxFiles;
 		if (!writer) {
 			throw new Error("Cannot open the image: no phone channel is attached, so there is nowhere to stage it.");
