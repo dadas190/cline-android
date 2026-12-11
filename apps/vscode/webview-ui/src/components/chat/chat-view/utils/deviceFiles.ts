@@ -10,7 +10,9 @@
  */
 import { StringArrays } from "@shared/proto/cline/common"
 import { UploadFilesRequest } from "@shared/proto/cline/file"
+import { subscribeTransferProgress } from "@/services/android-native"
 import { FileServiceClient } from "@/services/grpc-client"
+import { attachmentProgress } from "./attachmentProgress"
 
 /**
  * Mirrors the desktop's picker (`src/integrations/misc/process-files.ts`): the same kinds of file, so the `+` button
@@ -43,15 +45,47 @@ export function isImageFile(file: File): boolean {
 
 /** A file's bytes as base64, without the `data:` prefix the reader wraps them in. */
 export function readAsBase64(file: File): Promise<string> {
+	return readAsBase64WithProgress(file, () => {})
+}
+
+/**
+ * How much of a file one read takes. A multiple of three on purpose: base64 encodes three-byte groups, and a chunk
+ * boundary that splits one would make each chunk's encoding independently padded — concatenating them would no
+ * longer be the file's encoding. 192 KiB keeps an 8 MB pick at ~43 reads, frequent enough for a smooth percentage.
+ */
+const READ_CHUNK_BYTES = 3 * 64 * 1024
+
+/**
+ * A file's bytes as base64, read in slices so a large pick reports progress instead of going silent.
+ *
+ * One `readAsDataURL` of the whole file is the simplest reader and the worst fit for a phone: an 8 MB pick sits
+ * with nothing on screen for as long as the storage takes, and "nothing on screen" is indistinguishable from
+ * "the button did nothing". Slicing reads the same bytes through the same API — each slice's base64 joins the next
+ * exactly, because the slice size is a multiple of three — and hands the caller the offset after every slice.
+ */
+export function readAsBase64WithProgress(file: File, onProgress: (loadedBytes: number) => void): Promise<string> {
 	return new Promise((resolve, reject) => {
-		const reader = new FileReader()
-		reader.onerror = () => reject(reader.error ?? new Error(`Could not read ${file.name}`))
-		reader.onload = () => {
-			const result = typeof reader.result === "string" ? reader.result : ""
-			const comma = result.indexOf(",")
-			resolve(comma === -1 ? "" : result.slice(comma + 1))
+		const chunks: string[] = []
+		let offset = 0
+		const readNext = () => {
+			const end = Math.min(offset + READ_CHUNK_BYTES, file.size)
+			const reader = new FileReader()
+			reader.onerror = () => reject(reader.error ?? new Error(`Could not read ${file.name}`))
+			reader.onload = () => {
+				const result = typeof reader.result === "string" ? reader.result : ""
+				const comma = result.indexOf(",")
+				chunks.push(comma === -1 ? "" : result.slice(comma + 1))
+				offset = end
+				onProgress(offset)
+				if (offset < file.size) {
+					readNext()
+				} else {
+					resolve(chunks.join(""))
+				}
+			}
+			reader.readAsDataURL(file.slice(offset, end))
 		}
-		reader.readAsDataURL(file)
+		readNext()
 	})
 }
 
@@ -67,50 +101,78 @@ export interface AttachedPickedFiles {
  *
  * Separate from the input element because this is the half carrying the rules: the size ceiling, what counts as an
  * image when the model cannot see one, and what happens when the host refuses the write.
+ *
+ * Files are processed one at a time — read, then send, then the next — and every stage reports into
+ * [attachmentProgress], because the alternative this replaces showed nothing at all until the last byte landed: a
+ * large pick read as a dead button, which is how the same file ends up picked three times. Sequential also keeps
+ * the progress honest — the composer's percentage always describes the file the wire is actually moving — and keeps
+ * one 8 MB payload out of memory while another waits its turn.
  */
 export async function attachPickedFiles(files: readonly File[], acceptImages: boolean): Promise<AttachedPickedFiles> {
 	const images: string[] = []
-	const uploads: { name: string; mimeType: string; dataBase64: string }[] = []
+	const writtenPaths: string[] = []
 	const rejected: string[] = []
 
-	for (const file of files) {
-		if (file.size > MAX_PICKED_FILE_BYTES) {
-			rejected.push(`${file.name} (${Math.ceil(file.size / (1024 * 1024))} MB is over the limit)`)
-			continue
-		}
-		const image = isImageFile(file)
-		if (image && !acceptImages) {
-			rejected.push(`${file.name} (this model cannot see images)`)
-			continue
-		}
-		try {
-			const base64 = await readAsBase64(file)
-			if (!base64) {
-				throw new Error("read nothing from it")
-			}
-			if (image) {
-				images.push(`data:${file.type || "image/png"};base64,${base64}`)
-			} else {
-				uploads.push({ name: file.name, mimeType: file.type, dataBase64: base64 })
-			}
-		} catch (error) {
-			rejected.push(`${file.name} (${error instanceof Error ? error.message : String(error)})`)
-		}
-	}
+	// The app frames transfer progress while it moves bytes; the store matches frames to the in-flight upload by
+	// total size. Subscribed for the whole pass, so a frame that lands between files is simply unmatched and ignored.
+	const unsubscribeTransferProgress = subscribeTransferProgress((bytesSent, totalBytes) => {
+		attachmentProgress.transferProgress(bytesSent, totalBytes)
+	})
 
-	if (uploads.length === 0) {
-		return { images, files: [], rejected }
+	const reject = (reason: string) => {
+		rejected.push(reason)
+		// Visible, not just console: a picked file that quietly did not attach is the complaint this replaces.
+		attachmentProgress.reportIssue(reason)
 	}
 
 	try {
-		const response = await FileServiceClient.uploadFiles(UploadFilesRequest.create({ files: uploads }))
-		return { images, files: response.values2 ?? [], rejected }
-	} catch (error) {
-		// The bytes were read and the host would not take them — no workspace attached, or the write failed. Name every
-		// file that is missing rather than letting a silent failure look like the `+` button does nothing.
-		const reason = error instanceof Error ? error.message : String(error)
-		return { images, files: [], rejected: [...rejected, ...uploads.map((upload) => `${upload.name} (${reason})`)] }
+		for (const file of files) {
+			if (file.size > MAX_PICKED_FILE_BYTES) {
+				reject(`${file.name} (${Math.ceil(file.size / (1024 * 1024))} MB is over the limit)`)
+				continue
+			}
+			const image = isImageFile(file)
+			if (image && !acceptImages) {
+				reject(`${file.name} (this model cannot see images)`)
+				continue
+			}
+			const trackedId = attachmentProgress.begin(file.name, file.size)
+			try {
+				const base64 = await readAsBase64WithProgress(file, (loadedBytes) => {
+					attachmentProgress.setReadProgress(trackedId, loadedBytes)
+				})
+				if (!base64) {
+					throw new Error("read nothing from it")
+				}
+				if (image) {
+					images.push(`data:${file.type || "image/png"};base64,${base64}`)
+					attachmentProgress.remove(trackedId)
+					continue
+				}
+				attachmentProgress.beginSending(trackedId)
+				// One request per file: the host answers with the path this file landed at, so a failure names
+				// this file alone instead of taking the batch down with it.
+				const response = await FileServiceClient.uploadFiles(
+					UploadFilesRequest.create({
+						files: [{ name: file.name, mimeType: file.type, dataBase64: base64 }],
+					}),
+				)
+				const landed = response.values2 ?? []
+				if (landed.length === 0) {
+					throw new Error("the host wrote nothing")
+				}
+				writtenPaths.push(...landed)
+				attachmentProgress.remove(trackedId)
+			} catch (error) {
+				reject(`${file.name} (${error instanceof Error ? error.message : String(error)})`)
+				attachmentProgress.remove(trackedId)
+			}
+		}
+	} finally {
+		unsubscribeTransferProgress()
 	}
+
+	return { images, files: writtenPaths, rejected }
 }
 
 /**

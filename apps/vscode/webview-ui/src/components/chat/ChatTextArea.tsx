@@ -12,6 +12,7 @@ import DynamicTextArea from "react-textarea-autosize"
 import styled from "styled-components"
 import ContextMenu from "@/components/chat/ContextMenu"
 import { CHAT_CONSTANTS } from "@/components/chat/chat-view/constants"
+import { useAttachIssues, useAttachingFiles } from "@/components/chat/chat-view/utils/attachmentProgress"
 import SlashCommandMenu from "@/components/chat/SlashCommandMenu"
 import Thumbnails from "@/components/common/Thumbnails"
 import { getModeSpecificFields } from "@/components/settings/utils/providerUtils"
@@ -275,6 +276,10 @@ const ChatTextArea = forwardRef<HTMLTextAreaElement, ChatTextAreaProps>(
 		// badge and a notice offers to switch models. Unknown capability data fails open, like core does.
 		const modelSupportsImages = selectedModelInfo.supportsImages !== false
 		const unsupportedImagesAttached = selectedImages.length > 0 && !modelSupportsImages
+		// What the `+` button is doing right now, fed by `deviceFiles.ts` through a module store: the read/upload
+		// flow lives three components away, so the composer subscribes instead of waiting for props.
+		const attachingFiles = useAttachingFiles()
+		const attachIssues = useAttachIssues()
 
 		// Fetch git commits when Git is selected or when typing a hash
 		useEffect(() => {
@@ -1647,6 +1652,64 @@ const ChatTextArea = forwardRef<HTMLTextAreaElement, ChatTextAreaProps>(
 							</button>{" "}
 							or remove {selectedImages.length === 1 ? "it" : "them"}.
 						</span>
+					</div>
+				)}
+				{attachingFiles.length > 0 && (
+					<div
+						className="flex flex-col gap-1.5 px-3.5 pb-1.5 text-xs"
+						data-testid="attaching-files"
+						role="status"
+						style={{ color: "var(--vscode-descriptionForeground)" }}>
+						{attachingFiles.map((file) => {
+							const percent =
+								file.totalBytes > 0
+									? Math.min(100, Math.max(0, Math.round((file.loadedBytes / file.totalBytes) * 100)))
+									: null
+							// No percentage yet (a route that reports no progress, or the first instant of the
+							// wire): a half-lit full bar reads as "working" where a frozen 0% reads as "stuck".
+							const indeterminate = file.phase === "sending" && file.loadedBytes === 0
+							return (
+								<div className="flex items-center gap-2" key={file.id}>
+									<span className="min-w-0 max-w-[40%] truncate">{file.name}</span>
+									<div
+										className="h-1 min-w-8 flex-1 overflow-hidden rounded-full"
+										style={{
+											background: "var(--vscode-scrollbarSlider-background, rgba(128,128,128,0.35))",
+										}}>
+										<div
+											className="h-full rounded-full"
+											style={{
+												width: indeterminate ? "100%" : `${percent ?? 0}%`,
+												opacity: indeterminate ? 0.4 : 1,
+												background:
+													"var(--vscode-progressBar-background, var(--vscode-textLink-foreground))",
+											}}
+										/>
+									</div>
+									<span className="shrink-0 tabular-nums">
+										{indeterminate
+											? "sending…"
+											: file.phase === "sending"
+												? `${percent}%`
+												: `${percent ?? 0}%`}
+									</span>
+								</div>
+							)
+						})}
+					</div>
+				)}
+				{attachIssues.length > 0 && (
+					<div
+						className="flex flex-col gap-1.5 px-3.5 pb-1.5 text-xs"
+						data-testid="attach-issues"
+						role="status"
+						style={{ color: "var(--vscode-editorWarning-foreground)" }}>
+						{attachIssues.map((issue) => (
+							<div className="flex items-center gap-1.5" key={issue.id}>
+								<TriangleAlertIcon className="shrink-0" size={12} />
+								<span className="min-w-0">{issue.message}</span>
+							</div>
+						))}
 					</div>
 				)}
 				<div className="flex justify-between items-center -mt-[2px] px-3 pb-2">

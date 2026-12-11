@@ -5,7 +5,14 @@ vi.mock("@/services/grpc-client", () => ({
 }))
 
 import { FileServiceClient } from "@/services/grpc-client"
-import { acceptAttribute, attachPickedFiles, isImageFile, MAX_PICKED_FILE_BYTES, readAsBase64 } from "./deviceFiles"
+import {
+	acceptAttribute,
+	attachPickedFiles,
+	isImageFile,
+	MAX_PICKED_FILE_BYTES,
+	readAsBase64,
+	readAsBase64WithProgress,
+} from "./deviceFiles"
 
 const uploadFiles = vi.mocked(FileServiceClient.uploadFiles)
 
@@ -53,6 +60,24 @@ describe("reading bytes", () => {
 		const base64 = await readAsBase64(textFile("notes.txt", "hi"))
 		expect(base64).toBe(btoa("hi"))
 	})
+
+	it("reports the whole file after one read when it fits in a chunk", async () => {
+		const seen: number[] = []
+		const base64 = await readAsBase64WithProgress(textFile("notes.txt", "hi"), (loaded) => seen.push(loaded))
+		expect(base64).toBe(btoa("hi"))
+		expect(seen).toEqual([2])
+	})
+
+	it("reads a file bigger than one chunk in slices and reports each offset", async () => {
+		// 500 KiB is past the 192 KiB chunk: three reads at 192, 384 and 500 KiB. The slices must rejoin
+		// exactly — the chunk size is a multiple of three so base64 padding never lands mid-stream.
+		const chunk = 3 * 64 * 1024
+		const contents = "x".repeat(500 * 1024)
+		const seen: number[] = []
+		const base64 = await readAsBase64WithProgress(textFile("big.txt", contents), (loaded) => seen.push(loaded))
+		expect(seen).toEqual([chunk, 2 * chunk, contents.length])
+		expect(base64).toBe(btoa(contents))
+	})
 })
 
 describe("attaching a pick", () => {
@@ -71,13 +96,17 @@ describe("attaching a pick", () => {
 		expect(attached.rejected).toEqual([])
 	})
 
-	it("sends every document in one request", async () => {
-		uploadFiles.mockResolvedValue({ values1: [], values2: ["a.txt", "b.txt"] } as never)
+	it("sends each document in its own request, in pick order", async () => {
+		// One request per file is deliberate: the composer's progress describes the file the wire is actually
+		// moving, and one refused file no longer takes the whole batch's paths down with it.
+		uploadFiles.mockImplementation(async (request) => ({ values1: [], values2: [request.files[0].name] }) as never)
 
-		await attachPickedFiles([textFile("a.txt"), textFile("b.txt")], true)
+		const attached = await attachPickedFiles([textFile("a.txt"), textFile("b.txt")], true)
 
-		expect(uploadFiles).toHaveBeenCalledTimes(1)
-		expect(uploadFiles.mock.calls[0][0].files.map((file) => file.name)).toEqual(["a.txt", "b.txt"])
+		expect(uploadFiles).toHaveBeenCalledTimes(2)
+		expect(uploadFiles.mock.calls[0][0].files.map((file) => file.name)).toEqual(["a.txt"])
+		expect(uploadFiles.mock.calls[1][0].files.map((file) => file.name)).toEqual(["b.txt"])
+		expect(attached.files).toEqual(["a.txt", "b.txt"])
 	})
 
 	it("sends a picture to the model inline instead of writing it to disk", async () => {
@@ -112,6 +141,19 @@ describe("attaching a pick", () => {
 
 		expect(attached.files).toEqual([])
 		expect(attached.rejected).toEqual(["a.txt (No workspace folder is attached)", "b.txt (No workspace folder is attached)"])
+	})
+
+	it("keeps the file that landed when the next one is refused", async () => {
+		// Per-file sends mean a partial pick stays partial: the paths that did land are returned, and only
+		// the refusal is named.
+		uploadFiles
+			.mockResolvedValueOnce({ values1: [], values2: ["a.txt"] } as never)
+			.mockRejectedValueOnce(new Error("disk full") as never)
+
+		const attached = await attachPickedFiles([textFile("a.txt"), textFile("b.txt")], true)
+
+		expect(attached.files).toEqual(["a.txt"])
+		expect(attached.rejected).toEqual(["b.txt (disk full)"])
 	})
 
 	it("keeps the pictures that did work when the documents fail", async () => {
