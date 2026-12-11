@@ -7,13 +7,12 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sdkRoot = resolve(packageRoot, "../../sdk/packages/core");
-const sdkLink = join(packageRoot, "node_modules/@cline/core");
 
 const allowSkip = process.argv.includes("--allow-skip");
 
@@ -24,10 +23,8 @@ function skip(reason: string): never {
 	}
 	console.error(`sdk-conformance: cannot run — ${reason}\n`);
 	console.error("Remediation:");
-	console.error('  1. repo root:    bun install --ignore-scripts && bun run build:sdk');
-	console.error("  2. this package: mkdir -p node_modules/@cline && ln -s ../../sdk/packages/core node_modules/@cline/core");
-	console.error("     Windows:      mklink /D node_modules\\@cline\\core ..\\..\\sdk\\packages\\core");
-	console.error("  3. re-run:       bun run check:sdk-conformance");
+	console.error('  1. repo root: bun install --ignore-scripts && bun run build:sdk');
+	console.error('  2. re-run:    bun run check:sdk-conformance — the SDK packages link themselves into this package');
 	process.exit(1);
 }
 
@@ -41,17 +38,33 @@ if (!existsSync(join(sdkRoot, "dist/index.d.ts"))) {
 	skip(`${sdkRoot}/dist/index.d.ts is missing — run "bun run build:sdk" at the repo root`);
 }
 
-// `@cline/core` is deliberately not a package.json dependency: bun's `link:` protocol fails on
+// The SDK packages are deliberately not package.json dependencies: bun's `link:` protocol fails on
 // some filesystems (drvfs under WSL reports FileNotFound and then leaves the scope directory
 // empty), which would break `bun install` for the whole package. A plain symlink is all TypeScript
-// needs to resolve the built types, so create it here when it is absent.
-if (!existsSync(join(sdkLink, "package.json"))) {
+// needs to resolve the built types, so create the links here when they are absent.
+//
+// Every SDK package gets one, not just `@cline/core`: `core-entry.ts` imports `@cline/llms` and
+// `@cline/shared`, `core-runtime.ts` imports `@cline/shared/node`, and the root workspace install
+// links the SDK packages into the consumers' trees — `apps/vscode/node_modules`, say — never into
+// the root's, while this package sits outside the workspaces entirely. On a clean checkout nothing
+// was left for TypeScript to walk into, and the gate died on TS2307 "Cannot find module
+// '@cline/llms'" long before it could check anything.
+const sdkPackagesRoot = resolve(packageRoot, "../../sdk/packages");
+for (const entry of readdirSync(sdkPackagesRoot, { withFileTypes: true })) {
+	const packageDir = join(sdkPackagesRoot, entry.name);
+	if (!entry.isDirectory() || !existsSync(join(packageDir, "package.json"))) {
+		continue;
+	}
+	const link = join(packageRoot, "node_modules/@cline", entry.name);
+	if (existsSync(join(link, "package.json"))) {
+		continue;
+	}
 	try {
-		mkdirSync(dirname(sdkLink), { recursive: true });
-		symlinkSync(sdkRoot, sdkLink, "junction");
-		console.log(`sdk-conformance: linked node_modules/@cline/core -> ${sdkRoot}`);
+		mkdirSync(dirname(link), { recursive: true });
+		symlinkSync(packageDir, link, "junction");
+		console.log(`sdk-conformance: linked node_modules/@cline/${entry.name} -> ${packageDir}`);
 	} catch (error) {
-		skip(`@cline/core is not linked and could not be linked automatically: ${(error as Error).message}`);
+		skip(`@cline/${entry.name} is not linked and could not be linked automatically: ${(error as Error).message}`);
 	}
 }
 
