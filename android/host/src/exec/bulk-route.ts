@@ -7,16 +7,17 @@
  *    command whatever the size, because the target can dial `127.0.0.1`.
  *  - **A workspace on another machine** cannot dial the phone, so its bytes move over SFTP on the ssh session the app
  *    already authenticated (`sftp.ts`).
- *  - **No route at all** — an app build with neither half attached, or an SSH workspace whose commands run through
- *    Termux's `ssh` binary rather than this app's client. That answers `null`, which is a routing decision made here and
- *    only here: the backend then keeps paging base64 through the command channel because that is its only path.
+ *  - **No route at all** — an app build with neither half attached, an SSH workspace whose commands run through Termux's
+ *    `ssh` binary rather than this app's client, or a distro workspace whose profile names no usable distro and so has
+ *    no container path to fetch into. That answers `null`, which is a routing decision made here and only here: the
+ *    backend then keeps paging base64 through the command channel because that is its only path.
  *
  * A mover that *tried* and failed never returns null — it throws. Falling back to chunking after a real failure would
  * turn a one-second error into a two-minute hang with a wrong answer at the end.
  */
 
 import { createSftpMover, type SftpBridge } from "./sftp";
-import { createLoopbackMover, type TransferBridge } from "./transfer";
+import { bulkDestination, createLoopbackMover, type TransferBridge } from "./transfer";
 import type { BulkMover, ExecResult, ExecutionTargetProfile } from "./types";
 
 /** A command runner: `rawExec` is bare Termux (where a distro's container path is a real path), `targetExec` the workspace transport. */
@@ -58,6 +59,17 @@ export function createBulkMover(deps: BulkRouteDeps): BulkMover | null {
 		return createSftpMover({ sftp: deps.sftp, exec: deps.targetExec, ...(deps.log ? { log: deps.log } : {}) });
 	}
 	if (!deps.transfer) {
+		return null;
+	}
+	// A distro workspace whose profile names no usable distro has nowhere to put bytes: `bulkDestination` turns a guest
+	// path into the container's own location on the phone, and with no name there is nothing to build one from. This
+	// answered null in silence, which made a misconfigured profile indistinguishable from a build carrying no slot
+	// server — the same chunked path, and no line of Logcat to say which of the two it was.
+	if (deps.profile.kind === "termux-proot" && bulkDestination(deps.profile, "/probe") === undefined) {
+		const named = deps.profile.prootDistro ? ` ("${deps.profile.prootDistro}")` : "";
+		deps.log?.(
+			`large files in this distro workspace will chunk through commands: its profile names no usable distro${named}, so a guest path cannot be resolved to a container on the phone`,
+		);
 		return null;
 	}
 	return createLoopbackMover({

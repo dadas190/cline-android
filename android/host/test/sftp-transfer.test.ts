@@ -22,6 +22,7 @@ import {
 } from "../src/exec/sftp";
 import { createBulkMover, describeBulkRoute } from "../src/exec/bulk-route";
 import { TEMP_PREFIX, type TransferBridge } from "../src/exec/transfer";
+import { PROOT_CONTAINERS_DIR } from "../src/exec/target-transport";
 import { FakeTarget } from "./support/minishell";
 
 const WORKSPACE = "/srv/app";
@@ -352,12 +353,18 @@ describe("sftp failure messages", () => {
 	});
 });
 
-const profileFor = (kind: "termux" | "ssh" | "termux-proot", ssh?: { delivery?: "native" | "termux"; connectionId?: string }) => ({
+const profileFor = (
+	kind: "termux" | "ssh" | "termux-proot",
+	ssh?: { delivery?: "native" | "termux"; connectionId?: string },
+	/** Only meaningful for `termux-proot`. Left out, the profile names no container and earns no bulk route. */
+	prootDistro?: string,
+) => ({
 	id: "w1",
 	name: "W",
 	kind,
 	workspaceRoot: WORKSPACE,
 	...(ssh ? { ssh: { host: "build-box", ...ssh } } : {}),
+	...(prootDistro === undefined ? {} : { prootDistro }),
 	createdAtMs: 0,
 	updatedAtMs: 0,
 });
@@ -390,12 +397,55 @@ describe("bulk route selection", () => {
 			durationMs: 1,
 		});
 
-		const mover = createBulkMover({ profile: profileFor("termux"), transfer: bridge, rawExec: exec });
+		// Both kinds that can dial the phone. The title has always claimed the distro, and only Termux was ever pinned.
+		for (const profile of [profileFor("termux"), profileFor("termux-proot", undefined, "alpine")]) {
+			const mover = createBulkMover({ profile, transfer: bridge, rawExec: exec });
 
-		expect(mover).not.toBeNull();
-		expect(describeBulkRoute(profileFor("termux"), mover)).toContain("loopback");
+			expect(mover, `a ${profile.kind} workspace got no bulk route`).not.toBeNull();
+			expect(describeBulkRoute(profile, mover)).toContain("loopback");
+			await mover?.write(FILE, bytesOf("body"));
+		}
+		expect(bridge.staged).toHaveLength(2);
+	});
+
+	it("moves a distro's bytes into its container rootfs rather than the guest path", async () => {
+		const bridge = loopbackBridge();
+		const commands: string[] = [];
+		const exec = async (request: { command: string }): Promise<ExecResult> => {
+			commands.push(request.command);
+			return { stdout: "CLINE_META\twritten=4\n", stderr: "", exitCode: 0, truncated: false, durationMs: 1 };
+		};
+		const profile = profileFor("termux-proot", undefined, "alpine");
+
+		const mover = createBulkMover({ profile, transfer: bridge, rawExec: exec });
+
 		await mover?.write(FILE, bytesOf("body"));
-		expect(bridge.staged).toHaveLength(1);
+		// The script runs on bare Termux and never enters the guest, so the only path it can be handed is the container's
+		// own location on the phone. A guest path names a directory nothing but the guest imagines exists.
+		expect(commands.join("\n")).toContain(`${PROOT_CONTAINERS_DIR}/alpine/rootfs${FILE}`);
+	});
+
+	it("says why a distro workspace that names no usable distro has no bulk route", () => {
+		const messages: string[] = [];
+		// Without a distro name there is no container path to fetch into, so this workspace chunks. That used to be
+		// silent, which is indistinguishable from a build carrying no slot server at all.
+		const profile = profileFor("termux-proot");
+
+		const mover = createBulkMover({
+			profile,
+			transfer: loopbackBridge(),
+			rawExec: async (): Promise<ExecResult> => ({
+				stdout: "",
+				stderr: "",
+				exitCode: 0,
+				truncated: false,
+				durationMs: 1,
+			}),
+			log: (message) => messages.push(message),
+		});
+
+		expect(mover).toBeNull();
+		expect(messages.join(" ")).toContain("chunk");
 	});
 
 	it("serves a remote workspace on the app's own connection over sftp", async () => {
