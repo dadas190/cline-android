@@ -286,7 +286,10 @@ export class HistoryService {
 			clineDir,
 			sessions: readStoredSessions(sessionsDirFor(clineDir), request?.sessionIds),
 		});
-		const path = writeExportDocument(join(clineDir, "exports"), doc);
+		// When the caller names a directory, write there; otherwise fall back to the
+		// default exports folder under CLINE_DIR.
+		const exportDir = request?.exportDir ?? join(clineDir, "exports");
+		const path = writeExportDocument(exportDir, doc);
 		const messageCount = doc.sessions.reduce((total, session) => total + session.messages.length, 0);
 		this.deps.log?.(`exported ${doc.sessions.length} session(s), ${messageCount} message(s) to ${path}`);
 		return { path, sessionCount: doc.sessions.length, messageCount };

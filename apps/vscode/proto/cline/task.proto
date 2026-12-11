@@ -102,6 +102,8 @@ message GetTaskHistoryRequest {
 message ExportChatHistoryRequest {
   // Session ids to export; empty exports every stored session.
   repeated string session_ids = 1;
+  // Directory to write the export file into. When unset, the host picks its default exports folder.
+  string export_dir = 2;
 }
 
 // Response for a chat history export: where the file landed and what it covered.
