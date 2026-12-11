@@ -17,6 +17,10 @@ plugins {
  * boot.js while the bundle sat beside it.
  */
 val hostBundle = rootProject.file("host/dist/cline-host.cjs")
+val hostSrcDir = rootProject.file("host/src")
+val hostBuildScript = rootProject.file("host/esbuild.mjs")
+/** Slack for the staleness check below: a bundle written in the same second as its sources is not stale. */
+val hostBundleSlackMs = 2_000L
 val webviewBuild = rootProject.file("../apps/vscode/webview-ui/build")
 val generatedAssets = layout.buildDirectory.dir("generated/assets")
 
@@ -28,10 +32,32 @@ val stageHostBundle by tasks.registering(Sync::class) {
 		include("cline-core.cjs")
 	}
 	into(generatedAssets.map { it.dir("host") })
+	// The sources are inputs so this task is never UP-TO-DATE while they are newer than the bundle: without
+	// them the freshness check below would be skipped exactly when it has news, and a stale bundle would be
+	// staged anyway.
+	inputs.dir(hostSrcDir)
+	inputs.file(hostBuildScript)
 	doFirst {
 		if (!hostBundle.isFile) {
 			throw GradleException(
 				"Missing $hostBundle. Build it first: cd android/host && bun install && bun esbuild.mjs",
+			)
+		}
+		// Staleness, not just existence. Nothing in this build produces the bundle — `bun esbuild.mjs` does,
+		// and CI runs `build-assets.sh` before gradle — so `assembleDebug` packages whatever is on disk and an
+		// old file ships without a word. That is how a pre-migration bundle, still carrying the removed Termux
+		// channel, once ended up inside a debug APK and passed every check that looked at the Kotlin side.
+		val newestSource = buildList {
+			if (hostSrcDir.isDirectory) {
+				addAll(hostSrcDir.walkTopDown().filter { it.isFile && !it.absolutePath.contains("/node_modules/") })
+			}
+			if (hostBuildScript.isFile) add(hostBuildScript)
+		}.maxOfOrNull { it.lastModified() }
+		if (newestSource != null && newestSource > hostBundle.lastModified() + hostBundleSlackMs) {
+			throw GradleException(
+				"$hostBundle is older than the newest file under host/src, and this build does not rebuild it: " +
+					"the stale bundle would be packaged into the APK exactly as it stands. Rebuild it with " +
+					"`cd android/host && bun esbuild.mjs` (or ./build-assets.sh), then run this again.",
 			)
 		}
 	}
