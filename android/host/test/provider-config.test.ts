@@ -110,6 +110,38 @@ describe("buildTurnConfig", () => {
 		});
 	});
 
+	it("carries the settings panel's auto-condense into the session config", () => {
+		// Without `compaction.enabled === true` the SDK builds no compaction pipeline at all, so a long
+		// conversation is rejected by the provider and the runtime blames a history that was never touched.
+		const config = buildTurnConfig({
+			...deps(SELECTION),
+			compaction: () => ({ enabled: true, strategy: "basic" }),
+		})();
+		expect(config.compaction).toEqual({ enabled: true, strategy: "basic" });
+		expect(
+			buildTurnConfig({ ...deps(SELECTION), compaction: () => ({ enabled: true, strategy: "agentic" }) })(),
+		).toMatchObject({ compaction: { enabled: true, strategy: "agentic" } });
+	});
+
+	it("sends no compaction opinion when auto-condense is off", () => {
+		const config = buildTurnConfig({ ...deps(SELECTION), compaction: () => ({ enabled: false }) })();
+		// Omitted rather than `{ enabled: false }`: the SDK keys off `enabled === true` either way, and an
+		// absent key leaves the session with no compaction opinion instead of a refused one.
+		expect(config).not.toContainKey("compaction");
+		// A host that wires no reader at all is the same shape — the default-on decision belongs to the
+		// caller that owns the settings, not to this function.
+		expect(buildTurnConfig(deps(SELECTION))().compaction).toBeUndefined();
+	});
+
+	it("re-reads auto-condense per turn, so a toggle applies to the next message", () => {
+		let enabled = false;
+		const config = buildTurnConfig({ ...deps(SELECTION), compaction: () => ({ enabled }) });
+		expect(config().compaction).toBeUndefined();
+
+		enabled = true;
+		expect(config().compaction).toEqual({ enabled: true });
+	});
+
 	it("contributes cached MCP tools and takes the SDK's own settings loader off with them", () => {
 		// The host runtime is the device's single MCP client; its tools ride `extraTools`, and `disableMcpSettingsTools` is
 		// what stops the SDK building a second client that cannot open a socket here and would stall the turn for 30s.

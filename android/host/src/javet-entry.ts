@@ -567,6 +567,20 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 							...(options.provider.enableCheckpoints === undefined
 								? {}
 								: { enableCheckpoints: options.provider.enableCheckpoints }),
+							// Auto-compaction, read from the settings bag on every turn. Both keys are already
+							// persisted (`PERSISTED_STATE_KEYS`) and written by the settings panel's
+							// `updateSettings`; nothing used to carry them into the session config, so the SDK
+							// built no compaction pipeline and a long conversation died on the provider's
+							// context limit with "there is no conversation history to compact".
+							compaction: () => {
+								const state = host.bridge.store.get();
+								return {
+									// Defaulted on, matching the seed: a device that never opened the settings
+									// panel still gets its context protected.
+									enabled: state.useAutoCondense !== false,
+									strategy: state.compactionStrategy === "agentic" ? "agentic" : "basic",
+								};
+							},
 							// MCP tools, read from the runtime's cache at turn time — a server that connected after boot
 							// therefore contributes to the next message instead of needing a restart.
 							...(options.mcp ? { extraTools: () => (options.mcp as McpPort).extraTools() } : {}),

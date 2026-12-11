@@ -140,6 +140,52 @@ describe("startHost", () => {
 		await host.dispose();
 	});
 
+	test("carries the settings panel's auto-condense into the session config", async () => {
+		const { native } = makeBridge();
+		const starts: Array<Record<string, unknown>> = [];
+		// No `buildConfig` here on purpose: what is under test is the config the boot layer composes from a
+		// provider selection and the settings bag, which is what a real device runs.
+		const host = await startHost({
+			bridge: native,
+			shell,
+			target,
+			provider: { selection: () => ({ providerId: "openai-compatible", modelId: "model-a" }) },
+			newCore: async () => fakeCore(starts),
+		});
+
+		host.receive(grpcRequest("TaskService", "newTask", { text: "hi" }, "req-compaction"));
+		await waitFor(() => starts.length > 0);
+
+		// Auto-condense ships on, so a device that never opened the settings panel still gets its context
+		// protected. Without this the SDK builds no compaction pipeline at all, and a conversation that grows
+		// past the model's window is rejected by the provider with "there is no conversation history to
+		// compact" — which is untrue, the history was there and nothing was ever asked to compact it.
+		expect((starts[0] as Record<string, any>).config.compaction).toEqual({ enabled: true, strategy: "basic" });
+
+		await host.dispose();
+	});
+
+	test("honours auto-condense switched off in the settings panel", async () => {
+		const { native } = makeBridge();
+		const starts: Array<Record<string, unknown>> = [];
+		const host = await startHost({
+			bridge: native,
+			shell,
+			target,
+			seed: { settings: { useAutoCondense: false, compactionStrategy: "agentic" } },
+			provider: { selection: () => ({ providerId: "openai-compatible", modelId: "model-a" }) },
+			newCore: async () => fakeCore(starts),
+		});
+
+		host.receive(grpcRequest("TaskService", "newTask", { text: "hi" }, "req-condense-off"));
+		await waitFor(() => starts.length > 0);
+
+		// The user turned it off, so the session gets no compaction opinion rather than a refused one.
+		expect((starts[0] as Record<string, any>).config).not.toHaveProperty("compaction");
+
+		await host.dispose();
+	});
+
 	test("frames after dispose are ignored rather than throwing into the JVM", async () => {
 		const { native, frames } = makeBridge();
 		const host = await startHost({ bridge: native });

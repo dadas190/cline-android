@@ -759,6 +759,18 @@ export interface TurnConfigDeps {
 	 */
 	enableCheckpoints?: boolean;
 	/**
+	 * Auto-compaction, re-read per turn so the settings panel's toggle and strategy apply to the next
+	 * message rather than to the next restart.
+	 *
+	 * This is the whole of a phone's context protection. `createContextCompactionPrepareTurn` answers
+	 * `undefined` unless `compaction.enabled === true`, and the session's `prepareTurn` is then a no-op —
+	 * so a conversation that grows past the model's window is rejected by the provider with nothing to
+	 * fall back on, and the runtime reports "there is no conversation history to compact". That message is
+	 * a lie in this case: the history was there, compaction was simply never configured. Both halves of the
+	 * setting already live in host state (`useAutoCondense`, `compactionStrategy`); nothing read them.
+	 */
+	compaction?(): { enabled: boolean; strategy?: "basic" | "agentic" } | undefined;
+	/**
 	 * Tools contributed per turn beyond the built-ins — in practice MCP tools, read from a cache because `start()` calls
 	 * this synchronously and a `tools/list` round trip cannot happen mid-message. A thunk rather than an array so a server
 	 * connected after boot still contributes to the next message.
@@ -849,6 +861,21 @@ export function buildTurnConfig(deps: TurnConfigDeps): () => Record<string, unkn
 			// One MCP client per device: the host runtime's, whose tools arrived above.
 			...(deps.disableSettingsMcp ? { disableMcpSettingsTools: true } : {}),
 			checkpoint: { enabled: deps.enableCheckpoints ?? false },
+			// Context compaction, only when the user has auto-condense on. Omitted rather than sent as
+			// `{ enabled: false }`: the SDK's prepareTurn keys off `enabled === true` either way, and a
+			// missing key leaves the session with no compaction opinion instead of a refused one.
+			...(() => {
+				const compaction = deps.compaction?.();
+				if (!compaction?.enabled) {
+					return {};
+				}
+				return {
+					compaction: {
+						enabled: true,
+						...(compaction.strategy ? { strategy: compaction.strategy } : {}),
+					},
+				};
+			})(),
 			// Sub-agents and agent teams need a hub the phone does not run.
 			enableSpawnAgent: false,
 			enableAgentTeams: false,
