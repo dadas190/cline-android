@@ -26,7 +26,7 @@
 import { detachedJobBody } from "./detach";
 import { launchDetachedOn, type ShellChannel, type ShellChannelRequest, type ShellChannelResponse } from "./channel";
 import { shq } from "./shell";
-import { ExecutionTargetError, type ExecutionTargetKind } from "./types";
+import { ExecutionTargetError, type ExecutionTargetKind, type ExecutionTargetProfile } from "./types";
 
 /** The fields of an `ExecutionTargetProfile` that decide where commands run. */
 export interface TargetDescriptor {
@@ -516,5 +516,32 @@ export function prootRootfsPath(distro: string | undefined, guestPath: string): 
 		return undefined;
 	}
 	return `${PROOT_CONTAINERS_DIR}/${distro}/rootfs${guestPath}`;
+}
+
+/**
+ * What the system prompt should call this workspace's environment.
+ *
+ * Mirrors `TargetCommands.label` on the Kotlin side, because the two name the same three things and a model told
+ * "Termux" while inside an Alpine container reaches for a shell that is not there. A distro is named for the distro and
+ * not for the tool hosting it: nothing in a guest's `/etc/os-release` is Termux's, and calling it Termux invites
+ * commands that only exist on the phone. SSH names the far end the way `SshConnection.destination` does — that machine,
+ * not this app, is where the commands run.
+ */
+export function environmentLabel(profile: ExecutionTargetProfile): string {
+	if (profile.kind === "termux-proot") {
+		// The name the picker recorded, which is what the distro is called everywhere else in the app.
+		return profile.prootDistro || profile.name;
+	}
+	if (profile.kind === "ssh") {
+		const ssh = profile.ssh;
+		if (ssh?.host) {
+			const user = ssh.user ? `${ssh.user}@` : "";
+			// An absent port means ssh's own default, so it is not worth spending the model's attention on.
+			const port = ssh.port !== undefined && ssh.port !== 22 ? `:${String(ssh.port)}` : "";
+			return `${user}${ssh.host}${port}`;
+		}
+		return profile.name;
+	}
+	return "Termux";
 }
 

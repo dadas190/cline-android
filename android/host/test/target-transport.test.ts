@@ -13,10 +13,11 @@ import {
 	CWD_UNREACHABLE_EXIT,
 	createTargetChannel,
 	createTargetTransport,
+	environmentLabel,
 	isTransientSshFailure,
 	prootRootfsPath,
 } from "../src/exec/target-transport";
-import { ExecutionTargetError } from "../src/exec/types";
+import { ExecutionTargetError, type ExecutionTargetProfile } from "../src/exec/types";
 
 /** Split a command line the way `sh` would: whitespace apart, honouring single quotes with the `'\''` escape. */
 function shellArgs(line: string): string[] {
@@ -434,6 +435,50 @@ describe("a dropped ssh handshake", () => {
 		await second;
 
 		expect(peak).toBe(1);
+	});
+});
+describe("environmentLabel", () => {
+	const profile = (overrides: Partial<ExecutionTargetProfile>): ExecutionTargetProfile => ({
+		id: "w1",
+		name: "Workspace",
+		kind: "termux",
+		workspaceRoot: "/srv/app",
+		createdAtMs: 0,
+		updatedAtMs: 0,
+		...overrides,
+	});
+
+	test("calls a raw Termux workspace Termux, and nothing else", () => {
+		expect(environmentLabel(profile({}))).toBe("Termux");
+	});
+
+	test("names a distro for the distro, never for the tool hosting it", () => {
+		const label = environmentLabel(profile({ kind: "termux-proot", prootDistro: "alpine", name: "Alpine" }));
+
+		expect(label).toBe("alpine");
+		// The whole point of the field: a model told "Termux" while inside an Alpine container reaches for a shell
+		// that is not there, and runs commands the guest does not have.
+		expect(label.toLowerCase()).not.toContain("termux");
+	});
+
+	test("falls back to the workspace name when a distro profile carries no distro", () => {
+		expect(environmentLabel(profile({ kind: "termux-proot", name: "Distro" }))).toBe("Distro");
+	});
+
+	test("names an SSH workspace for the machine the commands run on", () => {
+		const label = environmentLabel(profile({ kind: "ssh", ssh: { host: "build-box", user: "root" } }));
+
+		expect(label).toBe("root@build-box");
+		expect(label.toLowerCase()).not.toContain("termux");
+	});
+
+	test("shows an SSH port only when it is not the default", () => {
+		expect(environmentLabel(profile({ kind: "ssh", ssh: { host: "h", user: "u", port: 2222 } }))).toBe("u@h:2222");
+		expect(environmentLabel(profile({ kind: "ssh", ssh: { host: "h", user: "u", port: 22 } }))).toBe("u@h");
+	});
+
+	test("falls back to the workspace name when an SSH profile carries no host", () => {
+		expect(environmentLabel(profile({ kind: "ssh", name: "Build box" }))).toBe("Build box");
 	});
 });
 

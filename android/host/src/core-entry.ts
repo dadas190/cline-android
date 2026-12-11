@@ -65,15 +65,15 @@ export { createMcpRuntime, type McpRuntime, type McpRuntimeOptions } from "./mcp
 
 /**
  * Cline's own system prompt for a turn, so the model gets the real tool-use contract instead of
- * nothing. `ide` is how the prompt describes the environment: on Android every file and shell
- * operation crosses the app bridge into Termux.
+ * nothing. `ide` is how the prompt describes the environment, and it names where commands actually run: the
+ * caller supplies it from the workspace profile, because this bundle knows nothing about targets.
  *
  * Exported from this bundle rather than composed in boot.js because the prompt lives in
  * `@cline/shared`, which the host package deliberately does not depend on.
  */
 export function buildSystemPrompt(context: HostSystemPromptContext): string {
 	return getClineDefaultSystemPrompt({
-		ide: "Android app (Termux shell over a bridge)",
+		ide: context.environment ?? "Android app",
 		platform: "android",
 		mode: context.mode,
 		workspaceRoot: context.workspaceRoot,

@@ -41,6 +41,7 @@ import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel
 import {
 	createTargetChannel,
 	createTargetTransport,
+	environmentLabel,
 	type TargetDescriptor,
 	type TargetTransport,
 } from "./exec/target-transport";
@@ -317,6 +318,20 @@ function defaultProfile(target: TargetDescriptor & { id?: string; name?: string 
 }
 
 /**
+ * The prompt builder the SDK calls, with this workspace's environment attached.
+ *
+ * The SDK composes the context it passes and knows nothing about workspaces, so the one field describing where commands
+ * run is added here, where the profile is. Without it the prompt would describe every workspace — a distro's guest, a
+ * machine on the local network — as though it were the phone's own shell.
+ */
+function systemPromptFor(
+	systemPrompt: (context: HostSystemPromptContext) => string,
+	profile: ExecutionTargetProfile,
+): (context: HostSystemPromptContext) => string {
+	return (context) => systemPrompt({ ...context, environment: environmentLabel(profile) });
+}
+
+/**
  * Boot the host. Resolves once everything that can fail up front has succeeded: transport, RPC
  * services and (when a core factory was supplied) the SDK session client.
  */
@@ -568,7 +583,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 					? buildTurnConfig({
 							selection: options.provider.selection,
 							workspaceRoot: profile.workspaceRoot,
-							...(options.provider.systemPrompt ? { systemPrompt: options.provider.systemPrompt } : {}),
+							...(options.provider.systemPrompt
+								? { systemPrompt: systemPromptFor(options.provider.systemPrompt, profile) }
+								: {}),
 							...(options.provider.fetch ? { fetch: options.provider.fetch } : {}),
 							...(options.provider.mode ? { mode: options.provider.mode } : {}),
 							...(options.provider.enableCheckpoints === undefined

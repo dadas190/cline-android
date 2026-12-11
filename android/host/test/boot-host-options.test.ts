@@ -215,5 +215,14 @@ describe("boot.js -> ClineNative sftp calls", () => {
 		expect(bootSource).toMatch(/globalThis\.__clineSettleSftp = function/);
 		expect(engineSource, "ClineHostEngine.kt no longer settles __clineSettleSftp").toContain("__clineSettleSftp");
 	});
+
+	it("names the workspace's own environment in the prompt, not the app carrying it", () => {
+		// The `IDE:` line is the model's only description of where commands run, so hardcoding it told an Alpine guest
+		// and a machine across the network that they were a Termux shell. The label comes from the workspace profile
+		// and crosses this seam as `environment`; nothing on either side may name a transport again.
+		expect(entrySource).toMatch(/environment: environmentLabel\(profile\)/);
+		expect(coreSource).toMatch(/ide: context\.environment \?\?/);
+		expect(coreSource, "core-entry.ts hardcodes an environment again").not.toContain("Termux shell over a bridge");
+	});
 });
 

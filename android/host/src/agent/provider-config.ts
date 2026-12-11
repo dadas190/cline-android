@@ -48,6 +48,11 @@ export interface HostSystemPromptContext {
 	workspaceRoot: string;
 	mode: "plan" | "act";
 	providerId?: string;
+	/**
+	 * Where commands actually run, named for the prompt's `IDE:` line — see `environmentLabel`. The SDK composes the
+	 * rest of this context and knows nothing about workspaces, so the caller that holds the profile supplies it.
+	 */
+	environment?: string;
 }
 
 /**
