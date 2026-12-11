@@ -117,10 +117,13 @@ export interface NativeBridge {
 }
 
 /**
- * The ceiling a tapped file may have: big enough for a scanned page, small enough that its base64 crosses the Javet
- * bridge without eating the runtime's heap. The uploads ceiling (`MAX_UPLOAD_BYTES`) is the image-side twin.
+ * The ceiling a tapped file may have: 64 MiB covers a scanned page, a slide deck, most documents. Past that the
+ * cost per tap stops being a pause and starts being a risk — the bytes cross the Javet bridge as one base64
+ * string (~4/3) on top of the 3-4x RAM peak the buffered transfer path already implies, and Android's
+ * low-memory killer does not negotiate. The uploads ceiling (`MAX_UPLOAD_BYTES`) is the image-side twin: those
+ * bytes already live in the webview as a data URL, and its number matches the "+" picker so the doors agree.
  */
-const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
 
 /**
  * Both tapped doors end here: bytes in, one copy in the app's private storage, Android's default app for the type
