@@ -63,12 +63,13 @@ class MainActivity : AppCompatActivity() {
 		 */
 		private val baseSurface: Int get() = Glitter.palette.surface
 		/**
-		 * The origin `WebViewAssetLoader` serves from. It is not arbitrary: the loader only intercepts
+		 * The host `WebViewAssetLoader` serves from. Not arbitrary: the loader only intercepts
 		 * requests for its own configured host (the default, `appassets.androidplatform.net`), so a
 		 * made-up host such as `cline.local` falls through to the network stack and dies with
 		 * ERR_NAME_NOT_RESOLVED — which is exactly how this was first discovered on an emulator.
 		 */
-		private const val HOST_ORIGIN = "https://appassets.androidplatform.net"
+		private const val APP_ASSETS_HOST = "appassets.androidplatform.net"
+		private const val HOST_ORIGIN = "https://$APP_ASSETS_HOST"
 		private const val ENTRY_URL = "$HOST_ORIGIN/assets/webview/index.html"
 
 		/**
@@ -376,6 +377,39 @@ class MainActivity : AppCompatActivity() {
 				request: WebResourceRequest,
 			): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
 
+			/**
+			 * A link the page asks for belongs to the system browser, not to this WebView.
+			 *
+			 * The chat renders markdown links as plain anchors and the settings screens carry `<a target="_blank">`
+			 * ones, and with no override here the WebView loads the URL *itself*: the whole app replaced by the
+			 * site, bridge and session included — or, for a `_blank` target and `window.open`, nothing at all.
+			 * Chromium consults this callback before any window or tab is created, so answering `true` for every
+			 * off-origin URL is what keeps the page in place and hands the link to the browser instead.
+			 *
+			 * http(s) only, matching the guard in `ClineHostEngine.openExternalUrl`: these URLs come from model
+			 * output and page content, and an arbitrary scheme (`file://`, `content://`, an embedded component
+			 * intent) handed to `startActivity` is a way to reach things the app should not reach. Anything else
+			 * is logged rather than swallowed, because "nothing happened" is otherwise the whole symptom a user
+			 * gets.
+			 */
+			override fun shouldOverrideUrlLoading(
+				view: WebView,
+				request: WebResourceRequest,
+			): Boolean {
+				val url = request.url
+				if (url.host == APP_ASSETS_HOST) {
+					// The app's own page — the only document this WebView should ever show. Fragments and
+					// reloads stay where the asset loader serves them from.
+					return false
+				}
+				if (url.scheme == "http" || url.scheme == "https") {
+					openLinkInBrowser(url.toString())
+				} else {
+					Log.w(TAG, "refusing to open a non-http link from the page: $url")
+				}
+				return true
+			}
+
 			override fun onPageFinished(view: WebView, url: String) {
 				pageReady = true
 				// A page that loaded is a page that stayed up: the renderer-death counter starts over.
@@ -446,6 +480,24 @@ class MainActivity : AppCompatActivity() {
 			DOCUMENT_START_SCRIPT + Glitter.pageMarkScript(Glitter.isEnabled()),
 			setOf(HOST_ORIGIN),
 		)
+	}
+
+	/**
+	 * Hand a link to whatever the device uses for links — for http(s), the system browser.
+	 *
+	 * Called from `shouldOverrideUrlLoading`, which runs on the UI thread, so the intent starts directly; a phone
+	 * with nothing that can open the URL gets a toast rather than a tap that appears dead. Same posture as
+	 * [ClineHostEngine.openExternalUrl] on the host's side of the bridge: the URL is logged when it cannot be
+	 * opened, because a silent no-op is what makes a link look broken.
+	 */
+	private fun openLinkInBrowser(url: String) {
+		Log.i(TAG, "opening a page link in the system browser: $url")
+		try {
+			startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+		} catch (error: Exception) {
+			Log.w(TAG, "nothing on this device can open $url: ${error.message}")
+			Toast.makeText(this, "Could not open the link: $url", Toast.LENGTH_LONG).show()
+		}
 	}
 
 	/**
