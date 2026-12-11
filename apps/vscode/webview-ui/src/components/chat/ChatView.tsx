@@ -245,9 +245,11 @@ const ChatView = ({ isHidden, showAnnouncement, hideAnnouncement, showHistoryVie
 		try {
 			// A standalone build (the Android app) has no host filesystem to pick from: its file sheet returns bytes,
 			// images go to the model inline, and anything else is written into the workspace by `uploadFiles`. Both
-			// answer the same pair of arrays, so everything below this is unaware of which picker produced them. An
-			// unknown capability means "cannot see images", which is how the host's own picker treats it.
-			const imagesAllowed = selectedModelInfo.supportsImages === true
+			// answer the same pair of arrays, so everything below this is unaware of which picker produced them.
+			// Unknown capability fails open — images offered — because that is what the composer's own warning
+			// (ChatTextArea's `modelSupportsImages`) assumes, and a custom model the catalog has never seen would
+			// otherwise never be offered a screenshot it could perfectly well read.
+			const imagesAllowed = selectedModelInfo.supportsImages !== false
 			const response =
 				PLATFORM_CONFIG.type === PlatformType.STANDALONE
 					? await selectDeviceFilesAndImages(imagesAllowed)
