@@ -80,6 +80,12 @@ export function createAndroidHost(options: {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
+	 * Stages a data-URL image (what an image-thumbnail tap carries) onto the execution target and answers with the
+	 * absolute path to open — see `rpc/services/file-service.ts`. Omit it and `openImage` says this build cannot
+	 * open images, which beats a tap that fails inside the page.
+	 */
+	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
+	/**
 	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
 	 */
@@ -129,6 +135,7 @@ export function createAndroidHost(options: {
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
 		...(options.openFile ? { openFile: options.openFile } : {}),
+		...(options.stageImage ? { stageImage: options.stageImage } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
 		...(options.providerModels ? { providerModels: options.providerModels } : {}),

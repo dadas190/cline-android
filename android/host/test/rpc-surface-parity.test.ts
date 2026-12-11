@@ -210,11 +210,12 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	},
 	{
 		reason:
-			"`openImage` and `openMention` are IDE document reveals, and `selectFiles` wants a storage-framework " +
-			"picker; none has an Android counterpart. Opening a path by name does now — `FileService.openFile` and " +
-			"`openFileRelativePath` resolve against the workspace and hand the file to Termux " +
+			"`openMention` is an IDE document reveal and `selectFiles` wants a storage-framework picker; neither has " +
+			"an Android counterpart. Opening a path by name does now — `FileService.openFile` and " +
+			"`openFileRelativePath` resolve against the workspace and hand the file to Termux — and tapping an image " +
+			"thumbnail does now too: `openImage` stages the data URL's bytes where the viewer can read them " +
 			"(`src/rpc/services/file-service.ts`).",
-		methods: ["FileService.openImage", "FileService.openMention", "FileService.selectFiles"],
+		methods: ["FileService.openMention", "FileService.selectFiles"],
 	},
 	{
 		reason:

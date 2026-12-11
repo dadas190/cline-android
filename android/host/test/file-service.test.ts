@@ -1,10 +1,11 @@
 /**
- * `FileService/openFile` and `openFileRelativePath`: the rules for turning a path in the transcript into a file the
- * device opens.
+ * `FileService/openFile`, `openFileRelativePath` and `openImage`: the rules for turning a path or a thumbnail tap in
+ * the transcript into a file the device opens.
  *
  * The resolution rules matter more here than they look, because rows now show workspace-relative paths: the row that
  * says `src/a.ts` and the RPC that receives `src/a.ts` must agree on where that is, and a relative path that walks out
- * of the workspace must not be opened just because something asked.
+ * of the workspace must not be opened just because something asked. `openImage` adds the data-URI door: the page hands
+ * over base64 with no path behind it, so the bytes are staged first and only then opened.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -39,39 +40,48 @@ describe("resolveOpenTarget", () => {
 	});
 });
 
-describe("FileService file-open RPCs", () => {
-	const setup = (deps: { openFile?: (path: string) => void | Promise<void>; root?: string }) => {
-		const frames: HostOutbound[] = [];
-		const opened: string[] = [];
-		const router = new RpcRouter((frame) => frames.push(frame));
-		registerFileService(router, {
-			...(deps.openFile ? { openFile: deps.openFile } : {}),
-			workspaceRoot: () => deps.root ?? ROOT,
-		});
+/**
+ * Stands up a router with the file service registered and a frame log, and answers calls the way the page does.
+ * Shared by both describes below: the path rules and the data-URI door are one service.
+ */
+const setup = (deps: {
+	openFile?: (path: string) => void | Promise<void>;
+	root?: string;
+	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
+}) => {
+	const frames: HostOutbound[] = [];
+	const opened: string[] = [];
+	const router = new RpcRouter((frame) => frames.push(frame));
+	registerFileService(router, {
+		...(deps.openFile ? { openFile: deps.openFile } : {}),
+		...(deps.stageImage ? { stageImage: deps.stageImage } : {}),
+		workspaceRoot: () => deps.root ?? ROOT,
+	});
 
-		const call = async (method: string, value?: string): Promise<HostOutbound> => {
-			const inbound: HostInbound = {
-				type: "grpc_request",
-				grpc_request: {
-					service: "cline.FileService",
-					method,
-					message: { value },
-					request_id: `req-${method}-${opened.length}`,
-					is_streaming: false,
-				},
-			};
-			await router.handle(inbound);
-			return frames.at(-1) as HostOutbound;
+	const call = async (method: string, value?: string): Promise<HostOutbound> => {
+		const inbound: HostInbound = {
+			type: "grpc_request",
+			grpc_request: {
+				service: "cline.FileService",
+				method,
+				message: { value },
+				request_id: `req-${method}-${opened.length}`,
+				is_streaming: false,
+			},
 		};
-
-		const errorOf = (frame: HostOutbound): string => {
-			const response = (frame as { grpc_response?: { error?: string } }).grpc_response;
-			return response?.error ?? "";
-		};
-
-		return { call, opened, errorOf };
+		await router.handle(inbound);
+		return frames.at(-1) as HostOutbound;
 	};
 
+	const errorOf = (frame: HostOutbound): string => {
+		const response = (frame as { grpc_response?: { error?: string } }).grpc_response;
+		return response?.error ?? "";
+	};
+
+	return { call, opened, errorOf };
+};
+
+describe("FileService file-open RPCs", () => {
 	it("opens the absolute form of a relative path", async () => {
 		const { call, opened } = setup({ openFile: (path) => void opened.push(path) });
 		await call("openFileRelativePath", "src/a.ts");
@@ -124,5 +134,98 @@ describe("FileService file-open RPCs", () => {
 		await openPath("a.ts", { method: "openFileRelativePath", relativeToRoot: true }, deps);
 
 		expect(opened).toEqual([`${ROOT}/a.ts`, "/sdcard/other/a.ts"]);
+	});
+});
+
+describe("FileService/openImage", () => {
+	// "hello" — the bytes only need to be real enough to compare after decoding.
+	const DATA_URL = "data:image/png;base64,aGVsbG8=";
+
+	const stagedOf = (staged: { fileName: string; bytes: number[] }[], index: number) =>
+		`${ROOT}/.cline/uploads/open-images/${staged[index]?.fileName}`;
+
+	it("stages the decoded image and opens the staged path", async () => {
+		const opened: string[] = [];
+		const staged: { fileName: string; bytes: number[] }[] = [];
+		const { call } = setup({
+			openFile: (path) => void opened.push(path),
+			stageImage: async (fileName, data) => {
+				staged.push({ fileName, bytes: [...data] });
+				return stagedOf(staged, staged.length - 1);
+			},
+		});
+
+		await call("openImage", DATA_URL);
+
+		expect(staged).toHaveLength(1);
+		expect(staged[0]?.bytes).toEqual([...Buffer.from("hello")]);
+		expect(staged[0]?.fileName).toMatch(/^temp_image_\d+\.png$/);
+		expect(opened).toEqual([stagedOf(staged, 0)]);
+	});
+
+	it("refuses anything that is not an image data URI, like the desktop does", async () => {
+		const opened: string[] = [];
+		const { call, errorOf } = setup({
+			openFile: (path) => void opened.push(path),
+			stageImage: async () => `${ROOT}/nope`,
+		});
+
+		const frame = await call("openImage", "https://example.com/a.png");
+
+		expect(opened).toEqual([]);
+		expect(errorOf(frame)).toContain("Invalid data URI format");
+	});
+
+	it("answers an empty request with a message instead of staging nothing", async () => {
+		const staged: string[] = [];
+		const { call, errorOf } = setup({
+			stageImage: async (fileName) => {
+				staged.push(fileName);
+				return `${ROOT}/nope`;
+			},
+		});
+
+		const frame = await call("openImage", "   ");
+
+		expect(staged).toEqual([]);
+		expect(errorOf(frame)).toContain("no image to open");
+	});
+
+	it("explains itself when this build cannot stage images", async () => {
+		const opened: string[] = [];
+		const { call, errorOf } = setup({ openFile: (path) => void opened.push(path) });
+
+		const frame = await call("openImage", DATA_URL);
+
+		expect(opened).toEqual([]);
+		expect(errorOf(frame)).toContain("cannot open images");
+	});
+
+	it("explains itself when this build has no file opener, after staging", async () => {
+		const staged: string[] = [];
+		const { call, errorOf } = setup({
+			stageImage: async (fileName) => {
+				staged.push(fileName);
+				return `${ROOT}/.cline/uploads/open-images/${fileName}`;
+			},
+		});
+
+		const frame = await call("openImage", DATA_URL);
+
+		expect(staged).toHaveLength(1);
+		expect(errorOf(frame)).toContain("cannot open files");
+	});
+
+	it("refuses an image past the ceiling the uploads already carry", async () => {
+		const { call, errorOf } = setup({
+			stageImage: async () => {
+				throw new Error("must not stage past the ceiling");
+			},
+		});
+
+		// 11 MiB of base64 decodes to ~8.25 MiB, past the 8 MiB the "+" picker accepts for a pick.
+		const frame = await call("openImage", `data:image/png;base64,${"A".repeat(11 * 1024 * 1024)}`);
+
+		expect(errorOf(frame)).toContain("MiB of image");
 	});
 });

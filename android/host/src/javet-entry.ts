@@ -37,6 +37,7 @@ import {
 import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createTargetPatchFileSystem, type ApplyPatchExecutorFactory } from "./exec/patch-fs";
 import { createFileOpener } from "./exec/open-file";
+import { posixPath } from "./exec/shell";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
 import {
@@ -50,7 +51,7 @@ import { TermuxRunCommandBackend } from "./exec/termux";
 import type { TransferBridge } from "./exec/transfer";
 import { createBulkMover, describeBulkRoute } from "./exec/bulk-route";
 import type { SftpBridge } from "./exec/sftp";
-import type { UploadTarget } from "./rpc/services/file-upload";
+import { UPLOAD_DIRECTORY, type UploadTarget } from "./rpc/services/file-upload";
 import { runWriteCheck, type WriteCheckOptions, type WriteCheckReport } from "./exec/write-check";
 import { registerMarketplaceService } from "./mcp/marketplace";
 import { registerMcpService } from "./mcp/service";
@@ -443,6 +444,31 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			device: () => deviceBackend ?? backend ?? undefined,
 			log: (message) => log("info", `[file] ${message}`),
 		}),
+		// Tapping an image thumbnail hands `FileService/openImage` the page's data URL with no path behind it, so the
+		// bytes get staged where the opener can resolve them: the same transport and directory the "+" picker writes
+		// with, under an `open-images` subfolder. Desktop uses `os.tmpdir()`; this device's viewer only reads the
+		// execution target, and an SSH target would mean copying a picture to a server to open it on the phone —
+		// refused before a byte travels.
+		stageImage: async (fileName: string, data: Uint8Array): Promise<string> => {
+			const active = backend;
+			const root = workspaceRoot;
+			if (!active || !root) {
+				throw new Error(
+					"Cannot open the image: no workspace is attached, so there is nowhere on this device to stage it.",
+				);
+			}
+			if (active.profile.kind === "ssh") {
+				const where = active.profile.ssh?.host ? `on ${active.profile.ssh.host}` : "on the SSH server";
+				throw new Error(`Cannot open the image: the workspace ${root} lives ${where}, not on this phone.`);
+			}
+			const target = uploadTarget();
+			if (!target) {
+				throw new Error("Cannot open the image: this target has no write route.");
+			}
+			const absolute = posixPath.join(root, UPLOAD_DIRECTORY, "open-images", fileName);
+			await target.writeBytes(absolute, data);
+			return absolute;
+		},
 		// The `@` menu in the chat input lists this workspace through the same transport every tool call uses, so a
 		// mention resolves to a path the tools can actually open. Read lazily: the router exists before a workspace
 		// does, and until one is attached the menu says there is nothing to search rather than showing an empty tree.

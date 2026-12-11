@@ -7,14 +7,22 @@
  * `agent/display-path.ts` shortens paths for the screen. Both end at the same place: an absolute path on the
  * execution target handed to whatever opens files there.
  *
+ * The third door is `openImage`, the desktop's data-URI image reveal
+ * (`apps/vscode/src/core/controller/file/openImage.ts`): a thumbnail tap — composer preview, task card, user row,
+ * browser-session screenshot, mermaid preview — hands the page's base64 image with no path behind it, so the bytes
+ * are staged first. Desktop drops them in `os.tmpdir()`; here they go where `termux-open` can resolve them, the
+ * execution target, through `stageImage`.
+ *
  * Why this exists: with the methods unregistered, every tap on a filename rejected with
  * "No handler for FileService/openFileRelativePath" and the page swallowed it, so the affordance looked broken. An
  * error frame that names what is missing (no workspace, no target, no viewer) is the same failure made visible — the
  * treatment `openUrl` and `copyToClipboard` already get in `boot-services.ts`.
  */
 
+import { decodeBase64 } from "../../exec/payload";
 import { isInsidePath, posixPath } from "../../exec/shell";
 import type { RpcRouter } from "../router";
+import { MAX_UPLOAD_BYTES } from "./file-upload";
 
 export interface FileOpenDeps {
 	/**
@@ -22,6 +30,13 @@ export interface FileOpenDeps {
 	 * sentence instead of opening — see `exec/open-file.ts` for what a real host supplies.
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
+	/**
+	 * Put bytes the page handed us — the data-URL image a thumbnail tap carries — somewhere a viewer can read, and
+	 * answer with the absolute target path. Desktop drops those in `os.tmpdir()`; this device's opener only resolves
+	 * paths on the execution target, so the boot wiring stages them through the transport the "+" picker writes
+	 * with. Omit it and `openImage` answers that this build cannot, like every other missing door here.
+	 */
+	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
 	/**
 	 * The workspace relative paths resolve against. This must be the same value the rows were shortened against
 	 * (`primaryWorkspaceRoot`), or a tap on `src/a.ts` looks for the file in the wrong place.
@@ -37,6 +52,42 @@ export function registerFileService(router: RpcRouter, deps: FileOpenDeps): void
 	router.registerUnary("FileService", "openFileRelativePath", (message: { value?: string }) =>
 		openPath(message?.value, { method: "openFileRelativePath", relativeToRoot: true }, deps),
 	);
+	router.registerUnary("FileService", "openImage", (message: { value?: string }) => openImage(message?.value, deps));
+}
+
+/**
+ * A tap on an image thumbnail. The page sends a data URL, so there is no file to open yet: decode it, stage it
+ * where the opener can resolve it, and go through the same door as a tapped filename — proot mapping and the
+ * no-opener refusal included.
+ */
+export async function openImage(value: string | undefined, deps: FileOpenDeps): Promise<Record<string, never>> {
+	const raw = value?.trim();
+	if (!raw) {
+		throw new Error("openImage was given no image to open");
+	}
+	const matches = raw.match(/^data:image\/([a-zA-Z]+);base64,(.+)$/);
+	if (!matches) {
+		// Desktop's refusal word for word (`apps/vscode/src/integrations/misc/open-file.ts`): the page only ever
+		// sends image data URLs here, so anything else means the caller lost its payload, not that a second kind of
+		// image exists.
+		throw new Error("Invalid data URI format");
+	}
+	// The regex guarantees both groups; the defaults only satisfy the indexed-access type.
+	const [, format = "", base64Data = ""] = matches;
+	const data = decodeBase64(base64Data);
+	if (data.byteLength > MAX_UPLOAD_BYTES) {
+		const mib = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+		throw new Error(
+			`openImage was given ${mib(data.byteLength)} MiB of image; the ceiling is ${mib(MAX_UPLOAD_BYTES)} MiB.`,
+		);
+	}
+	if (!deps.stageImage) {
+		throw new Error("This build cannot open images: no way to stage a data-URL image where a viewer can read it.");
+	}
+	// Staged files accumulate under `<workspace>/.cline/uploads/open-images/` the way desktop's temp images
+	// accumulate in its tmpdir: a viewer opens them asynchronously, so nothing here may delete one early.
+	const staged = await deps.stageImage(`temp_image_${Date.now()}.${format}`, data);
+	return openPath(staged, { method: "openImage", relativeToRoot: false }, deps);
 }
 
 /** Resolve the request to an absolute target path and open it. Exported for tests of the resolution rules. */

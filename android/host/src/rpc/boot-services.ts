@@ -149,6 +149,12 @@ export interface BootServiceHooks {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
+	 * Stages a data-URL image for `FileService/openImage` and answers with the absolute target path (see
+	 * `rpc/services/file-service.ts`). Optional for the same reason as the three above: without it the tap answers
+	 * that this build cannot open images.
+	 */
+	stageImage?: (fileName: string, data: Uint8Array) => Promise<string>;
+	/**
 	 * The execution target the chat input's `@` menu searches, plus the workspace root to search. Read lazily and
 	 * nullable: the router is wired before a workspace exists, and until one does the menu answers why it has
 	 * nothing to show instead of appearing to return an empty project.
@@ -216,6 +222,7 @@ export function registerBootServices(
 		openExternal,
 		copyToClipboard,
 		openFile,
+		stageImage,
 		workspaceListing,
 		uploads,
 		providerListings,
@@ -571,6 +578,7 @@ export function registerBootServices(
 	// worse than one that refuses.
 	registerFileService(router, {
 		...(openFile ? { openFile } : {}),
+		...(stageImage ? { stageImage } : {}),
 		workspaceRoot: () => primaryWorkspaceRoot(store.get()),
 		log: (message) => logger.warn(`[file] ${message}`),
 	});
