@@ -57,6 +57,11 @@ export interface TransferBridge {
 	stage(name: string, dataBase64: string): TransferSlot | null;
 	/** Open a slot for the target to upload into, holding no bytes yet. */
 	receive(): TransferSlot | null;
+	/**
+	 * Open a slot whose pushed body streams straight to `destPath` on disk instead of into memory — the unlimited
+	 * direction. Null when this build cannot serve (no loopback server attached) or from before the callback.
+	 */
+	receiveTo?(destPath: string): TransferSlot | null;
 	/** The uploaded text once the command that pushed it has finished, or null if nothing arrived. */
 	takeText(slot: string): string | null;
 	/** Same, as base64 — for a caller that needs bytes rather than characters. */
@@ -213,6 +218,27 @@ export function bulkReadScript(slot: TransferSlot, source: string, maxBytes: num
 	].join("\n");
 }
 
+/**
+ * How long a streamed fetch may run: the slot's body is a file on disk, so the ceiling is the disk and the
+ * connection's patience, and this is the patience — half an hour covers a slow link and a large file alike.
+ */
+export const FETCH_MAX_TIME_S = 30 * 60;
+
+/**
+ * Push `source` into a receive slot with no size check: the slot streams its body to a file on disk, so nothing
+ * accumulates in memory and the only ceilings are the disk and curl's own patience. Same curl as [bulkReadScript];
+ * the frame reports what landed so a short push is still a visible failure.
+ */
+export function bulkFetchScript(slot: TransferSlot, source: string): string {
+	return [
+		`p=${shq(source)}`,
+		`[ -f "$p" ] || { ${frameError("not_found")}; exit 0; }`,
+		`command -v curl >/dev/null 2>&1 || { ${frameError("unsupported")}; exit 0; }`,
+		`${curlBase(FETCH_MAX_TIME_S)} -o /dev/null -T "$p" ${shq(slot.url)} || { ${frameError("channel_unavailable")}; exit 0; }`,
+		frameEmit([`sent=$(wc -c < "$p" | tr -d '[:space:]')`]),
+	].join("\n");
+}
+
 /** Remove temps left by an aborted or killed transfer. Best-effort: a missing directory is not a failure. */
 export function sweepScript(directory: string): string {
 	return [
@@ -244,6 +270,18 @@ const TRANSFER_FAILURE_CODES: readonly ExecutionTargetErrorCode[] = [
 	"changed_on_target",
 	"failed",
 ];
+
+/**
+ * The sentence a framed transfer code becomes, for callers that run their own scripts against the slot server —
+ * the streamed fetch in `javet-entry` is one. Same mapping the module's own routes use, so a code means one thing
+ * everywhere.
+ */
+export function transferFailureSentence(code: string | undefined, action: string): string {
+	const known: ExecutionTargetErrorCode = TRANSFER_FAILURE_CODES.includes(code as ExecutionTargetErrorCode)
+		? (code as ExecutionTargetErrorCode)
+		: "failed";
+	return `${action}: ${TRANSFER_FAILURES[known] ?? TRANSFER_FAILURES.failed}`;
+}
 
 /**
  * A one-line account of a command that answered with no frame at all.

@@ -44,10 +44,21 @@ class ClineNativeBridge(
 	 */
 	private val onOpenUrl: (url: String) -> Unit,
 	/**
-	 * Stores the bytes of a tapped attachment in the app's private storage and hands the file to Android's default
-	 * app for its type. Returns the sentence to show when no viewer took it, and "" when one did.
+	 * Opens a session for one tapped attachment: the file its copy will land in, and the MIME type its viewer is
+	 * opened with. Answers JSON `{dest}` — the phone path every transfer direction streams into — or `{error}`.
 	 */
-	private val onOpenAttachment: (dataBase64: String, fileName: String, mime: String) -> String,
+	private val onBeginAttachmentStream: (sessionId: String, fileName: String, mime: String) -> String,
+	/** Opens a loopback slot whose pushed body streams into a session's file instead of into memory. */
+	private val onReceiveAttachmentSink: (destPath: String) -> String,
+	/** Appends one base64 chunk to a session's file. Chunks arrive cut on 4-char boundaries so each decodes alone. */
+	private val onPushAttachmentChunk: (sessionId: String, dataBase64: String) -> String,
+	/**
+	 * Closes a session and hands its file to Android's default app for its type. Returns the sentence to show when
+	 * no viewer took it, and "" when one did.
+	 */
+	private val onEndAttachmentStream: (sessionId: String) -> String,
+	/** Drops a session and the partial file it was writing. Aborting a session that never opened is fine. */
+	private val onAbortAttachmentStream: (sessionId: String) -> String,
 	/** Puts text on the device clipboard, for the copy button on a response or a code block. */
 	private val onCopyText: (text: String) -> Unit,
 	/**
@@ -188,10 +199,17 @@ class ClineNativeBridge(
 				JavetCallbackType.DirectCallNoThisAndNoResult,
 				IJavetDirectCallable.NoThisAndNoResult<Exception> { args -> onOpenUrl(args.stringAt(0)) },
 			),
-			// A tapped attachment: its bytes and MIME type cross here, Kotlin stores the file in the app's private
-			// storage and raises Android's default app for that type. The string back is the sentence to show when
-			// nothing took it; "" means a viewer did.
-			stringResult("openAttachment") { args -> onOpenAttachment(args.stringAt(0), args.stringAt(1), args.stringAt(2)) },
+			// A tapped attachment, streamed: JS opens a session — which answers with the phone path the copy will
+			// live at — then either pushes base64 chunks or lets a transfer land on disk, and closes the session,
+			// which is what raises Android's default app for the type. Each call answers "" or the sentence to show;
+			// `begin` and `sink` answer JSON.
+			stringResult("beginAttachmentStream") { args ->
+				onBeginAttachmentStream(args.stringAt(0), args.stringAt(1), args.stringAt(2))
+			},
+			stringResult("receiveAttachmentSink") { args -> onReceiveAttachmentSink(args.stringAt(0)) },
+			stringResult("pushAttachmentChunk") { args -> onPushAttachmentChunk(args.stringAt(0), args.stringAt(1)) },
+			stringResult("endAttachmentStream") { args -> onEndAttachmentStream(args.stringAt(0)) },
+			stringResult("abortAttachmentStream") { args -> onAbortAttachmentStream(args.stringAt(0)) },
 			JavetCallbackContext(
 				"copyText",
 				this,

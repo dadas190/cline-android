@@ -18,6 +18,7 @@ import com.caoccao.javet.interop.V8Host
 import com.caoccao.javet.interop.V8Runtime
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -344,7 +345,11 @@ class ClineHostEngine(private val context: Context) {
 				onPauseHttp = { id -> pauseHttpRequest(id) },
 				onResumeHttp = { id -> resumeHttpRequest(id) },
 				onOpenUrl = { url -> openExternalUrl(url) },
-				onOpenAttachment = { dataBase64, fileName, mime -> openAttachmentLocally(dataBase64, fileName, mime) },
+				onBeginAttachmentStream = { sessionId, fileName, mime -> beginAttachmentStream(sessionId, fileName, mime) },
+				onReceiveAttachmentSink = { destPath -> receiveAttachmentSink(destPath) },
+				onPushAttachmentChunk = { sessionId, dataBase64 -> pushAttachmentChunk(sessionId, dataBase64) },
+				onEndAttachmentStream = { sessionId -> endAttachmentStream(sessionId) },
+				onAbortAttachmentStream = { sessionId -> abortAttachmentStream(sessionId) },
 				onCopyText = { text -> copyToClipboard(text) },
 				onTurnState = { phase, notify -> onTurnPhase(phase, notify) },
 				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
@@ -880,19 +885,27 @@ class ClineHostEngine(private val context: Context) {
 		}
 	}
 
+	/* ------------------------------------------------- streamed attachment sessions */
+
+	/** One tapped attachment: the file its copy lands in, and the MIME type its viewer is opened with. */
+	private class AttachmentSession(val file: File, val mime: String)
+
+	private val attachmentSessions = ConcurrentHashMap<String, AttachmentSession>()
+
 	/**
-	 * Stores the bytes a tap brought — an attachment's base64 — in the app's private storage and hands the file to
-	 * Android's default app for its type: `ACTION_VIEW` through a [FileProvider] content URI, because a `file://` URI
-	 * crosses process boundaries nowhere since N, and a viewer app needs a grant either way. Returns "" when a viewer
-	 * took it, and the sentence to show when nothing did.
+	 * Opens a session for one tapped attachment and answers with JSON `{dest}`: the phone path its copy will live at.
+	 *
+	 * That path is the contract every direction obeys — a loopback sink streams into it, an sftp fetch streams into
+	 * it, image chunks are appended to it — so no tap ever holds a whole file in memory, and no ceiling sits between
+	 * a tap and a viewer.
 	 */
-	private fun openAttachmentLocally(dataBase64: String, fileName: String, mime: String): String {
+	private fun beginAttachmentStream(sessionId: String, fileName: String, mime: String): String {
 		val safeName = File(fileName).name
 		if (safeName.isBlank() || safeName != fileName) {
-			return "refusing to store an attachment named \"$fileName\""
+			return errorJson("refusing to store an attachment named \"$fileName\"")
 		}
 		if (mime.isBlank()) {
-			return "refusing to open $safeName without a MIME type"
+			return errorJson("refusing to open $safeName without a MIME type")
 		}
 		return try {
 			val dir = File(context.filesDir, "cline-attachments").apply { mkdirs() }
@@ -900,19 +913,64 @@ class ClineHostEngine(private val context: Context) {
 			val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
 			dir.listFiles()?.forEach { old -> if (old.lastModified() < cutoff) old.delete() }
 			val target = File(dir, safeName)
-			target.writeBytes(Base64.decode(dataBase64, Base64.DEFAULT))
-			val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
-			val intent =
-				Intent(Intent.ACTION_VIEW)
-					.setDataAndType(uri, mime)
-					.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+			target.writeBytes(ByteArray(0))
+			attachmentSessions[sessionId] = AttachmentSession(target, mime)
+			JSONObject().put("dest", target.absolutePath).toString()
+		} catch (error: Exception) {
+			Log.w(TAG, "could not open an attachment session for $safeName: ${error.message}")
+			errorJson("could not store $safeName: ${error.message ?: error.javaClass.simpleName}")
+		}
+	}
+
+	/** A slot whose pushed body streams into a session's file instead of into memory. JSON `{slot,url}` or `{error}`. */
+	private fun receiveAttachmentSink(destPath: String): String = transfers.openSink("attachment", destPath)
+
+	/** Appends one base64 chunk to a session's file. Chunks are cut on 4-char boundaries, so each decodes alone. */
+	private fun pushAttachmentChunk(sessionId: String, dataBase64: String): String {
+		val session = attachmentSessions[sessionId] ?: return errorJson("no attachment session $sessionId is open")
+		return try {
+			FileOutputStream(session.file, true).use { it.write(Base64.decode(dataBase64, Base64.DEFAULT)) }
+			""
+		} catch (error: Exception) {
+			Log.w(TAG, "could not store a chunk of ${session.file.name}: ${error.message}")
+			"Could not store ${session.file.name}: ${error.message ?: error.javaClass.simpleName}"
+		}
+	}
+
+	/**
+	 * Closes a session and hands its file to Android's default app for its type: `ACTION_VIEW` through a [FileProvider]
+	 * content URI, because a `file://` URI crosses process boundaries nowhere since N, and a viewer app needs a grant
+	 * either way. Returns "" when a viewer took it, and the sentence to show when nothing did.
+	 */
+	private fun endAttachmentStream(sessionId: String): String {
+		val session = attachmentSessions.remove(sessionId) ?: return ""
+		val intent =
+			Intent(Intent.ACTION_VIEW)
+				.setDataAndType(
+					FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", session.file),
+					session.mime,
+				)
+				.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+		return try {
 			mainHandler.post { context.startActivity(intent) }
 			""
 		} catch (error: Exception) {
-			Log.w(TAG, "could not open attachment $safeName: ${error.message}")
-			"Could not open $safeName: ${error.message ?: error.javaClass.simpleName}"
+			Log.w(TAG, "nothing on this device can open ${session.file.name}: ${error.message}")
+			"Could not open ${session.file.name}: ${error.message ?: error.javaClass.simpleName}"
 		}
 	}
+
+	/** Drops a session and the partial file it was writing. Idempotent: aborting a session that never opened is fine. */
+	private fun abortAttachmentStream(sessionId: String): String {
+		val session = attachmentSessions.remove(sessionId)
+		if (session != null) {
+			runCatching { session.file.delete() }
+		}
+		return ""
+	}
+
+	/** The `{error}` half of what sessions answer with, in the same JSON shape success answers with. */
+	private fun errorJson(message: String): String = JSONObject().put("error", message).toString()
 
 	/** Puts text on the system clipboard. Also main-thread: it is a system-service call. */
 	private fun copyToClipboard(text: String) {

@@ -75,16 +75,15 @@ export function createAndroidHost(options: {
 	/**
 	 * Shows a file the transcript named — a filename tapped in a diff header, or a read card's path. The path is
 	 * absolute on the execution target, where the file lives, so this is not something the app can do with a Uri of
-	 * its own; today the wiring fetches the bytes off the target and hands them to [openAttachment]. Omit it and
+	 * its own; today the wiring streams the bytes off the target into a copy on the phone and opens that. Omit it and
 	 * both RPCs say this build cannot open files, which beats a tap that fails inside the page.
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Hands attachment bytes and a MIME type to the phone's viewer for that type, see
-	 * `rpc/services/file-service.ts`. Omit it and both tapped doors say this build cannot open attachments, which
-	 * beats a tap that fails inside the page.
+	 * Hands one image's base64 payload and MIME type to the phone, see `rpc/services/file-service.ts`. Omit it and
+	 * an image tap says this build cannot open images, which beats a tap that fails inside the page.
 	 */
-	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
+	openImageData?: (fileName: string, mime: string, base64: string) => Promise<void>;
 	/**
 	 * The SDK's provider registry (core bundle), which is what fills the settings screen's provider picker. Omit it and
 	 * that picker has nothing to offer, so no provider can be chosen from the device.
@@ -135,7 +134,7 @@ export function createAndroidHost(options: {
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
 		...(options.openFile ? { openFile: options.openFile } : {}),
-		...(options.openAttachment ? { openAttachment: options.openAttachment } : {}),
+		...(options.openImageData ? { openImageData: options.openImageData } : {}),
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		...(options.clineAccount ? { clineAccount: options.clineAccount } : {}),
 		...(options.providerModels ? { providerModels: options.providerModels } : {}),

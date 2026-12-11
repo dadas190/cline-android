@@ -558,15 +558,17 @@ none of them needed new webview code — the reused page already had the rendere
   applied at each call site.
 - **Tapping a filename opens it.** `FileService/openFile` and `openFileRelativePath` (`rpc/services/file-service.ts`)
   resolve against `primaryWorkspaceRoot` — the same value the rows were shortened against, which is why both sides read
-  it out of `HostStateStore` rather than each holding a copy — and the wiring then fetches the bytes off the execution
-  target over the same transport every tool call uses and hands them, with a MIME type, to the Kotlin bridge's
-  `openAttachment`: one copy in the app's private storage, then `ACTION_VIEW` through a `FileProvider` content URI, so
-  Android raises the default app for that type — a PDF in the PDF app, an image in the photo app. Nothing about the
-  workspace's location survives the fetch, so an SSH server's file and a distro's guest path open the same way, and no
-  Termux setup gate stands between a tap and a viewer. A relative path that walks out of the workspace is refused: the
-  row that displayed it claimed the file belonged to the project, and fetching bytes for a path outside it would be
-  laundering that claim. Absolute paths are taken as given, because a read card legitimately points at a home-directory
-  `AGENTS.md` and the desktop opens those from the same RPC.
+  it out of `HostStateStore` rather than each holding a copy — and the wiring then streams the bytes off the execution
+  target into one copy in the app's private storage: over a loopback slot whose body lands on disk for a Termux or
+  distro workspace, over a streaming sftp fetch for a remote one. Closing the Kotlin bridge's attachment session raises
+  `ACTION_VIEW` through a `FileProvider` content URI, so Android raises the default app for that type — a PDF in the
+  PDF app, an image in the photo app. The bytes go to disk as they arrive, so no whole file ever waits in memory and no
+  ceiling stands between a tap and a viewer; an image tap rides the same session with the data URL's own base64 cut
+  into chunks and pushed in. Nothing about the workspace's location survives the transfer, so an SSH server's file and
+  a distro's guest path open the same way, and no Termux setup gate stands between a tap and a viewer. A relative path
+  that walks out of the workspace is refused: the row that displayed it claimed the file belonged to the project, and
+  fetching bytes for a path outside it would be laundering that claim. Absolute paths are taken as given, because a
+  read card legitimately points at a home-directory `AGENTS.md` and the desktop opens those from the same RPC.
 
 `test/tool-row-parity.test.ts` guards the mapping all of this rides on: it parses the desktop's `sdkToolToClineSayTool`
 and fails unless every tool it maps is mapped here too, to a kind that same branch can produce. The mapping cannot be
@@ -914,11 +916,13 @@ Things that are deliberate, and easy to undo by accident:
   and a motd or a `.bashrc` that echoes corrupts a frame parsed byte for byte. Hence `-T` as well: no tty, no CRLF.
 - **Never prompt.** `BatchMode=yes` plus `ConnectTimeout`: a password or host-key question inside `RUN_COMMAND` has no
   terminal to answer on, so the command would hang until Termux's watchdog killed it.
-- **Tapped files are fetched, not handed a path.** Opening one used to mean `termux-open` on the phone, which no
-  server-side "device" channel has; now the bytes cross the transport like any tool result and the Kotlin bridge stores
-  them and raises Android's default app (`openAttachment`, `ClineHostEngine.openAttachmentLocally`). The distro rootfs
-  translation (`$PREFIX/var/lib/proot-distro/containers/<distro>/rootfs/…`, proot-distro 5.x) survives only for bulk
-  transfers out of a guest, where the destination really is a Termux-side path.
+- **Tapped files are streamed, not handed a path.** Opening one used to mean `termux-open` on the phone, which no
+  server-side "device" channel has; now the bytes stream into one copy in the app's private storage — a loopback slot
+  whose body lands on disk for Termux and its distros (`bulkFetchScript` + `LoopbackTransferServer.openSink`), a
+  streaming sftp fetch (`NativeSsh.sftpFetchToFile`) for a remote machine — and closing the session raises Android's
+  default app (`beginAttachmentStream` and friends in `ClineHostEngine`). The distro rootfs translation
+  (`$PREFIX/var/lib/proot-distro/containers/<distro>/rootfs/…`, proot-distro 5.x) survives only for bulk transfers out
+  of a guest, where the destination really is a Termux-side path.
 - **The fs shim follows the workspace.** `boot.js` builds the same transport from `targetJson` and routes the shim's
   reads through `runProjectCommand`, because `.clinerules` and skills live where the project does. `runCommand` itself
   stays raw because a bulk transfer out of a guest addresses a Termux-side path the target channel cannot see — which is

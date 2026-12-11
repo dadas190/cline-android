@@ -3,6 +3,8 @@ package ai.cline.host
 import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.ServerSocket
@@ -38,8 +40,8 @@ import org.json.JSONObject
  */
 class LoopbackTransferServer {
 
-	/** What a slot holds: bytes waiting to be fetched, or the promise that someone will push some. */
-	private class Slot(val staged: ByteArray?) {
+	/** What a slot holds: bytes waiting to be fetched, the promise that someone will push some, or a file to stream into. */
+	private class Slot(val staged: ByteArray?, val sinkFile: File? = null) {
 		@Volatile var uploaded: ByteArray? = null
 		@Volatile var expiresAtMs: Long = System.currentTimeMillis() + SLOT_TTL_MS
 	}
@@ -80,6 +82,26 @@ class LoopbackTransferServer {
 
 	/** Open a slot for the target to push into, holding nothing yet. Same JSON shape as [stage]. */
 	fun open(name: String): String = putSlot(Slot(null), name)
+
+	/**
+	 * Open a slot whose PUT body streams straight to [destPath] on disk instead of being buffered.
+	 *
+	 * The unlimited direction: [open] exists for payloads the caller wants to keep in memory and [MAX_SLOT_BYTES]
+	 * guards that buffer, while a sink has no buffer — the only ceilings left are the disk and curl's patience. The
+	 * file is truncated here so a slot that never receives a body leaves an empty one behind for [abort] to remove.
+	 */
+	fun openSink(name: String, destPath: String): String {
+		val file =
+			try {
+				File(destPath).also {
+					it.parentFile?.mkdirs()
+					it.writeBytes(ByteArray(0))
+				}
+			} catch (error: Exception) {
+				return errorJson("could not open ${destPath} for writing: ${error.message}")
+			}
+		return putSlot(Slot(null, file), name)
+	}
 
 	/** The uploaded body as UTF-8 text, or "" when nothing arrived. No envelope: wrapping megabytes in JSON is pure cost. */
 	fun takeText(slot: String): String = takeBytes(slot)?.toString(Charsets.UTF_8) ?: ""
@@ -207,6 +229,18 @@ class LoopbackTransferServer {
 				else writeServing(connection, statusLine(200, "OK"), payload, "application/octet-stream")
 			}
 			"PUT", "POST" -> {
+				val sinkFile = slot.sinkFile
+				if (sinkFile != null) {
+					if (expectContinue) write(connection, statusLine(100, "Continue"), ByteArray(0), null)
+					val copied = streamTo(sinkFile, input, contentLength)
+					write(
+						connection,
+						statusLine(200, "OK"),
+						JSONObject().put("bytes", copied).toString().toByteArray(Charsets.UTF_8),
+						"application/json",
+					)
+					return
+				}
 				if (contentLength > MAX_SLOT_BYTES) {
 					write(connection, statusLine(413, "Payload Too Large"), ByteArray(0), null)
 					return
@@ -223,6 +257,28 @@ class LoopbackTransferServer {
 			}
 			else -> write(connection, statusLine(405, "Method Not Allowed"), ByteArray(0), null)
 		}
+	}
+
+	/** Copy a request body into [sinkFile] in bounded chunks; a body that ends short is a failure, not a short file. */
+	private fun streamTo(sinkFile: File, input: InputStream, contentLength: Int): Long {
+		var remaining = contentLength
+		var total = 0L
+		val buffer = ByteArray(8192)
+		FileOutputStream(sinkFile).use { out ->
+			while (remaining > 0) {
+				val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+				if (read < 0) {
+					break
+				}
+				out.write(buffer, 0, read)
+				total += read
+				remaining -= read
+			}
+		}
+		if (remaining > 0) {
+			throw IOException("the body ended after $total of $contentLength bytes")
+		}
+		return total
 	}
 
 	/** Slots are dropped by the host when their command returns; this catches the ones whose command never did. */

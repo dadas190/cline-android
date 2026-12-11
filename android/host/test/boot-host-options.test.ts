@@ -216,6 +216,14 @@ describe("boot.js -> ClineNative sftp calls", () => {
 		expect(engineSource, "ClineHostEngine.kt no longer settles __clineSettleSftp").toContain("__clineSettleSftp");
 	});
 
+	it("streams a remote file to a phone path under one op both sides agree on", () => {
+		// The streamed fetch is the unlimited direction for a tapped file on another machine: boot.js asks for it by
+		// op name and CommandClient.kt answers it, and neither side sees the other's spelling at compile time.
+		const commandClientSource = read("../../app/src/main/kotlin/ai/cline/host/CommandClient.kt");
+		expect(bootSource).toMatch(/op: "fetch"/);
+		expect(commandClientSource, "CommandClient.kt no longer answers op=fetch").toContain('op == "fetch"');
+	});
+
 	it("names the workspace's own environment in the prompt, not the app carrying it", () => {
 		// The `IDE:` line is the model's only description of where commands run, so hardcoding it told an Alpine guest
 		// and a machine across the network that they were a Termux shell. The label comes from the workspace profile

@@ -150,8 +150,8 @@ class NativeSshCommandClient(
 			return
 		}
 		val op = request.optString("op")
-		if ((op != "read" && op != "write") || request.optString("path").isEmpty()) {
-			onSettleTransfer(id, sftpErrorJson("failed", "an sftp request needs op=read|write and a path"), null)
+		if ((op != "read" && op != "write" && op != "fetch") || request.optString("path").isEmpty()) {
+			onSettleTransfer(id, sftpErrorJson("failed", "an sftp request needs op=read|write|fetch and a path"), null)
 			return
 		}
 		try {
@@ -203,6 +203,21 @@ class NativeSshCommandClient(
 				sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")
 			} else {
 				JSONObject().put("sizeBytes", read.sizeBytes).put("dataBase64", read.dataBase64).toString()
+			}
+		} else if (op == "fetch") {
+			// Streamed, so there is no size ceiling to check: the bytes never wait in memory as a whole, and the
+			// destination is a file the phone already created for this session.
+			val dest = request.optString("destPath")
+			if (dest.isEmpty()) {
+				sftpErrorJson("failed", "a fetch request needs a destPath to stream into")
+			} else {
+				val (written, failure) =
+					NativeSsh.sftpFetchToFile(appContext, connection, path, java.io.File(dest), timeoutMs)
+				if (written == null) {
+					sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")
+				} else {
+					JSONObject().put("bytesWritten", written).toString()
+				}
 			}
 		} else {
 			val (written, failure) = NativeSsh.sftpWriteTemp(

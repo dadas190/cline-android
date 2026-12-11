@@ -75,6 +75,11 @@ export interface SftpBridge {
 	read(path: string, maxBytes: number): Promise<{ dataBase64: string; sizeBytes: number }>;
 	/** Push bytes to a staging path. The caller renames it into place with [sftpPromoteScript]. */
 	write(path: string, dataBase64: string): Promise<{ bytesWritten: number }>;
+	/**
+	 * Stream one remote file straight into a file on the phone, bypassing [read]'s in-memory ceiling. Optional
+	 * because an app build from before the `fetch` op cannot answer it; callers fall back to [read] with its ceiling.
+	 */
+	fetch?(path: string, destPath: string): Promise<{ bytesWritten: number }>;
 }
 
 /**

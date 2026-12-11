@@ -11,6 +11,7 @@ import com.jcraft.jsch.SftpException
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.security.Security
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -599,6 +600,34 @@ object NativeSsh {
 			val sink = ByteArrayOutputStream(attrs.size.toInt().coerceAtLeast(8192))
 			channel.get(path, sink)
 			SftpRead(sizeBytes = sink.size().toLong(), dataBase64 = Base64.getEncoder().encodeToString(sink.toByteArray()))
+		}
+
+	/**
+	 * Stream one remote file straight into a file on the phone.
+	 *
+	 * This is the unlimited direction. [sftpRead] checks the size against a ceiling because the bytes and their
+	 * base64 both land in memory; here JSch writes the sftp channel into [destFile] as it arrives, so the only
+	 * ceilings left are the disk and the connection's patience.
+	 */
+	fun sftpFetchToFile(
+		context: Context,
+		connection: SshConnection,
+		path: String,
+		destFile: File,
+		timeoutMs: Long = SFTP_TIMEOUT_MS,
+	): Pair<Long?, SftpFailure?> =
+		withSftp(context, connection, timeoutMs) { channel ->
+			val attrs = channel.stat(path)
+			if (attrs.isDir) {
+				throw TransferAbort(SftpFailure("not_a_file", "$path is a directory"))
+			}
+			val sink = FileOutputStream(destFile)
+			try {
+				channel.get(path, sink)
+			} finally {
+				sink.close()
+			}
+			destFile.length()
 		}
 
 	/**

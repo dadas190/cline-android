@@ -47,14 +47,14 @@ describe("resolveOpenTarget", () => {
 const setup = (deps: {
 	openFile?: (path: string) => void | Promise<void>;
 	root?: string;
-	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
+	openImageData?: (fileName: string, mime: string, base64: string) => Promise<void>;
 }) => {
 	const frames: HostOutbound[] = [];
 	const opened: string[] = [];
 	const router = new RpcRouter((frame) => frames.push(frame));
 	registerFileService(router, {
 		...(deps.openFile ? { openFile: deps.openFile } : {}),
-		...(deps.openAttachment ? { openAttachment: deps.openAttachment } : {}),
+		...(deps.openImageData ? { openImageData: deps.openImageData } : {}),
 		workspaceRoot: () => deps.root ?? ROOT,
 	});
 
@@ -141,21 +141,22 @@ describe("FileService/openImage", () => {
 	// "hello" — the bytes only need to be real enough to compare after decoding.
 	const DATA_URL = "data:image/png;base64,aGVsbG8=";
 
-	it("hands the decoded bytes and a MIME type to the phone's viewer", async () => {
-		const handed: { fileName: string; bytes: number[]; mime: string }[] = [];
+	it("hands the data URI's own base64 payload and MIME type to the phone, unencoded", async () => {
+		const handed: { fileName: string; base64: string; mime: string }[] = [];
 		const opened: string[] = [];
 		const { call } = setup({
 			// The path opener must not see the tap: the bytes arrived with it, there is no path to open.
 			openFile: (path) => void opened.push(path),
-			openAttachment: async (fileName, data, mime) => {
-				handed.push({ fileName, bytes: [...data], mime });
+			openImageData: async (fileName, mime, base64) => {
+				handed.push({ fileName, base64, mime });
 			},
 		});
 
 		await call("openImage", DATA_URL);
 
 		expect(handed).toHaveLength(1);
-		expect(handed[0]?.bytes).toEqual([...Buffer.from("hello")]);
+		// The page encoded these bytes once; the host must not encode them a second time on the way to disk.
+		expect(handed[0]?.base64).toBe("aGVsbG8=");
 		expect(handed[0]?.fileName).toMatch(/^temp_image_\d+\.png$/);
 		expect(handed[0]?.mime).toBe("image/png");
 		expect(opened).toEqual([]);
@@ -164,7 +165,7 @@ describe("FileService/openImage", () => {
 	it("refuses anything that is not an image data URI, like the desktop does", async () => {
 		const handed: string[] = [];
 		const { call, errorOf } = setup({
-			openAttachment: async (fileName) => void handed.push(fileName),
+			openImageData: async (fileName) => void handed.push(fileName),
 		});
 
 		const frame = await call("openImage", "https://example.com/a.png");
@@ -176,7 +177,7 @@ describe("FileService/openImage", () => {
 	it("answers an empty request with a message instead of handing over nothing", async () => {
 		const handed: string[] = [];
 		const { call, errorOf } = setup({
-			openAttachment: async (fileName) => void handed.push(fileName),
+			openImageData: async (fileName) => void handed.push(fileName),
 		});
 
 		const frame = await call("openImage", "   ");
@@ -195,16 +196,18 @@ describe("FileService/openImage", () => {
 		expect(errorOf(frame)).toContain("cannot open images");
 	});
 
-	it("refuses an image past the ceiling the uploads already carry", async () => {
+	it("carries an image far past every ceiling the old doors carried", async () => {
+		let carried = 0;
 		const { call, errorOf } = setup({
-			openAttachment: async () => {
-				throw new Error("must not hand over past the ceiling");
+			openImageData: async (_fileName, _mime, base64) => {
+				// The payload rides in chunks to disk; the size that reaches the session is the page's own.
+				carried = base64.length;
 			},
 		});
 
-		// 11 MiB of base64 decodes to ~8.25 MiB, past the 8 MiB the "+" picker accepts for a pick.
 		const frame = await call("openImage", `data:image/png;base64,${"A".repeat(11 * 1024 * 1024)}`);
 
-		expect(errorOf(frame)).toContain("MiB of image");
+		expect(errorOf(frame)).toBe("");
+		expect(carried).toBe(11 * 1024 * 1024);
 	});
 });

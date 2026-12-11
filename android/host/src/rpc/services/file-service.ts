@@ -19,25 +19,23 @@
  * treatment `openUrl` and `copyToClipboard` already get in `boot-services.ts`.
  */
 
-import { decodeBase64 } from "../../exec/payload";
 import { isInsidePath, posixPath } from "../../exec/shell";
 import type { RpcRouter } from "../router";
-import { MAX_UPLOAD_BYTES } from "./file-upload";
 
 export interface FileOpenDeps {
 	/**
-	 * Hand an absolute target-side path to the thing that can display it: today the wiring fetches the bytes off
-	 * the target and hands them to [openAttachment]. Omit it and both RPCs answer with a sentence instead of
+	 * Hand an absolute target-side path to the thing that can display it: today the wiring streams the bytes off
+	 * the target into a copy on the phone and opens that. Omit it and both RPCs answer with a sentence instead of
 	 * opening.
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Hands bytes and a MIME type to the phone's viewer for that type: the wiring stores them in the app's private
-	 * storage and raises `ACTION_VIEW` through a content URI, so a `.pdf` opens in the default PDF app and an image
-	 * in the default photo app. Both tapped doors end here — `openImage` with the data URL's own bytes, a tapped
-	 * filename with the bytes fetched from the workspace. Omit it and both say this build cannot open attachments.
+	 * Hands one image's base64 payload — the data URL's own payload, prefix and all stripped — and its MIME type to
+	 * the phone: the wiring appends the chunks into a copy in the app's private storage and closes the session, which
+	 * is what raises `ACTION_VIEW` through a content URI, so an image opens in the default photo app. Omit it and
+	 * `openImage` says this build cannot open images.
 	 */
-	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
+	openImageData?: (fileName: string, mime: string, base64: string) => Promise<void>;
 	/**
 	 * The workspace relative paths resolve against. This must be the same value the rows were shortened against
 	 * (`primaryWorkspaceRoot`), or a tap on `src/a.ts` looks for the file in the wrong place.
@@ -57,9 +55,9 @@ export function registerFileService(router: RpcRouter, deps: FileOpenDeps): void
 }
 
 /**
- * A tap on an image thumbnail. The page sends a data URL, so there is no file to open yet: decode it, stage it
- * where the opener can resolve it, and go through the same door as a tapped filename — proot mapping and the
- * no-opener refusal included.
+ * A tap on an image thumbnail. The page sends a data URL, so there is no file to open yet: the payload rides in
+ * chunks into a copy on the phone, and closing the session is what opens it — the same door a tapped filename
+ * ends at, reached by a different route because these bytes never lived on the target.
  */
 export async function openImage(value: string | undefined, deps: FileOpenDeps): Promise<Record<string, never>> {
 	const raw = value?.trim();
@@ -75,19 +73,13 @@ export async function openImage(value: string | undefined, deps: FileOpenDeps): 
 	}
 	// The regex guarantees both groups; the defaults only satisfy the indexed-access type.
 	const [, format = "", base64Data = ""] = matches;
-	const data = decodeBase64(base64Data);
-	if (data.byteLength > MAX_UPLOAD_BYTES) {
-		const mib = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
-		throw new Error(
-			`openImage was given ${mib(data.byteLength)} MiB of image; the ceiling is ${mib(MAX_UPLOAD_BYTES)} MiB.`,
-		);
-	}
-	if (!deps.openAttachment) {
+	if (!deps.openImageData) {
 		throw new Error("This build cannot open images: no way to hand the bytes to a viewer app.");
 	}
-	// The copy the viewer opens accumulates in the app's private storage the way desktop's accumulate in its tmpdir;
-	// the Kotlin side prunes old ones, so nothing here may delete one early.
-	await deps.openAttachment(`temp_image_${Date.now()}.${format}`, data, `image/${format}`);
+	// No ceiling: the base64 rides in chunks into a copy on disk, so what a tap can carry is the page's own memory
+	// for its data URL and nothing this host holds. The copy accumulates in the app's private storage the way any
+	// viewer's cache does; the Kotlin side prunes old ones, so nothing here may delete one early.
+	await deps.openImageData(`temp_image_${Date.now()}.${format}`, `image/${format}`, base64Data);
 	return {};
 }
 

@@ -149,11 +149,11 @@ export interface BootServiceHooks {
 	 */
 	openFile?: (absolutePath: string) => void | Promise<void>;
 	/**
-	 * Hands attachment bytes and a MIME type to the phone's viewer for that type, see `host.ts` and
-	 * `rpc/services/file-service.ts`. Optional for the same reason as the three above: without it both tapped
-	 * doors answer that this build cannot open attachments.
+	 * Hands one image's base64 payload and MIME type to the phone, see `host.ts` and
+	 * `rpc/services/file-service.ts`. Optional for the same reason as the three above: without it an image tap
+	 * answers that this build cannot open images.
 	 */
-	openAttachment?: (fileName: string, data: Uint8Array, mime: string) => Promise<void>;
+	openImageData?: (fileName: string, mime: string, base64: string) => Promise<void>;
 	/**
 	 * The execution target the chat input's `@` menu searches, plus the workspace root to search. Read lazily and
 	 * nullable: the router is wired before a workspace exists, and until one does the menu answers why it has
@@ -222,7 +222,7 @@ export function registerBootServices(
 		openExternal,
 		copyToClipboard,
 		openFile,
-		openAttachment,
+		openImageData,
 		workspaceListing,
 		uploads,
 		providerListings,
@@ -578,7 +578,7 @@ export function registerBootServices(
 	// worse than one that refuses.
 	registerFileService(router, {
 		...(openFile ? { openFile } : {}),
-		...(openAttachment ? { openAttachment } : {}),
+		...(openImageData ? { openImageData } : {}),
 		workspaceRoot: () => primaryWorkspaceRoot(store.get()),
 		log: (message) => logger.warn(`[file] ${message}`),
 	});

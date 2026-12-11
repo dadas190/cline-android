@@ -36,7 +36,6 @@ import {
 } from "./agent/provider-config";
 import { createRemoteToolExecutors } from "./exec/tool-executors";
 import { createTargetPatchFileSystem, type ApplyPatchExecutorFactory } from "./exec/patch-fs";
-import { encodeBase64 } from "./exec/payload";
 import { mimeForFileName } from "./mime-types";
 import { createHostWebFetchExecutor } from "./exec/web-fetch";
 import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel";
@@ -48,7 +47,9 @@ import {
 	type TargetTransport,
 } from "./exec/target-transport";
 import { TermuxRunCommandBackend } from "./exec/termux";
-import type { TransferBridge } from "./exec/transfer";
+import { parseFrame } from "./exec/shell";
+import { bulkDestination, bulkFetchScript, transferFailureSentence } from "./exec/transfer";
+import type { TransferBridge, TransferSlot } from "./exec/transfer";
 import { createBulkMover, describeBulkRoute } from "./exec/bulk-route";
 import type { SftpBridge } from "./exec/sftp";
 import { UPLOAD_DIRECTORY, type UploadTarget } from "./rpc/services/file-upload";
@@ -109,39 +110,67 @@ export interface NativeBridge {
 	/** Optional Logcat sink; without it, logs go to the runtime's captured console. */
 	log?(level: "info" | "warn" | "error", message: string): void;
 	/**
-	 * Stores attachment bytes (base64) in the app's private storage and hands the file to Android's default app for
-	 * the MIME type. Returns "" when a viewer took it and the sentence to show when none did; undefined on app
-	 * builds from before the callback, where both tapped doors say this build cannot open attachments.
+	 * Streamed attachment sessions. `begin` answers JSON `{dest}` — the phone path every transfer direction streams
+	 * into — or `{error}`; `sink` answers the same JSON shape for a loopback slot whose body lands on disk; the rest
+	 * answer "" or the sentence to show. Closing a session is what raises Android's default app for the type.
+	 * Undefined on app builds from before these callbacks, where both tapped doors say this build cannot open
+	 * attachments.
 	 */
-	openAttachment?(dataBase64: string, fileName: string, mime: string): string;
+	attachmentStreams?: {
+		begin(sessionId: string, fileName: string, mime: string): string;
+		sink(destPath: string): string;
+		push(sessionId: string, dataBase64: string): string;
+		end(sessionId: string): string;
+		abort(sessionId: string): string;
+	};
 }
 
 /**
- * The ceiling a tapped file may have: 64 MiB covers a scanned page, a slide deck, most documents. Past that the
- * cost per tap stops being a pause and starts being a risk — the bytes cross the Javet bridge as one base64
- * string (~4/3) on top of the 3-4x RAM peak the buffered transfer path already implies, and Android's
- * low-memory killer does not negotiate. The uploads ceiling (`MAX_UPLOAD_BYTES`) is the image-side twin: those
- * bytes already live in the webview as a data URL, and its number matches the "+" picker so the doors agree.
+ * A chunk of one image's base64, cut on a 4-char boundary so every piece decodes on its own: base64 groups are
+ * independent 4-char blocks, so a cut there is the one cut that survives being decoded piece by piece.
  */
-const MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+const IMAGE_CHUNK_CHARS = 768 * 1024;
 
-/**
- * Both tapped doors end here: bytes in, one copy in the app's private storage, Android's default app for the type
- * raised. The bridge answers with "" when a viewer took the file and with the sentence to show when none did.
- */
-async function openAttachmentOnPhone(
-	bridge: NativeBridge,
-	fileName: string,
-	data: Uint8Array,
-	mime: string,
-): Promise<void> {
-	const handOff = bridge.openAttachment;
-	if (!handOff) {
-		throw new Error("This build cannot open attachments: the app build has no viewer hand-off.");
+/** How long the streamed fetch command may run: the script's own curl budget (`FETCH_MAX_TIME_S`) plus room to report. */
+const FETCH_TIMEOUT_MS = 31 * 60 * 1000;
+
+/** Session ids are keys and log lines; a counter keeps two taps in the same millisecond from colliding. */
+let attachmentSessionCounter = 0;
+
+/** Parse the `{dest}` / `{error}` JSON attachment sessions answer with, without throwing on a surprise. */
+function parseSessionJson(raw: string): { dest?: string; error?: string } {
+	try {
+		const parsed = JSON.parse(raw) as { dest?: unknown; error?: unknown };
+		return {
+			...(typeof parsed.dest === "string" ? { dest: parsed.dest } : {}),
+			...(typeof parsed.error === "string" ? { error: parsed.error } : {}),
+		};
+	} catch {
+		return { error: `the attachment session answered something unparseable: ${String(raw).slice(0, 120)}` };
 	}
-	const error = handOff(encodeBase64(data), fileName, mime);
-	if (error) {
-		throw new Error(error);
+}
+
+/** Parse the `{slot,url}` / `{error}` JSON a receive slot answers with — the slot server's own shape. */
+function parseSinkJson(raw: string): { slot?: TransferSlot; error?: string } {
+	try {
+		const parsed = JSON.parse(raw) as { slot?: unknown; url?: unknown; sizeBytes?: unknown; error?: unknown };
+		if (typeof parsed.slot === "string" && typeof parsed.url === "string") {
+			return {
+				slot: {
+					slot: parsed.slot,
+					url: parsed.url,
+					sizeBytes: typeof parsed.sizeBytes === "number" ? parsed.sizeBytes : 0,
+				},
+			};
+		}
+		return {
+			error:
+				typeof parsed.error === "string"
+					? parsed.error
+					: `the transfer server answered something unparseable: ${String(raw).slice(0, 120)}`,
+		};
+	} catch {
+		return { error: `the transfer server answered something unparseable: ${String(raw).slice(0, 120)}` };
 	}
 }
 
@@ -405,6 +434,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	// tap a filename until boot returns, and by then the target exists — or this device has no shell, which the file
 	// opener reports rather than swallowing.
 	let backend: TermuxRunCommandBackend | null = null;
+	/**
+	 * Termux itself, with no transport in front of it: the streamed fetch script's curl writes to the app's own
+	 * storage, which is inside no workspace root, so the workspace-bound backend is the wrong door for it.
+	 */
+	let rawFilesBackend: TermuxRunCommandBackend | null = null;
 	/** Kept alongside the backend so a debug probe can write under the same root the tools do. */
 	let workspaceRoot: string | null = null;
 	/** The loopback transfer route for the active workspace, or null when this target has none. */
@@ -465,9 +499,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// The two things only the app can do, handed to the RPCs that ask for them.
 		...(options.openExternal ? { openExternal: options.openExternal } : {}),
 		...(options.copyToClipboard ? { copyToClipboard: options.copyToClipboard } : {}),
-		// A tapped filename: fetch its bytes off the execution target over the same transport every tool call uses —
-		// so a distro's guest path and an SSH server's path both resolve — then hand them to the phone's viewer for
-		// their type. Nothing about the workspace's location survives the fetch; the viewer never sees a target path.
+		// A tapped filename: stream its bytes to one copy in the app's private storage — over a loopback slot for a
+		// Termux or distro workspace, over a streaming sftp fetch for a remote one — then close the session, which is
+		// what raises Android's default app for the type. Nothing about the workspace's location survives the transfer,
+		// and no ceiling sits between a tap and a viewer: the bytes go to disk as they arrive.
 		openFile: async (absolutePath: string): Promise<void> => {
 			const active = backend;
 			if (!active) {
@@ -475,22 +510,87 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 					`Cannot open ${absolutePath}: this host has no execution target, and files live on the target rather than in the app.`,
 				);
 			}
-			let bytes: Uint8Array;
-			try {
-				bytes = await active.readBytes(absolutePath, MAX_ATTACHMENT_BYTES);
-			} catch (error) {
-				throw new Error(
-					`Could not fetch ${absolutePath} (the ceiling for a tapped file is ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB): ${
-						error instanceof Error ? error.message : String(error)
-					}`,
-				);
+			const streams = options.bridge.attachmentStreams;
+			if (!streams) {
+				throw new Error(`Cannot open ${absolutePath}: this app build has no viewer hand-off.`);
 			}
 			const fileName = absolutePath.split("/").pop() || absolutePath;
-			await openAttachmentOnPhone(options.bridge, fileName, bytes, mimeForFileName(fileName));
+			const sessionId = `att-${Date.now()}-${++attachmentSessionCounter}`;
+			const began = parseSessionJson(streams.begin(sessionId, fileName, mimeForFileName(fileName)));
+			if (!began.dest) {
+				streams.abort(sessionId);
+				throw new Error(began.error ?? `Could not open ${fileName}`);
+			}
+			try {
+				if (active.profile.kind === "ssh") {
+					// A remote machine cannot dial the phone's loopback, so the app's own ssh session streams it.
+					const sftp = options.sftp;
+					if (!sftp?.fetch) {
+						throw new Error(`Cannot open ${absolutePath}: this build has no streaming sftp fetch.`);
+					}
+					await sftp.fetch(absolutePath, began.dest);
+				} else {
+					const raw = rawFilesBackend;
+					const sink = parseSinkJson(streams.sink(began.dest));
+					if (!raw || !sink.slot) {
+						throw new Error(
+							sink.error ?? `Cannot open ${absolutePath}: this build has no loopback transfer server.`,
+						);
+					}
+					// A distro's guest path means nothing outside its container; the script runs in raw Termux.
+					const source = bulkDestination(active.profile, absolutePath) ?? absolutePath;
+					const result = await raw.exec({
+						command: bulkFetchScript(sink.slot, source),
+						timeoutMs: FETCH_TIMEOUT_MS,
+					});
+					const frame = parseFrame(result.stdout);
+					if (!frame || frame.kind === "error") {
+						throw new Error(
+							transferFailureSentence(
+								frame?.kind === "error" ? frame.fields[0] : undefined,
+								`Fetching ${absolutePath}`,
+							),
+						);
+					}
+				}
+				const error = streams.end(sessionId);
+				if (error) {
+					throw new Error(error);
+				}
+			} catch (error) {
+				streams.abort(sessionId);
+				throw error;
+			}
 		},
-		// An image tap arrives as bytes the page already holds; the viewer hand-off is the one a filename ends at.
-		openAttachment: (fileName: string, data: Uint8Array, mime: string) =>
-			openAttachmentOnPhone(options.bridge, fileName, data, mime),
+		// An image tap arrives as base64 the page already holds; cut it on 4-char boundaries and push it in, ending at
+		// the same door a filename does — without a second encode of bytes the page already encoded once.
+		openImageData: async (fileName: string, mime: string, base64: string): Promise<void> => {
+			const streams = options.bridge.attachmentStreams;
+			if (!streams) {
+				throw new Error("This build cannot open images: the app build has no viewer hand-off.");
+			}
+			const sessionId = `att-${Date.now()}-${++attachmentSessionCounter}`;
+			const began = parseSessionJson(streams.begin(sessionId, fileName, mime));
+			if (!began.dest) {
+				streams.abort(sessionId);
+				throw new Error(began.error ?? `Could not open ${fileName}`);
+			}
+			try {
+				for (let offset = 0; offset < base64.length; offset += IMAGE_CHUNK_CHARS) {
+					const error = streams.push(sessionId, base64.slice(offset, offset + IMAGE_CHUNK_CHARS));
+					if (error) {
+						throw new Error(error);
+					}
+				}
+				const error = streams.end(sessionId);
+				if (error) {
+					throw new Error(error);
+				}
+			} catch (error) {
+				streams.abort(sessionId);
+				throw error;
+			}
+		},
 		// The `@` menu in the chat input lists this workspace through the same transport every tool call uses, so a
 		// mention resolves to a path the tools can actually open. Read lazily: the router exists before a workspace
 		// does, and until one is attached the menu says there is nothing to search rather than showing an empty tree.
@@ -552,6 +652,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// Bare Termux, no transport in front of it: a bulk transfer addresses a distro's container path, which means
 		// nothing once you are inside the chroot.
 		const rawTermux = new TermuxRunCommandBackend({ profile, channel: termuxChannel });
+		// The same raw door the bulk route runs on: a streamed fetch's curl writes to the app's own storage, which is
+		// inside no workspace root, and a distro's guest path means nothing once you are inside its chroot.
+		rawFilesBackend = rawTermux;
 		const targetChannel = createTargetChannel(termuxChannel, targetTransport);
 		/**
 		 * The workspace transport with no bulk route of its own: the runner a mover uses to finish its work. An SFTP write
@@ -775,7 +878,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				log("warn", `[mcp] dispose failed: ${String(error)}`);
 			}
 			await host.dispose();
-			for (const target of [backend]) {
+			for (const target of [backend, rawFilesBackend]) {
 				if (!target) {
 					continue;
 				}

@@ -152,6 +152,14 @@
 			receive: function () {
 				return parseSlot(native.openSlot("read"));
 			},
+			// The streaming direction: a slot whose pushed body lands on disk instead of in memory. Undefined on
+			// app builds from before the callback, and callers fall back to the buffered slot with its ceiling.
+			receiveTo:
+				typeof native.receiveAttachmentSink === "function"
+					? function (destPath) {
+							return parseSlot(native.receiveAttachmentSink(destPath));
+						}
+					: undefined,
 			takeText: function (slot) {
 				return native.takeSlotText(slot);
 			},
@@ -205,6 +213,11 @@
 		return {
 			read: function (path, maxBytes) {
 				return sftpCall({ op: "read", path: path, maxBytes: maxBytes });
+			},
+			// Stream a remote file straight into a phone path: no size ceiling, because the bytes never wait in
+			// memory as a whole. The patience here matches the fetch script's own curl budget on the other doors.
+			fetch: function (path, destPath) {
+				return sftpCall({ op: "fetch", path: path, destPath: destPath, timeoutMs: 31 * 60 * 1000 });
 			},
 			write: function (path, dataBase64) {
 				return sftpCall({ op: "write", path: path, dataBase64: dataBase64 });
@@ -1656,14 +1669,29 @@
 							}
 							native.postToWebView(json);
 						},
-						// A tapped attachment: bytes and MIME type cross here, Kotlin stores the file in the app's
-						// private storage and raises Android's default app for that type. The string back is the
-						// sentence to show when nothing took it; "" means a viewer did. An app build from before this
-						// callback leaves it undefined and the host says so instead of failing silently.
-						openAttachment:
-							typeof native.openAttachment === "function"
-								? function (dataBase64, fileName, mime) {
-										return native.openAttachment(dataBase64, fileName, mime);
+						// A tapped attachment, streamed: the host opens a session — which answers with the phone
+						// path the copy will live at — then pushes image chunks in or lets a transfer land on disk,
+						// and closes the session, which is what raises Android's default app for the type. An app
+						// build from before these callbacks leaves it undefined and the host says so instead of
+						// failing silently.
+						attachmentStreams:
+							typeof native.beginAttachmentStream === "function"
+								? {
+										begin: function (sessionId, fileName, mime) {
+											return native.beginAttachmentStream(sessionId, fileName, mime);
+										},
+										sink: function (destPath) {
+											return native.receiveAttachmentSink(destPath);
+										},
+										push: function (sessionId, dataBase64) {
+											return native.pushAttachmentChunk(sessionId, dataBase64);
+										},
+										end: function (sessionId) {
+											return native.endAttachmentStream(sessionId);
+										},
+										abort: function (sessionId) {
+											return native.abortAttachmentStream(sessionId);
+										},
 									}
 								: undefined,
 						log: function (level, message) {
