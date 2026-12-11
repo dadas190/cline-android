@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.ViewGroup
@@ -24,6 +25,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,7 +35,6 @@ import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.File
-import java.util.ArrayDeque
 import org.json.JSONObject
 
 /**
@@ -124,10 +125,32 @@ class MainActivity : AppCompatActivity() {
 		/**
 		 * Renderer deaths handled without a page loading successfully in between before [rebuildWebView] gives
 		 * up. A page that crashes its renderer on every load must not turn recovery into a reload loop; past the
-		 * cap the app stops rebuilding — the WebView keeps its grey screen as the visible signal, the log says
-		 * why, and the session in the host stays alive for the next launch.
+		 * cap the app stops rebuilding and shows [RendererCrashOverlay] instead — the grey screen this cap used
+		 * to leave on screen explained nothing, and the session in the host stays alive for the recovery screen's
+		 * button to restore.
 		 */
 		private const val MAX_RENDERER_REBUILDS = 4
+
+		/**
+		 * How long out of foreground before a resumed page gets probed (see [maybeProbeRenderer]). Short absence
+		 * — a permission dialog, a glance at another app — does not probe: the renderer that survived a moment
+		 * away is not worth a round trip, and a probe is only for the stretch long enough for a low-memory kill.
+		 */
+		private const val BACKGROUND_PROBE_MIN_AWAY_MS = 5_000L
+
+		/**
+		 * Per-round patience for the resume probe. A live renderer answers `document.readyState` essentially
+		 * instantly; one that has not answered in five seconds is either dead or so busy that the user would
+		 * call the page broken — and a second round gets a say before the app concludes death.
+		 */
+		private const val RENDERER_PROBE_TIMEOUT_MS = 5_000L
+
+		/**
+		 * The prefix every [ClineHostEngine] transfer-progress frame carries. [deliverFrame] peeks at it while the
+		 * page is not ready to decide whether to queue or drop; the engine writes `type` first, so a prefix check
+		 * is enough — and stays cheap on frames whose payload can be megabytes.
+		 */
+		private const val PROGRESS_FRAME_PREFIX = "{\"type\":\"cline_transfer_progress\""
 
 		/**
 		 * The phrase `javet-entry.ts` logs when the stored workspace cannot be run (a proot workspace with no distro,
@@ -240,21 +263,36 @@ class MainActivity : AppCompatActivity() {
 
 	/**
 	 * Renderer deaths handled back-to-back, reset by a page that finishes loading — see
-	 * [MAX_RENDERER_REBUILDS] for what the cap protects against.
+	 * [MAX_RENDERER_REBUILDS] for what the cap protects against, and [RendererCrashOverlay] for what the user gets
+	 * when the cap is reached.
 	 */
 	private var rendererRebuilds = 0
 
 	/** Back handling; enabled with [pageReady], because a half-loaded page cannot answer it. */
 	private var backCallback: OnBackPressedCallback? = null
 
-	/** Outbound frames produced while the page is still loading, in order. */
-	private val earlyFrames = ArrayDeque<String>()
+	/** Outbound frames produced while the page is still loading, in order, bounded so a dead page cannot balloon. */
+	private val earlyFrames = EarlyFrameQueue()
+
+	/** The container the WebView lives in; the recovery overlay covers the page inside it, not the window. */
+	private var rootLayout: FrameLayout? = null
+
+	/** The recovery screen shown once [MAX_RENDERER_REBUILDS] is exhausted; null while nothing is up. */
+	private var crashOverlay: RendererCrashOverlay? = null
+
+	/** `elapsedRealtime` of the last [onPause], for the resume renderer probe; 0 while the app was never away. */
+	private var backgroundedAtRealtime = 0L
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
 
+		// A container around the WebView so [RendererCrashOverlay] can cover the page without becoming the content
+		// view itself: a rebuild swaps the child, the container (and any overlay in it) stays put.
+		val container = FrameLayout(this)
 		val view = WebView(this)
-		setContentView(view)
+		container.addView(view)
+		setContentView(container)
+		rootLayout = container
 		view.setBackgroundColor(baseSurface)
 		webView = view
 
@@ -414,6 +452,8 @@ class MainActivity : AppCompatActivity() {
 				pageReady = true
 				// A page that loaded is a page that stayed up: the renderer-death counter starts over.
 				rendererRebuilds = 0
+				// Whatever was covering the page — the recovery screen, at most — comes off with it.
+				dismissCrashOverlay()
 				// The page can answer Back now (see [installBackNavigation]).
 				backCallback?.isEnabled = true
 				flushEarlyFrames()
@@ -447,25 +487,7 @@ class MainActivity : AppCompatActivity() {
 					// notify several. Nothing here owns that one.
 					return true
 				}
-				rendererRebuilds++
-				if (rendererRebuilds > MAX_RENDERER_REBUILDS) {
-					// Loud, and deliberately still handled: killing the process here would take the session
-					// with it over what is by now a page problem, not a process problem.
-					Log.e(
-						TAG,
-						"the renderer has died $rendererRebuilds times with no page loading in between; " +
-							"not rebuilding again",
-					)
-					return true
-				}
-				// Stop pushing frames into the dying document before the rebuild runs a loop-turn later:
-				// `deliverFrame` queues while `pageReady` is false, which is the safe path for a view whose
-				// renderer no longer exists.
-				pageReady = false
-				sparkleInPage = null
-				// Rebuild one loop-turn later rather than inside this callback: the WebView is mid-teardown
-				// here, and destroying it from this stack is unsafe on some WebView builds.
-				Handler(Looper.getMainLooper()).post { rebuildWebView() }
+				handleRendererDeath()
 				return true
 			}
 		}
@@ -519,6 +541,7 @@ class MainActivity : AppCompatActivity() {
 			return
 		}
 		val old = webView ?: return
+		val container = rootLayout ?: return
 		Log.i(TAG, "rebuilding the WebView; the host runtime stays up")
 		// Frames queued for the dead document are stale: the new page re-subscribes on boot and the host
 		// answers with fresh ones.
@@ -533,11 +556,74 @@ class MainActivity : AppCompatActivity() {
 		runCatching { old.destroy() }
 			.onFailure { Log.w(TAG, "destroying the dead WebView threw; continuing with the rebuild", it) }
 		val view = WebView(this)
-		setContentView(view)
+		// Swap the page inside the container rather than replacing the content view: the recovery overlay lives
+		// in the container too (see [showCrashOverlay]), and a rebuild that orphaned it would strand it off-screen.
+		container.removeAllViews()
+		container.addView(view)
 		view.setBackgroundColor(baseSurface)
 		webView = view
 		wireUpWebView(view)
 		view.loadUrl(ENTRY_URL)
+	}
+
+	/**
+	 * One renderer death, however it was learned about — the [WebViewClient.onRenderProcessGone] callback, or the
+	 * resume probe finding a page that never answers (see [maybeProbeRenderer]).
+	 *
+	 * The first [MAX_RENDERER_REBUILDS] deaths rebuild around the still-running host. Past the cap, rebuilding is
+	 * the problem and not the cure — each rebuild pulls the whole conversation state into a page that keeps dying,
+	 * which is the loop the cap exists to break — so the app stops rebuilding and shows [RendererCrashOverlay]
+	 * instead of leaving a screen that looks like a page that failed to load and says nothing about what happened.
+	 */
+	private fun handleRendererDeath() {
+		rendererRebuilds++
+		// Stop pushing frames into the dead document: `deliverFrame` queues while `pageReady` is false, which is
+		// the safe path for a view whose renderer no longer exists.
+		pageReady = false
+		sparkleInPage = null
+		if (rendererRebuilds > MAX_RENDERER_REBUILDS) {
+			// Loud, and deliberately still handled: killing the process here would take the session
+			// with it over what is by now a page problem, not a process problem.
+			Log.e(
+				TAG,
+				"the renderer has died $rendererRebuilds times with no page loading in between; " +
+					"showing the recovery screen instead of rebuilding again",
+			)
+			showCrashOverlay()
+			return
+		}
+		// Rebuild one loop-turn later rather than inside the death callback: the WebView is mid-teardown
+		// there, and destroying it from that stack is unsafe on some WebView builds.
+		Handler(Looper.getMainLooper()).post { rebuildWebView() }
+	}
+
+	/** Put the recovery screen over the page. Idempotent: a later death past the cap just leaves it up. */
+	private fun showCrashOverlay() {
+		val overlay = crashOverlay ?: RendererCrashOverlay(this).also { created ->
+			created.onReload = {
+				Log.i(TAG, "recovery screen: reloading the page on the user's tap")
+				// The tap is a deliberate retry, so the rebuild counter starts over: the page gets a fresh
+				// MAX_RENDERER_REBUILDS before the app gives up again.
+				rendererRebuilds = 0
+				dismissCrashOverlay()
+				Handler(Looper.getMainLooper()).post { rebuildWebView() }
+			}
+			crashOverlay = created
+		}
+		// A page that cannot render cannot answer Back either — the handler evaluates script in it — so Back
+		// leaves the app while the recovery screen is up, instead of pressing a key that appears dead.
+		backCallback?.isEnabled = false
+		if (overlay.parent == null) {
+			rootLayout?.addView(
+				overlay,
+				FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+			)
+		}
+	}
+
+	private fun dismissCrashOverlay() {
+		crashOverlay?.let { overlay -> rootLayout?.removeView(overlay) }
+		crashOverlay = null
 	}
 
 	/**
@@ -549,8 +635,88 @@ class MainActivity : AppCompatActivity() {
 	 */
 	override fun onResume() {
 		super.onResume()
+		// Resume the renderer's compositing before anything that reads the page — a paused WebView that gets
+		// probed or themed answers from a stale surface, which is its own kind of grey screen.
+		webView?.onResume()
 		webView?.setBackgroundColor(baseSurface)
 		syncSparkle()
+		maybeProbeRenderer()
+	}
+
+	override fun onPause() {
+		// A WebView left compositing in the background is low-memory-kill bait — the renderer is exactly the
+		// process a memory-pressure kill takes — and some WebView builds come back from a backgrounded stretch
+		// with a stale surface: the grey screen this pairing exists to prevent. Both directions are the documented
+		// contract; the timestamp is what tells [maybeProbeRenderer] the app was away long enough for the renderer
+		// to have been killed underneath it.
+		webView?.onPause()
+		backgroundedAtRealtime = SystemClock.elapsedRealtime()
+		super.onPause()
+	}
+
+	/**
+	 * Probe a page the app comes back to after being away.
+	 *
+	 * [WebViewClient.onRenderProcessGone] is the normal way to learn the renderer died — but a kill that lands while
+	 * the app is frozen or torn down in the background can leave the page dead with the callback delayed past
+	 * delivery, or never delivered at all, and nothing else ever asks the page whether it is alive. Coming back to a
+	 * grey screen with no explanation is what that looks like from the outside, so a resume after
+	 * [BACKGROUND_PROBE_MIN_AWAY_MS] asks the page a question and rebuilds when it does not answer.
+	 *
+	 * Two rounds before declaring death: a renderer that is merely busy — restoring a huge transcript, say — answers
+	 * late rather than never, and rebuilding a page that was about to paint is its own kind of grey screen.
+	 */
+	private fun maybeProbeRenderer() {
+		val view = webView ?: return
+		// Mid-rebuild, or already known dead and waiting on a rebuild: nothing here to probe.
+		if (!pageReady) {
+			return
+		}
+		val away = if (backgroundedAtRealtime > 0) SystemClock.elapsedRealtime() - backgroundedAtRealtime else 0L
+		backgroundedAtRealtime = 0L
+		if (away < BACKGROUND_PROBE_MIN_AWAY_MS) {
+			return
+		}
+		Log.i(TAG, "back after ~${away / 1000}s away; probing the renderer before trusting the page")
+		probeRenderer(view, round = 1)
+	}
+
+	private fun probeRenderer(view: WebView, round: Int) {
+		if (webView !== view || isFinishing || isDestroyed || !pageReady) {
+			return
+		}
+		val answered = booleanArrayOf(false)
+		try {
+			view.evaluateJavascript("document.readyState") { answered[0] = true }
+		} catch (error: Exception) {
+			// A destroyed or detached view throws here; a dead renderer usually just never calls back.
+			Log.w(TAG, "renderer probe round $round threw; the page is not answering", error)
+			onProbeFailed(view, round)
+			return
+		}
+		Handler(Looper.getMainLooper()).postDelayed({
+			if (webView !== view || isFinishing || isDestroyed) {
+				return@postDelayed
+			}
+			if (answered[0]) {
+				Log.i(TAG, "renderer probe round $round: the page is alive after backgrounding")
+				return@postDelayed
+			}
+			Log.w(TAG, "renderer probe round $round: no answer within ${RENDERER_PROBE_TIMEOUT_MS}ms")
+			onProbeFailed(view, round)
+		}, RENDERER_PROBE_TIMEOUT_MS)
+	}
+
+	private fun onProbeFailed(view: WebView, round: Int) {
+		if (webView !== view || isFinishing || isDestroyed || !pageReady) {
+			return
+		}
+		if (round < 2) {
+			probeRenderer(view, round + 1)
+			return
+		}
+		Log.w(TAG, "the page did not answer two probes; rebuilding it around the running host")
+		handleRendererDeath()
 	}
 
 	/** The theme currently in the page, or null while nothing has been sent. Keeps [syncSparkle] from re-sending on every resume. */
@@ -773,6 +939,14 @@ class MainActivity : AppCompatActivity() {
 
 	private fun deliverFrame(json: String) {
 		if (!pageReady) {
+			// Transfer progress is the one frame kind whose whole value is being current: a page that is not
+			// ready cannot show it, and the transfer's own completion rides on the frames that follow. Dropping
+			// beats queueing — a backlog of stale percentages is worse than none. (`ClineHostEngine` writes
+			// `type` first, so the prefix check is enough and stays O(prefix) on frames of any size.)
+			if (json.startsWith(PROGRESS_FRAME_PREFIX)) {
+				Log.d(TAG, "frame dropped (transfer progress), page not ready")
+				return
+			}
 			earlyFrames.add(json)
 			Log.d(TAG, "frame queued (${json.length} chars), page not ready")
 			return
@@ -783,7 +957,12 @@ class MainActivity : AppCompatActivity() {
 
 	private fun flushEarlyFrames() {
 		val view = webView ?: return
-		while (earlyFrames.isNotEmpty()) {
+		if (earlyFrames.droppedCount > 0) {
+			// Worth a line: a queue that shed frames was holding them for a page that was not reading them,
+			// which is the same memory pressure that kills renderers.
+			Log.w(TAG, "flushed ${earlyFrames.size} early frames after dropping ${earlyFrames.droppedCount}")
+		}
+		while (!earlyFrames.isEmpty) {
 			view.evaluateJavascript(
 				"window.__clineDeliverFrame(${JSONObject.quote(earlyFrames.removeFirst())});",
 				null,
