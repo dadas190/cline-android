@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { registerBootServices, type HostBridge } from "../src/rpc/boot-services";
 import { RpcRouter } from "../src/rpc/router";
 import type { HostInbound, HostOutbound } from "../src/protocol";
+import type { AgentClient, AgentEvent, StartTaskInput } from "../src/agent/agent-client";
+import type { HostClineMessage } from "../src/agent/display-mapping";
 import type { ClineAccountBridge, HostAuthUser } from "../src/rpc/services/account-service";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -616,5 +618,89 @@ describe("boot services: a completed sign-in ends onboarding", () => {
 		expect(states[states.length - 1]).toEqual({ user: APPROVED });
 		await cancel(router, "auth-1");
 		await auth;
+	});
+});
+
+/* ---------------------------------------------------------------------------
+ * SlashService/condense — the manual compaction button
+ *
+ * The webview's `/compact` (alias `/smol`) and the task header's compact button send this RPC; before
+ * the handler existed it answered "No handler for SlashService/condense" and the page only console-logged
+ * it, so compaction read as a dead button on the phone. The adapter owns the compaction itself (and its
+ * refusal rows); this seam only has to resolve the target the way `SdkCompactionCoordinator` does.
+ * ------------------------------------------------------------------------- */
+
+/** The smallest agent the condense handler can drive. */
+class CompactionFakeAgent implements AgentClient {
+	compacted: Array<string | undefined> = [];
+	liveSessionId: string | null = null;
+	failCompact = false;
+
+	async startTask(_input: StartTaskInput): Promise<string> {
+		this.liveSessionId = "sess-1";
+		return this.liveSessionId;
+	}
+	currentSessionId(): string | null {
+		return this.liveSessionId;
+	}
+	async sendInput(): Promise<void> {}
+	async abortTask(): Promise<void> {}
+	async stopTask(): Promise<void> {}
+	subscribe(_listener: (event: AgentEvent) => void): () => void {
+		return () => {};
+	}
+	async readSessionTranscript(): Promise<readonly HostClineMessage[]> {
+		return [];
+	}
+	async compactConversation(targetSessionId?: string): Promise<void> {
+		if (this.failCompact) {
+			throw new Error("compaction exploded");
+		}
+		this.compacted.push(targetSessionId);
+	}
+}
+
+describe("boot services: SlashService/condense", () => {
+	it("compacts the live session when that is what is on screen", async () => {
+		const { router, bridge } = setup();
+		const agent = new CompactionFakeAgent();
+		bridge.attachAgent(agent);
+
+		await call(router, "SlashService", "condense");
+
+		expect(agent.compacted).toEqual([undefined]);
+	});
+
+	it("prefers the stored conversation opened from history over the live session id", async () => {
+		const { router, bridge } = setup();
+		const agent = new CompactionFakeAgent();
+		bridge.attachAgent(agent);
+		// Opening a task from history records it as the conversation on screen; the adapter's live id can
+		// still name the *previous* conversation, so the stored one must win — the desktop's order too.
+		await call(router, "TaskService", "showTaskWithId", { value: "stored-9" });
+
+		await call(router, "SlashService", "condense");
+
+		expect(agent.compacted).toEqual(["stored-9"]);
+	});
+
+	it("answers an error frame when the agent cannot compact at all", async () => {
+		const { router, frames } = setup();
+
+		await call(router, "SlashService", "condense");
+
+		// No agent attached: the page shows the error rather than a silent no-op.
+		expect(frames[0]?.grpc_response.error).toContain("SlashService/condense");
+	});
+
+	it("surfaces a compaction that exploded as an error frame, not a hang", async () => {
+		const { router, frames, bridge } = setup();
+		const agent = new CompactionFakeAgent();
+		agent.failCompact = true;
+		bridge.attachAgent(agent);
+
+		await call(router, "SlashService", "condense");
+
+		expect(frames[0]?.grpc_response.error).toContain("compaction exploded");
 	});
 });

@@ -263,9 +263,11 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 	},
 	{
 		reason:
-			"`/condense` drives the classic runtime's context manager; the SDK adapter owns compaction and exposes no " +
-			"slash backend. `reportBug` bundles diagnostics and opens an issue under the account.",
-		methods: ["SlashService.condense", "SlashService.reportBug"],
+			"`reportBug` bundles diagnostics and opens an issue under the account. `/condense` is answered now: " +
+			"manual compaction runs through the core bundle's runner and reports through `say: \"compaction\"` rows " +
+			"(`SlashService/condense` in `rpc/boot-services.ts`, `AgentClient.compactConversation` in " +
+			"`agent/cline-core-adapter.ts`).",
+		methods: ["SlashService.reportBug"],
 	},
 	{
 		reason:

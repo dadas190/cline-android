@@ -13,7 +13,7 @@ import { AskCoordinator } from "../agent/approvals";
 import { PartialMessageBus } from "../agent/partial-bus";
 import { partialMessageWire } from "../agent/partial-wire";
 import { isToolAutoApproved } from "../agent/auto-approve";
-import type { AgentClient } from "../agent/agent-client";
+import { NoAgentError, type AgentClient } from "../agent/agent-client";
 import {
 	apiConfigurationForWebview,
 	mergeProviderSelection,
@@ -299,6 +299,34 @@ export function registerBootServices(
 	// Opening the list re-reads it, so a task finished while another screen was up is there by the time the
 	// user looks for it. (Sessions persist on their own; this host keeps no second copy of the list.)
 	events.subscribe("historyButtonClicked", () => refreshHistory());
+
+	/* The task header's compact button and the `/compact` (alias `/smol`) slash command: manual context
+	 * compaction. The webview intercepts the slash command and sends `SlashService/condense`; before this
+	 * handler existed the tap answered "No handler for SlashService/condense" and the page only console-logged
+	 * it, so compaction read as a dead button on the phone.
+	 *
+	 * Target resolution mirrors the desktop coordinator (`SdkCompactionCoordinator.compactTask`): the stored
+	 * conversation the user opened from history wins when one is on screen — the adapter's live session id can
+	 * still name the *previous* conversation in that case — and the live session is what gets compacted
+	 * otherwise. The adapter owns the refusal messages ("Cannot compact while a response is in progress",
+	 * "No messages to compact", …) exactly as the desktop's do, and reports progress through `say:
+	 * "compaction"` divider rows; the RPC itself resolves (a failed compaction is a row, not an error frame,
+	 * which is also what the desktop does).
+	 */
+	router.registerUnary("SlashService", "condense", async () => {
+		const current = agent;
+		if (!current) {
+			throw new NoAgentError("SlashService/condense");
+		}
+		if (!current.compactConversation) {
+			// The SDK adapter always implements it; an agent without the method gets the desktop's
+			// "not supported" sentence rather than a silent no-op.
+			throw new Error("This build cannot compact: the attached agent exposes no compaction support.");
+		}
+		const target = viewed.storedSessionId ?? current.currentSessionId?.() ?? undefined;
+		await current.compactConversation(target);
+		return {};
+	});
 
 	// Streaming text/reasoning rides its own channel, the way the desktop host sends it: one row per
 	// update instead of a re-serialized transcript inside every state snapshot (measured on device, that

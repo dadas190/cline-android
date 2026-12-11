@@ -87,9 +87,22 @@ describe("boot.js -> startHost options", () => {
 			"mcpSettingsPath",
 			"providerListings",
 			"applyPatch",
+			"manualCompaction",
 		]) {
 			expect(declared.has(key), `HostStartOptions no longer declares "${key}"`).toBe(true);
 		}
+	});
+
+	it("pairs the core bundle's compaction runner with the option the adapter reads", () => {
+		// Manual `/compact` crosses the same bundle seam as `apply_patch`: the SDK's manual-mode compaction
+		// lives in cline-core.cjs (`compactSessionMessages`), and the host bundle's adapter can only reach it
+		// through `HostStartOptions.manualCompaction`. Get either name wrong and nothing fails loudly — the
+		// compact button just answers the desktop's "not supported by this runtime" info row forever.
+		expect(bootSource).toContain("core.compactSessionMessages");
+		expect(bootSource).toMatch(/manualCompaction: core\.compactSessionMessages/);
+		expect(coreSource).toMatch(/export async function compactSessionMessages\(/);
+		expect(entrySource).toMatch(/manualCompaction\?: ManualCompactionPort;/);
+		expect(entrySource).toMatch(/manualCompaction: options\.manualCompaction/);
 	});
 
 	it("hands the auto-approval writer to the entry point, not just a local function", () => {

@@ -23,7 +23,7 @@ import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "
 import type { ClineAccountBridge } from "./rpc/services/account-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
-import type { ClineCoreLike } from "./agent/cline-core-adapter";
+import type { ClineCoreLike, ManualCompactionPort } from "./agent/cline-core-adapter";
 import type { TurnPhase } from "./agent/turn-tracker";
 import {
 	buildTurnConfig,
@@ -138,6 +138,13 @@ export interface HostStartOptions {
 	 * task RPCs from a clear error into a real agent turn.
 	 */
 	newCore?: (options: CoreCreateOptions) => Promise<ClineCoreLike>;
+	/**
+	 * The core bundle's manual compaction runner (`compactSessionMessages` in `core-entry.ts`, which
+	 * mirrors `apps/vscode/src/sdk/sdk-compaction.ts`), for `/compact` and the task header's compact
+	 * button. Without it `SlashService/condense` still answers — with the desktop's "Compaction is not
+	 * supported by this runtime yet" info row — instead of compacting.
+	 */
+	manualCompaction?: ManualCompactionPort;
 	/** Provider / model selection for each turn, read from app settings. */
 	buildConfig?: (userMessage?: string) => Record<string, unknown>;
 	/**
@@ -611,6 +618,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				bridge: host.bridge,
 				executors,
 				buildConfig: turnConfig ?? (() => ({})),
+				// Manual `/compact` through the same core bundle the turns come from; without it the
+				// RPC answers the desktop's "not supported" info row instead of compacting.
+				...(options.manualCompaction ? { manualCompaction: options.manualCompaction } : {}),
 				// The first turn waits up to 2.5s for boot's MCP connects so its session is not built from a tool cache that is
 				// still empty; later turns return at once, and an unreachable server costs one capped wait instead of slowing
 				// every message. Measured on device: a reachable server settles well inside this (initialize→tools/list ≈ 0.7s).

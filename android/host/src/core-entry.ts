@@ -20,6 +20,8 @@ import {
 	ClineCore,
 	completeClineDeviceAuth,
 	createApplyPatchExecutor,
+	createContextCompactionPrepareTurn,
+	createSessionCompactionState,
 	getClineDefaultSystemPrompt,
 	fetchClineRecommendedModels,
 	getProviderAuthStorageId,
@@ -28,8 +30,15 @@ import {
 	saveLocalProviderOAuthCredentials,
 	startClineDeviceAuth,
 	type AgentToolContext,
+	type CoreSessionConfig,
 } from "@cline/core";
-import { getProvider, getProviderIds, resolveProviderUsageCostDisplay } from "@cline/llms";
+import {
+	getProvider,
+	getProviderIds,
+	resolveProviderUsageCostDisplay,
+	type Message as SdkMessage,
+	type ModelInfo as SdkModelInfo,
+} from "@cline/llms";
 import { getClineEnvironmentConfig, isChatCompatibleModel } from "@cline/shared";
 import type { HostProviderListing } from "./rpc/services/models-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
@@ -630,3 +639,138 @@ function text(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+/* ---------------------------------------------------------------------------
+ * Manual context compaction (`/compact`, the task header's compact button)
+ *
+ * The phone half of the desktop's `compactSessionMessages`
+ * (`apps/vscode/src/sdk/sdk-compaction.ts`), which mirrors the CLI's
+ * `compactInteractiveMessages`: it builds a manual-mode compaction `prepareTurn` via the SDK's
+ * `createContextCompactionPrepareTurn` and runs it against a session transcript, returning the
+ * compacted working-context sidecar state.
+ *
+ * This lives in the core bundle because the SDK is not a dependency of the host bundle; `boot.js`
+ * hands it to `startHost({ manualCompaction })`, and the adapter
+ * (`agent/cline-core-adapter.ts`, `compactConversation`) persists the sidecar through
+ * `ClineCore.updateSessionCompactionState` without replacing the canonical transcript — so the
+ * active session and later resumes use the compacted working context while saved messages remain
+ * intact. Keyed to `HostStartOptions.manualCompaction` / `ManualCompactionPort`: an unknown key is
+ * dropped without a word, and manual compaction quietly goes back to answering "not supported".
+ * ------------------------------------------------------------------------- */
+
+/**
+ * When the active model does not declare a context window, fall back to a conservative input
+ * budget so manual compaction still has a target to shrink toward. Matches the CLI's
+ * FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS and the desktop's copy of it.
+ */
+const FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS = 64_000;
+
+/** The runner's input, as the host's compaction port supplies it (`ManualCompactionInput`). */
+export interface HostCompactSessionInput {
+	/**
+	 * The per-turn config `buildTurnConfig` produces: provider credentials, model id, and the
+	 * compaction opinion (which carries no `enabled: true` when auto-condense is off — the runner
+	 * force-enables below, because a manual request is the user explicitly asking for it).
+	 */
+	config: Record<string, unknown>;
+	/** The session being compacted: telemetry keying and the sidecar's conversation id. */
+	sessionId: string;
+	/** The session's canonical (model-facing) messages, from `readMessages`. */
+	messages: readonly unknown[];
+	/** Receives the SDK's compaction status notices so the caller can drive the divider row. */
+	emitStatusNotice?: (message: string, metadata?: Record<string, unknown>) => void;
+}
+
+export interface HostCompactSessionResult {
+	/** False when there was nothing to compact or the strategy declined. */
+	compacted: boolean;
+	/** The compacted working-context messages (the originals when nothing was compacted). */
+	messages: readonly unknown[];
+	/** The `SessionCompactionState` to persist; absent when nothing was compacted. */
+	compactionState?: unknown;
+}
+
+/**
+ * Run a manual context compaction over the supplied messages.
+ *
+ * Returns `{ compacted: false }` (with the original messages) when there is nothing to compact or
+ * the configured strategy declines to compact — the host turns that into a "skipped" divider.
+ */
+export async function compactSessionMessages(input: HostCompactSessionInput): Promise<HostCompactSessionResult> {
+	if (input.messages.length === 0) {
+		return { compacted: false, messages: input.messages };
+	}
+
+	// The turn config carries the same keys the desktop's session config builder produces for this
+	// call. Cast rather than re-derive: the host bundle's `buildTurnConfig` output is
+	// `Record<string, unknown>` by design, and every field below is optional at the SDK's edge.
+	const config = input.config as unknown as Pick<
+		CoreSessionConfig,
+		"providerConfig" | "providerId" | "modelId" | "knownModels" | "compaction" | "logger" | "telemetry"
+	>;
+	const modelInfo: SdkModelInfo | undefined = config.knownModels?.[config.modelId];
+	const compactionModelInfo: SdkModelInfo = modelInfo
+		? {
+				...modelInfo,
+				id: modelInfo.id ?? config.modelId,
+			}
+		: {
+				id: config.modelId,
+				maxInputTokens: FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS,
+			};
+
+	const compact = createContextCompactionPrepareTurn(
+		{
+			providerConfig: config.providerConfig,
+			providerId: config.providerId,
+			modelId: config.modelId,
+			// Force-enable compaction for this manual request even when auto-condense is off — the
+			// user explicitly asked for it. The strategy rides along when the turn config carried one.
+			compaction: {
+				...config.compaction,
+				enabled: true,
+			},
+			logger: config.logger,
+			// Forward telemetry + sessionId so manual compactions emit
+			// `task.compaction_executed` / `task.compaction_skipped` events, matching the CLI, the
+			// desktop, and auto-compaction.
+			telemetry: config.telemetry,
+			sessionId: input.sessionId,
+		},
+		{ mode: "manual" },
+	);
+	if (!compact) {
+		console.warn("[core-compaction] Compaction prepareTurn unavailable; skipping manual compaction");
+		return { compacted: false, messages: input.messages };
+	}
+
+	const result = await compact({
+		agentId: "cline-android",
+		conversationId: input.sessionId,
+		parentAgentId: null,
+		iteration: 0,
+		messages: input.messages as SdkMessage[],
+		apiMessages: input.messages as SdkMessage[],
+		abortSignal: new AbortController().signal,
+		systemPrompt: "",
+		tools: [],
+		model: {
+			id: config.modelId,
+			provider: config.providerId,
+			info: compactionModelInfo,
+		},
+		emitStatusNotice: input.emitStatusNotice,
+	});
+	if (!result) {
+		return { compacted: false, messages: input.messages };
+	}
+	return {
+		compacted: true,
+		messages: result.messages,
+		compactionState: createSessionCompactionState({
+			sourceMessages: input.messages as SdkMessage[],
+			compactedMessages: result.messages,
+			conversationId: input.sessionId,
+			systemPrompt: result.systemPrompt,
+		}),
+	};
+}

@@ -1724,6 +1724,15 @@
 					// Supplied when the APK carries cline-core.cjs (see loadCoreBundle above); with none,
 					// task RPCs answer "no agent client attached" and nothing else changes.
 					newCore: core ? core.newCore : undefined,
+					/* Manual context compaction (`/compact`, the task header's compact button): the SDK's
+					 * manual-mode compaction runner from the core bundle, keyed to `HostStartOptions.manualCompaction`
+					 * in javet-entry.ts. With no bundle — or one older than this feature — `SlashService/condense`
+					 * still answers, with the desktop's "Compaction is not supported by this runtime yet" info row,
+					 * instead of failing silently.
+					 */
+					...(core && typeof core.compactSessionMessages === "function"
+						? { manualCompaction: core.compactSessionMessages }
+						: {}),
 					// The provider picker lists whatever the SDK registry inside that bundle knows. With no bundle the
 					// host answers an empty list, and the page says "no providers" instead of showing a blank dropdown.
 					...(core && typeof core.listProviderListings === "function"

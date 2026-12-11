@@ -17,6 +17,18 @@
 
 import { primaryWorkspaceRoot, type HostStateStore } from "../rpc/host-state";
 import {
+	COMPACTION_FAILURE_MESSAGE,
+	COMPACTION_NO_MESSAGES_MESSAGE,
+	COMPACTION_NO_TASK_MESSAGE,
+	COMPACTION_TURN_RUNNING_MESSAGE,
+	COMPACTION_UNSUPPORTED_MESSAGE,
+	buildCompactionRow,
+	buildInfoRow,
+	isInternalStatusNotice,
+	parseCompactionNoticeMetadata,
+	type HostCompactionInfo,
+} from "./compaction-rows";
+import {
 	displayUserText,
 	projectDisplayMessages,
 	retagCompletionRows,
@@ -109,6 +121,18 @@ export interface ClineCoreLike {
 	delete?(sessionId: string): unknown;
 	/** `ClineCore.update` (`RuntimeHost.updateSession`) — the metadata slice this host writes. */
 	update?(sessionId: string, updates: { metadata?: Record<string, unknown> | null }): unknown;
+	/**
+	 * `ClineCore.updateSessionCompactionState` — persists a session's compacted working-context
+	 * sidecar. Works for a live session and for a stored one the runtime is not holding
+	 * (`LocalRuntimeHost.updateSessionCompactionState`'s non-active path), which is what lets
+	 * manual compaction run against a conversation opened from history without resuming it.
+	 *
+	 * `state` is the SDK's `SessionCompactionState` — a zod-inferred type this package cannot
+	 * name without the dependency, and deliberately opaque here: the adapter only ever hands
+	 * back what the compaction runner produced. Typed `any` so the real method stays assignable
+	 * to the port (`check:sdk-conformance` is what proves it).
+	 */
+	updateSessionCompactionState?(sessionId: string, state: any): Promise<{ updated: boolean } | undefined>;
 }
 
 /**
@@ -123,6 +147,39 @@ function updateReportedSuccess(result: unknown): boolean {
 	}
 	return true;
 }
+
+/**
+ * Manual compaction runner, from the core bundle (`compactSessionMessages` in `core-entry.ts`,
+ * which mirrors `apps/vscode/src/sdk/sdk-compaction.ts`). The host bundle cannot import the SDK,
+ * so the manual `/compact` path crosses this port: the adapter supplies the session's transcript
+ * and the per-turn config, the runner builds the SDK's manual-mode compaction `prepareTurn` and
+ * answers with the compacted messages plus the working-context sidecar state to persist.
+ */
+export interface ManualCompactionInput {
+	/** The per-turn config `buildConfig` produces (provider credentials, model id, compaction opinion, …). */
+	config: Record<string, unknown>;
+	/** The session being compacted — telemetry keying and the sidecar's conversation id. */
+	sessionId: string;
+	/** The session's canonical (model-facing) messages, from `readMessages`. */
+	messages: readonly unknown[];
+	/**
+	 * Receives the SDK's compaction status notices (started/completed/skipped with token +
+	 * message counters) so the caller can drive the divider row, exactly as the desktop
+	 * coordinator does.
+	 */
+	emitStatusNotice?: (message: string, metadata?: Record<string, unknown>) => void;
+}
+
+export interface ManualCompactionResult {
+	/** False when there was nothing to compact or the strategy declined. */
+	compacted: boolean;
+	/** The compacted working-context messages. */
+	messages: readonly unknown[];
+	/** The `SessionCompactionState` to persist through `updateSessionCompactionState`. */
+	compactionState?: unknown;
+}
+
+export type ManualCompactionPort = (input: ManualCompactionInput) => Promise<ManualCompactionResult>;
 
 export interface ClineCoreAgentOptions {
 	core: ClineCoreLike;
@@ -171,6 +228,12 @@ export interface ClineCoreAgentOptions {
 	 * webview has subscribed.
 	 */
 	publishPartial?: (rows: readonly HostClineMessage[]) => number;
+	/**
+	 * The core bundle's manual compaction runner. Omit it — or omit a core that cannot read a
+	 * transcript or persist the sidecar — and `compactConversation` answers the desktop's
+	 * "Compaction is not supported by this runtime yet" info row instead of compacting.
+	 */
+	manualCompaction?: ManualCompactionPort;
 }
 
 export interface ClineCoreAgent extends AgentClient {
@@ -282,6 +345,28 @@ function isSameParagraph(a: string | undefined, b: string | undefined): boolean 
 	return a === b || a.startsWith(b) || b.startsWith(a);
 }
 
+/**
+ * The inner `AgentEvent` of an `agent_event` envelope when it is of the given `type`.
+ *
+ * `toHostEvent` only maps streaming content; the events the host acts on beyond that arrive
+ * through here. Three matter for compaction parity (the desktop's message translator acts on
+ * the same three): `notice` — status notices whose metadata carries compaction progress — and
+ * the turn's terminal `done`/`error`, which close a compaction divider left dangling by an
+ * abort. `payload.event` is the `@cline/shared` AgentEvent; `payload.sessionId` is already
+ * fenced by the caller.
+ */
+export function innerAgentEventOfType(
+	envelope: CoreSessionEventLike | undefined,
+	type: string,
+): Record<string, unknown> | undefined {
+	if (envelope?.type !== "agent_event") {
+		return undefined;
+	}
+	const payload = asRecord(envelope.payload);
+	const inner = payload ? asRecord(payload.event) : undefined;
+	return inner && inner.type === type ? inner : undefined;
+}
+
 /** The fresher of the two: keep the projected row's identity, take the longer text. */
 function longerRow(projected: HostClineMessage, streaming: HostClineMessage): HostClineMessage {
 	const projectedText = projected.text ?? "";
@@ -385,6 +470,27 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	/** The row promoted for the turn in flight; a new turn starts the search over. */
 	let promotedFinalTsThisTurn: number | undefined;
 
+	/**
+	 * Rows the host minted from runtime events rather than from the transcript: compaction
+	 * dividers, and the info rows every other status notice falls through to (the desktop
+	 * translator's `case "notice"`). The projection is rebuilt from the SDK on every refresh
+	 * and knows nothing about them, so they live here and `composeMessages` appends them —
+	 * the same contract as `interactions.hostRows()`, for rows that report what the loop did
+	 * rather than what it is asking.
+	 */
+	let eventRows: HostClineMessage[] = [];
+	/**
+	 * The open (still `started`) compaction divider's `ts`, so the terminal notice replaces
+	 * that exact row instead of appending a second one — `openCompactionTs` in the desktop
+	 * translator, deliberately not cleared by anything but a terminal notice or a turn end.
+	 */
+	let openCompactionTs: number | undefined;
+	/**
+	 * A manual compaction is running. Two `/compact` taps (or a tap mid-compaction) must not
+	 * race: the desktop coordinator drops the second with a log line (`compactInFlight`).
+	 */
+	let compactInFlight = false;
+
 	/** Forget everything about the conversation being shown; the next one starts from nothing. */
 	const forgetTranscript = (): void => {
 		lastProjected = [];
@@ -392,6 +498,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		streamedRows.length = 0;
 		finalRowRetags = new Map();
 		promotedFinalTsThisTurn = undefined;
+		// Compaction dividers and notice info rows belong to the conversation being left: a
+		// fresh task must not inherit the last one's "Context compacted" row.
+		eventRows = [];
+		openCompactionTs = undefined;
 		// The next conversation's snapshot must reach the screen even if its rows happen to compose to
 		// what the last one published (`snapshotSignature` is the only thing gating a patch).
 		lastSnapshotSignature = "";
@@ -566,7 +676,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// prompt row and a refresh never clears it (see `doRefresh`), so this only holds before any task at
 		// all. Host rows (a pending approval) aren't ordered relative to the transcript, so those go out.
 		if (projected.length === 0) {
-			return retagCompletionRows([...closedRows, ...hostRows], finalRowRetags);
+			return retagCompletionRows([...closedRows, ...eventRows, ...hostRows], finalRowRetags);
 		}
 		const out: HostClineMessage[] = [...projected];
 		for (const row of partial.current()) {
@@ -580,6 +690,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// Rows closing for good ride along with the snapshot that noticed them. The replica keys on `ts`, so
 		// this updates the copy already on screen in place rather than appending a second one.
 		for (const row of closedRows) {
+			if (!out.some((existing) => existing.ts === row.ts)) {
+				out.push(row);
+			}
+		}
+		// Event-minted rows (compaction dividers, notice info rows) follow the transcript rows read so
+		// far: they report work the loop did, and their wall-clock `ts` keeps them below anything the
+		// transcript mints afterwards. The webview keys on `ts` and never moves a row it has already
+		// placed, so the snapshot's order only decides where a *new* row first lands — which here is
+		// always at the bottom, exactly where the event happened.
+		for (const row of eventRows) {
 			if (!out.some((existing) => existing.ts === row.ts)) {
 				out.push(row);
 			}
@@ -616,6 +736,96 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		return out;
 	};
 	let lastSnapshotSignature = "";
+
+	/* ---- Event-minted rows: compaction dividers and notice info rows ------------------------
+	 *
+	 * The desktop mints these inside its message translator as session events arrive
+	 * (`message-translator.ts`, `case "notice"` / `finalizeDanglingCompaction`). The projection
+	 * here is rebuilt from the SDK on every refresh and cannot carry them, so the adapter keeps
+	 * them itself and publishes the moment one changes: a compaction's whole point is that its
+	 * progress is visible *while* it runs, and the next coalesced refresh is not soon enough.
+	 */
+
+	/** Insert or replace an event row by `ts` (an in-place compaction update), newest last, capped. */
+	const putEventRow = (row: HostClineMessage): void => {
+		const existing = eventRows.findIndex((candidate) => candidate.ts === row.ts);
+		if (existing >= 0) {
+			eventRows[existing] = row;
+		} else {
+			eventRows.push(row);
+		}
+		if (eventRows.length > 128) {
+			eventRows.splice(0, eventRows.length - 128);
+		}
+	};
+
+	/** Publish the composed transcript with the event rows; same signature gate a refresh uses. */
+	const publishEventRows = (): void => {
+		const composed = composeMessages(lastProjected);
+		const signature = snapshotSignature(composed);
+		if (signature === lastSnapshotSignature) {
+			return;
+		}
+		lastSnapshotSignature = signature;
+		store.patch({ clineMessages: composed });
+	};
+
+	/** One of the desktop coordinator's refusal/failure sentences, as an info row. */
+	const pushInfoRow = (text: string): void => {
+		putEventRow(buildInfoRow(text, nextTs()));
+		publishEventRows();
+	};
+
+	/** Take (and clear) the open compaction divider's `ts` — the translator's `takeOpenCompactionTs`. */
+	const takeOpenCompactionTs = (): number | undefined => {
+		const ts = openCompactionTs;
+		openCompactionTs = undefined;
+		return ts;
+	};
+
+	/**
+	 * Close a still-open compaction divider when the turn ends without its terminal notice (a
+	 * mid-compaction abort or error) — the desktop's `finalizeDanglingCompaction`. The mode is
+	 * "auto": only the turn-driven compaction can dangle across a turn boundary this way; the
+	 * manual one finalizes its own row inside `compactConversation`.
+	 */
+	const finalizeOpenCompaction = (status: "cancelled" | "failed"): void => {
+		const ts = takeOpenCompactionTs();
+		if (ts === undefined) {
+			return;
+		}
+		putEventRow(buildCompactionRow({ status, mode: "auto" }, ts));
+		publishEventRows();
+	};
+
+	/**
+	 * One status notice in, zero or more rows out — the desktop translator's `case "notice"`
+	 * verbatim: a compaction notice becomes a divider row updated in place (the open one keeps
+	 * its `ts`), the known-internal diagnostic is dropped, and every other notice — status or
+	 * not — falls through to an info row so nothing vanishes silently.
+	 */
+	const handleStatusNotice = (inner: Record<string, unknown>): void => {
+		const message = typeof inner.message === "string" ? inner.message : "";
+		if (inner.noticeType === "status") {
+			const info = parseCompactionNoticeMetadata(inner.metadata);
+			if (info) {
+				if (info.status === "started") {
+					openCompactionTs = nextTs();
+					putEventRow(buildCompactionRow(info, openCompactionTs));
+				} else {
+					const ts = takeOpenCompactionTs() ?? nextTs();
+					putEventRow(buildCompactionRow(info, ts));
+				}
+				publishEventRows();
+				return;
+			}
+			if (isInternalStatusNotice(message)) {
+				return;
+			}
+		}
+		putEventRow(buildInfoRow(message, nextTs()));
+		publishEventRows();
+	};
 
 	/**
 	 * Whether the turn is over without having produced its own final-message row: stopped mid-stream, blocked on
@@ -750,6 +960,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// final snapshot cannot carry a half-finished paragraph alongside the real one.
 				turnInFlight = false;
 				partial.reset();
+				// A compaction divider still open when the session ends never got its terminal
+				// notice (the stop aborted it); close it the way the desktop's `done` handler does.
+				finalizeOpenCompaction("cancelled");
 				if (!awaitingResume) {
 					tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? phaseForEndReason(event.payload.reason));
 				}
@@ -767,6 +980,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// it is owed no more.
 					turnInFlight = false;
 					partial.reset();
+					// The interactive-session twin of the `ended` guard above: a compaction aborted
+					// mid-flight surfaces here as the turn boundary instead of as a session end.
+					finalizeOpenCompaction("cancelled");
 					settleTurnEnd();
 					void doRefresh();
 				} else if (status === "running" || status === "starting") {
@@ -826,6 +1042,25 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				}
 
 			}
+		}
+		// Notices and the turn's terminal events mint or close rows of their own — compaction
+		// dividers — beyond the transcript refresh, at exactly the point the desktop's message
+		// translator acts on them. `toHostEvent` still runs below and maps these envelopes as
+		// usual (a notice maps to nothing, so the coalesced refresh still fires; harmless, and it
+		// keeps the transcript and the divider consistent).
+		const notice = innerAgentEventOfType(envelope, "notice");
+		if (notice) {
+			handleStatusNotice(notice);
+		}
+		if (innerAgentEventOfType(envelope, "done")) {
+			// A divider still open when the turn ends means the compaction was aborted mid-flight.
+			finalizeOpenCompaction("cancelled");
+		}
+		const errorEvent = innerAgentEventOfType(envelope, "error");
+		if (errorEvent && errorEvent.recoverable !== true) {
+			// Recoverable errors keep the turn alive (the desktop translator's guard), so they must
+			// not close a divider that is still legitimately running.
+			finalizeOpenCompaction("failed");
 		}
 		const mapped = toHostEvent(envelope);
 		if (mapped) {
@@ -1046,6 +1281,121 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		/** The id adopted from the first session event, so asks and follow-ups work mid-turn. */
 		currentSessionId: () => sessionId,
 
+		/**
+		 * Manual context compaction — the Android counterpart of `SdkCompactionCoordinator.compactTask`
+		 * (`apps/vscode/src/sdk/sdk-compaction-coordinator.ts`), reached from the webview's `/compact`
+		 * (alias `/smol`) slash command and the task header's compact button via `SlashService/condense`.
+		 *
+		 * Reads the session's canonical transcript, runs a manual-mode compaction over it through the
+		 * core bundle's runner, and persists the resulting working-context sidecar — the canonical
+		 * transcript is never replaced, so the saved history stays intact while the next turn (and any
+		 * resume) starts from the compacted context. A divider row tracks it live, updated in place
+		 * from "started" to its terminal state, exactly like the desktop's.
+		 *
+		 * `targetSessionId` names a stored conversation on screen (opened from history) rather than the
+		 * live session. The desktop resumes a displayed history task in a temporary host first; the
+		 * runtime here persists compaction state for stored sessions directly
+		 * (`LocalRuntimeHost.updateSessionCompactionState`'s non-active path), so no resume is needed —
+		 * and nothing can interleave with a session that is not running.
+		 */
+		async compactConversation(targetSessionId?: string): Promise<void> {
+			if (compactInFlight) {
+				warn("[host-bridge] compactConversation: a compaction is already in progress; ignoring");
+				return;
+			}
+			const live = sessionId;
+			const target = targetSessionId?.trim() || live;
+			if (!target) {
+				pushInfoRow(COMPACTION_NO_TASK_MESSAGE);
+				return;
+			}
+			if (target === live && (turnInFlight || startingSession)) {
+				// A turn is still running; compacting mid-turn would race the live agent loop's own
+				// message persistence. Ask the user to wait until it finishes, as the desktop does.
+				pushInfoRow(COMPACTION_TURN_RUNNING_MESSAGE);
+				return;
+			}
+			compactInFlight = true;
+			try {
+				if (!options.manualCompaction || !core.readMessages || !core.updateSessionCompactionState) {
+					pushInfoRow(COMPACTION_UNSUPPORTED_MESSAGE);
+					return;
+				}
+				const messages = await core.readMessages(target);
+				const messagesBefore = messages?.length ?? 0;
+				if (messagesBefore === 0) {
+					pushInfoRow(COMPACTION_NO_MESSAGES_MESSAGE);
+					return;
+				}
+				// The live divider row, updated in place (same ts) from "started" to its terminal
+				// state — the same UX as the desktop coordinator's, and the CLI's before it.
+				const compactionTs = nextTs();
+				// The desktop fences its rows the same way (`emitCompactionRow` / `emitInfo` check the
+				// target session and drop rows for one that is no longer active): a compaction that
+				// outlives its conversation must not paint dividers onto the conversation that
+				// replaced it. The compaction itself still runs to completion — the sidecar it
+				// persists is what the *stored* conversation resumes from, wherever the screen is.
+				const generation = startGeneration;
+				const rowsStillCurrent = (): boolean =>
+					generation === startGeneration && (target !== live || sessionId === target);
+				const emitCompactionRow = (info: HostCompactionInfo): void => {
+					if (!rowsStillCurrent()) {
+						warn(`[host-bridge] compactConversation: skipped compaction row for conversation ${target}`);
+						return;
+					}
+					putEventRow(buildCompactionRow(info, compactionTs));
+					publishEventRows();
+				};
+				emitCompactionRow({ status: "started", mode: "manual" });
+
+				// The SDK reports the compaction's token/message counters through its status notices;
+				// capture the terminal one for the final divider.
+				let noticeInfo: HostCompactionInfo | undefined;
+				try {
+					const result = await options.manualCompaction({
+						config: options.buildConfig(),
+						sessionId: target,
+						messages,
+						emitStatusNotice: (_message, metadata) => {
+							const parsed = parseCompactionNoticeMetadata(metadata);
+							if (parsed && parsed.status !== "started") {
+								noticeInfo = { ...parsed, mode: "manual" };
+							}
+						},
+					});
+					if (!result.compacted) {
+						emitCompactionRow(noticeInfo ?? { status: "skipped", mode: "manual" });
+						return;
+					}
+					if (!result.compactionState) {
+						throw new Error("Compaction did not return durable state.");
+					}
+					const persisted = await core.updateSessionCompactionState(target, result.compactionState);
+					if (!persisted || persisted.updated !== true) {
+						throw new Error("Compaction sidecar could not be persisted.");
+					}
+					emitCompactionRow(
+						noticeInfo?.status === "completed"
+							? noticeInfo
+							: { status: "completed", mode: "manual", messagesBefore, messagesAfter: result.messages.length },
+					);
+					warn(`[host-bridge] compacted session ${target}: ${messagesBefore} -> ${result.messages.length} messages`);
+				} catch (error) {
+					// Manual-mode counterpart of `finalizeOpenCompaction`, which handles the
+					// turn-driven compaction — keep the terminal-state rules of the two in sync (the
+					// desktop's translator and coordinator carry the same note). The failure is
+					// reported through the rows, so — as on the desktop — the RPC itself resolves.
+					emitCompactionRow({ status: "failed", mode: "manual" });
+					if (rowsStillCurrent()) {
+						pushInfoRow(COMPACTION_FAILURE_MESSAGE);
+					}
+					warn(`[host-bridge] compactConversation failed: ${String(error)}`);
+				}
+			} finally {
+				compactInFlight = false;
+			}
+		},
+
 		async sendInput(
 			id: string,
 			text: string,
@@ -1135,6 +1485,11 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			seq = projected.nextSeq;
 			rowIdentity = identity;
 			streamedRows.length = 0;
+			// A new conversation on screen: the previous one's event-minted rows (compaction
+			// dividers, notice info) belong to it, and a stored transcript carries none of its own —
+			// compaction lives in the sidecar, not in the display messages.
+			eventRows = [];
+			openCompactionTs = undefined;
 			// A new conversation, so a fresh set of completion retags — and a saved one ends where it ended: if
 			// its last row is a finished answer, that *was* the final message, and reopening it must show the box
 			// the turn showed live (desktop persists the retag; here it has to be inferred again). A transcript

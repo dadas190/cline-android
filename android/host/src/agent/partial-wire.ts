@@ -57,6 +57,11 @@ export const SAY_ON_WIRE: Record<string, string> = {
 	// partial channel, but the table covers every say the host puts on a row — an unmapped kind would ride
 	// the wire in its app spelling, which the page's decoder cannot read.
 	api_req_started: "API_REQ_STARTED",
+	// Compaction dividers and the info rows status notices fall through to (see compaction-rows.ts).
+	// Like the usage row above, they travel in state snapshots rather than the partial channel — but
+	// the table covers every say the host puts on a row, and both are real `ClineSay` members.
+	compaction: "COMPACTION",
+	info: "INFO",
 };
 
 /** The host's `ask` values in `ClineAsk` spelling. No ask travels the partial channel today; kept so a future one does not silently lose its kind. */

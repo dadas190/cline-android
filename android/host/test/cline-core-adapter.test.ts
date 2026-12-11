@@ -1,10 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import {
+	COMPACTION_FAILURE_MESSAGE,
+	COMPACTION_NO_MESSAGES_MESSAGE,
+	COMPACTION_NO_TASK_MESSAGE,
+	COMPACTION_TURN_RUNNING_MESSAGE,
+	COMPACTION_UNSUPPORTED_MESSAGE,
+} from "../src/agent/compaction-rows";
+import {
 	createClineCoreAgent,
 	toHostEvent,
 	type ClineCoreLike,
 	type ClineCoreStartInputLike,
 	type CoreSessionEventLike,
+	type ManualCompactionPort,
 } from "../src/agent/cline-core-adapter";
 import type { AgentEvent } from "../src/agent/agent-client";
 import { AskCoordinator } from "../src/agent/approvals";
@@ -63,6 +71,17 @@ class FakeCore implements ClineCoreLike {
 			return new Promise(() => {});
 		}
 		return undefined;
+	}
+	/** Compaction sidecars persisted per session, in call order — what a manual `/compact` writes. */
+	compactionPersisted: Array<{ sessionId: string; state: unknown }> = [];
+	/** Lets a test make the sidecar write fail, the way a full disk or a stale session would. */
+	compactionPersistFails = false;
+	async updateSessionCompactionState(sessionId: string, state: unknown): Promise<{ updated: boolean }> {
+		if (this.compactionPersistFails) {
+			return { updated: false };
+		}
+		this.compactionPersisted.push({ sessionId, state });
+		return { updated: true };
 	}
 	subscribe(listener: (event: CoreSessionEventLike) => void): () => void {
 		this.listener = listener;
@@ -1372,6 +1391,519 @@ describe("the final message of a turn that just stops", () => {
 		const opened = await agent.readSessionTranscript("old");
 		expect(opened[opened.length - 1]?.say).toBe("completion_result");
 		expect(opened[opened.length - 1]?.text).toBe("All done.");
+	});
+});
+
+/* ---------------------------------------------------------------------------
+ * Compaction visibility — the desktop's `case "notice"` in message-translator.ts
+ *
+ * The SDK reports compaction progress as status notices inside `agent_event` envelopes. The
+ * desktop turns them into `say: "compaction"` divider rows updated in place; the adapter must do
+ * the same, or a long conversation on the phone compacts silently — the user never learns the
+ * context shrank, and the auto-compaction feature looks like it does nothing.
+ * ------------------------------------------------------------------------- */
+
+/** A notice inside an `agent_event` envelope, the shape the runtime actually emits. */
+const noticeEnvelope = (event: Record<string, unknown>, sessionId = "sess-1"): CoreSessionEventLike => ({
+	type: "agent_event",
+	payload: { sessionId, ts: 1, event: { type: "notice", ...event } },
+});
+
+const compactionNotice = (metadata: Record<string, unknown>, sessionId = "sess-1"): CoreSessionEventLike =>
+	noticeEnvelope(
+		{ noticeType: "status", message: typeof metadata.kind === "string" ? `${metadata.kind}-notice` : "", metadata },
+		sessionId,
+	);
+
+const startedNotice = (kind = "auto_compaction"): CoreSessionEventLike =>
+	compactionNotice({ kind, reason: kind, phase: "started" });
+
+const completedNotice = (kind = "auto_compaction"): CoreSessionEventLike =>
+	compactionNotice({
+		kind,
+		reason: kind,
+		phase: "completed",
+		tokensBefore: 120_000,
+		tokensAfter: 40_000,
+		messagesBefore: 84,
+		messagesAfter: 12,
+	});
+
+const compactionRowsOf = (store: ReturnType<typeof setup>["store"]): HostClineMessage[] =>
+	(store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "compaction");
+
+const infoRowsOf = (store: ReturnType<typeof setup>["store"]): HostClineMessage[] =>
+	(store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "info");
+
+const compactionInfoOf = (row: HostClineMessage | undefined): Record<string, unknown> | undefined => {
+	if (!row?.text) {
+		return undefined;
+	}
+	try {
+		return JSON.parse(row.text) as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+};
+
+describe("auto compaction visibility", () => {
+	it("puts a started divider on screen the moment the notice arrives", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])).toEqual({ status: "started", mode: "auto" });
+	});
+
+	it("updates the divider in place when the compaction completes", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+		const startedTs = compactionRowsOf(store)[0]?.ts;
+		core.emit(completedNotice());
+
+		const rows = compactionRowsOf(store);
+		// Same ts — the webview upserts by ts, so this replaces the started row instead of stacking one.
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.ts).toBe(startedTs);
+		expect(compactionInfoOf(rows[0])).toMatchObject({
+			status: "completed",
+			mode: "auto",
+			tokensBefore: 120_000,
+			tokensAfter: 40_000,
+			messagesBefore: 84,
+			messagesAfter: 12,
+		});
+	});
+
+	it("marks a skipped compaction as skipped on the open divider", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+		core.emit(compactionNotice({ kind: "auto_compaction", phase: "skipped" }));
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])?.status).toBe("skipped");
+	});
+
+	it("drops the budget-adjusted diagnostic the desktop drops", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		// The exact notice the SDK emits after an agentic compaction trims its budget: the message is
+		// the internal slug, and the metadata carries no `phase` (so it never becomes a divider).
+		core.emit(
+			noticeEnvelope({
+				noticeType: "status",
+				message: "compaction-budget-adjusted",
+				metadata: {
+					kind: "compaction_budget_emergency",
+					reason: "compaction_budget_emergency",
+					iteration: 3,
+					policyIntent: "protect_recent",
+				},
+			}),
+		);
+
+		expect(compactionRowsOf(store)).toHaveLength(0);
+		expect(infoRowsOf(store)).toHaveLength(0);
+	});
+});
+
+describe("auto compaction visibility, continued", () => {
+	it("lets an unrecognized status notice fall through to an info row", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(noticeEnvelope({ noticeType: "status", message: "some-future-status" }));
+
+		const infos = infoRowsOf(store);
+		expect(infos).toHaveLength(1);
+		expect(infos[0]?.text).toBe("some-future-status");
+	});
+
+	it("lets a non-status notice fall through to an info row", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(noticeEnvelope({ noticeType: "recovery", message: "recovered from a hiccup" }));
+
+		const infos = infoRowsOf(store);
+		expect(infos).toHaveLength(1);
+		expect(infos[0]?.text).toBe("recovered from a hiccup");
+	});
+
+	it("cancels a divider left open when the turn ends with done", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+		core.emit({ type: "agent_event", payload: { sessionId: "sess-1", event: { type: "done", reason: "aborted" } } });
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])?.status).toBe("cancelled");
+	});
+
+	it("fails a divider left open when a non-recoverable error ends the turn", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+		core.emit({
+			type: "agent_event",
+			payload: { sessionId: "sess-1", event: { type: "error", error: "boom", recoverable: false } },
+		});
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])?.status).toBe("failed");
+	});
+
+	it("keeps a divider open across a recoverable error", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+		core.emit({
+			type: "agent_event",
+			payload: { sessionId: "sess-1", event: { type: "error", error: "one tool failed", recoverable: true } },
+		});
+
+		expect(compactionInfoOf(compactionRowsOf(store)[0])?.status).toBe("started");
+	});
+
+	it("cancels a divider left open when an interactive turn goes idle", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+
+		core.emit(startedNotice());
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])?.status).toBe("cancelled");
+	});
+
+	it("does not leak the last conversation's dividers into the next one", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+		core.emit(startedNotice());
+		core.emit(completedNotice());
+		expect(compactionRowsOf(store)).toHaveLength(1);
+
+		core.nextSessionId = "sess-2";
+		await agent.startTask({ text: "a new task" });
+
+		expect(compactionRowsOf(store)).toHaveLength(0);
+	});
+});
+
+/* ---------------------------------------------------------------------------
+ * Manual compaction — `SdkCompactionCoordinator.runCompaction` on the desktop
+ *
+ * The webview's `/compact` (alias `/smol`) and the header's compact button call
+ * `SlashService/condense`; the adapter's `compactConversation` is what answers it. The runner
+ * arrives through the `manualCompaction` port because the SDK is not a dependency of this bundle.
+ * ------------------------------------------------------------------------- */
+
+function compactionSetup(manualCompaction?: ManualCompactionPort) {
+	const core = new FakeCore();
+	const store = new HostStateStore({ platform: "android" });
+	const tracker = new TurnTracker(store);
+	const warnings: string[] = [];
+	const agent = createClineCoreAgent({
+		core,
+		store,
+		tracker,
+		buildConfig: () => ({ providerId: "anthropic", modelId: "claude-sonnet-4-5" }),
+		...(manualCompaction ? { manualCompaction } : {}),
+		logger: { warn: (message) => warnings.push(message) },
+	});
+	return { core, store, tracker, agent, warnings };
+}
+
+describe("manual compaction", () => {
+	it("compacts the live session, persists the sidecar, and finishes the divider", async () => {
+		const calls: Array<{ sessionId: string; messages: readonly unknown[] }> = [];
+		const { core, store, agent } = compactionSetup(async (input) => {
+			calls.push({ sessionId: input.sessionId, messages: input.messages });
+			// The runner reports its counters the way the SDK does; the adapter must prefer them.
+			input.emitStatusNotice?.("compacted", {
+				kind: "manual_compaction",
+				reason: "manual_compaction",
+				phase: "completed",
+				tokensBefore: 90_000,
+				tokensAfter: 20_000,
+				messagesBefore: 30,
+				messagesAfter: 5,
+			});
+			return { compacted: true, messages: [{ role: "user", content: "summary" }], compactionState: { version: 1 } };
+		});
+		core.canonical.set("sess-1", [
+			{ role: "user", content: "one" },
+			{ role: "assistant", content: "two" },
+		]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		await agent.compactConversation?.();
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toMatchObject({ sessionId: "sess-1" });
+		expect(core.compactionPersisted).toEqual([{ sessionId: "sess-1", state: { version: 1 } }]);
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])).toEqual({
+			status: "completed",
+			mode: "manual",
+			tokensBefore: 90_000,
+			tokensAfter: 20_000,
+			messagesBefore: 30,
+			messagesAfter: 5,
+		});
+	});
+
+	it("falls back to its own counters when the runner reports none", async () => {
+		const { core, store, agent } = compactionSetup(async () => ({
+			compacted: true,
+			messages: [{ role: "user", content: "summary" }],
+			compactionState: { version: 1 },
+		}));
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		await agent.compactConversation?.();
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])).toEqual({
+			status: "completed",
+			mode: "manual",
+			messagesBefore: 1,
+			messagesAfter: 1,
+		});
+	});
+
+	it("shows a started divider while the compaction runs", async () => {
+		let release: (() => void) | undefined;
+		const { core, store, agent } = compactionSetup(
+			() =>
+				new Promise((resolve) => {
+					release = () => resolve({ compacted: true, messages: [], compactionState: { version: 1 } });
+				}),
+		);
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		const pending = agent.compactConversation?.();
+		await tick();
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])).toEqual({ status: "started", mode: "manual" });
+
+		release?.();
+		await pending;
+		// The same row, now terminal — the started divider was updated in place, not left spinning.
+		const rowsAfter = compactionRowsOf(store);
+		expect(rowsAfter).toHaveLength(1);
+		expect(compactionInfoOf(rowsAfter[0])?.status).toBe("completed");
+	});
+
+	it("marks a declined compaction as skipped", async () => {
+		const { core, store, agent } = compactionSetup(async () => ({ compacted: false, messages: [] }));
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		await agent.compactConversation?.();
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])).toEqual({ status: "skipped", mode: "manual" });
+		expect(core.compactionPersisted).toHaveLength(0);
+	});
+
+	it("fails the divider and says so when the runner throws", async () => {
+		const { core, store, agent } = compactionSetup(async () => {
+			throw new Error("provider refused");
+		});
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		// The failure is a row, not a rejected RPC — the desktop resolves too.
+		await expect(agent.compactConversation?.()).resolves.toBeUndefined();
+
+		const rows = compactionRowsOf(store);
+		expect(rows).toHaveLength(1);
+		expect(compactionInfoOf(rows[0])?.status).toBe("failed");
+		expect(infoRowsOf(store).map((row) => row.text)).toContain(COMPACTION_FAILURE_MESSAGE);
+	});
+
+	it("fails the divider when the sidecar cannot be persisted", async () => {
+		const { core, store, agent } = compactionSetup(async () => ({
+			compacted: true,
+			messages: [],
+			compactionState: { version: 1 },
+		}));
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		core.compactionPersistFails = true;
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		await agent.compactConversation?.();
+
+		expect(compactionInfoOf(compactionRowsOf(store)[0])?.status).toBe("failed");
+		expect(infoRowsOf(store).map((row) => row.text)).toContain(COMPACTION_FAILURE_MESSAGE);
+	});
+
+	it("refuses while a turn is running, with the desktop's sentence", async () => {
+		let ran = false;
+		const { core, store, agent } = compactionSetup(async () => {
+			ran = true;
+			return { compacted: true, messages: [], compactionState: { version: 1 } };
+		});
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		// startTask leaves the turn in flight until an `ended`/`idle` boundary arrives.
+		const starting = agent.startTask({ text: "do the thing" });
+		await tick();
+
+		await agent.compactConversation?.();
+
+		expect(ran).toBe(false);
+		expect(infoRowsOf(store).map((row) => row.text)).toContain(COMPACTION_TURN_RUNNING_MESSAGE);
+		expect(compactionRowsOf(store)).toHaveLength(0);
+		core.emit(endedEvent());
+		await starting;
+	});
+
+	it("says there is nothing to compact when the transcript is empty", async () => {
+		let ran = false;
+		const { core, store, agent } = compactionSetup(async () => {
+			ran = true;
+			return { compacted: true, messages: [], compactionState: { version: 1 } };
+		});
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		await agent.compactConversation?.();
+
+		expect(ran).toBe(false);
+		expect(infoRowsOf(store).map((row) => row.text)).toContain(COMPACTION_NO_MESSAGES_MESSAGE);
+	});
+
+	it("says there is no task to compact when no session exists", async () => {
+		const { store, agent } = compactionSetup(async () => ({ compacted: true, messages: [] }));
+
+		await agent.compactConversation?.();
+
+		expect(infoRowsOf(store).map((row) => row.text)).toContain(COMPACTION_NO_TASK_MESSAGE);
+	});
+
+	it("answers the desktop's unsupported sentence without a runner", async () => {
+		const { core, store, agent } = compactionSetup();
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		await agent.compactConversation?.();
+
+		expect(infoRowsOf(store).map((row) => row.text)).toContain(COMPACTION_UNSUPPORTED_MESSAGE);
+	});
+
+	it("compacts a stored conversation on screen without touching the live one", async () => {
+		const calls: string[] = [];
+		const { core, store, agent } = compactionSetup(async (input) => {
+			calls.push(input.sessionId);
+			return { compacted: true, messages: [], compactionState: { version: 1 } };
+		});
+		core.canonical.set("stored-9", [{ role: "user", content: "old conversation" }]);
+		core.canonical.set("sess-1", [{ role: "user", content: "live conversation" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		// A stored session on screen is compacted directly — the runtime persists its sidecar without a
+		// resume, and a running live session must not block it (the desktop resumes in a temp host instead).
+		await agent.compactConversation?.("stored-9");
+
+		expect(calls).toEqual(["stored-9"]);
+		expect(core.compactionPersisted).toEqual([{ sessionId: "stored-9", state: { version: 1 } }]);
+		expect(compactionInfoOf(compactionRowsOf(store)[0])?.status).toBe("completed");
+	});
+
+	it("ignores a second tap while one compaction is running", async () => {
+		let runs = 0;
+		let release: (() => void) | undefined;
+		const { core, agent } = compactionSetup(
+			() =>
+				new Promise((resolve) => {
+					runs += 1;
+					release = () => resolve({ compacted: true, messages: [], compactionState: { version: 1 } });
+				}),
+		);
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		const first = agent.compactConversation?.();
+		await tick();
+		const second = agent.compactConversation?.();
+		release?.();
+		await Promise.all([first, second]);
+
+		expect(runs).toBe(1);
+	});
+
+	it("keeps a compaction's rows out of the conversation that replaced it", async () => {
+		// The desktop's fence (`emitCompactionRow` drops rows for a session that is no longer active):
+		// the compaction itself still completes — the sidecar is what the compacted conversation
+		// resumes from — but its divider must not paint onto the new conversation's transcript.
+		let release: (() => void) | undefined;
+		const { core, store, agent } = compactionSetup(
+			() =>
+				new Promise((resolve) => {
+					release = () => resolve({ compacted: true, messages: [], compactionState: { version: 1 } });
+				}),
+		);
+		core.canonical.set("sess-1", [{ role: "user", content: "one" }]);
+		await agent.startTask({ text: "do the thing" });
+		core.emit(endedEvent());
+		await agent.flush();
+
+		const compaction = agent.compactConversation?.();
+		await tick();
+		expect(compactionRowsOf(store)).toHaveLength(1); // the started divider is on screen
+
+		// The user gives up waiting and starts a new task while the compaction runs.
+		core.nextSessionId = "sess-2";
+		core.canonical.set("sess-2", [{ role: "user", content: "new task" }]);
+		await agent.startTask({ text: "a new task" });
+		release?.();
+		await compaction;
+
+		expect(compactionRowsOf(store)).toHaveLength(0);
+		// The sidecar still landed — on the conversation that was compacted, not the new one.
+		expect(core.compactionPersisted).toEqual([{ sessionId: "sess-1", state: { version: 1 } }]);
 	});
 });
 

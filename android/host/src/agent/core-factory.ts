@@ -19,7 +19,7 @@
 import type { RemoteToolExecutors } from "../exec/tool-executors";
 import type { AgentClient, AgentEvent } from "./agent-client";
 import type { AskCoordinator, HostToolApprovalRequest, HostToolApprovalResult } from "./approvals";
-import { createClineCoreAgent, type ClineCoreLike } from "./cline-core-adapter";
+import { createClineCoreAgent, type ClineCoreLike, type ManualCompactionPort } from "./cline-core-adapter";
 import type { HostClineMessage } from "./display-mapping";
 import type { HostStateStore } from "../rpc/host-state";
 import type { TurnTracker } from "./turn-tracker";
@@ -225,6 +225,12 @@ export interface AndroidAgentDeps {
 	buildConfig?: (userMessage?: string) => Record<string, unknown>;
 	/** Awaited before the first `start()` of each turn — see `ClineCoreAgentOptions.beforeStart`. */
 	beforeStart?: () => Promise<void>;
+	/**
+	 * The core bundle's manual compaction runner (`compactSessionMessages` in `core-entry.ts`), for
+	 * `/compact` and the header's compact button. Omit it and `compactConversation` answers the
+	 * desktop's "not supported by this runtime yet" info row instead of compacting.
+	 */
+	manualCompaction?: ManualCompactionPort;
 }
 
 export interface AndroidAgent {
@@ -272,6 +278,9 @@ export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<Androi
 		// listening — a task that starts before the page mounts, or after it was recreated — this returns 0
 		// and the adapter patches them into state snapshots instead, so streaming never just stops.
 		publishPartial: (rows) => deps.bridge.partialMessages?.publish(rows) ?? 0,
+		// Manual `/compact`: the core bundle's compaction runner. Without one the adapter answers the
+		// RPC with the desktop's "not supported" info row instead of compacting.
+		...(deps.manualCompaction ? { manualCompaction: deps.manualCompaction } : {}),
 		...(deps.log ? { logger: { warn: (message: string) => deps.log?.(message) } } : {}),
 	});
 

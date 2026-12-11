@@ -101,6 +101,19 @@ export interface AgentClient {
 		text: string,
 		options?: { images?: string[]; files?: string[] },
 	): Promise<string>;
+	/**
+	 * Manual context compaction — the `/compact` (alias `/smol`) slash command and the task header's
+	 * compact button, answered through `SlashService/condense`. The Android counterpart of the desktop's
+	 * `SdkCompactionCoordinator.compactTask`: reads the session's transcript, compacts it through the
+	 * core bundle's manual-mode runner, persists the working-context sidecar, and reports progress as
+	 * `say: "compaction"` divider rows.
+	 *
+	 * `targetSessionId` names a stored conversation on screen (opened from history) rather than the
+	 * live session; omit it to compact whichever session is running. Optional because it needs the core
+	 * bundle's compaction runner — an agent built without one answers the RPC with the desktop's
+	 * "not supported by this runtime" info row instead of compacting.
+	 */
+	compactConversation?(targetSessionId?: string): Promise<void>;
 	/** Permanently deletes a stored session along with its transcript. */
 	deleteSession?(sessionId: string): Promise<boolean>;
 	/**
