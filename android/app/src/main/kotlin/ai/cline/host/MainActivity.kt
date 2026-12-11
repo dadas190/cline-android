@@ -116,8 +116,8 @@ class MainActivity : AppCompatActivity() {
 		private var answeredByPicker = false
 
 		/**
-		 * Request code for the notification grant. Deliberately different from [RunCommandPermission.REQUEST_CODE], which
-		 * that object owns: `onRequestPermissionsResult` hands every code to it and expects null for anything else.
+		 * Request code for the notification grant — the only permission this app asks for. See
+		 * [onRequestPermissionsResult], which has nothing left to classify any more.
 		 */
 		private const val NOTIFICATION_PERMISSION_REQUEST = 4713
 

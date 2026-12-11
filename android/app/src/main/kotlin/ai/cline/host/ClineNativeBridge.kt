@@ -23,10 +23,11 @@ import com.caoccao.javet.values.primitive.V8ValueString
  *
  * [runCommandSync] is the one call that answers inside the callback, parking the host thread until the target replies.
  * That is only safe because of how this engine is threaded: the command runs on a worker the command client owns, and
- * settles through settleCommand on the host thread — the thread doing the parking — while every other evaluation
- * (webview frames, inbound RPC, HTTP chunks, timer ticks) is *posted* to it. So nothing enters V8 concurrently, and
- * nothing collides with the parked call. The wait is bounded for that same reason: a target that never answers must
- * not be able to stall the queue that carries the UI. Reads only, and small ones — see `installWorkspaceFsReader`.
+ * the callback blocks on that worker's `Future` for a bounded wait rather than waiting for a settle — so completing it
+ * never needs the host thread, and nothing can deadlock against the parked call. Every other evaluation (webview
+ * frames, inbound RPC, HTTP chunks, timer ticks) is *posted* to the host thread, so nothing enters V8 concurrently
+ * either; those posts queue behind the park, which is why the wait is capped: a target that never answers must not be
+ * able to stall the queue that carries the UI. Reads only, and small ones — see `installWorkspaceFsReader`.
  */
 class ClineNativeBridge(
 	private val onFrame: (String) -> Unit,

@@ -554,7 +554,7 @@ none of them needed new webview code — the reused page already had the rendere
   still renders the plain accordion, which no amount of state assertions would catch. It remains in
   `PERSISTED_STATE_KEYS`, so turning it off survives a restart.
 - **Paths are shown relative to the workspace** (`agent/display-path.ts`, the port of the desktop's `toDisplayPath`). A
-  distro path spends its first ~60 characters on `/data/data/ai.cline.host/files/containers/<distro>/rootfs/` before any
+  distro path spends its first ~60 characters on `/data/data/ai.cline.host/files/proot/containers/<distro>/rootfs/` before any
   real name, and repeats that prefix on every row. Two asymmetries are load-bearing: a file *outside* the workspace stays
   absolute (one that is not in the project must not be shown as if it were), and a read row keeps an **absolute** `content`
   while its displayed `path` shrinks — its card opens the file through `FileService/openFile` with `content`, never with
@@ -680,118 +680,81 @@ cannot stay open does not loop) — unless a session is already running, in whic
 turn. For automation there is one debug-only escape hatch, `am start -n ai.cline.host/.MainActivity --ez
 cline_skip_workspace_picker true` (`--es cline_skip_workspace_picker 1` works too), because a cold-started
 `--es cline_host_probe` has no finger to tap with; it is gated on `FLAG_DEBUGGABLE` and on readiness, so a shipped build — or
-a workspace whose Termux is gone — always asks.
+a workspace whose distro was deleted on disk — always asks.
 
-`WorkspaceSelectorActivity` ("Where do you want to work?") offers two groups: **Remote machine over SSH** first, because it
-installs nothing, and **On this phone** — Termux, with the distros `proot-distro list -q` reports as choices inside it. Neither
-is a free-text form: rows come from what is really there, read at `onResume` through Termux or from `SshConnectionStore`, so a
-name that cannot work is not selectable. Each option is a tile (`ScreenUi.tileBackground`) — kind glyph, name, one line of
-substance, status mark on the right — and there is no radio button: the tile is the tap target, and a greyed one must stay
-tappable so it can open its own explanation. The action that changes a group rides on its header (`ScreenUi.headerAction`:
-*+ Add* / *Manage* for SSH; *+ Manage Linux distros* under the distro rows) instead of a full-height button per group, which is
-both clearer about what the next tap is when nothing is saved and shorter — two 48dp buttons were part of why this screen ran off
-the bottom. They open `DistroManagerActivity` and `SshConnectionsActivity`. Both are `exported="false"` (they install packages
-and rewrite saved connections); the picker stays exported because starting it from a shell is the documented way to recover a
-device whose stored workspace has gone bad.
+`WorkspaceSelectorActivity` ("Two ways to work") offers two groups: **Remote machine over SSH** first, because it installs
+nothing, and **Linux distro on this phone** — the rootfs `DistroStore` finds on disk, each row labelled with the source it came
+from. Neither is a free-text form: rows come from what is really there, re-read at `onResume` from `SshConnectionStore` and
+`DistroStore.installed()`, so a name that cannot work is not selectable. Each option is a tile (`ScreenUi.tileBackground`) — kind
+glyph, name, one line of substance, status mark on the right — and there is no radio button: the tile is the tap target, and a
+greyed one must stay tappable so it can open its own explanation. The action that changes a group rides on its header
+(`ScreenUi.headerAction`: *+ Add* / *Manage* for SSH; *+ Manage Linux distros* under the distro rows) instead of a full-height
+button per group, which is both clearer about what the next tap is when nothing is saved and shorter — two 48dp buttons were part
+of why this screen ran off the bottom. They open `DistroManagerActivity` and `SshConnectionsActivity`. Both are
+`exported="false"` (one downloads and extracts rootfs, the other rewrites saved connections); the picker stays exported because
+starting it from a shell is the documented way to recover a device whose stored workspace has gone bad.
+
+The **Project folder** control follows the *selected row's* readiness rather than the phone's: a remote workspace is browsable
+with no rootfs on disk at all, so greying it because this ABI has no proot would disable a path that works.
 
 The chosen workspace carries a **Current** pill on its own row rather than a sentence above the list saying which one is in use,
 and the confirm action sits in a sticky footer with a one-line destination summary (`Alpine · /root/code`): the folder row scrolls
 away behind chips and distro rows, and committing a path you cannot currently see is not a decision worth asking for.
 
-### Installing a distro cannot start from a stray tap
+### Installing a distro happens in the app, and says how far it got
 
-`DistroManagerActivity` used to open with `ubuntu:24.04` already in the image field and a copy button under it — one tap on entry
-handed over the largest download on the list, on a metered connection. That state is no longer representable: offered images are
-tiles (`DistroInstallModel.SUGGESTIONS`, smallest first so the cheap option is under the thumb), and `commandFor` answers `null`
-until an image is both present and valid, so **there is no preview or copy control to tap before something is chosen**. Choosing a
-tile fills the hidden field, reveals the panel, and shows the exact line — the same string `copyInstall()` puts on the clipboard,
-because a preview of something else is decoration. Invalid input shows `problem()` in the panel in red with the copy button dimmed
-rather than refusing silently; quoting, the image/name regexes and both messages live in `DistroInstallModel` where
-`DistroInstallModelTest` can reach them, since they decide what reaches a shell.
+`DistroManagerActivity` used to be a form: an image field pre-filled with `ubuntu:24.04`, a copy button under it, and a promise
+that Termux would do the rest. There is no Termux to hand that to now, so the screen installs — and an install nobody can watch
+is an install that reads as a hang, which is the exact failure the copy-a-command design was built to avoid.
 
-*Use another image* reveals the two fields behind the tiles (a private registry, a rootfs URL, another tag — suggestions, not a
-whitelist) and scrolls to **the fields**, not to the preview: whoever tapped it came to type. Only typing then reveals the preview,
-which is when it becomes the news. Neither direction takes focus, so no keyboard lands on a list someone is still reading.
+- **A curated catalog, not a package search.** `DistroInstallModel` lists two offers — Alpine 3.20.3 minirootfs (~3 MB) and
+  Ubuntu 24.04 WSL rootfs (~330 MB) — cheapest first, so the option under the thumb is the one that finishes. Each carries
+  `DistroArtifact(url, sha256)` **keyed by Android ABI**, and the four digests are pinned from the publishers' own sources
+  (Alpine's per-file `.sha256`, Ubuntu's `SHA256SUMS`). `offersFor(abi)` and `artifactFor(offer, abi)` turn "can this phone run
+  it?" into a lookup instead of a guess, with `SUPPORTED_ABIS = ProotRuntime.SUPPORTED_ABIS` as the single source of truth.
+- **The ABI key is not cosmetic.** The first draft used one `%s` URL template with `aarch64`/`x86_64`, and checking the download
+  URLs caught that **Ubuntu publishes `arm64` and `amd64`** — the Ubuntu row would have 404'd three minutes into a download.
+- **A download you can cancel, and cannot mistake for a rootfs.** Bytes land in a `.part` name, so a cancelled or half-received
+  archive is never what `DistroStore.install` sees; progress is a byte count with a **Cancel** button, checked between chunks on
+  a single-thread executor behind an `AtomicBoolean disposed`. Then `DistroStore.install` verifies the checksum and extracts.
+- **Removing asks first**, and the installed list reports what it actually knows — source, date, arch, disk usage, and whether
+  the checksum was verified or **no checksum was recorded**. A rootfs an older build put there is not silently treated as trusted.
+- **`DistroInstallModelTest` pins the catalog**, because a wrong URL or digest is otherwise only discovered on a device: every
+  offer serves exactly `SUPPORTED_ABIS`, every artifact is `https://`, a `.tar.gz` and a real 64-hex digest, the two ABIs of one
+  distro are different URLs *and* different digests, the name rule matches `DistroStore`'s, and the order is `[alpine, ubuntu]`.
 
-### Searching Docker Hub covers the rest of the catalogue
+Catalog search — Docker Hub today, an OCI registry in Phase 3 — is deliberately absent, and the reason is verification rather
+than scope. A registry can list thousands of images, but the question that matters is not *what exists* — it is *what can be
+checked*: an image pulled without a pinned digest cannot be verified, and a 400 MB rootfs that turns out to hold no usable `/`
+is a cost paid twice. The section that used to live here described `proot-distro search` and the `DistroSearchModel` that parsed
+it; that model went with the tool it queried, and Phase 3 is where a registry worth verifying comes back.
 
-Four tiles cannot name every image `proot-distro install` accepts, so the screen asks the tool's own discovery command:
-`proot-distro search --quiet --limit 20 -- <term>`. It only reads, which is why it runs through Cline like `list -q` does while
-installing still goes out as a copied command. A result is chosen through the same `choose()` as a curated tile — one path to the
-preview, one path to the clipboard.
+### How loud each problem is
 
-- **`--quiet` because it is the only parseable output.** The human-readable form is a column table whose description column
-  truncates with an ellipsis and which stops being a table at all on a terminal too narrow for its columns; `-q` prints exactly one
-  repository name per line and drops the trailing info line. The cost is that no description comes back, so the tile says where the
-  name came from instead of inventing one.
-- **Submit-driven, never per keystroke.** Termux answers one `RUN_COMMAND` at a time and each costs a round trip before it does
-  anything, so searching on every character would queue behind the distro listing and behind whatever the agent is running mid-turn.
-  The keyboard's search action and the *Search* button are the trigger, and repeating the term already on screen does not ask again.
-- **The three answers are different states.** `DistroSearchModel.classify` returns found / no-matches / failed rather than a list
-  plus a boolean: nothing-found is an answer about a typo, not an error, while a failure keeps the tool's own stderr next to "needs a
-  network connection". A missing proot-distro is recognised from **exit 127** — bash's "command not found" — rather than by matching
-  wording that changes between releases, and its message names `pkg install -y proot-distro`.
-- **Results are untrusted input.** They arrive from a network service and later become the argument of an install command, so
-  `parse()` keeps only lines that pass `DistroInstallModel.IMAGE` and drops anything with a space (which also removes stray info
-  lines like "Showing 3 of 291103 matches."). Quoting, the parser and every message are pinned by `DistroSearchModelTest`.
-- **Operating systems first, the rest one tap away.** Searching `rust` returned twenty application images and no distro, because
-  Hub ranks by popularity — and Hub cannot be asked to filter: its search has no operating-system facet, `search` exposes only
-  `--limit` and `--quiet`, and every container image reports `os=linux`, nginx included. So `looksLikeDistribution()` compares the
-  name against what the tool itself vouches for: the **RECOMMENDED IMAGES** list that closes `proot-distro install --help` (read off
-  5.10.3 on a device) and the fifteen aliases proot-distro 4.x shipped rootfs tarballs for, plus the official base images of
-  distributions people search for by name. **Matching is exact, per repository — never by namespace**, because that was measured:
-  `suse` answers with `opensuse/portus`, `opensuse/clair` and `opensuse/python`, `gentoo` with `gentoo/portage`, `rockylinux` with
-  `rockylinux/rocky-toolbox`, and `alpine` with helm, git and socat. A distribution's Docker organisation ships its tooling next to
-  its root filesystems, so "under the opensuse org" says nothing; every image the tool recommends is spelled out in full anyway
-  (`opensuse/leap`, `gentoo/stage3`, `archlinux/archlinux`). Whatever does not match moves under *Show N more images* rather than
-  disappearing: the classification is a guess made from a repository name, and hiding the image someone came for is worse than a
-  longer scroll. When nothing matches, the note explains what Hub actually did — searching `suse` finds twenty personal repos named
-  `someone/suse`, and `void` finds none of Void's images because they live on ghcr.io — and says to search the **publisher's** name.
-
-What searching cannot know goes behind the group's info glyph rather than into a paragraph: Hub does not say which CPU architectures
-an image was built for, nor whether it holds a usable root filesystem — both surface when the download runs, and learning that after
-400 MB charges someone twice.
-
-### How loud each Termux problem is
-
-The picker is the first screen a fresh device sees, and on that device Termux is simply not there. Saying so in a red card pushed the SSH rows — the workspaces that actually work with no Termux at all — off the screen, so the reporting is tiered by whether the phone itself can do anything about it:
+The picker is the first screen a fresh device sees, and on that device there is no distro yet — which is the normal state of a fresh install, not an error. Saying so in a red card pushed the SSH rows, the workspaces that work with nothing installed at all, off the screen. So the reporting is tiered by whether the phone can do anything about it:
 
 | State | What is always on screen | What the one tap opens |
 | --- | --- | --- |
-| Termux absent (no `com.termux` package at all) | one link under the phone group: *Tip: Install Termux to work directly on your phone*, rows greyed with no per-row hint, **no chip** | — |
-| Termux installed but too old to declare `RUN_COMMAND` (the Google Play build) | a red chip: **This Termux is too old for Cline** | the sheet that says why there is nothing to grant, names the build actually on the phone (*On this phone: 0.65-play, updated 19 Nov, 15:49*), and offers *Uninstall this Termux* → *Install Termux from its releases*; no tip, since something called Termux is plainly installed |
-| Termux installed and refusing — no grant, `allow-external-apps` off, never opened | a red chip naming it in one line (*Termux permission not granted*, *Open Termux once to finish setup*, …) | the full sentence plus the buttons that fix it (grant, permission settings, open Termux, paste the command); for `allow-external-apps` the sheet also shows the exact line before it is copied |
-| An optional package one group needs (`proot-distro`) | a muted chip: *proot-distro is not installed* | why that group is grey, its `pkg install -y proot-distro` line, and *Copy the command and open Termux* |
+| No distro installed yet | a muted chip: *No distro installed yet*, with *+ Manage Linux distros* directly under it | what a distro is, why phone workspaces need one, and *Install a distro* → `DistroManagerActivity` |
+| This ABI has no proot build in the APK | a red chip: **This phone cannot run a distro** | the ceiling stated plainly — arm64-v8a and x86_64 — and the fact that an SSH workspace still works. **No fix button**, because no tap can lift a device ceiling |
 | Saved SSH servers that rejected this phone's key | one counted muted chip (*2 servers reject this phone's key*) plus an alert glyph on each affected row | which destinations refused, and both ways to authorize the key |
-| Grant answered without a dialog because Android remembered "Don't allow" | one status line naming that, plus the settings route | — |
+| A phone that can run distros, one installed, and healthy hosts | **nothing at all** | — |
 
-**The tiering lives in `PickerStatus`, not in the view.** It maps `(blocker, checking, environment, broken hosts)` to a list of `PickerIssue` — chip line, sheet title, sheet body, command, fixes, tone — and `PickerStatusTest` pins it, including the two states that must produce nothing at all (a probe still in flight, and Termux absent). Those rules used to be decided inside `renderRequirements` while building Views, which meant an emulator was the only way to check a change to them.
+**The tiering lives in `PickerStatus`, not in the view.** It is pure — no `Context`, no views — and maps `(prootSupported, distroCount, brokenHosts)` to a list of `PickerIssue`: chip line, sheet title, sheet body, tone, fixes. `PickerStatusTest` pins all eight rules, including the states that must produce nothing at all and the one blocker that outranks everything else. Those rules used to be decided inside `renderRequirements` while building Views, which meant an emulator was the only way to check a change to them.
 
-Only the *explanation* moved behind the tap; the fact never does. A blocker's one-line chip stays on screen for as long as the blocker does, and **tapping a greyed row opens the same sheet its chip does** (`openDetailFor`, keyed on `termux:` / `ssh-key:`), so no disabled control is silent. That is the trade stated plainly: details behind a tap are details someone may not tap, and pairing every dead end with its own way out is what keeps it from becoming a way of hiding bugs.
+There is far less to say than there used to be. Commands once needed four gates outside this app — Termux installed, a runtime permission, opened once, `allow-external-apps` — each with its own card and its own paste-able fix. A phone workspace now needs exactly two things this app can check itself, and both answers are synchronous: a distro is installed, and this device's ABI has a proot build in the APK. No probe is in flight, so there is no "still looking" state to hide chips for, and no permission dialog to get wrong.
 
-Two booleans decide it: `termuxAbsent` (`NOT_INSTALLED`) keeps the screen quiet, `termuxWrongBuild` (`PERMISSION_UNAVAILABLE`) makes it loud. They were one boolean until it mattered which was true — "nothing declares this permission" reads identically from Android's side whether or not Termux is installed, but a user staring at a Termux icon needs to be told *that install* is the problem, and the permission-settings page is a dead end in that state (the permission is not on it and cannot be), so its button is the release page instead of `OPEN_PERMISSION_SETTINGS`.
+Only the *explanation* moved behind the tap; the fact never does. A blocker's one-line chip stays on screen for as long as the blocker does, and **tapping a greyed row opens the same sheet its chip does** (`openDetailFor`, keyed on the issue id — `proot:abi`, `distro:none`, `ssh-key:…`), so no disabled control is silent. That is the trade stated plainly: details behind a tap are details someone may not tap, and pairing every dead end with its own way out is what keeps it from becoming a way of hiding bugs.
 
-**Quiet means the row as well as the chip.** `phoneBlockGlyph` returns nothing when Termux is absent: red on a tile says *this phone is refusing you*, which is the wrong sentence on the first screen of a device where nobody has decided to want Termux yet — the accent-coloured tip under the group carries it, with the install route. Every other blocker keeps its glyph at full strength even though the tile's text column is dimmed (`DISABLED_TEXT_ALPHA`), because the tile is never Android-disabled: it must keep receiving taps so a dead end can open its own sheet. A dimmed alert would say nothing; a full-strength one inside a plain border says *there is a reason here*.
+**Quiet means the row as well as the chip.** A muted notice is not a red tile: red on a tile says *this phone is refusing you*, which is the wrong sentence on the first screen of a device where nobody has installed anything yet. The one blocker keeps its glyph at full strength even though the tile's text column is dimmed (`DISABLED_TEXT_ALPHA`), because the tile is never Android-disabled: it must keep receiving taps so a dead end can open its own sheet. A dimmed alert would say nothing; a full-strength one inside a plain border says *there is a reason here*.
 
 **The accessibility label is the row's sentence, not its parts.** Each tile sets one `contentDescription` — name, subtitle, `current workspace` when it is the one in use, `not available` when it cannot be used — so TalkBack speaks the fact a sighted glance takes in at once instead of stopping on the Current pill and each glyph. Chips append "— double-tap for what to do about it", and every info glyph reads "How <group> works". Check with `uiautomator dump /dev/tty | tr '>' '\n' | grep content-desc`, which also shows a greyed tile as `enabled="true"` — deliberate, since an Android-disabled row could not explain itself.
 
-**The wrong-build state cannot be reproduced with a downloaded Termux.** `RUN_COMMAND` was added in termux-app v0.95, and GitHub only began attaching APKs to releases at v0.118 — every build you can fetch declares it. The builds that lack it are the Play Store ones, which no trustworthy mirror carries, so `android/tools/termux-fixture/` (`./build.sh`) links a manifest-only `com.termux` package instead: the same `getPackageInfo` success and `getPermissionInfo` failure Android reports, and nothing else. Install it on a scratch AVD only (it replaces a working Termux and its data); `adb uninstall com.termux` returns to the absent state, which is how both branches got verified side by side.
+**A resume is the only signal needed.** This screen used to watch `PACKAGE_ADDED`/`CHANGED`/`REMOVED` for another package and poll every two seconds, because the thing it reported on lived in another app and could change without an Activity transition. Distros and SSH connections now live in this app's own storage, so nothing can move behind the screen's back: `onResume` re-reads `SshConnectionStore` and `DistroStore.installed()`, and a distro installed in the manager is pickable the moment the user comes back. Which is also why **no card carries a *Check again* button** — there is no external state to re-check. The same reasoning cleared recorded SSH health on resume: a key authorized in the manager a minute ago gets asked again rather than staying marked broken.
 
-**Installing a new Termux over an old one does nothing, and says almost nothing while doing it.** The Play build and the GitHub/F-Droid APK are signed with different keys, so the update is refused — `INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.termux signatures do not match newer version; ignoring!` — Android keeps the app that was already there, and a file manager reduces that to a toast. The user has "installed Termux", Cline still says it is too old, and *Check again* appears to do nothing because the state genuinely has not changed. Reproduced exactly by installing the fixture and then `adb install`-ing a real Termux over it: the command fails and `dumpsys package com.termux` still reports `versionName=0.65-play`. So the sheet carries what Android reports about the installed package (`TermuxRunCommandClient.installed()` — version name and `lastUpdateTime`) under its verdict: those two numbers are Android's own answer to *did the new one land?*, readable without adb, and both move the moment an install takes. The two steps are buttons in order — `Fix.UNINSTALL_TERMUX` (`ACTION_DELETE`, which puts Android's own confirmation in the user's hands) then `Fix.INSTALL_TERMUX_APK` — since removing the old package is what lets the new one land.
+**A detail sheet holds repaints, not the app.** `renderOptions` rebuilds both containers wholesale, and it runs on every resume and every refresh — which is exactly when someone may have the sheet explaining a blocker open and half-read. So `WorkspaceSelectorActivity` owns the live `PopupWindow`, folds repaint requests into `pendingRepaint` while it is showing, and flushes them on dismiss; `onPause` closes the window, because a popup that outlives its window throws rather than vanishing quietly. Any change to how often this screen repaints has to keep that guard, or the option list reshuffles under a reader mid-sentence and the popup ends up anchored to a detached View.
 
-**The picker re-reads Android while it is open.** Until this existed, `onResume` was the only re-probe, so a Termux that changed without an Activity transition left the card asserting what was true when the screen first drew itself — uninstalling from the sheet this card opens, or installing from a download notification, both keep the picker in the foreground. `PACKAGE_ADDED`/`CHANGED`/`REMOVED` for `com.termux` (the manifest's `<queries>` entry is what makes them deliverable) debounce into `lookAtTermuxAgain`, which acts only if the local verdict actually moved; a two-second poll, running only while a blocker is on screen and reading PackageManager without ever issuing a Termux command, covers a re-check that had to be skipped because a probe owns Termux's single runner. `adb logcat -s ClineWorkspacePicker` logs each change with the reason it looked. Worth knowing when a card seems stuck: every flag here is a live getter (`installed()`, `isTermuxInstalled()`, `hasPermission()`, `RunCommandPermission.declaration()`) and nothing caches, so a card that will not move is a screen that has not re-probed — not a stale value. Which is also why **no card carries a *Check again* button** (`Fix.RECHECK` is gone): every fix on this screen means leaving the app for something only the user can do and coming back, `onResume` re-runs the whole check on that return, and the watcher above covers the installs that happen without one. A button that only repeats what the screen does by itself invites being tapped twice when the real news is that nothing out there changed. The same reasoning cleared recorded SSH health on resume — a key authorized in the manager a minute ago gets asked again rather than staying marked broken.
-
-**A detail sheet holds repaints, not the app.** `renderOptions` rebuilds both containers wholesale, and it runs on that two-second poll exactly while a blocker is up — which is exactly when someone has the sheet explaining that blocker open and half-read. So `WorkspaceSelectorActivity` owns the live `PopupWindow`, folds repaint requests into `pendingRepaint` while it is showing, and flushes them on dismiss; `onPause` closes the window, because a popup that outlives its window throws rather than vanishing quietly. Any change to how often this screen repaints has to keep that guard, or the option list reshuffles under a reader mid-sentence and the popup ends up anchored to a detached View.
-
-**A device whose permission cannot be asked about is never asked.** `RunCommandPermission.declaration()` reads who defines `com.termux.permission.RUN_COMMAND` and whether Android treats it as runtime; when it can't be, both Activities skip `requestPermissions` entirely. Asking anyway produced an instant denial with no dialog, which the picker then reported as a stalled grant — an error about a refusal nobody was shown, in the space where the workspace was about to be chosen.
-
-
-A screen-side command runs through `TermuxUiRunner`, not the engine: these screens exist *before* a host does, and one
-of them may be the thing that has to fix a host that will not start. Termux answers every `RUN_COMMAND` with a single
-`BroadcastReceiver`, so `TermuxRunCommandClient` keeps a static set of "screen clients" and fans each reply out to all of
-them; the engine routes its own results first and a screen client only sees what it asked for (matched by request id).
-Register in `onCreate`, unregister in `onDestroy` — a screen that is gone must not answer commands, and building the
-runner as a field initializer crashes because `applicationContext` is null before `onCreate`.
+A screen-side command runs through [WorkspaceCommands], not the engine: these screens exist *before* a host does, and the folder browser has to list a target the engine has not been pointed at yet. It owns a main-thread handler and posts every answer back to it, so no screen blocks the UI thread waiting on a distro process or an ssh channel, and `dispose()` — called from `onDestroy` — drops the pooled sessions and the distro clients, because a screen that is gone must not answer commands.
 
 ### Getting back out: an arrow on every screen the picker opens
 
@@ -810,21 +773,24 @@ folder browser the arrow *leaves*; `↑ Parent folder` inside the list is what w
 The project folder is a boxed **Browse** button — outlined, lifted off the surface and rippled to its own corners, because a
 path with a chevron on the end read as more body text and nobody tapped it. Tapping it opens `FolderPickerActivity`, which
 lists the **target's** directories, makes a missing folder on the spot ("New folder"), and returns the chosen path with
-`RESULT_OK`. There is no free-text path field: retyping `/data/data/com.termux/files/home/…` on a phone is not a thing anyone
-does, and a folder that does not exist yet is reached by browsing to its parent and creating it there.
+`RESULT_OK`. There is no free-text path field: retyping `/data/data/ai.cline.host/files/proot/containers/alpine/rootfs/home/…` on a
+phone is not a thing anyone does, and a folder that does not exist yet is reached by browsing to its parent and creating it
+there.
 
-Android's own storage UI cannot do this job. The app's UID cannot read Termux's private home, let alone a proot guest or a
-remote disk — a native picker would offer an empty sandbox and hand back a path nothing can enter. So the browser lists
+Android's own storage UI cannot do this job. A native picker offers this app's sandbox — which holds no user project — and
+cannot see inside a distro rootfs or a remote disk at all, so it would hand back a path nothing can enter. The browser lists
 with a POSIX script sent through `TargetCommands`, which composes exactly what `host/src/exec/target-transport.ts` uses at
-runtime: raw shell for Termux, `proot-distro login <distro> -- sh -c '<script>'` for a guest, and
-`ssh … '<user@host>' '<script>'` for a remote box. **Keep the two in step**: if the browser's wrapping drifted from the
+runtime: the script goes **verbatim** to `LocalProotCommandClient` for a distro, because that client owns the `sh -c` boundary,
+and is wrapped as `sh -c '<script>'` for `NativeSsh`. **Keep the two in step**: if the browser's wrapping drifted from the
 runtime's, browsing would list one filesystem and hand back a path that fails every tool call with "cannot enter
 workspace".
 
 What one listing does:
 
-- Lists directories only (`[ -d "$f" ]`, so a symlinked project is offered like any other), one name per line. Termux
-  answers one command at a time (see `TermuxUiRunner`), so navigation shows `Reading <path>…` rather than an empty list.
+- Lists directories only (`[ -d "$f" ]`, so a symlinked project is offered like any other), one name per line. The channel
+  answers one command at a time (see `WorkspaceCommands`), so navigation shows `Reading <path>…` rather than an empty list —
+  and a path that is not a directory on the target comes back as `TargetCommands.NOT_A_DIRECTORY`, reported as a sentence
+  naming the target instead of a list that looks empty.
 - Walks *up* to the nearest existing ancestor and reports it on a `CLINE_DIR <path>` line. The picker's suggestion is
   `<home>/cline-workspace`, which by definition does not exist until **Use this workspace** creates it; without the walk
   the browser would open on an error exactly when the user wants to start a new project.
@@ -832,117 +798,94 @@ What one listing does:
   "New folder" runs `mkdir` on the target — refusing a name that already exists rather than reporting a silent no-op —
   then moves into what it made.
 
-Verified on a device against `ls -p`: Termux (`/data/data/com.termux/files/home` → `cline-workspace/`, `debs/`, `.ssh/`,
-`.termux/`) and SSH to a WSL box (`/` → `bin/ … usr/`, `/home` → the real users), with a created folder appearing on each
-target and the picker showing whatever "Choose this folder" returned.
+*Measured on a device, when the local target was still Termux* — these numbers predate the in-app runtime and are kept as a
+floor rather than a current benchmark: listing the phone's home returned `cline-workspace/`, `debs/`, `.ssh/`, `.termux/`, and
+listing a WSL box over SSH returned `bin/ … usr/` at `/` and the real users at `/home`, with a created folder appearing on each
+target and the picker showing whatever "Choose this folder" returned. Re-running it against a distro rootfs is on the device
+checklist.
 
 A chosen path belongs to the target it was browsed on, so switching rows clears it and lets the new target suggest its own
-— a Termux path is not a distro path, and neither of them is a path on someone else's machine. The stored workspace's own
+— a distro path is not a remote path, and neither of them is a path on someone else's machine. The stored workspace's own
 folder survives this: opening the picker again shows what the active workspace actually uses.
 
 ### Saving an SSH connection
 
 `SshConnectionsActivity` takes name / host / port / user, then authenticates before it saves:
 
-1. Probe with the posture of `SshTarget` — `BatchMode=yes -i ~/.ssh/cline-<id>`, `ConnectTimeout=15`,
-   `StrictHostKeyChecking=accept-new`. The probe script first makes sure that key exists (`ssh-keygen -t ed25519` inside
-   Termux when it does not), so a first-time connection is generated and tried in one round trip. If the server accepts
-   it, the connection is saved as written.
-2. Otherwise ask for the password **once** and authorize that key: append its public half to the far side's
-   `authorized_keys` over one password-authenticated ssh, then re-probe with the key. Nothing secret is left behind in
+1. Make sure this app has a key — `NativeSsh.ensureKey`, a JSch `KeyPair` written to `filesDir/ssh` mode 0600, with the mode
+   re-applied on every path because a key an older build wrote can carry looser permissions — and try the connection with it.
+   A first-time connection is therefore generated and tried in one step. If it authenticates, the connection is saved as
+   written.
+2. Otherwise ask for the password **once** and authorize that key: append its public half to the server's
+   `~/.ssh/authorized_keys` over one password-authenticated session, then test again with the key. Nothing secret is stored on
    this app either way.
 
-The password never reaches storage: it is spent on that one command, through an `SSH_ASKPASS` helper (`umask 077`, a 0600
-file plus a two-line script that prints it, both removed on every path out of the script, `SSH_ASKPASS_REQUIRE=force`
-because there is no tty here). What is stored is id / name / host / port / user (`SshConnection` has no secret field by
-construction), and the private key lives where SSH secrets belong — inside Termux, mode 600, next to the client that uses
-it. The one-time exposure worth naming: the password travels inside the command string handed to Termux's `RUN_COMMAND`,
-where Termux's own process (the same UID as the shell consuming it) can see it; it is never written to this app's files and
-never logged. **Test** re-runs the BatchMode probe; **Forget** removes the record and leaves the key file alone (deleting
-files in someone's `~/.ssh` is not ours to do silently).
+The password never reaches storage: it is spent on that one authentication and then held onto by nothing. What *is* stored is
+id / name / host / port / user — `SshConnection` has no secret field, so a backup of it carries nothing — and the private key
+lives where SSH secrets belong: in this app's private storage, mode 0600, beside the client that uses it. **None of this needs
+Termux.** `NativeSsh` speaks SSH from inside this process, which also means the password never leaves it: it goes to JSch's own
+authentication instead of into a file an `SSH_ASKPASS` helper had to read, and a helper script in another app's home is a second
+copy of the secret with weaker protection. The exposure that used to be named here — a password travelling inside a command
+string, visible to whatever shared that UID — is gone with the channel it rode on.
 
-Every ssh invocation in the app — both probes here, the picker's remote-home check and project-folder creation, and the
-host's own transport — goes through `SshTarget.command()`. That centralization exists because when each screen assembled
-its own option string, the picker's copy left out `-i <device key>` and every SSH workspace failed with
-`Permission denied (publickey,…)` while the screen that had the flag had connected fine minutes earlier.
+**Test** re-runs the authentication; **Forget** removes the record and leaves the key file alone (deleting files in someone's
+`~/.ssh` is not ours to do silently).
 
-### Installing things: the command is copied, never run
+Every SSH access in the app — the test here, the picker's remote-home check and project-folder creation, and the host's own
+transport — goes through one client, `NativeSsh`, which owns the connection, the key and the option set. That centralization
+exists because when each screen assembled its own option string, the picker's copy left out `-i <device key>` and every SSH
+workspace failed with `Permission denied (publickey,…)` while the screen that had the flag had connected fine minutes earlier.
 
-Nothing that changes the device runs from inside Cline. `pkg install -y proot-distro`,
-`proot-distro install [-n name] <image>` and `proot-distro remove <distro>` are all offered as **Copy the command and open
-Termux** (`Fix.COPY_COMMAND`, `RequirementFixes.copyAndOpenTermux`): the line goes on the clipboard, Termux comes to the
-front, and the user pastes it. The same rule covers the `allow-external-apps` setup line, which always worked this way.
+### Installing things: what runs in the app now, and what does not
 
-The rule's real reason is not caution about writing — it is that `RUN_COMMAND` reports output only when the process exits, so
-a ten-minute install shows the user nothing at all. That constraint has a documented way out (detached jobs with a log to
-poll), and [`docs/background-execution.md`](docs/background-execution.md) decides case by case what may run in-app once it
-exists; `proot-distro install` is meant to stay manual either way.
+Two kinds of install used to be one rule — *copy the command and open Termux* — because `RUN_COMMAND` reported output only
+when a process exited, so a ten-minute install was a screen that said nothing. That rule is gone with its reason. Installing a
+**distro** happens inside `DistroManagerActivity` (above: download with progress and cancel, checksum, extract), and
+installing **packages inside a distro** (`apk add`, `apt install`) is an ordinary command on the target, so it runs and
+reports what it can.
 
-`pkg install -y openssh` used to be on that list, with a card under the picker saying *the OpenSSH client is not installed*.
-Remote workspaces have not needed it since `NativeSsh` took those connections over — its own socket, its own keys — so the
-probe stopped asking for a binary nobody called and the warning went with it.
+What is still deliberate, and easy to undo by accident:
 
-The reason is a hard limit in Termux's `RUN_COMMAND` service, read from its source rather than guessed: a background
-command's stdout and stderr are buffered and delivered through one `PendingIntent` **when the process exits** — there is no
-streaming path, and while a command runs the app cannot ask a second one what the first has downloaded. So an install driven
-from here was a screen that said nothing for one to twenty minutes (`proot-distro install` pulls an image: Alpine tens of MB,
-Ubuntu hundreds), which reads as a hang. Pasted into Termux the same command shows its download bar, and answers anything it
-wants confirmed. Removal keeps a confirmation dialog *before* the copy, because proot-distro 5.x asks no confirmation of its
-own and that command deletes the distro's data.
-
-Only read-only commands still run through Cline (`proot-distro list -q`, the environment probe, SSH probes), so nothing here
-waits on a download and `TermuxUiRunner` needs no timeout beyond its default 30 seconds. Each screen re-reads the truth when
-it is next resumed — `WorkspaceSelectorActivity.onResume` re-runs the probe, `DistroManagerActivity.onResume` re-lists — so a
-card that was offering an install disappears on its own once the command has finished in Termux.
-
-Everything here is still the CLI a user could run by hand, so nothing about the screens is a private contract that can drift
-from it — failures surface as proot-distro's own output (a TLS failure on an emulator, for instance, reads exactly like
-`proot-distro` says). Image references and container names are validated before anything is copied: a bad name should fail on
-this screen where it can be corrected, not three minutes later in a Termux scrollback.
-
-Things that are deliberate, and easy to undo by accident:
-
-- **No credentials in app storage.** `ExecutionTargetProfile.ssh` carries host/port/user only, and `SshConnection` has no
-  password field. Authentication uses the keys inside Termux — the ones already there, plus the per-connection device key
-  the save flow authorizes (see "Saving an SSH connection"). The app cannot keep a private key safely, and handing a
-  password to a shell on every command widens its exposure for no gain.
+- **Nothing is installed on the phone itself.** A distro is a tarball this app extracts into its own `files/`, and the proot
+  binary ships in the APK. There is no package to grant, no second app to open, and nothing an uninstall would leave behind.
+- **No credentials in app storage beyond the keys this app generated.** `SshConnection` has no password field: the save flow
+  asks for a password once, uses it to authorize this app's own key, and keeps neither. `ExecutionTargetProfile.ssh` carries
+  host/port/user only.
 - **Nothing installed on the far side.** A shell plus coreutils. No helper binary or daemon — see also the rejected
   `RemoteEnvironmentService` route under "MCP on a phone".
-- **Everything the user typed is data.** Distro names, guest users and SSH hosts are matched against an allow-pattern
-  *and* quoted; a name that fails throws rather than reaching a command line. An SSH host is the field where
-  "unexpected characters" means someone else's shell.
-- **`cwd` and `env` are folded into the script** and removed from the request handed to Termux — otherwise the Termux
-  layer tries to enter a path that exists only in the guest or on the remote host, and refuses before anything runs.
-- **The far side always gets an explicit `sh -c`.** `ssh host cmd` would run through the user's login shell (fish, csh)
-  and a motd or a `.bashrc` that echoes corrupts a frame parsed byte for byte. Hence `-T` as well: no tty, no CRLF.
-- **Never prompt.** `BatchMode=yes` plus `ConnectTimeout`: a password or host-key question inside `RUN_COMMAND` has no
-  terminal to answer on, so the command would hang until Termux's watchdog killed it.
-- **`termux-open` is not wrapped.** Opening a file raises an Android viewer, so it runs on the phone: for a distro the
-  guest path is translated into that container's rootfs (`$PREFIX/var/lib/proot-distro/containers/<distro>/rootfs/…`,
-  proot-distro 5.x), and for SSH the host says plainly that the file is not on this device rather than inventing a path.
-  See `exec/open-file.ts` (`openCommandFor`).
-- **The fs shim follows the workspace.** `boot.js` builds the same transport from `targetJson` and routes the shim's
-  reads through `runProjectCommand`, because `.clinerules` and skills live where the project does. `runCommand` itself
-  stays raw for the `termux-open` reason above — which is why both exist side by side, pinned by
-  `test/boot-host-options.test.ts`.
+- **Everything the user typed is data.** Distro names and SSH hosts are matched against an allow-pattern *and* quoted; a name
+  that fails throws rather than reaching a command line. An SSH host is the field where "unexpected characters" means
+  someone else's shell.
+- **`cwd` and `env` are folded into the script** and removed from the request — otherwise the client tries to enter a path
+  that exists only in the guest or on the remote host, and refuses before anything runs.
+- **The far side always gets an explicit `sh -c`.** `ssh host cmd` would run through the user's login shell (fish, csh), and
+  a motd or a `.bashrc` that echoes corrupts a frame parsed byte for byte. Hence `-T` as well: no tty, no CRLF. A distro needs
+  no wrapping for the same reason in reverse — `LocalProotCommandClient` owns the `sh -c` boundary itself.
+- **Never prompt.** `BatchMode=yes` plus `ConnectTimeout`: a password or host-key question has no terminal to answer on, so
+  the command would hang until the watchdog killed it.
+- **Opening a file is refused, loudly, on both kinds.** `exec/open-file.ts`'s `openCommandFor` returns an *error* rather than
+  a command: a distro path is real bytes in this app's private storage that no Android viewer can read yet (the built-in file
+  viewer is the planned route), and an SSH path has no local existence at all — inventing one would turn "the file is not on
+  this device" into a confusing "no app can open this".
+- **The fs shim follows the workspace.** `boot.js` builds the same transport from `targetJson` and routes the shim's reads
+  through `runProjectCommand`, because `.clinerules` and skills live where the project does.
 
-Kotlin side: `WorkspaceProfile` (the descriptor and its validation), `WorkspaceStore` (SharedPreferences — readable
-before a runtime exists, unlike the host's own JSON state), `SshConnection` + `SshConnectionStore` (saved hosts, no secret
-field), `SshTarget` (the one ssh command builder), `TargetCommands` (the one place a screen's shell script is composed for
-a target — `wrap`, `homeProbe`, `ensureFolder`, `listDirectories`, `createDirectory`), `ScreenUi` (the plain-`android.widget`
-pieces these screens share — the app has no layout XML or Material dependency), `TermuxUiRunner` (one command for a
-screen), and four activities: `WorkspaceSelectorActivity`, `FolderPickerActivity`, `DistroManagerActivity`,
-`SshConnectionsActivity`.
+Kotlin side: `WorkspaceProfile` (the descriptor and its validation), `WorkspaceStore` (SharedPreferences — readable before a
+runtime exists, unlike the host's own JSON state), `SshConnection` + `SshConnectionStore` (saved hosts, no secret field),
+`LocalProotCommandClient` + `NativeSsh` (the two transports), `TargetCommands` (the one place a screen's shell script is
+composed for a target — `wrap`, `homeProbe`, `ensureFolder`, `listDirectories`, `createDirectory`), `ScreenUi` (the plain
+`android.widget` pieces these screens share — the app has no layout XML or Material dependency), `WorkspaceCommands` (one
+command for a screen, answered on the main thread), and four activities: `WorkspaceSelectorActivity`,
+`FolderPickerActivity`, `DistroManagerActivity`, `SshConnectionsActivity`.
 
 Two guards keep a stored workspace from pointing at something that is gone. `WorkspaceReadiness.problem` is the first: it
-refuses a Termux or distro workspace when `com.termux` is no longer installed, and an SSH workspace whose `sshConnectionId`
-no longer resolves in `SshConnectionStore`. Both are PackageManager / SharedPreferences reads, so they can decide before any
-runtime exists, and whatever they find is handed to the picker as `EXTRA_REASON` and shown on its status line rather than
-swallowed. The second guard is the host itself: a distro removed since the choice was made or a host that stopped resolving
-can only be seen by trying, so `onHostWarn` matches `WORKSPACE_UNUSABLE` and reopens the picker with what the host said.
-Rule and readiness are pure functions over booleans for exactly that reason — `WorkspaceLaunchTest` covers them on the JVM,
-where an emulator used to be the only way to find out. To switch deliberately:
-
+refuses a distro workspace whose rootfs is no longer under `filesDir/proot/containers`, and an SSH workspace whose
+`sshConnectionId` no longer resolves in `SshConnectionStore`. Both are cheap local reads — never a command against a target —
+so they can decide before any runtime exists, and whatever they find is handed to the picker as `EXTRA_REASON` and shown on
+its status line rather than swallowed. The second guard is the host itself: a distro removed since the choice was made, or a
+host that stopped resolving, can only be seen by trying — so `onHostWarn` matches `WORKSPACE_UNUSABLE` and reopens the picker
+with what the host said. Rule and readiness are pure functions over booleans for exactly that reason: `WorkspaceLaunchTest`
+covers them on the JVM, where an emulator used to be the only way to find out. To switch deliberately:
 ```bash
 adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity
 ```
@@ -950,13 +893,13 @@ adb shell am start -n ai.cline.host/.WorkspaceSelectorActivity
 An in-app affordance still needs shared-webview work (and a line in `test/rpc-surface-parity.test.ts`), so the picker is
 exported for now rather than unreachable.
 
-### Do the tools work on all three targets?
+### Do the tools work on both targets?
 
 Yes — because none of them touches a filesystem directly. Every world-touching tool goes through `ExecutionBackend`, whose
 operations are POSIX scripts handed to the target transport, so a distro or a remote box is a delivery difference rather
 than a missing feature. What varies with the target is only what is installed at the far end.
 
-| Tool / capability | How it reaches the world | Same on Termux, distro and SSH? |
+| Tool / capability | How it reaches the world | Same on a distro and over SSH? |
 | --- | --- | --- |
 | `read_files` | size via `wc -c`, paged bytes via `dd … \| base64`, framed reply | yes |
 | `editor` (create / replace / insert) | read, edit in JS, write base64 to a temp file then `base64 -d` + move | yes |
@@ -966,7 +909,7 @@ than a missing feature. What varies with the target is only what is installed at
 | rules / skills / workflow discovery | boot.js's project-command reader, wrapped like everything else | yes — a guest's or a remote repo's `.clinerules` are read where they live |
 | `fetch_web_content` | the app's HTTP bridge (`ClineNative.requestHttp`) | target-independent: it uses the phone's network, never the far side's |
 | `ask_question`, approval cards | a row in the webview | target-independent |
-| MCP tools | HTTP / SSE through the same bridge; stdio over a loopback socket that Termux dials into | target-independent (stdio needs Termux, so a remote workspace is refused) |
+| MCP tools | HTTP / SSE through the same bridge; stdio over a loopback socket the target dials into | target-independent, except stdio — a remote workspace is refused, because nothing there can dial the phone back |
 
 Gaps, none of which depends on the target:
 
@@ -975,22 +918,23 @@ Gaps, none of which depends on the target:
   large files can hit `applyPatchTimeoutMs` part-way through with the earlier files already written. Patches are not atomic
   across files on any host; on a phone transport, keep them small.
 - **No shared shell state.** Each call composes a fresh script, so `cd` and `export` do not survive to the next command on
-  *any* target, and a process left in the background dies with the shell that started it. That is Termux's `RUN_COMMAND`
+  *any* target, and a process left in the background dies with the shell that started it. That is the command channel's
   contract; the transports cannot make it otherwise.
-- **Only `open_file` is target-shaped.** It raises Android's viewer, so it runs on the phone: a guest path is translated
-  with `prootRootfsPath`, and an SSH workspace refuses instead of inventing a local path (`exec/open-file.ts`).
+- **Only `open_file` is target-shaped, and on both kinds it answers with a reason instead of an action**: a distro path is
+  real bytes in this app's private storage that no Android viewer can read yet, and an SSH path has no local existence at all
+  (`exec/open-file.ts`).
 - **The far side needs a shell plus coreutils** (`wc`, `dd`, `base64`, `stat`, `find`, `mkdir`) — no helper binary is ever
   installed. A host without GNU `stat -c` loses mtimes in listings; nothing else degrades.
 
-Device-verified for this change: browsing, folder creation and "choose" on Termux **and** over SSH. The distro row uses the
-same composition with `proot-distro login`; installing a guest on an emulator currently fails on Docker Hub TLS, so a fresh
-guest is "same code path", not "just re-run".
+*Device-verified when the local target was still Termux*: browsing, folder creation and "choose" on the phone **and** over SSH.
+The distro row runs the same composition through `LocalProotCommandClient` instead, and **has not been run on a device yet** —
+that is the first item on the Phase 2 checklist, along with confirming the Ubuntu WSL rootfs extracts into a usable `/`.
 
-`apply_patch` was verified on a device the same way: an `*** Add File:` patch created a file under the Termux workspace and a
-follow-up `*** Update File:` changed one line in it, with `[tools] apply_patch wrote … (n bytes)` in Logcat and the bytes read
-back through `run-as com.termux`. To get a device to route to `apply_patch` rather than `editor`, point it at a provider id of
-`openai-native` (or a model id containing `gpt`/`codex`) — see the rules in `model-tool-routing.ts`; the workspace can stay an
-OpenAI-compatible endpoint, only the routing key matters.
+`apply_patch` was verified on a device the same way at the time: an `*** Add File:` patch created a file under the phone
+workspace and a follow-up `*** Update File:` changed one line in it, with `[tools] apply_patch wrote … (n bytes)` in Logcat
+and the bytes read back through `run-as ai.cline.host`. To get a device to route to `apply_patch` rather than `editor`, point
+it at a provider id of `openai-native` (or a model id containing `gpt`/`codex`) — see the rules in `model-tool-routing.ts`;
+the workspace can stay an OpenAI-compatible endpoint, only the routing key matters.
 
 ## The Kotlin app shell (`app/`)
 
@@ -1027,20 +971,13 @@ once at module scope — injecting it later means postMessage silently goes nowh
 APK must carry a **`PLATFORM=standalone`** webview build (`build-assets.sh` sets it); a `vscode`-platform
 build looks for `acquireVsCodeApi()` instead.
 
-The Termux facts below were read out of Termux's own sources rather than recalled, because each one is
-a silent-failure candidate:
-
-| Fact | Where it comes from |
-| --- | --- |
-| `com.termux.RUN_COMMAND` starts a *service* (`com.termux.app.RunCommandService`) | `RunCommandService.java` |
-| The command must be an executable **path**, so scripts go in as `bash -lc '<script>'` | `EXTRA_COMMAND_PATH` validation there |
-| Extras are `…RUN_COMMAND_ARGUMENTS` / `_WORKDIR` / `_PENDING_INTENT`; there is no env extra, so exports are prefixed into the script | `TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE` |
-| The result arrives as Bundle `"result"` with `stdout`, `stderr`, `exitCode`, `errCode`, `errmsg` | `ResultSender.sendCommandResultDataWithPendingIntent` |
-| Termux clips stdout/stderr to a Binder budget and reports pre-clip lengths — that is where the host's `truncated` flag comes from | `RESULT_*_ORIGINAL_LENGTH` keys |
-| `com.termux.permission.RUN_COMMAND` is `dangerous`, so it needs a runtime request (plus Termux's own per-app approval) | Termux `AndroidManifest.xml` |
-
-A started command cannot be cancelled, so a watchdog (request timeout + 15 s slack) settles anything
-Termux never answers. Without it, a killed task would leave the agent awaiting forever.
+The command channel's constraints are this app's own now, and each one is stated where it is enforced rather than read out of
+another project's sources: `LocalProotCommandClient` clips process output at `MAX_OUTPUT_BYTES` (1 MB) and flags everything
+past the cut, kills a command that overruns its `timeoutMs` budget and says so in the output, and `NativeSsh` keeps a
+per-stream ceiling so a `cat` of a large file cannot exhaust the heap. The table that used to live here catalogued Termux
+internals — a Binder-budget clip, a result Bundle keyed `stdout`/`stderr`/`exitCode`/`errCode`/`errmsg`, a started service that
+could not be cancelled — because each was a silent-failure candidate and none of them could be fixed. They are all ours now,
+which is what made the output cap, the timeouts and the framing changeable in one commit.
 
 ### Keeping a turn alive when the user leaves the app
 
@@ -1092,41 +1029,32 @@ run settles if nothing else claimed the boundary — and it settles the same way
 over a transcript whose last row is the failure. Fixing that belongs with the turn-state machine (it also drives the footer's
 Resume button), not here; Kotlin deliberately does not re-derive failure by reading transcript rows.
 
-### When "Grant permission" does nothing
+### The one permission, and the prompt that may not appear
 
-`com.termux.permission.RUN_COMMAND` is declared `dangerous` by Termux, so asking for it is an ordinary
-`ActivityCompat.requestPermissions` — but **that call does not always show a dialog**, and every silent path looks the
-same on screen: the callback arrives denied, the chip repaints, and the button reads as broken. Three ways in:
+The app asks for `POST_NOTIFICATIONS` (Android 13+) and nothing else — the turn-foreground service that keeps a conversation
+alive needs no permission, because it is a started service rather than anything user-visible. `MainActivity` checks
+`checkSelfPermission`, asks once, and its callback then re-reads the real state instead of trusting the answer. That matters
+because **the call does not always show a dialog**: a refusal that was remembered is answered denied immediately and
+permanently, so the only route back is `Settings → Apps → Cline → Notifications` (uninstall + reinstall also resets it).
 
-| Cause | What Android does | The fix on screen |
-| --- | --- | --- |
-| The user refused once and it was remembered (`Don't allow`) | answers denied immediately, no dialog | `Open permission settings` → `Settings → Apps → Cline → Permissions`; uninstall + reinstall also resets the answer |
-| No installed app declares the permission (the stale Google Play Termux) | answered denied — there is nothing to ask about | the red chip becomes `PERMISSION_UNAVAILABLE` and its sheet points at F-Droid / GitHub releases |
-| Two requests race: `MainActivity` asks on create while opening the picker, which asks too | one pending request per app; the loser gets no dialog | `RunCommandPermission.request` debounces, and `MainActivity` stays quiet whenever the picker is opening anyway |
+The machinery this section used to describe belonged to `com.termux.permission.RUN_COMMAND` — reading who declares a
+permission and at what protection level, splitting a denial into *refused in a dialog* versus *answered with no dialog* from
+elapsed time plus `shouldShowRequestPermissionRationale`, and a debounce because two Activities could ask at once. One
+permission with one request code has none of those problems. Two notes survive for whoever adds a second: `android.intent.action.MANAGE_APP_PERMISSIONS`
+is **not** a public constant at `compileSdk = 34` (checked with `javap` against `android.jar`), so its action string and
+extra are spelled out with `ACTION_APPLICATION_DETAILS_SETTINGS` as the fallback; and neither intent should be probed with
+`resolveActivity`, because Android 11+ package visibility can hide Settings from a query while still letting the intent
+launch.
 
-`RunCommandPermission` owns all of it. `declaration()` reads who defines the permission and at what protection level
-(`protectionLevel`, not the API 29 `getProtection()` — the floor here is 26); `resolve()` splits a denial into *refused
-in a dialog* versus *answered with no dialog*, because Android reports neither, using elapsed time plus
-`shouldShowRequestPermissionRationale`; and the picker turns the second case into
-`RequirementFixes.permissionStallMessage` next to an `Open permission settings` button. That page is
-`android.intent.action.MANAGE_APP_PERMISSIONS`, which is **not** a public constant at `compileSdk = 34` (checked with
-`javap` against `android.jar`), so its action string and extra are spelled out, with `ACTION_APPLICATION_DETAILS_SETTINGS`
-as the fallback. Neither is probed with `resolveActivity`: Android 11+ package visibility can hide Settings from a query
-while still letting the intent launch.
+**Verified on device (API 35 x86_64 emulator):** Kotlin compiles and links against `javet-node-android:6.0.3`;
+`libjavet-node-android.v.6.0.3.so` loads straight out of the APK; `require()` of the staged bundle works; the bound callbacks
+really appear as `globalThis.ClineNative`; the page boots, its RPCs reach the router and the reused webview paints its
+welcome screen with zero handler errors.
 
-The grant is only the first of Termux's gates — `allow-external-apps` and "opened once" follow, each with its own card.
-
-**Verified on device (API 35 x86_64 emulator, Termux v0.118.3 installed):** Kotlin compiles and links
-against `javet-node-android:6.0.3`; `libjavet-node-android.v.6.0.3.so` loads straight out of the APK;
-`require()` of the staged bundle works; the bound callbacks really appear as `globalThis.ClineNative`;
-the page boots, its RPCs reach the router and the reused webview paints its welcome screen with zero
-handler errors. Termux's contract was confirmed against the installed package too —
-`dumpsys package com.termux` shows `com.termux/.app.RunCommandService` behind
-`com.termux.permission.RUN_COMMAND`, and the runtime permission prompt appears as expected.
-
-Still unproven on hardware: arm64 (only x86_64 was run), and a command actually round-tripping through
-Termux from an agent turn — that needs `newCore`, since nothing calls the tool executors without an
-agent. The Termux plumbing itself is exercised by the fake-shell-target test suite.
+Still unproven on hardware: arm64 (only x86_64 was run), and **a command actually round-tripping through a distro from an
+agent turn** — that needs `newCore`, since nothing calls the tool executors without an agent, and the in-app proot runtime
+has had no device run yet. The transports are covered off-device instead: `LocalProotCommandClientTest`,
+`CommandClientTest`, `TargetCommandsTest` and `ProotRuntimeTest` on the Kotlin side, `fake-shell-target` on the host side.
 
 ### Debugging a device run
 
@@ -1153,10 +1081,10 @@ turn is verified against). `cline_host_probe` takes a name:
 | `models` | replays the two RPCs the settings panel issues on open — `readProviderConfig` (base URL, key **length**, selected model) and `refreshOpenAiModels` (the real listing from `<baseUrl>/models` over the bridged fetch). Answers "the model dropdown is empty" without a finger on the screen |
 | `rules` | what a turn would find in the workspace, read through the SDK's own fs shim: `{workspace:{entries…}, rulesDir:{entries, ruleBytes}}`. A passing probe means discovery works, not that a second read path works |
 | `syncfs` | the same question for `node:fs`'s **synchronous** API — `existsSync`, `readdirSync`, `readFileSync` — answered in one line with a round-trip time per answer, because those calls park the host thread and cannot come back "pending" |
-| `writebig`, `writebig:<kb>` | does a large file survive the chunked write path `editor` uses? Writes `<kb>` KiB (default 256) through `writeBytes` — base64 chunks under the kernel's argv limit, then decode and rename — reads it back and compares every byte, then writes a second 8 KiB file with NULs in it and reads *that* through `node:fs`, so one report answers both "did Termux store it" and "could a turn read it unchanged". Cleans both up; `{ok:true,…,shim:{ok:true,summary:{byteLength:8192,nulCount:32}}}` is the pass. The chunking, dash parsing and argv ceiling are all device-side, which is why no unit test stands in for this |
+| `writebig`, `writebig:<kb>` | does a large file survive the chunked write path `editor` uses? Writes `<kb>` KiB (default 256) through `writeBytes` — base64 chunks under the kernel's argv limit, then decode and rename — reads it back and compares every byte, then writes a second 8 KiB file with NULs in it and reads *that* through `node:fs`, so one report answers both "did the target store it" and "could a turn read it unchanged". Cleans both up; `{ok:true,…,shim:{ok:true,summary:{byteLength:8192,nulCount:32}}}` is the pass. The chunking, dash parsing and argv ceiling are all device-side, which is why no unit test stands in for this |
 | `frames` | the last frames leaving for the page as digests (kind, transcript row count, tail of the last row) — a 4 KB Logcat entry cannot hold one state snapshot, so these are summarised in JS |
 | `task`, `task:<text>` | injects a `TaskService.newTask` frame exactly as the webview sends one and dumps frames back at +3/10/25/60/120 s. One command drives a whole turn with no keyboard and no settings screen |
-| `approve`, `reject` | answers whatever the session is asking right now (`TaskService.askResponse` with `yesButtonClicked` / `noButtonClicked`). Every tool asks, so without these a headless turn stops at its first tool call and the interesting part — does the executor reach Termux — never happens |
+| `approve`, `reject` | answers whatever the session is asking right now (`TaskService.askResponse` with `yesButtonClicked` / `noButtonClicked`). Every tool asks, so without these a headless turn stops at its first tool call and the interesting part — does the executor reach the target — never happens |
 | `respond:<type>`, `reply:<text>` | the same call with an explicit response type, or a `messageResponse` carrying text (answers a `followup`/`recall_user` ask) |
 | `saveprovider:<providerId>\|<modelId>[ \|<baseUrl>]` | drives `ModelsService.updateApiConfigurationProto` — the RPC the settings screen's Save button sends — and logs the redacted result. Confirms field mapping, the merge with what is on disk (a key the form did not resend survives) and the 0600 write, without a keyboard |
 
@@ -1287,9 +1215,10 @@ those mattered here:
   its own 30 s timeout and then fail, every time. `src/exec/web-fetch.ts` implements it over the same bridged
   fetch (HTML reduced to prose, byte cap, readable failures), and `buildAndroidToolPolicies({ webFetch })`
   disables the tool when no bridge exists — an absent tool beats a fake one.
-- `apply_patch` → the built-in reads and writes `node:fs/promises`, which runs as the **app's** UID while the
-  workspace lives in Termux's private home, so a patch would land where neither the user nor their shell can see
-  it. It is implemented now: the engine accepts an injectable filesystem (`PatchFileSystem` in
+- `apply_patch` → the built-in reads and writes `node:fs/promises`, which runs as the **app's** UID and resolves a path
+  against this phone's `/`: inside a distro workspace a guest path like `/root/code` is really
+  `files/proot/containers/alpine/rootfs/root/code`, and on an SSH workspace it is not on this device at all — so a patch
+  would land where neither the user nor their tools can see it. It is implemented now: the engine accepts an injectable filesystem (`PatchFileSystem` in
   `sdk/packages/core/src/extensions/tools/executors/apply-patch.ts`, its only four disk-touching operations), and
   `src/exec/patch-fs.ts` backs those with `ExecutionBackend` — copy the file off the target, rebuild it in memory with the
   same parser every other Cline host uses, write it back over the chunked base64 transfer with its atomic rename. No local
@@ -1297,31 +1226,30 @@ those mattered here:
   under `workspaceRoot`, because `exec()` takes a script and checks no paths — that is the one place the host deletes files.
   Leaving the tool off was not a safe default either: `model-tool-routing.ts` turns `editor` **off** for GPT/Codex and every
   `openai-native` model in favour of `apply_patch`, so a host with neither offers those sessions no writer at all.
-**Two filesystems, and only one of them is the workspace.** The JS runtime and the execution target do not share
-a view of storage: `node:fs` (including the sync shim) runs as `ai.cline.host`, while the default workspace root
-is Termux's home, `/data/data/com.termux/files/home/cline-workspace`, which belongs to `com.termux`:
-
-```
-$ adb shell run-as ai.cline.host ls -d /data/data/com.termux/files/home/cline-workspace
-ls: Permission denied
-```
+**Two views of storage, and only one of them is the workspace.** The JS runtime and the execution target do not share a
+view of the filesystem: `node:fs` (including the sync shim) runs as `ai.cline.host` and resolves a path against this
+phone's `/`, while a distro workspace's paths are *guest* paths inside its rootfs — `/root/code` is really
+`files/proot/containers/alpine/rootfs/root/code` — and an SSH workspace's paths are not on this device at all. Reading a
+guest path with `node:fs` does not fail loudly: it answers "no such file" about a directory that does exist.
 
 Everything that reaches a file *through an executor* (`read_files`, `search_codebase`, `editor`, `run_commands`)
-is fine — those commands run as Termux. Anything in the SDK that touches a workspace path with `node:fs` directly
-gets `EACCES`, or sees nothing at all. Both halves of that API are now bridged: async reads retry in the execution
-target (below), and sync reads do too — which needed its own transport, because `existsSync` has no promise to await
-and no loop to pump while the caller blocks.
+is fine — those run on the target, where the path means what it says. Anything in the SDK that touches a workspace path
+with `node:fs` directly sees the wrong filesystem. Both halves of that API are now bridged: async reads retry in the
+execution target (below), and sync reads do too — which needed its own transport, because `existsSync` has no promise to
+await and no loop to pump while the caller blocks.
 
 **A synchronous command round trip, and why it cannot deadlock.** `ClineNative.runCommandSync` is a Javet callback that
-returns a value: it starts a Termux command and parks the host thread until the answer arrives. That is safe here for one
-reason — the answer comes back on Android's **main** thread (Termux's `PendingIntent` receiver, and the watchdog is posted
-to the main looper too), while every script evaluation in the engine is *posted* to the host thread rather than run from
-it. Nothing can try to enter V8 while it is held, so the parked thread simply queues work behind itself. The wait is
-capped at 6 s (`SYNC_COMMAND_WAIT_MS`) and any sync read slower than 1.5 s logs a warning, because that queue also carries
-the webview. It serves reads only: a write that has to be synchronous belongs on the async command channel, where a
-timeout is recoverable.
+returns a value: it starts a command and parks the host thread until the answer arrives. The park cannot deadlock, because
+completing the command never needs the host thread — `runSync` submits the work to the command client's *own* single-thread
+executor and blocks on that worker's `Future` for a bounded wait, so the answer is a return value rather than a settle
+posted back into the queue being blocked. Every other evaluation in the engine (webview frames, inbound RPC, HTTP chunks,
+timer ticks) is *posted* to the host thread, so nothing else enters V8 concurrently either; those posts simply queue behind
+the park, which is exactly why the wait is capped at 6 s (`SYNC_COMMAND_WAIT_MS`) and why any sync read slower than 1.5 s
+logs a warning — that queue also carries the webview. A timeout cancels the future, and for a distro kills the process it
+started, so a target that ignores its own budget cannot park the thread one second longer than it was asked to. It serves
+reads only: a write that has to be synchronous belongs on the async command channel, where a timeout is recoverable.
 
-**Workspace reads that fail here go and ask Termux.** `src/shims/fs-promises-impl.ts` accepts an optional reader
+**Workspace reads that fail here go and ask the target.** `src/shims/fs-promises-impl.ts` accepts an optional reader
 (`setRemoteFsReader`, installed from `core-entry.ts` at boot) and consults it when a read of a path under the workspace
 root fails with `EACCES` / `EPERM` / `ENOENT` / `ENOTDIR`. boot.js implements that reader over `runCommand` — `cat` for
 a file, `find -maxdepth 1 -printf '%y\t%f\n'` for a directory, and a `[ -d ] / [ -e ]` test with `wc -c` plus `stat -c %Y`
@@ -1339,8 +1267,9 @@ builtin. What that buys, and what it costs:
   rules onto the host's own `systemPrompt` (`runtime/orchestration/session-runtime-orchestrator.ts`) and every extension
   kind is enabled unless a caller narrows the list (`DEFAULT_RUNTIME_CONFIG_EXTENSIONS`).
 - Only paths under the declared root are ever routed out, so a mistyped `CLINE_DIR` cannot turn into shell chatter, and
-  a read that works locally never pays a round trip. Each remote one costs a Termux command (~0.5 s), which is why this
-  serves discovery at session start rather than bulk file reads — those still belong to the executors.
+  a read that works locally never pays a round trip. Each remote one costs a command round trip (~0.5 s measured on a
+  device), which is why this serves discovery at session start rather than bulk file reads — those still belong to the
+  executors.
 - A remote `stat` reports kind, size and mtime — one round trip: `wc -c <"$p"` for bytes, `stat -c %Y` (BSD `-f %m` as the
   fallback) for the timestamp. Kind is what callers branch on; size and mtime are what a token estimate or an mtime-keyed
   cache reads, and both used to be hardcoded `0`, which read every workspace file as empty and never expired anything. Where
@@ -1353,25 +1282,26 @@ builtin. What that buys, and what it costs:
   nothing downstream could tell it was short. A reader that implements only the text method still gets the old UTF-8 behaviour
   — exact for text, lossy for the rest — which is why the interface documents both halves.
 
-Verified on device with `cline_host_probe rules`, which reads through the same shim a turn uses: before, it reported
+*Verified on a device — with the local target being Termux, since removed — using `cline_host_probe rules`, which reads
+through the same shim a turn uses*: before, it reported
 `{rulesDir:{ok:false,error:"ENOENT … scandir"}}`; after creating `.clinerules/style.md` in the workspace it reports
 `{rulesDir:{ok:true,entries:[{name:"style.md",bytes:36}]}}`, and `cline_host_probe syncfs` shows the same file's stat as
 `{size:36,mtimeMs:…}` where it used to be `{size:0,mtimeMs:0}`.
 
-**Workspace writes are refused, not attempted.** The root that makes reads fall back makes writes a policy question: this
-process has no route into another UID's home, and letting the builtin discover that on its own yields a half-true result
+**Workspace writes are refused, not attempted.** The root that makes reads fall back makes writes a policy question: a
+workspace path belongs to the target's filesystem, and letting the builtin discover that on its own yields a half-true result
 rather than an error. `rmSync(path, { recursive: true, force: true })` swallows ENOENT, so it answers *success* while every
-file stays in Termux; `mkdirSync(root, { recursive: true })` really does create the directory **here**, in the app's private
-mount, at a path that also names a Termux one — after which local reads succeed and answer "empty", shadowing the fallback for
-the life of the process. So `refuseWorkspaceWrite` in `fs-promises-impl.ts` throws before the syscall, naming the way out
-(edits belong to the tool executors, which run inside the target where a timeout is recoverable), on both the sync API and its
-promise twins. The refusal does not depend on the sync transport existing — policy, not a missing capability — and paths
-outside an installed root pass straight through, so `CLINE_DIR` and `/tmp` keep behaving like Node's.
+file stays on the target; `mkdirSync(root, { recursive: true })` can really create the directory **here** — on the phone, at
+a path that means nothing to the target — after which local reads succeed and answer "empty", shadowing the fallback for the
+life of the process. So `refuseWorkspaceWrite` in `fs-promises-impl.ts` throws before the syscall, naming the way out
+("writes belong to the execution target", which is where edits happen and where a timeout is recoverable), on both the sync
+API and its promise twins. The refusal does not depend on the sync transport existing — policy, not a missing capability —
+and paths outside an installed root pass straight through, so `CLINE_DIR` and `/tmp` keep behaving like Node's.
 
 `cline_host_probe syncfs` reports `writeAttempt`, because three answers are possible and only one is right:
 `refused by the shim` (correct), `syscall only: EACCES` (the guard stopped firing) or `ALLOWED` (this process wrote into the
-workspace). A turn is unaffected: an `editor` create on a workspace path still lands in Termux — `guard-check.txt` appeared in
-the listing while `writeAttempt` stayed `refused by the shim`.
+workspace). A turn is unaffected: an `editor` create on a workspace path still lands on the target — `guard-check.txt`
+appeared in the listing while `writeAttempt` stayed `refused by the shim`.
 
 `cline_host_probe writebig` closes the two claims that only a device can make. On the emulator it returned
 `{ok:true, sizeBytes:262144, writtenBytes:262144, readBackBytes:262144, statSizeBytes:262144, mismatchAt:-1, ms:668,`
@@ -1403,55 +1333,36 @@ With those three in place a turn runs end to end on an API 35 x86_64 emulator: `
 through the bridge, the answer streamed into transcript rows (`[frame] transcript rows=2 last={"say":"text",…}`)
 and persisted to `files/.cline/data/sessions/<id>/<id>.messages.json`.
 
-**Three bugs stood between a turn and a real Termux command, and all three were ours.** Worth writing down because
-each one failed silently, in a direction that looked like the *other* party's fault:
+**Three bugs stood between a turn and a real command, and all three were ours.** They are kept as history rather than
+instructions — the channel is this app's own now, so none of them can recur — but each failed silently, in a direction that
+looked like the *other* party's fault, and that pattern is why the transport is tested against a fake shell as well as a real
+one:
 
-1. **Termux must have been opened once.** Its `$PREFIX` (`files/usr`) is unpacked on first run, so on a freshly
-   installed Termux `/data/data/com.termux/files/usr/bin/bash` does not exist and `RunCommandService` answers
-   `The executable regular file not found at path …` (err 150). Granting `com.termux.permission.RUN_COMMAND` changes
-   nothing — the gate is a missing filesystem, not a permission. On an emulator:
-   `adb shell am start -n com.termux/.app.TermuxActivity`, wait for `Bootstrap packages installed successfully.`
-2. **The result `PendingIntent` must be mutable.** Termux returns stdout/stderr/exit code as *fill-in* extras on
-   `pendingIntent.send(context, RESULT_OK, resultIntent)` (termux-shared `ResultSender`). Since Android 12 an
-   immutable PendingIntent refuses fill-in extras, so our receiver woke with only its own request id and no result —
-   every command, including a successful one, came back looking empty. The base intent still names our non-exported
-   receiver, so `FLAG_MUTABLE` only lets Termux add extras.
-3. **Success is not `err == 0`.** termux-shared fills `err` from `Activity.RESULT_OK`, which is **-1** in Android
-   (`RESULT_CANCELED` is 0), and the key is `err`, not `errCode`. Testing `!= 0` turned every success into
-   "Termux reported error -1". `onResult` therefore decides on facts instead of that number: no exit code, or a
-   non-blank `errmsg`, is the only failure shape.
+1. **The target had to be opened once.** Its `$PREFIX` is unpacked on first run, so a freshly installed Termux had no `bash`
+   at the path the service used and answered `The executable regular file not found at path …` (err 150). Granting the
+   permission changed nothing — the gate was a missing filesystem, not a permission.
+2. **The result had to be fillable.** The reply arrived as *fill-in* extras on a `PendingIntent`, and since Android 12 an
+   immutable one refuses them: the receiver woke with only its own request id and no result, so every command — including a
+   successful one — came back looking empty.
+3. **Success was not `err == 0`.** The sender filled `err` from `Activity.RESULT_OK`, which is **-1** in Android
+   (`RESULT_CANCELED` is 0), under the key `err`, not `errCode`. Testing `!= 0` turned every success into "reported error -1".
 
-Also pass `com.termux.RUN_COMMAND_BACKGROUND=true`: without it the command opens Termux's terminal session on screen
-and its `[Process completed - press Enter]` trailer arrives inside captured stdout, which the model then reads as
-program output.
+The third one is the only lesson that outlived the channel: what decides success is the exit code and the output, never a
+transport's own status number — a transport that invents a success is worse than one that reports a failure. What found bugs
+two and three was also not reading the far side's source, which produced a wrong answer, but raising its log level until it
+printed every key it was about to use. Worth remembering whenever a transport misbehaves: the contract is whatever the far
+side actually sends.
 
-To see *why* Termux refused, raise its log level (debuggable builds only) and re-run:
-`adb shell "run-as com.termux sed -i 's/name=\"log_level\" value=\"1\"/name=\"log_level\" value=\"2\"/' shared_prefs/com.termux_preferences.xml"`.
-At verbose level `RunCommandService` prints every result key it is about to use plus the reason — that log line is
-what found bugs 2 and 3, after guessing from source had produced a wrong answer (there is no per-app switch in
-Termux's settings UI; the gate is `allow-external-apps` in `~/.termux/termux.properties`, whose default is `false`).
-
-**Granting the Android permission does not open that gate.** `com.termux.permission.RUN_COMMAND` can read
-`granted=true, flags=[USER_SET]` in `dumpsys package ai.cline.host` while every command still fails — including the
-workspace reads for `AGENTS.md`, so the agent silently loses project rules as well as shell access. On a fresh emulator
-the whole fix is two commands (Termux is debuggable there):
-
-```bash
-adb shell "run-as com.termux sh -c 'mkdir -p /data/data/com.termux/files/home/.termux && echo allow-external-apps=true > /data/data/com.termux/files/home/.termux/termux.properties'"
-adb shell am force-stop com.termux   # RunCommandService reads the properties when it starts
-```
-
-`TermuxRunCommandClient.describeRefusal()` appends those steps to Termux's own sentence, so a tool result says what to
-run instead of ending at "RunCommandService requires `allow-external-apps`…".
-
-Verified on device with all three fixed: a turn calling `run_commands` with
-`echo OUT_TOKEN_9; echo ERR_TOKEN_9 >&2; exit 7` came back with stdout `OUT_TOKEN_9`, stderr `ERR_TOKEN_9` and exit
-code `7`, and `read_files` on `/data/data/com.termux/files/home/cline-workspace/probe.txt` returned the file. Driving
-that from adb needs the approval probes in the table earlier, since every tool asks.
+*Verified on device with all three fixed*: a turn calling `run_commands` with `echo OUT_TOKEN_9; echo ERR_TOKEN_9 >&2;
+exit 7` came back with stdout `OUT_TOKEN_9`, stderr `ERR_TOKEN_9` and exit code `7`, and `read_files` returned a file from
+the workspace. Driving that from adb needs the approval probes in the table earlier, since every tool asks.
 
 ## Status
 
-- **Done:** execution abstraction, Termux backend (stat/read/write/search/exec), payload
+*What landed, in the order it landed. Entries that describe the old Termux channel are kept as history: that channel is gone,
+and they are the record of what it took to replace it.*
+
+- **Done:** execution abstraction, the command channel and its backends (stat/read/write/search/exec), payload
   chunking, frame protocol, ToolExecutors adapter, webview RPC router, boot-path RPC
   services (state snapshot stream + UI event streams), task lifecycle over the `AgentClient`
   port, the `ClineCore` adapter and transcript mapping including tool/command/error rows,
@@ -1468,8 +1379,8 @@ that from adb needs the approval probes in the table earlier, since every tool a
   and the session persists under `files/.cline/data/sessions/` (API 35 x86_64 emulator). **A tool call driven from a
   real turn now works on device too**: `run_commands` returned stdout, stderr and exit code `7` from Termux, and
   `read_files` read a file from the Termux workspace — both answered through the debug `approve` probe, since every
-  tool asks. What it took is written up above under Termux; two of the three bugs would have looked like Termux's
-  fault forever without its verbose log. **Provider settings can be saved from the webview**: an
+  tool asks. What it took is written up above under **Three bugs**; two of the three would have looked like the far
+  side's fault forever without its verbose log. **Provider settings can be saved from the webview**: an
   `updateApiConfigurationProto` frame on device mapped the field names, merged into the existing file (key and base
   URL preserved), wrote it 0600, and published the new model back in the state snapshot. **The provider panel itself now
   works** — `readProviderConfig` / `writeProviderConfig` / `commitModelSelection` are implemented, so the settings screen
@@ -1477,21 +1388,21 @@ that from adb needs the approval probes in the table earlier, since every tool a
   that this panel is driven by `useProviderConfig`, *not* by the state snapshot, which is why saving alone was not enough.
   **The model dropdown lists real models**: `refreshOpenAiModels` fetches `<baseUrl>/models` through the bridged fetch and
   `cline_host_probe models` returned `{read:{baseUrl:"https://…/v1",apiKeyLength:43,model:"…"},list:{count:5,first:[…]}}`
-  on device. **Project rules are read**: the fs shim now retries failed workspace reads in Termux (see **two
-  filesystems**), and `cline_host_probe rules` lists `.clinerules/style.md` with its bytes where it used to report
+  on device. **Project rules are read**: the fs shim now retries failed workspace reads on the target (see **two
+  views of storage**), and `cline_host_probe rules` lists `.clinerules/style.md` with its bytes where it used to report
   `ENOENT … scandir`. **`node:fs`'s synchronous API reaches the workspace too**: `ClineNative.runCommandSync` answers a
-  Termux command inside the callback (safe because results arrive on the main thread while every script evaluation is
-  *posted* to the host thread), and `cline_host_probe syncfs` returned `{bridge:"present", workspace:{exists:true,
+  command inside the callback (safe because it blocks on the command client's own worker, never on anything posted to the
+  host thread), and `cline_host_probe syncfs` returned `{bridge:"present", workspace:{exists:true,
   entries:["probe.txt",".clinerules","sync-check.txt","sync-check3.txt"], …}, rulesDir:{entries:["style.md"], …}}` with
   round trips of 16–70 ms after a 690 ms cold first call. **And file writes now work**: `editor` created a new workspace
   file and the model read it back in the same turn — `[tools] editor created …/sync-check3.txt (6 chars)`, no shell
   fallback. The reason it used to loop was not the filesystem bridge but a typo in the write script's `mkdir` guard
   (`… || { …; exit 0; fi }`), which dash — the backend runs scripts through `sh -c`, not bash — refused to parse, so
-  *every* write failed and the model fell back to `printf`; see **two filesystems** for why no test caught it.
-  **Reading an edit is now possible, too**: approval and transcript rows carry workspace-relative paths (the Termux prefix no
-  longer eats the line before the filename), edits render as an inline `DiffEditRow` (`backgroundEditEnabled` defaults on —
-  rendering only, nothing executes on it), and tapping a filename opens it through `termux-open`, failing with a reason when
-  Termux's setup gates are closed rather than looking ignored. None of that needed new webview code; see
+  *every* write failed and the model fell back to `printf`; see **two views of storage** for why no test caught it.
+  **Reading an edit is now possible, too**: approval and transcript rows carry workspace-relative paths (the workspace prefix
+  no longer eats the line before the filename), edits render as an inline `DiffEditRow` (`backgroundEditEnabled` defaults on —
+  rendering only, nothing executes on it), and tapping a filename raised `termux-open` — it now answers with the reason a file
+  cannot be shown from this app's storage instead of looking ignored. None of that needed new webview code; see
   **Reviewing an edit** above. It is unit- and bundle-tested only — nobody has looked at the diff view on a screen yet.
 - **MCP host integration landed for remote servers** (see **MCP on a phone**): `McpService` is live over an
   `InMemoryMcpManager` whose transport is the bridged `fetch`, the server list is the same `cline_mcp_settings.json` every
@@ -1499,7 +1410,7 @@ that from adb needs the approval probes in the table earlier, since every tool a
   quiet. **A real handshake on a device is now proven** — `initialize` → `notifications/initialized` → `tools/list`, the panel
   reaching `connected` with two tools, and an approved model turn whose `tools/call` returned a value the model could not have
   invented (`LOOPBACK_OK marker=EMBER-7391`). That run is also what found the empty-URL fetch bug and the SDK's second MCP
-  client stalling every turn for 30 s; both are fixed here. stdio servers run on Termux over a loopback dial-in, OAuth
+  client stalling every turn for 30 s; both are fixed here. stdio servers run on the target over a loopback dial-in, OAuth
   sign-in refuses with a reason (no local listener for the redirect), and per-tool auto-approve persists without changing
   Android's ask-every-time behaviour.
 - **Both remote transports are proven on a device**: streamable HTTP and legacy SSE, each through a full model turn, plus an idle
@@ -1509,14 +1420,15 @@ that from adb needs the approval probes in the table earlier, since every tool a
   than pretending. Worth doing
   alongside: multi-file and patch-shaped turns (several `editor` calls, edits to existing files) — single new-file writes
   are now proven on device, the rest of that surface is not; and an on-device pass at the review surface above, where the
-  checks are two things a unit test cannot make: that a diff fits a phone screen once paths are relative, and that
-  `termux-open` actually raises a viewer for a workspace file.
+  checks a unit test cannot make: that a diff fits a phone screen once paths are relative, and — once the built-in viewer
+  exists — that a distro workspace's file can reach it, since `open_file` refuses on both target kinds until then.
 
 ## Bulk file transfer over loopback
 
-A file that travels through `com.termux.RUN_COMMAND` travels as base64 inside a shell command: the script is one argv
-string capped at 128 KiB and the reply is one Binder transaction, so writes chunk at ~72 KiB and reads truncate at ~96 KiB.
-The encoding costs nothing — bash starts in ~2 ms and base64 of a megabyte is microseconds — the *round trips* are the
+A file that travels through the command channel travels as base64 inside a shell command: the script is one argv string and
+the reply is one bounded buffer, so writes chunk at ~72 KiB and reads truncate at ~96 KiB. (Those caps used to be Termux's
+argv limit and Binder transaction; they are this app's own now, but the shape of the problem did not change.) The
+encoding costs nothing — a shell starts in ~2 ms and base64 of a megabyte is microseconds — the *round trips* are the
 entire cost, and an 8 MB attachment was over a hundred of them, serialized, with nothing on screen while they ran.
 
 So the bytes go somewhere else. `LoopbackTransferServer.kt` holds them on `127.0.0.1:<random port>` under a one-shot
@@ -1525,13 +1437,25 @@ token, and the target's own `curl` moves the whole payload in **one** command: `
 scripts and maps each framed failure onto a sentence.
 
 The route reaches the tools through one injected object: `createBulkMover()` (`exec/bulk-route.ts`) picks the mover for the
-target and `javet-entry.ts` hands it to `TermuxRunCommandBackend` as its `bulk` option. Two movers implement `BulkMover`
-(`readBytes` / `readText` / `write`, each answering `null` only for "this target has no bulk route"):
-`createLoopbackMover()` for Termux and its distros, and `createSftpMover()` (`exec/sftp.ts`) for a workspace reached through
-the app's own ssh session. So patching a file, reading one through the fs shim, and saving an attachment all pick the same
-route under the same rule — nothing about bulk-ness is specific to uploads any more. Reads use it whenever the file is bigger
-than one command's page (the chunked path truncates at ~96 KiB), and a `readText` range that would have been clipped now
-fetches the whole file and slices locally, which is what the model used to get from a desktop.
+target and `javet-entry.ts` hands it to `ShellChannelBackend` as its `bulk` option. Movers implement `BulkMover`
+(`readBytes` / `readText` / `write`, each answering `null` only for "this target has no bulk route"), and **only one is wired
+today**: `createSftpMover()` (`exec/sftp.ts`), for a workspace reached through the app's own ssh session. Every other target —
+an in-app distro included — answers `null` and stays on the chunked path, which `describeBulkRoute` names in the one line of
+Logcat that says how this workspace moves files. So patching a file, reading one through the fs shim, and saving an attachment
+all pick the same route under the same rule — nothing about bulk-ness is specific to uploads any more. Reads use it whenever
+the file is bigger than one command's page (the chunked path truncates at ~96 KiB), and a `readText` range that would have
+been clipped now fetches the whole file and slices locally, which is what the model used to get from a desktop.
+
+**The loopback mover is dormant, and the reason is `curl`.** `exec/transfer.ts` holds bytes on `127.0.0.1:<random port>` under
+a one-shot token and has the target fetch the whole payload with `curl` — **one** command for any size: `GET` for a write (the
+app staged bytes), `PUT` for a read (the target pushes them back). The host half composes those scripts and maps each framed
+failure onto a sentence. What stops it is that the fetch script needs a `curl` the guest is not guaranteed to have, and
+neither curated rootfs promises one — `transfer.ts` says exactly that in its own header rather than letting the route look
+live. Two things are worth knowing about waking it up: an in-app distro shares the phone's network namespace, so it can fetch
+over loopback from *inside* the guest with no path translation at all; and the Kotlin side already answers `beginSftp` for a
+distro by reading and writing a `File` inside the rootfs (`LocalProotCommandClient`, confined by `resolveInRootfs`), speaking
+the same request and response shapes as the ssh client. For a distro the cheap route is therefore direct file IO, not a
+network hop — and `createBulkMover` does not select it yet, which is the largest unclaimed win left in Phase 2.
 
 - **A short read is an error, not content.** The chunked reader used to hand back the truncated buffer, so `apply_patch`
   patched a partial file and reported success — and `readFileStrippingUtf8Bom` on a log made the model believe it had read
@@ -1553,21 +1477,21 @@ fetches the whole file and slices locally, which is what the model used to get f
   target printed, because this route has no fallback to hide behind.
 - **Slots are short-lived and loopback-only**: 60 s TTL, dropped by the host the moment its command returns, and a peer
   whose address is not loopback is closed without a response. The token appears in a URL, so it is never logged.
-- **A blocked route says so.** `curl` ships in Termux's bootstrap, so failure means something unusual — a firewall app or
-  work-profile VPN dropping loopback, a stripped install with no curl — and there is deliberately *no* fallback to chunked
-  writes on the bulk path: silently going back to a hundred commands would hide exactly the condition the user needs to see.
+- **A blocked route says so.** A missing `curl` is its own error code rather than a reason to go quiet, and there is
+  deliberately *no* fallback to chunked writes on the bulk path: silently going back to a hundred commands would hide exactly
+  the condition the user needs to see.
 - **One size rule, in one place**: `DIRECT_TRANSFER_LIMIT_BYTES` (32 KiB) in `transfer.ts`. At or below it a write rides
   inside the command — a slot costs a round trip of its own; above it the payload goes over loopback. `file-upload.ts`
   reads that constant instead of keeping its own threshold, and the mover answers `null` (chunked path) rather than
   throwing when a target has no listener.
-- **A distro's write lands on Termux's filesystem**, at `…/proot-distro/containers/<distro>/rootfs/<guest path>`, and runs
-  on the *raw* Termux channel — wrapping it in `proot-distro login` would look for a guest path that is not there.
+- **A distro's write lands on the phone's own filesystem**, at `files/proot/containers/<distro>/rootfs/<guest path>`, and is
+  a plain `File` operation inside the rootfs — no command, no wrapping, and no guest path to translate.
 
 **A workspace on another machine moves its bytes over SFTP** (`exec/sftp.ts`, `NativeSsh.sftpRead` / `sftpWriteTemp`). Nothing
 loopback can reach a remote host, so the second mover uses the sftp subsystem of the session every command already runs on —
 no second connection, no second credential, and only for an SSH workspace whose commands this app delivers itself
-(`ssh.delivery == "native"` with a `connectionId`; one delivered by Termux's `ssh` binary holds no credential here and stays
-on the chunked path rather than getting a mover that would throw).
+(`ssh.delivery == "native"` with a `connectionId`; a profile with no `connectionId` was hand-written, holds no credential
+here, and stays on the chunked path rather than getting a mover that would throw).
 
 - **A write is a `put` plus one command on the target.** Bytes land in `<dir>/.cline-xfer-<token>` and
   `sftpPromoteScript` re-checks the caller's `WriteExpectations`, restores the mode of the file being replaced, and renames.
@@ -1607,7 +1531,14 @@ workspace), `transfer.ts` / `sftp.ts` drive it — and nothing typechecks any pa
 `test/file-upload.test.ts`. The failure codes get the same treatment: a test reads every code Kotlin can put on the wire — out
 of its calls *and* the `when` arms of the classifier functions, listed by name there — and requires a message for each.
 
-**Measured on a device** (emulator, Termux workspace): one RUN_COMMAND round trip costs ~380 ms regardless of what it
+> **Historical measurements.** Everything from here to the end of this section was measured on an API 35 x86_64 emulator when
+> the phone target was still Termux. The numbers are kept because the shape of the cost — round trips, not bytes — is what any
+> re-measurement will find again, and because they are the baseline the in-app runtime has to beat. They are **not**
+> measurements of the current build: both the *phone* and *proot* columns describe a Termux-based setup (the proot one being a
+> `proot-distro` guest **inside** Termux, not this app's own runtime), and no column has been measured against the in-app
+> distro at all. Refreshing them honestly needs a device.
+
+**Measured on a device** (emulator, Termux workspace): one command round trip cost ~380 ms regardless of what it regardless of what it
 carries — a 4 KB chunked write took 391 ms, a 2 MB loopback transfer 374 ms. So the win scales with size: 2 MB goes from
 ~28 commands (~11 s) to one, and an 8 MB pick from ~113 (~44 s) to one. Reads moved the same way and got *correctness* out
 of it: `probe=writebig:2048` writes 2 MiB and reads every byte back through the backend in **353 ms**, byte-exact
@@ -1622,9 +1553,9 @@ backgrounded can be dropped, so re-send it if nothing appears. `ClineSftp` print
 
 **Measured per target.** `python android/tmp/cdp/perf_probe.py --label <target> --upload NAME:KIND:KB` sends a pick through
 the page's own channel and times the whole round trip (base64 frame included). Every write landed byte-exact; a *new* file
-takes the target's umask (`0600` under Termux, `0644` through that sshd), while replacing an existing file keeps its mode.
+took the target's umask (`0600` under Termux, `0644` through that sshd), while replacing an existing file kept its mode.
 
-| A 3 MiB attachment | Termux direct | proot (alpine) | SSH† | route |
+| A 3 MiB attachment | phone (Termux direct) | proot (alpine) | SSH† | route |
 | --- | --- | --- | --- | --- |
 | text    | 1.08 s cold / 0.53 s | 0.90 s | **0.66 s** | one transfer: loopback slot, or SFTP `put` + rename |
 | binary  | 0.53 s | 0.55 s | **0.52 s** | |
@@ -1653,9 +1584,10 @@ any platform: binary payloads have to be driven through the RPC to exercise that
 
 ## Constraints worth knowing
 
-- The Termux broadcast caps a reply around 96 KB, so the *chunked* path paginates reads and splits writes into ~72 KiB
-  base64 slots. That path is now the fallback — what an SSH target still uses until native SFTP exists — not the default
-  for Termux or a distro, which move payloads over loopback in one command.
+- The command channel caps a reply, so the *chunked* path paginates reads and splits writes into ~72 KiB
+  base64 slots. That path is the default for an in-app distro today — the loopback mover that would replace it is dormant
+  (see **Bulk file transfer over loopback**) — and only a workspace on the app's own ssh session moves a payload in one
+  SFTP command.
 - Budgets belong to the caller: `exec` does not clip, because a read frame reserves room
   for its header and clipping at one global size makes truncation undetectable.
 - Javet's Node runtime is the only credible way to run the SDK on-device; V8 alone cannot

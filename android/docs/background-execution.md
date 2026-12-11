@@ -17,14 +17,24 @@ supports, and for the two features that need it: dev servers / daemons the agent
 servers. It supersedes the "Why stdio stays a limitation, deliberately" section of
 [`android/README.md`](../README.md#mcp-on-a-phone), whose conclusion — http(s) only — was correct for the mechanism we had.
 
+> **Phase 2 has moved the ground under this document.** Termux is no longer an execution target, so everything below that is
+> phrased in terms of it is historical: `RUN_COMMAND` extras and their semantics, `TermuxRunCommandClient.kt`, `exec/termux.ts`,
+> `TERMUX_MAX_OUTPUT_BYTES`, the 45 s watchdog built from Termux's service, and the policy that "mutating commands are copied
+> into Termux, never run in-app". Three things survive intact and are worth reading for: the **detached-launch shape** (its own
+> task, pid file before redirection, answer from a second quick command — now `host/src/exec/detach.ts` against upstream proot,
+> which has no `--kill-on-exit` reaper), the **loopback dial-in** that makes stdio MCP possible
+> (`McpPipeServer.kt` ↔ `host/src/exec/pipe.ts`), and the **job-registry design** in Phase 5, which is unchanged by any of this
+> and now has a cleaner substrate: job lifetime is this app's own concern, not another app's service.
+
 ## Why this matters beyond MCP
 
 Today every tool call that runs a command blocks until the process exits, and gives up at 45 s. That single constraint is
 what rules out four things:
 
-- **Anything slower than ~30 s.** `npm install`, a build, a test suite, `proot-distro install`. The reason our policy says
-  "mutating commands are copied into Termux, never run in-app" ([README: Installing things](../README.md#installing-things-the-command-is-copied-never-run))
-  is not caution about writing files — it is that a command which writes for ten minutes shows the user nothing.
+- **Anything slower than ~30 s.** `npm install`, a build, a test suite, a distro install. The policy this document was written
+  under — *"mutating commands are copied into Termux, never run in-app"* — is gone: Phase 2 removed Termux, and installing a
+  distro now runs in the app with progress and cancel ([README: Installing things](../README.md#installing-things-what-runs-in-the-app-now-and-what-does-not)).
+  The reason it existed still applies to anything long-running: a command which writes for ten minutes shows the user nothing.
 - **A process that outlives the call.** A dev server, a watch mode, a database, a long download. There is no way to start
   one and get control back.
 - **stdio MCP.** A stdio server *is* a long-lived process with two pipes. See [MCP](#mcp-stdio-servers-over-a-pipe).

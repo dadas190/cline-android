@@ -6,7 +6,7 @@ real Alpine rootfs on the API 34 x86_64 emulator; `ProotRuntime`, `DistroStore` 
 workspace is now one of two kinds — a distro rootfs this app owns, or a machine reached over the app's own
 SSH client — and the picker, the folder browser, the launch gate and the distro manager all speak that pair.
 The distro manager installs in-app (curated catalog, progress, cancel, checksum verification) instead of
-building a `proot-distro` line for another app to paste. Suite: 121 Kotlin unit tests and 1196 host tests,
+building a `proot-distro` line for another app to paste. Suite: 123 Kotlin unit tests and 1196 host tests,
 all green; a real distro boot is still to be confirmed on a device. Phase 3 (registry search, pinned
 checksums) and Phase 4 (terminal) remain. Phase 0 decisions recorded at the end of this document.
 

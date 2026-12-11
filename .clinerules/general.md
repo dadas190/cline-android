@@ -35,44 +35,35 @@ This file is the secret sauce for working effectively in this codebase. It captu
 
 ## Android app (`android/`): building, emulator, WebView debugging
 
-- **A backgrounded `run_commands` job survives only if launched the way stdio MCP servers are** — shipped 2026-11-22 in
-  `host/src/exec/detach.ts`. Measured on emulator-5554 with an Alpine workspace: a child of the command is alive for every
-  second its launcher runs and **gone in the snapshot taken the instant after**, because `proot-distro login` starts
-  `proot --kill-on-exit`, which ptraces everything below it and kills the tree when its main program exits. That is why
-  `&`, `nohup`, `setsid` and `disown` all failed identically for the agent: they dodge SIGHUP and process-group signals,
-  not a ptrace reaper. The shape that works — the one `exec/pipe.ts` already used for dial-ins — is to dispatch the launch
-  as **its own `RUN_COMMAND` task at native level** (`launchDetachedOn` in `exec/channel.ts`, non-awaited `runCommand` in
-  `boot.js`): `printf %s $$ > <pid>` then `exec <job>` with all three fds redirected, and the tool's answer comes from a
-  second quick command that reads that pid file. While the task runs, Termux keeps a foreground notification, so the cgroup
-  stays `cpuset:/foreground` rather than `/background` — verified: `sleep 400` still alive ~45 s after its tool call returned.
-  Four traps, each hit for real: **bash opens a group's redirections before executing its body**, so `mkdir -p` must sit
-  *outside* `{ …; } >>log 2>&1 < /dev/null` (inside it every launch died at once with "No such file or directory" and left no
-  jobs dir, invisibly — nothing reads a background task's stderr); the `&`/`nohup` must be stripped **before**
-  `transport.wrap`, or the guest backgrounds the job and exits and proot reaps it anyway (the tool said "running", pid dead
-  two seconds later); a detached launch must skip `withTimeout` or the job inherits a kill; and `kill <recorded pid>` on a
-  distro workspace kills the proot and **leaves the guest's job running**, reparented to init — which is why the tool result
-  tells the model to kill it *and its children* (`pkill -f` reaches it but matches the killer's own argv, so it can shoot
-  the tool call). Verify with `ps -A -o pid,ppid,args | grep '[s]leep'`, never `kill -0`: a `run-as com.termux` process is
-  blocked by SELinux from signalling app-domain processes and reports a live job as dead. SSH deliberately keeps the old
-  behaviour — nothing on a real server reaps an orphan, so `cmd >log 2>&1 &` already survives there; only our early answer is
-  missing, and `capabilities.backgroundCommands` says so per channel.
-
-- **`RUN_COMMAND` has no timeout extra, cannot stream, and `background=true` does not detach** — it only selects the headless
-  `AppShell` runner (`RunCommandService.java:107-109`). The 45 s ceiling is entirely ours (`DEFAULT_TIMEOUT_MS` 30 s +
-  `WATCHDOG_SLACK_MS` 15 s in `TermuxRunCommandClient.kt`), and when it fires we kill nothing and discard the real answer on
-  arrival (`onResult` returns early for a settled id). Getting a job to actually survive was three separate causes: a child
-  that **inherits stdout/stderr** keeps `AppShell`'s gobblers from ever reaching EOF, so no result is sent at all; passing a
-  `PENDING_INTENT` puts the command in Termux's documented "kill on teardown" bucket; and when Termux's task list empties its
-  service stops, the app goes cached, and Android freezes/reaps the cgroup (our own foreground service does not help — those
-  processes are Termux's UID). The fix for all three (redirect all fds, tolerate late results, `termux-wake-lock` while any job
-  lives) plus the loopback **dial-in** bridge that makes stdio MCP possible on the phone is designed in
-  `android/docs/background-execution.md`. `/dev/tcp` is compiled into stock Termux bash while node/python/netcat/socat are *not*,
-  and a **proot guest needs no `/dev/tcp` of its own**: dial from native Termux bash and
-  `exec proot-distro login <alias> -- <runtime> <&3 >&3`, since the socket arrives as inherited fds and proot shares the network
-  stack — but route stderr to a log, because proot's `proot info:` lines would otherwise land in the MCP stream. The seam that
-  makes it cheap is `McpServerClientFactory` (`sdk/packages/core/src/extensions/mcp/types.ts:143`): `InMemoryMcpManager` takes
-  any client factory, so a stdio server needs only a byte pipe — the dial-in socket on Termux, a dedicated SSH exec channel
-  remotely. Do **not** design an HTTP face in the app or SSH port forwarding for this; both are dead ends next to the pipe.
+- **A backgrounded `run_commands` job survives on a distro workspace, and the reason is which proot this app ships** —
+  shipped 2026-11-22 in `host/src/exec/detach.ts`. The launch travels as its **own** command through the same transport as
+  everything else (`launchDetachedOn` in `exec/channel.ts`, body composed by `detachedJobBody`): a pid file written before the
+  job's output is redirected, all three fds redirected, never waited on — and the tool's answer comes from a second, quick
+  command that reads that pid file, because the launch task itself only answers when the job ends. **This app bundles upstream
+  proot (v5.5.0), not the Termux fork**: upstream leaves its tracees running when the tracer exits, so a job backgrounded
+  inside the guest outlives the command that started it, reparented to the guest's init, and one `kill` of the recorded pid
+  reaches exactly what the user meant. The `--kill-on-exit` reaper that made every backgrounded job die inside a
+  `proot-distro` workspace was a fork extension; `ProotRuntime` lists it among the flags it deliberately does **not** pass
+  (`--kill-on-exit`, `--sysvipc`, `--change-id`), because upstream proot does not know them and passing one would fail every
+  command at startup. Traps that are still live: **bash opens a group's redirections before executing its body**, so a
+  `mkdir -p` preparing the log directory must sit *outside* `{ …; } >>log 2>&1 < /dev/null` (inside it, every launch died at
+  once and left no jobs directory, invisibly — nothing reads a background task's stderr); and a detached launch must not
+  inherit a kill timer. Verify with `ps -A -o pid,ppid,args | grep '[s]leep'`, never `kill -0`: a shell started under `run-as`
+  can be blocked by SELinux from signalling another app-domain process and reports a live job as dead. **The honest gap**
+  (recorded for the plan's Phase 5 `JobRegistry`): when Android caches this app, the cgroup freezer stops everything in its
+  cgroup — job included — until the app is used again. Jobs survive normal use; they do not survive a cached-app freeze yet.
+- **The command budget is the caller's `timeoutMs`, and an overrun is killed and said out loud.**
+  `LocalProotCommandClient` waits on `process.waitFor(timeoutMs)` and, when it expires, destroys the process and appends
+  `cline: the command did not finish within its <n>ms budget and was killed.` — so a stuck command cannot stall the agent
+  silently. That replaces the old Termux-channel rule (*kill nothing, discard the real answer on arrival*), which existed
+  because the command belonged to another app's service and killing it was not ours to do. A synchronous read
+  (`ClineNative.runCommandSync`) is separately capped at `SYNC_COMMAND_WAIT_MS` (6 s) and cancels its future on timeout,
+  because it parks the host thread that carries every webview frame.
+- **A guest dials the loopback pipe from inside itself, and its stderr must not join the stream.** `pipe.ts` binds the
+  listener and the target connects in: a distro shares the phone's network namespace, so it needs no `/dev/tcp` and no
+  inherited-fd trickery — but proot's `proot info:` lines go to stderr, and a misrouted one lands in the MCP stream and
+  corrupts the frame. A remote machine dials its own loopback, so an SSH workspace needs the phone's port reachable from
+  there and gets no pipe unless it is (see the MCP scope rule above).
 
 - **"Declared unavailable" in `rpc-surface-parity.test.ts` is not "unreachable".** That list only guarantees a gap is *named*; the
   shared webview still calls those methods, so an unanswered one reads on the phone as *"No handler for XService/y"* above content
@@ -84,19 +75,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   hiding only Plugins).
   Related MCP facts: phones kill connections, so reconnect at turn start
   (`McpRuntime.refresh()`, core `manager.connectServer`) rather than trusting boot state; and stdio disconnect is budgeted at
-  250 ms graceful / 2 s forced (`extensions/mcp/client.ts:78-79`), so never wait on a polite round trip into Termux. A stdio
-  server always runs on the **workspace target** (Termux, its distro, or the SSH host) — no `target` field in the config. And MCP
+  250 ms graceful / 2 s forced (`extensions/mcp/client.ts:78-79`), so never wait on a polite round trip into the target. A stdio
+  server always runs on the **workspace target** (a distro on this phone, or the SSH host) — no `target` field in the config. And MCP
   connections are task-scoped: tear *local* bridges down after an idle grace on the existing `TurnTracker.onPhase` seam, never per
   message (turns arrive in bursts and a cold `npx` is 3-20 s), while http(s) sockets stay up — holding one is free, rebuilding it
   costs TCP+TLS+initialize on every message. **Three MCP clocks, never conflate them:** 10 s connect/initialize
   (`mcp/client.ts:64`), 60 s default *per request* (settings `timeout`, seconds, clamped 1-3600 — `shared/src/mcp.ts:10-12`, editable
   through the already-implemented `McpService.updateMcpTimeout`), and **no clock at all on process lifetime**. The 30 s figure in
   core's comments is `HUB_DEFAULT_COMMAND_TIMEOUT_MS`, a hub RPC budget that does not apply here (Android runs runtime kind
-  `"local"`, `host/src/agent/core-factory.ts:115`), and MCP tool calls must never inherit command budgets (Termux's 45 s watchdog,
-  core's `bashTimeoutMs`) — only the launcher may. **The local stdio bridge is a raw `ServerSocket` on `127.0.0.1`** (the pattern in
-  `LoopbackTransferServer.kt:128`, but a separate listener — that one speaks minimal HTTP with one-shot slots). Plain TCP because the
-  only dialer guaranteed on the target is bash's `/dev/tcp`; UDS, websockets and duplex-HTTP all need something absent from stock
-  Termux. Kotlin stays a **dumb byte pump** (base64 over the bridge, delivered via a `settleOnHostThread`-style global) and framing
+  `"local"`, `host/src/agent/core-factory.ts:115`), and MCP tool calls must never inherit command budgets (the channel's
+  `timeoutMs`, core's `bashTimeoutMs`) — only the launcher may. **The local stdio bridge is a raw `ServerSocket` on `127.0.0.1`** (the pattern in
+  `LoopbackTransferServer.kt:128`, but a separate listener — that one speaks minimal HTTP with one-shot slots). Plain TCP because
+  it needs no client beyond the runtime the server already requires; UDS, websockets and duplex-HTTP each need something a
+  minimal rootfs may not carry. Kotlin stays a **dumb byte pump** (base64 over the bridge, delivered via a `settleOnHostThread`-style global) and framing
   stays in TS — line-splitting in Kotlin would corrupt the `Content-Length` retry frame. A random token must arrive as the first line
   before any JSON-RPC is honored (any app can dial another app's loopback port), writes serialize on one queue, and closing the socket
   is the kill: EOF exits the server. **Ports come from `ServerSocket(0)` + `localPort`, never from picking or retrying a number** —
@@ -119,7 +110,7 @@ This file is the secret sauce for working effectively in this codebase. It captu
   tools and re-enable restores them (6 tools for `ddgs`), and uninstall removes it from the file. A stdio row installed through
   `installMarketplaceEntry` reached *connected* when pointed at a command the guest has. Two things looked like install bugs and
   were not: **`npx`/`uvx` rows** (37 + 8 published) die instantly with `MCP process exited for "x" (code=null, signal=null)` because
-  Termux ships no Node — that sentence never says *command not found*, and the stdio probe now says it for them — and **remote rows
+  the target had no Node on it — that sentence never says *command not found*, and the stdio probe now says it for them — and **remote rows
   needing OAuth** reported core's *"Run authorizeMcpServerOAuth"*, an SDK function nothing on Android called when that was measured.
   Sign-in has since been wired up (the WebCrypto and scripted-OAuth entries below), so a 401 row opens a browser rather than naming a
   function the user cannot run.
@@ -178,17 +169,19 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `` `filesDir/host/*.json` `` closes the comment early: `compileDebugKotlin` reports `Syntax error: Unclosed comment` at
   EOF plus bogus downstream failures in *other* files (`Unresolved reference 'WorkspaceStore'`, "Cannot infer type for
   this parameter" on an unrelated `by lazy`). Fix the comment first and ignore the rest of the list.
-- **Workspace selection (Termux / proot-distro / remote SSH) lives in three places at once.** `host/src/exec/target-
-  transport.ts` wraps the composed script (`proot-distro login … -- sh -c`, `ssh -o BatchMode=yes -T … 'sh -c …'`) and is
-  the only place that knows how; `boot.js` needs the same transport for the fs shim (rules/skills live where the project
-  does) but can only reach it through a bundle export, so `test/boot-host-options.test.ts` pins the
-  `hostModule.createTargetTransport` call; and Kotlin's `WorkspaceProfile.toJson()` must emit the field names that
-  `TargetDescriptor` reads. A rename in any one of the three is invisible to TypeScript and shows up as "rules missing"
-  or "no distro configured".
-- **`termux-open` must never go through the transport** — it raises an Android viewer, so it runs on the phone: a distro's
-  guest path is translated with `prootRootfsPath`, and an SSH workspace refuses with "the file is not on this device"
-  instead of inventing a path (`exec/open-file.ts`'s `openCommandFor`, which takes a separate `device()` backend for
-  exactly this reason). Same rule in `boot.js`: `runCommand` stays raw, `runProjectCommand` is wrapped.
+- **Workspace selection (a distro on this phone / remote SSH) lives in three places at once.** `host/src/exec/target-
+  transport.ts` composes the script for the channel — verbatim for `LocalProotCommandClient`, which owns the `sh -c`
+  boundary, and `sh -c '<script>'` for `NativeSsh` — and is the only place that knows how; `boot.js` needs the same
+  transport for the fs shim (rules/skills live where the project does) but can only reach it through a bundle export, so
+  `test/boot-host-options.test.ts` pins the `hostModule.createTargetTransport` call; and Kotlin's `WorkspaceProfile.toJson()`
+  must emit the field names that `TargetDescriptor` reads. A rename in any one of the three is invisible to TypeScript and
+  shows up as "rules missing" or "no distro configured".
+- **Opening a file never goes through the transport** — raising an Android viewer is a phone-side act, and
+  `exec/open-file.ts`'s `openCommandFor` returns an *error* for **both** target kinds: a distro path is real bytes in this
+  app's private storage that no viewer can read yet, and an SSH path has no local existence, so inventing one would turn
+  "the file is not on this device" into a confusing "no app can open this". The `prootRootfsPath` translation is gone with
+  the proot-distro guest; the built-in file viewer is the planned route. Same rule in `boot.js`: `runCommand` stays raw,
+  `runProjectCommand` is wrapped.
 
 - **Gradle needs JDK 21, not the system JDK.** With a newer JDK on `PATH`, `./gradlew :app:assembleDebug` fails with the
   useless body `* What went wrong:` / `26.0.2`. Build with Android Studio's JBR:
