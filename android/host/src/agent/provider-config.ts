@@ -40,7 +40,7 @@ export interface HostProviderSelection {
 	temperature?: number;
 	/** Ask a capable model to reason, and how hard. */
 	thinking?: boolean;
-	reasoningEffort?: "low" | "medium" | "high";
+	reasoningEffort?: "low" | "medium" | "high" | "xhigh";
 }
 
 /** Everything the system prompt builder needs; mirrors `ClineSystemPromptOptions`. */
@@ -84,8 +84,8 @@ function finiteNumber(value: unknown): number | undefined {
 }
 
 /** Only the efforts the SDK accepts; anything else is treated as unset. */
-function reasoningEffort(value: unknown): "low" | "medium" | "high" | undefined {
-	return value === "low" || value === "medium" || value === "high" ? value : undefined;
+function reasoningEffort(value: unknown): "low" | "medium" | "high" | "xhigh" | undefined {
+	return value === "low" || value === "medium" || value === "high" || value === "xhigh" ? value : undefined;
 }
 
 /** String-to-string headers, dropping anything malformed rather than failing the whole file. */
@@ -594,7 +594,16 @@ function dropEchoedValues(
 ): Partial<HostProviderSelection> {
 	const kept: Record<string, unknown> = {};
 	for (const [field, value] of Object.entries(patch)) {
-		if (field === "providerId" || !sameValue(previous[field as keyof HostProviderSelection], value)) {
+		// Reasoning is owned by the provider the save names: `writeProviderConfig` is its only writer, and the patch
+		// always comes from that provider's own screen. A level identical to the one the provider being left holds is
+		// therefore still a new pick for the target — dropping it as an "echo" silently lost the selection and left
+		// the panel showing Default.
+		if (
+			field === "providerId" ||
+			field === "thinking" ||
+			field === "reasoningEffort" ||
+			!sameValue(previous[field as keyof HostProviderSelection], value)
+		) {
 			kept[field] = value;
 		}
 	}

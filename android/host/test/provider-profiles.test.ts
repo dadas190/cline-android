@@ -114,6 +114,34 @@ describe("applyProviderPatch", () => {
 		});
 	});
 
+	it("keeps a reasoning pick made in the same save that switches providers", () => {
+		// `writeProviderConfig` is the only writer of reasoning and its patch comes from the target's own screen, so a
+		// level identical to the outgoing provider's is still the new pick. Dropping it as an echo lost the selection
+		// and left the panel showing Default.
+		const away = applyProviderPatch(
+			LLAMA_FILE,
+			{ providerId: "groq", thinking: true, reasoningEffort: "xhigh" },
+			defaults({ groq: "llama-3.3-70b" }),
+		)!;
+		expect(away.active?.reasoningEffort).toBe("xhigh");
+
+		const back = applyProviderPatch(
+			away,
+			{ providerId: "openai-compatible", thinking: true, reasoningEffort: "xhigh" },
+			defaults({}),
+		);
+		expect(back?.active).toEqual({
+			providerId: "openai-compatible",
+			modelId: "unsloth/Qwen3.8-Flash-Next-GGUF",
+			apiKey: "sk-local-secret",
+			baseUrl: "https://llm.example/v1",
+			thinking: true,
+			reasoningEffort: "xhigh",
+		});
+		// The provider being left keeps its own reasoning for when the user switches back.
+		expect(back?.profiles["groq"]).toEqual({ modelId: "llama-3.3-70b", thinking: true, reasoningEffort: "xhigh" });
+	});
+
 	it("restores a parked profile instead of the echoed settings of the provider being left", () => {
 		const away = applyProviderPatch(
 			LLAMA_FILE,

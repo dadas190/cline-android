@@ -223,6 +223,22 @@ describe("ModelsService.writeProviderConfig / commitModelSelection", () => {
 		expect(stored()?.contextWindow).toBeUndefined();
 	});
 
+	it("saves an xhigh reasoning effort and reads it back instead of falling to Default", async () => {
+		const { router, frames, stored } = setup({ selection: configured });
+
+		await call(router, "writeProviderConfig", {
+			providerId: "openai-compatible",
+			patch: { reasoning: { enabled: true, effort: "xhigh" } },
+		});
+
+		expect(stored()?.thinking).toBe(true);
+		expect(stored()?.reasoningEffort).toBe("xhigh");
+		expect(reply(frames).message.reasoningEffort).toBe("xhigh");
+
+		await call(router, "readProviderConfig", { value: "openai-compatible" }, "u-2");
+		expect(reply(frames, "u-2").message.reasoningEffort).toBe("xhigh");
+	});
+
 	it("errors instead of reporting a save that would leave no model", async () => {
 		const { router, frames } = setup({ selection: undefined });
 

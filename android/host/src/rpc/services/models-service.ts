@@ -258,7 +258,7 @@ export function patchFromWriteProviderConfig(
 	} else if (patch.reasoning) {
 		const effort = typeof patch.reasoning.effort === "string" ? patch.reasoning.effort.trim() : "";
 		next.thinking = patch.reasoning.enabled === true && effort !== "none";
-		next.reasoningEffort = effort === "low" || effort === "medium" || effort === "high" ? effort : undefined;
+		next.reasoningEffort = effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh" ? effort : undefined;
 	}
 	return next;
 }

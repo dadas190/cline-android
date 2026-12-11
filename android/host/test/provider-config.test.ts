@@ -234,6 +234,18 @@ describe("model limits and request options", () => {
 		expect(parsed?.headers).toEqual({ ok: "yes" });
 	});
 
+	it("keeps xhigh, an effort the panel offers and the SDK accepts", () => {
+		const parsed = parseProviderSelection({
+			providerId: "qwen",
+			modelId: "qwen3-max",
+			thinking: true,
+			reasoningEffort: "xhigh",
+		});
+
+		expect(parsed?.thinking).toBe(true);
+		expect(parsed?.reasoningEffort).toBe("xhigh");
+	});
+
 	it("declares the model's window so the SDK budgets against it, in both places it reads", () => {
 		const config = buildTurnConfig({
 			selection: () => ({
