@@ -279,6 +279,13 @@ export interface LocalRuntimeHostOptions {
 	 * the AI gateway providers when issuing HTTP requests.
 	 */
 	fetch?: typeof fetch;
+	/**
+	 * Supplies the text of a user-attached file (the composer's upload paths, which are workspace-relative).
+	 * Defaults to `loadUserFileContent`, which reads against the process cwd — wrong for hosts whose process
+	 * cwd is not the workspace, or whose workspace lives behind a transport (the Android app: the agent runs
+	 * in the app's Javet runtime and the files live on the execution target). Inject a resolver there.
+	 */
+	userFileContentLoader?: (path: string) => Promise<string>;
 }
 
 /** Plugin events that act on a session (prompts) rather than report. */
@@ -307,6 +314,8 @@ export class LocalRuntimeHost implements RuntimeHost {
 	private readonly distinctId: string;
 	private readonly defaultLogger?: BasicLogger;
 	private readonly defaultFetch?: typeof fetch;
+	/** Resolves a user-attached file path to its text; injected by hosts whose cwd is not the workspace. */
+	private readonly userFileContentLoader: (path: string) => Promise<string>;
 	private readonly connectorsRequest?: ConnectorsRequest;
 	private readonly events = new RuntimeHostEventBus();
 	private readonly sessions = new Map<string, ActiveSession>();
@@ -329,6 +338,7 @@ export class LocalRuntimeHost implements RuntimeHost {
 		if (homeDir) setHomeDirIfUnset(homeDir);
 		const distinctId = resolveCoreDistinctId(options.distinctId);
 		this.distinctId = distinctId;
+		this.userFileContentLoader = options.userFileContentLoader ?? loadUserFileContent;
 		this.sessionService = options.sessionService;
 		this.runtimeBuilder = options.runtimeBuilder ?? new DefaultRuntimeBuilder();
 		this.createAgentInstance =
@@ -952,7 +962,7 @@ export class LocalRuntimeHost implements RuntimeHost {
 			extensions,
 			hookErrorMode: configWithProvider.hookErrorMode,
 			initialMessages: bootstrap.effectiveInput.initialMessages,
-			userFileContentLoader: loadUserFileContent,
+			userFileContentLoader: this.userFileContentLoader,
 			toolPolicies: bootstrap.toolPolicies,
 			requestToolApproval: bootstrap.requestToolApproval
 				? async (request) => {

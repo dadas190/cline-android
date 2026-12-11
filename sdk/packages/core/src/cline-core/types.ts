@@ -263,6 +263,12 @@ export interface ClineCoreOptions {
 	 */
 	fetch?: typeof fetch;
 	/**
+	 * Resolves a user-attached file path to the text the model reads. Forwarded to the local runtime
+	 * host; omit it to keep the default workspace-cwd-relative read. Hosts that execute against a
+	 * remote or non-cwd workspace (the Android app) inject a loader that reads through their transport.
+	 */
+	userFileContentLoader?: (path: string) => Promise<string>;
+	/**
 	 * An already-constructed session backend to use instead of resolving one automatically.
 	 * Intended for testing or embedding a custom persistence layer.
 	 * @internal

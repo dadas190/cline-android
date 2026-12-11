@@ -120,6 +120,12 @@ export interface CoreCreateOptions {
 	logger?: CoreLogger;
 	toolPolicies: Record<string, HostToolPolicy>;
 	capabilities: CoreCapabilities;
+	/**
+	 * Resolves a user-attached file path to the text the model reads, through this host's transport.
+	 * Without it the SDK reads the upload path against the Javet process's cwd — `/` on Android — and
+	 * every attachment reaches the model as an error instead of bytes.
+	 */
+	userFileContentLoader?: (path: string) => Promise<string>;
 }
 
 /** Cap for one serialized metadata object, so a single diagnostic cannot swallow the log. */
@@ -175,12 +181,15 @@ export function buildCoreCreateOptions(deps: {
 	log?: CoreLogSink;
 	/** Extra policies merged over `buildAndroidToolPolicies()`, e.g. a per-workspace override. */
 	toolPolicies?: Record<string, HostToolPolicy>;
+	/** Forwarded to `ClineCore.create`; see `CoreCreateOptions.userFileContentLoader`. */
+	userFileContentLoader?: (path: string) => Promise<string>;
 }): CoreCreateOptions {
 	const logger = toCoreLogger(deps.log);
 	return {
 		clientName: deps.clientName ?? "cline-android",
 		backendMode: "local",
 		...(logger ? { logger } : {}),
+		...(deps.userFileContentLoader ? { userFileContentLoader: deps.userFileContentLoader } : {}),
 		toolPolicies: {
 			...buildAndroidToolPolicies({
 				webFetch: Boolean(deps.executors.webFetch),
@@ -218,6 +227,12 @@ export interface AndroidAgentDeps {
 		attachAgent(agent: AgentClient | null): void;
 	};
 	executors: RemoteToolExecutors;
+	/**
+	 * Resolves a user-attached file path to the text the model reads, through this host's transport.
+	 * Built by the entry point from the active target and workspace root; without it the SDK reads
+	 * the upload path against the Javet process's cwd (`/` on Android) and every attachment fails.
+	 */
+	userFileContentLoader?: (path: string) => Promise<string>;
 	clientName?: string;
 	log?: CoreLogSink;
 	toolPolicies?: Record<string, HostToolPolicy>;
@@ -261,6 +276,7 @@ export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<Androi
 		...(deps.clientName !== undefined ? { clientName: deps.clientName } : {}),
 		...(deps.log ? { log: deps.log } : {}),
 		...(deps.toolPolicies ? { toolPolicies: deps.toolPolicies } : {}),
+		...(deps.userFileContentLoader ? { userFileContentLoader: deps.userFileContentLoader } : {}),
 	});
 
 	const core = await deps.newCore(options);

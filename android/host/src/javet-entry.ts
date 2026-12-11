@@ -23,6 +23,7 @@ import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "
 import type { ClineAccountBridge } from "./rpc/services/account-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
+import { createUserFileLoader } from "./agent/user-file-loader";
 import type { ClineCoreLike, ManualCompactionPort } from "./agent/cline-core-adapter";
 import type { TurnPhase } from "./agent/turn-tracker";
 import {
@@ -634,6 +635,14 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				newCore: options.newCore,
 				bridge: host.bridge,
 				executors,
+				// Attached files are read back through the same transport every tool uses, resolved against
+				// the workspace root — the SDK default would stat them against the Javet process's cwd,
+				// which is `/` on Android and has never held anything of the user's. Both read lazily: the
+				// target and root change as workspaces attach and switch.
+				userFileContentLoader: createUserFileLoader({
+					target: () => backend,
+					workspaceRoot: () => workspaceRoot ?? "",
+				}),
 				buildConfig: turnConfig ?? (() => ({})),
 				// Manual `/compact` through the same core bundle the turns come from; without it the
 				// RPC answers the desktop's "not supported" info row instead of compacting.
