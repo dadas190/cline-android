@@ -54,4 +54,28 @@ describe("withPendingUserMessage", () => {
 
 		expect(withPendingUserMessage([restarted], { afterTs: 2, message: followup })).toEqual([restarted])
 	})
+
+	it("confirms a bubble when the host retags an ask row into the reply in place", () => {
+		// Android answers an `ask_question` by rewriting the ask row itself (`approvals.ts`
+		// `replaceRow`: "the answer never becomes a transcript row of its own"), so the confirming
+		// row keeps the ask row's `ts`, which the transcript already held at submit time. The
+		// `ts > afterTs` test can never fire, and without the retag branch the optimistic bubble
+		// stays appended above the composer for the rest of the session.
+		const askRow: ClineMessage = { ts: 5, type: "ask", ask: "followup", text: "which option?" }
+		const retagged: ClineMessage = { ts: 5, type: "say", say: "user_feedback", text: "the second one" }
+		const optimistic: ClineMessage = { ts: 99, type: "say", say: "user_feedback", text: "the second one" }
+
+		// Nothing was user-authored at submit time - the only row was the ask card.
+		const pending = { afterTs: 5, userAuthoredTsAtSubmit: new Set<number>(), message: optimistic }
+
+		expect(withPendingUserMessage([askRow], pending)).toEqual([askRow, optimistic])
+		expect(withPendingUserMessage([retagged], pending)).toEqual([retagged])
+	})
+
+	it("keeps requiring a newer ts when the host reports no pre-submit snapshot", () => {
+		const retagged: ClineMessage = { ts: 5, type: "say", say: "user_feedback", text: "the second one" }
+		const optimistic: ClineMessage = { ts: 99, type: "say", say: "user_feedback", text: "the second one" }
+
+		expect(withPendingUserMessage([retagged], { afterTs: 5, message: optimistic })).toEqual([retagged, optimistic])
+	})
 })

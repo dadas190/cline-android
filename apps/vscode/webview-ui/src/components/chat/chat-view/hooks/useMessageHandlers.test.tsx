@@ -1097,6 +1097,7 @@ describe("useMessageHandlers — send routing", () => {
 		expect(setPendingResponse).toHaveBeenCalledWith({ id: 1, turnStateSeq: 1, messageCount: 0 })
 		expect(setPendingUserMessage).toHaveBeenCalledWith({
 			afterTs: 0,
+			userAuthoredTsAtSubmit: new Set(),
 			message: expect.objectContaining({
 				type: "say",
 				say: "task",

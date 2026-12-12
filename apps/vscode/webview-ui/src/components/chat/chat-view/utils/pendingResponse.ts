@@ -2,7 +2,7 @@ import type { ClineMessage, TurnState } from "@shared/ExtensionMessage"
 import type { PendingResponse, PendingUserMessage } from "../types/chatTypes"
 
 /** The rows the backend writes for text the user submitted. */
-function isUserAuthored(message: ClineMessage): boolean {
+export function isUserAuthored(message: ClineMessage): boolean {
 	return message.type === "say" && (message.say === "task" || message.say === "user_feedback")
 }
 
@@ -30,7 +30,23 @@ function sameOptimisticMessage(left: ClineMessage, right: ClineMessage): boolean
 }
 
 export function hasPendingMessageConfirmation(messages: ClineMessage[], pending: PendingUserMessage): boolean {
-	return messages.some((message) => message.ts > pending.afterTs && sameOptimisticMessage(message, pending.message))
+	return messages.some(
+		(message) =>
+			sameOptimisticMessage(message, pending.message) &&
+			// A genuinely new row confirms on its own. A host that answers an `ask_question` by retagging
+			// the ask row into the user's reply in place (Android — `approvals.ts` `replaceRow`) keeps that
+			// row's `ts`, which the transcript already held when `afterTs` was captured, so it confirms by
+			// having *become* user-authored rather than by being newer.
+			(message.ts > pending.afterTs || becameUserAuthored(message, pending)),
+	)
+}
+
+/**
+ * True when `message` was not one of the rows the user had already authored at submit time, so the
+ * host rewrote an existing row into the user's reply instead of appending one.
+ */
+function becameUserAuthored(message: ClineMessage, pending: PendingUserMessage): boolean {
+	return pending.userAuthoredTsAtSubmit !== undefined && !pending.userAuthoredTsAtSubmit.has(message.ts)
 }
 
 export function withPendingUserMessage(messages: ClineMessage[], pending: PendingUserMessage | undefined): ClineMessage[] {

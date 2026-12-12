@@ -21,6 +21,19 @@ export type ButtonActionInvocation =
 export interface PendingUserMessage {
 	message: ClineMessage
 	afterTs: number
+	/**
+	 * The `ts` values that were already user-authored (`task` / `user_feedback`) when the submission
+	 * was made.
+	 *
+	 * A host may answer an `ask_question` by retagging the ask row into the user's reply **in place**
+	 * rather than appending one — Android does exactly that (`approvals.ts` `replaceRow`, whose own
+	 * comment states "the answer never becomes a transcript row of its own"). The confirming row
+	 * therefore keeps a `ts` that is necessarily `<= afterTs` and can never satisfy `ts > afterTs` on
+	 * its own; it confirms by having *become* user-authored, i.e. its `ts` is absent from this set.
+	 *
+	 * Undefined keeps the previous behaviour and matches only rows newer than `afterTs`.
+	 */
+	userAuthoredTsAtSubmit?: Set<number>
 }
 
 export interface PendingResponse {

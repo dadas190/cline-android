@@ -7,6 +7,7 @@ import { useExtensionState } from "@/context/ExtensionStateContext"
 import { SlashServiceClient, TaskServiceClient, UiServiceClient } from "@/services/grpc-client"
 import { buttonsForPhase, getTurnStateMessage } from "../shared/buttonConfig"
 import type { ButtonActionInvocation, ChatState, MessageHandlers } from "../types/chatTypes"
+import { isUserAuthored } from "../utils/pendingResponse"
 
 function formatDraftText(text: string, activeQuote: string | null): string {
 	if (!activeQuote) {
@@ -177,6 +178,11 @@ export function useMessageHandlers(messages: ClineMessage[], chatState: ChatStat
 					const optimisticMessage = pendingMessage
 						? {
 								afterTs: Math.max(0, ...messages.map((message) => message.ts)),
+								// Snapshot which rows the user had already authored, so a host that answers an
+								// `ask_question` by retagging the ask row in place (Android: `approvals.ts`
+								// `replaceRow`, which keeps the row's original `ts`) can still confirm this bubble —
+								// that `ts` can never exceed `afterTs`.
+								userAuthoredTsAtSubmit: new Set(messages.filter(isUserAuthored).map((message) => message.ts)),
 								message: pendingMessage,
 							}
 						: undefined
