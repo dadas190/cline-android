@@ -1037,6 +1037,7 @@ a silent-failure candidate:
 | `com.termux.RUN_COMMAND` starts a *service* (`com.termux.app.RunCommandService`) | `RunCommandService.java` |
 | The command must be an executable **path**, so scripts go in as `bash -lc '<script>'` | `EXTRA_COMMAND_PATH` validation there |
 | Extras are `…RUN_COMMAND_ARGUMENTS` / `_WORKDIR` / `_PENDING_INTENT`; there is no env extra, so exports are prefixed into the script | `TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE` |
+| There is **no timeout extra** — `RUN_COMMAND` cannot be told how long to wait, and cannot cancel a command once started | The full extra list in `TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE` has no duration key |
 | The result arrives as Bundle `"result"` with `stdout`, `stderr`, `exitCode`, `errCode`, `errmsg` | `ResultSender.sendCommandResultDataWithPendingIntent` |
 | Termux clips stdout/stderr to a Binder budget and reports pre-clip lengths — that is where the host's `truncated` flag comes from | `RESULT_*_ORIGINAL_LENGTH` keys |
 | `com.termux.permission.RUN_COMMAND` is `dangerous`, so it needs a runtime request (plus Termux's own per-app approval) | Termux `AndroidManifest.xml` |

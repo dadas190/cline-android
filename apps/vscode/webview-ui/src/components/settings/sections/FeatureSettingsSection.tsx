@@ -4,6 +4,7 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { isAndroidHost } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import Section from "../Section"
 import { featureSettingControlId, featureSettingElementId } from "../settingsTargets"
@@ -172,6 +173,21 @@ const FeatureSettingsSection = ({ renderSectionHeader }: FeatureSettingsSectionP
 	// Visibility lookup for features with feature flags
 	const featureVisibility: Record<string, boolean | undefined> = {
 		worktreesEnabled: worktreesEnabled?.featureFlag,
+		// Three toggles this host cannot honour, each hidden for a different reason. A switch that changes
+		// nothing is worse than no switch: it sends the user looking for an effect that cannot arrive, and
+		// three of them in one panel reads as "the app is broken" rather than "this feature is desktop-only".
+		//
+		//  - `backgroundEditEnabled` is stored and persisted but read by nobody — no consumer in the SDK or
+		//    the host (the note in `host-state.ts` says so), and "without stealing editor focus" has no
+		//    meaning where there is no editor to steal focus from.
+		//  - `hooksEnabled` is stored too, but agent hooks are built only by the VS Code host's session
+		//    factory (`apps/vscode/src/sdk/hooks-adapter.ts`); the Android turn config never sets them.
+		//  - `enableCheckpointsSetting` drives shadow-git workspace restore. This host maintains no shadow
+		//    git: `CheckpointsService.checkpointExistsForMessage` answers `false` unconditionally
+		//    (`host/src/rpc/boot-services.ts`) and "Reset Code" is already disabled by that same fact.
+		backgroundEditEnabled: !isAndroidHost(),
+		hooksEnabled: !isAndroidHost(),
+		enableCheckpointsSetting: !isAndroidHost(),
 	}
 
 	return (

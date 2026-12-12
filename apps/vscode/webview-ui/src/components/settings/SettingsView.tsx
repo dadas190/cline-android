@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useEvent } from "react-use"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { isAndroidHost } from "@/config/platform.config"
 import { type ClineUser, useClineAuth } from "@/context/ClineAuthContext"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { cn } from "@/lib/utils"
@@ -67,6 +68,12 @@ const SETTINGS_TABS: SettingsTab[] = [
 		tooltipText: "Terminal Settings",
 		headerText: "Terminal Settings",
 		icon: SquareTerminal,
+		// Every control in this tab is a VS Code terminal one. The execution mode and the shell-integration
+		// timeout are already gated on `PlatformType.VSCODE`, and the profile list comes from
+		// `StateService.getAvailableTerminalProfiles`, which the Android host answers with `profiles: []` —
+		// leaving a dropdown that cannot be filled in and two troubleshooting links. On a phone that is a tab
+		// with nothing to set, so the Execution tab takes its place.
+		hidden: () => isAndroidHost(),
 	},
 	{
 		id: "general",

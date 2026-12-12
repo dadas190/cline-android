@@ -356,8 +356,9 @@ Three consequences for this design:
   (`android/host/src/mcp/service.ts`), so raising one server to 600 s is a panel edit; core's timeout message says exactly that. The
   3600 s clamp exists to catch milliseconds-as-seconds mistakes, and work that genuinely needs more than an hour should not be one
   tool call anyway — the server returns a job id and the agent polls, which is the same shape as our detached commands.
-- **MCP must never ride a command budget.** The Termux 45 s watchdog (`TermuxRunCommandClient`) and core's `bashTimeoutMs` (30 s per
-  command by default) exist for shell invocations. A bridge is a socket: if starting the server goes through a `RUN_COMMAND`, only
+- **MCP must never ride a command budget.** The Termux watchdog (`TermuxRunCommandClient`: `timeoutMs + 15 s`, so 45 s at the
+  30 s default) and core's `bashTimeoutMs` (30 s per command by default) exist for shell invocations. A bridge is a socket: if
+  starting the server goes through a `RUN_COMMAND`, only
   that *launcher* may be subject to the ceiling — never the tool calls flowing down the pipe afterwards. This is exactly the kind of
   accidental coupling to introduce while wiring the dial-in bridge, and it would look like "MCP servers time out at 45 seconds".
 - **The 30 s number in core's comments is not ours.** `HUB_DEFAULT_COMMAND_TIMEOUT_MS` (`shared/src/hub.ts:843`) bounds *hub* RPCs,
