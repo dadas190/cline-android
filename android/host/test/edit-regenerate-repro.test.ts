@@ -150,6 +150,38 @@ function wireRepublishesDroppedHalf(wire: WireItem[]): boolean {
 	});
 }
 
+/**
+ * True when a snapshot at the fenced epoch empties the transcript — the welcome-screen flash an
+ * edit used to cause. With no rows left the chat renders the base screen (welcome + history)
+ * until the rebuild's first publish lands, which reads as a redirect. The fence carries the kept
+ * prefix instead, so a fenced snapshot is never empty.
+ */
+function wireFencesToEmpty(wire: WireItem[]): boolean {
+	return wire.some((item) => {
+		if (item.kind !== "snapshot") {
+			return false;
+		}
+		const state = JSON.parse(item.json) as { clineMessages?: HostClineMessage[]; epoch?: number };
+		return (state.epoch ?? 0) >= 2 && (state.clineMessages ?? []).length === 0;
+	});
+}
+
+/** The first snapshot past the fence: what the screen holds the instant the edit lands. */
+function firstFencedSnapshot(
+	wire: WireItem[],
+): { clineMessages?: HostClineMessage[]; epoch?: number } | undefined {
+	for (const item of wire) {
+		if (item.kind !== "snapshot") {
+			continue;
+		}
+		const state = JSON.parse(item.json) as { clineMessages?: HostClineMessage[]; epoch?: number };
+		if ((state.epoch ?? 0) >= 2) {
+			return state;
+		}
+	}
+	return undefined;
+}
+
 /** Play the captured wire through the webview's replica reducer, the way ExtensionStateContext does. */
 function replay(wire: WireItem[]): ReplicaState {
 	let replica = createReplicaState();
@@ -237,6 +269,13 @@ describe("Reset Chat: what the webview ends up showing", () => {
 		expect(texts).not.toContain(OLD_SECOND);
 		expect(texts).not.toContain(OLD_ANSWER);
 		expect(wireRepublishesDroppedHalf(wire)).toBe(false);
+		// The fence must not empty the transcript: an empty fenced snapshot renders the welcome
+		// screen (base screen + history preview) until the rebuild's first publish lands — the
+		// redirect an edit used to flash. The kept prefix rides the fence instead.
+		expect(wireFencesToEmpty(wire)).toBe(false);
+		const fenceTexts = (firstFencedSnapshot(wire)?.clineMessages ?? []).map((row) => row.text ?? "");
+		expect(fenceTexts).toContain(FIRST_USER);
+		expect(fenceTexts).not.toContain(OLD_SECOND);
 	});
 
 	it("keeps the dropped half on screen when a notice from the old session lands mid-edit", async () => {
@@ -266,5 +305,6 @@ describe("Reset Chat: what the webview ends up showing", () => {
 		expect(texts).not.toContain(OLD_SECOND);
 		expect(texts).not.toContain(OLD_ANSWER);
 		expect(wireRepublishesDroppedHalf(wire)).toBe(false);
+		expect(wireFencesToEmpty(wire)).toBe(false);
 	});
 });

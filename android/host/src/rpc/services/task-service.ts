@@ -227,8 +227,21 @@ export class TaskService {
 
 		this.sessionId = null;
 		// Raise the fence before the rebuild: everything on screen belongs to the conversation being
-		// rewritten, and the webview will never remove a row on its own.
-		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
+		// rewritten, and the webview will never remove a row on its own. The fence carries the kept
+		// prefix rather than an empty list: an empty snapshot resets the webview's transcript to
+		// nothing, and with no rows left the chat renders the welcome screen until the rebuild's
+		// first publish lands — the redirect an edit used to flash. The prefix rows keep their
+		// identity across the rebuild (the adapter re-projects them against the same canonical
+		// message ids), so the rebuild's first snapshot upserts them in place instead of stacking a
+		// second copy; the dropped rows are still gone at the fence, and a straggler from the
+		// replaced session is dropped by the adapter's session guard, not by this list. An edit of
+		// the very first message has no prefix, and there the empty fence — and its brief welcome
+		// flash — is unavoidable: keeping the old task row would strand a twin beneath the rebuilt one.
+		const keptPrefix = (this.deps.store.get().clineMessages as Array<Record<string, unknown>>).slice(
+			0,
+			targetIndex,
+		);
+		this.deps.store.beginTranscript({ clineMessages: keptPrefix, queuedPrompts: [] });
 		this.deps.tracker.turnStarted();
 		try {
 			const sessionId = await agent.editAndRegenerate({

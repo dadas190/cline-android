@@ -484,10 +484,16 @@ describe("TaskService.editMessageAndRegenerate", () => {
 		expect(agent.edits).toEqual([
 			{ sessionId: "sess-1", userOrdinal: 2, text: "second (edited)", images: ["data:image/png;base64,x"] },
 		]);
-		// The rebuilt conversation is the live session now, and the transcript was fenced for it: the
-		// fake agent publishes nothing, so the old rows are gone rather than lingering beneath the rebuild.
+		// The rebuilt conversation is the live session now, and the transcript was fenced for it:
+		// the fence carries the kept prefix — the rows before the edited one — rather than an empty
+		// list, because an empty snapshot resets the webview to the welcome screen until the
+		// rebuild's first publish lands (the redirect an edit used to flash). The dropped rows are
+		// still gone rather than lingering beneath the rebuild; the fake agent publishes nothing,
+		// so the prefix is what remains on screen until the rebuild catches up.
 		expect(bridge.tasks.currentSessionId()).toBe("sess-edited-1");
-		expect(bridge.store.get().clineMessages).toEqual([]);
+		expect(
+			(bridge.store.get().clineMessages as Array<Record<string, unknown>>).map((row) => row.text),
+		).toEqual(["first", "answer one"]);
 		expect(bridge.store.get().turnState).toMatchObject({ phase: "streaming" });
 	});
 
