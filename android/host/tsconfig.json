@@ -27,6 +27,12 @@
 		"src/core-entry.ts",
 		// The MCP runtime reaches the MCP client through `@cline/core`, so it belongs to the core bundle, not this one. Its
 		// host-side half (`src/mcp/types.ts`, `payload.ts`, `service.ts`) stays here and is fully tested without an SDK.
-		"src/mcp/core-runtime.ts"
+		"src/mcp/core-runtime.ts",
+		// The Reset Chat repro replays captured host wire through the webview's real replica reducer, so it
+		// imports webview source; that file's `@shared`/`@cline/shared` aliases belong to the webview's
+		// tsconfig (and the SDK conformance config), not this package's. `bun test test` still runs and
+		// type-strips the file without alias resolution — the exclusion is only for `tsc` here, for the
+		// same reason as the conformance files above.
+		"test/edit-regenerate-repro.test.ts"
 	]
 }

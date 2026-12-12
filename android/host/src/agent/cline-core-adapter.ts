@@ -1428,6 +1428,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// The id this adapter reports names the conversation being retired until the resume start reveals
 			// the new one — a Cancel in that window holds its intent for the start. See `startWarmup`.
 			startWarmup = true;
+			// Retire before the read, for the reason `editAndRegenerate` documents: the await is a window
+			// in which a straggler from the conversation being left can republish its transcript into the
+			// epoch the reopen just fenced.
+			await retireActiveSession();
 			let stored: readonly unknown[];
 			try {
 				stored = await core.readMessages(id);
@@ -1439,7 +1443,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				startWarmup = false;
 				throw new Error(`Session ${id} has no stored messages to continue from.`);
 			}
-			await retireActiveSession();
 			// Deliberately not `forgetTranscript()`: the rows already on screen belong to this conversation. Dropping
 			// their identity would mint a fresh `ts` for every one of them on the next read, and a same-epoch webview
 			// merge never truncates — the whole transcript would appear twice, permanently.
@@ -1483,6 +1486,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// The id this adapter reports names the conversation being replaced until the restart reveals the
 			// new one — a Cancel in that window holds its intent for the start. See `startWarmup`.
 			startWarmup = true;
+			// Retire the conversation being replaced *before* reading its transcript. The read is an
+			// await, and until `retireActiveSession` runs the adapter still names the old session and is
+			// still subscribed to it: a straggler envelope in that window republishes the old transcript
+			// into the new epoch — a notice mints an info row through `publishEventRows`, which carries no
+			// session or epoch guard of its own — and a same-epoch webview merge never truncates, so the
+			// replaced exchange stays on screen for good. Retiring first closes the window: the read's own
+			// session is `abandonedSessionId` from here on, its envelopes are dropped, and every refresh
+			// early-returns while `sessionId` is null.
+			await retireActiveSession();
 			let stored: readonly unknown[];
 			try {
 				stored = await core.readMessages(input.sessionId);
@@ -1508,10 +1520,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			}
 			const initialMessages = stored.slice(0, targetIndex);
 
-			// The edited conversation supersedes the one being replaced: stop its session (TaskService
-			// settled any prompt it was parked on first) and fence its teardown events off, exactly
-			// like `startTask` and `continueStoredSession` do before taking the runtime over.
-			await retireActiveSession();
 			// The conversation on screen is about to be rewritten. Everything belonging to the dropped
 			// half goes: the projected transcript, whatever is still streaming, and the event-minted
 			// rows (compaction dividers, notices). `rowIdentity` and `finalRowRetags` are kept on
