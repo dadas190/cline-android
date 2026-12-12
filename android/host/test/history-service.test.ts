@@ -332,5 +332,56 @@ describe("history RPCs", () => {
 	it("titles a record that has no metadata at all from its prompt", () => {
 		expect(recordTitle({ sessionId: "x", prompt: "no metadata here" })).toBe("no metadata here");
 	});
+
+	it("sets currentTaskItem in state when a task is started, so the delete button is enabled", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("sess-current")];
+
+		// Start a task — onSessionChange fires, which calls refreshHistory, which calls refresh().
+		await bridge.tasks.newTask({ text: "How are you today" });
+		// Let the fire-and-forget refresh settle.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const currentTaskItem = bridge.store.get().currentTaskItem as Record<string, unknown> | null | undefined;
+		expect(currentTaskItem).toBeTruthy();
+		expect(currentTaskItem?.id).toBe("sess-current");
+	});
+
+	it("sets currentTaskItem when a stored conversation is opened from history", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("old", { metadata: { title: "old question" } })];
+		agent.transcripts.set("old", [{ ts: 5, type: "say", say: "task", text: "saved question", partial: false }]);
+
+		await bridge.history.showTaskWithId({ value: "old" });
+		// onOpenStoredSession triggers a fire-and-forget refresh; let it settle.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const currentTaskItem = bridge.store.get().currentTaskItem as Record<string, unknown> | null | undefined;
+		expect(currentTaskItem).toBeTruthy();
+		expect(currentTaskItem?.id).toBe("old");
+	});
+
+	it("clears currentTaskItem when the task is cleared", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("sess-current")];
+
+		await bridge.tasks.newTask({ text: "How are you today" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// Verify it was set.
+		expect(bridge.store.get().currentTaskItem).toBeTruthy();
+
+		// The mock agent's currentSessionId() always returns "sess-current" (like a
+		// runtime that keeps reporting the last session even after stopTask). Simulate
+		// the real behavior where the agent returns null after the session is stopped,
+		// so that refresh() correctly sets currentTaskItem to null.
+		agent.currentSessionId = () => null;
+
+		await bridge.tasks.clearTask();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const currentTaskItem = bridge.store.get().currentTaskItem;
+		expect(currentTaskItem).toBeFalsy();
+	});
 });
 

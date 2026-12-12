@@ -140,7 +140,13 @@ export class HistoryService {
 	/** Re-read and republish, for callers that changed something and want state to follow. */
 	async refresh(): Promise<void> {
 		const page = await this.list({});
-		this.deps.store.patch({ taskHistory: page.tasks });
+		// Keep `currentTaskItem` in sync with the session on screen so the webview's
+		// TaskHeader (delete button, cost badge, working-directory badge) can read it.
+		// Without this the field is never set on Android and the delete button stays
+		// permanently disabled (`disabled={!taskId}` in DeleteTaskButton.tsx).
+		const currentId = this.deps.currentSessionId?.() ?? null;
+		const currentTask = currentId ? page.tasks.find((t) => t.id === currentId) ?? null : null;
+		this.deps.store.patch({ taskHistory: page.tasks, currentTaskItem: currentTask });
 	}
 
 	/**

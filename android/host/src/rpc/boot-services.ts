@@ -297,11 +297,21 @@ export function registerBootServices(
 		events,
 		getAgent: () => agent,
 		interactions,
-		// TaskService knows the session it started; mid-turn that id only exists on the agent, which adopts it
-		// from the first event — so ask both, or deleting a task while it runs would leave its transcript up.
-		currentSessionId: () => tasks.currentSessionId() ?? agent?.currentSessionId?.() ?? null,
+		// The session the user is actually looking at. A stored conversation opened from
+		// history wins over a potentially stale live session: `onSessionChange` clears
+		// `viewed.storedSessionId` the moment a new task starts, so it is non-null only
+		// when the user has explicitly opened a stored conversation and no new task has
+		// been started since. Without this priority, opening a stored conversation while
+		// a previous live session lingers would leave `currentTaskItem` pointing at the
+		// wrong task, and the delete button would target the wrong session.
+		currentSessionId: () => viewed.storedSessionId ?? tasks.currentSessionId() ?? agent?.currentSessionId?.() ?? null,
 		onOpenStoredSession: (sessionId) => {
 			viewed.storedSessionId = sessionId;
+			// Refresh so `currentTaskItem` follows the conversation the user just opened. Without this
+			// the delete button stays disabled after opening from history: the webview reads
+			// `currentTaskItem.id` to decide whether the button is actionable, and the field still
+			// names the previous live session (or nothing at all on a cold launch).
+			void history.refresh().catch((error) => logger.warn(`[history] refresh failed: ${String(error)}`));
 		},
 		log: (message) => logger.warn(`[history] ${message}`),
 	});
