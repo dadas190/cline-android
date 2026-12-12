@@ -13,9 +13,11 @@ import {
 	buildTurnConfig,
 	MissingProviderError,
 	mergeProviderSelection,
+	parseProviderFile,
 	parseProviderSelection,
 	selectionFromApiConfigurationPatch,
 	providerStatus,
+	serializeProviderFile,
 	type HostProviderSelection,
 } from "../src/agent/provider-config";
 
@@ -64,6 +66,28 @@ describe("parseProviderSelection", () => {
 		for (const raw of [undefined, null, "text", 42, [], {}, { providerId: "x" }, { modelId: "y" }, { providerId: "", modelId: "" }]) {
 			expect(parseProviderSelection(raw)).toBeUndefined();
 		}
+	});
+
+	it("keeps the vision override through a merge, including an explicit false", () => {
+		const withVision = mergeProviderSelection(SELECTION, { supportsVision: true });
+		expect(withVision?.supportsVision).toBe(true);
+
+		// The toggle's `false` is the user saying the model cannot see images — it must survive,
+		// not be dropped back to "unset" where the catalog's answer would win again.
+		const withoutVision = mergeProviderSelection(withVision, { supportsVision: false });
+		expect(withoutVision?.supportsVision).toBe(false);
+
+		// A save that says nothing about vision leaves the stored choice alone.
+		expect(mergeProviderSelection(withVision, { apiKey: "sk-other" })?.supportsVision).toBe(true);
+	});
+
+	it("round-trips the vision override through provider.json's serialize/parse pair", () => {
+		const withVision = { active: mergeProviderSelection(SELECTION, { supportsVision: true }), profiles: {} };
+		const reparsed = parseProviderFile(JSON.parse(JSON.stringify(serializeProviderFile(withVision))));
+		expect(reparsed.active?.supportsVision).toBe(true);
+
+		const noVision = { active: SELECTION, profiles: {} };
+		expect(parseProviderFile(JSON.parse(JSON.stringify(serializeProviderFile(noVision)))).active?.supportsVision).toBeUndefined();
 	});
 });
 
@@ -131,6 +155,20 @@ describe("buildTurnConfig", () => {
 		// A host that wires no reader at all is the same shape — the default-on decision belongs to the
 		// caller that owns the settings, not to this function.
 		expect(buildTurnConfig(deps(SELECTION))().compaction).toBeUndefined();
+	});
+
+	it("carries the vision override into knownModels as the SDK's supportsImages", () => {
+		// `toSdkModelInfo` turns `supportsImages` into the `images` capability, which is what gates
+		// sending images to the model at all — the override has to reach the turn config, not just
+		// the settings read-back.
+		const on = buildTurnConfig(deps({ ...SELECTION, supportsVision: true }))();
+		expect(on.knownModels).toMatchObject({ [SELECTION.modelId]: { supportsImages: true } });
+
+		const off = buildTurnConfig(deps({ ...SELECTION, supportsVision: false }))();
+		expect(off.knownModels).toMatchObject({ [SELECTION.modelId]: { supportsImages: false } });
+
+		// Nothing declared: no `knownModels` at all, so the SDK's catalog stays in charge.
+		expect(buildTurnConfig(deps(SELECTION))().knownModels).toBeUndefined();
 	});
 
 	it("re-reads auto-condense per turn, so a toggle applies to the next message", () => {

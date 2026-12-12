@@ -187,10 +187,17 @@ export function providerConfigResponse(
 		...(selection.maxOutputTokens ? { maxTokens: selection.maxOutputTokens } : {}),
 		...(selection.temperature !== undefined ? { temperature: selection.temperature } : {}),
 	};
+	// What the panel committed as per-model overrides. The vision toggle lives here on the wire
+	// (`CommittedModelSelection.overrides`), so a saved override has to come back through it or the
+	// checkbox snaps back to the catalog's answer on the next read.
+	const overrides = {
+		...(selection.supportsVision !== undefined ? { supportsVision: selection.supportsVision } : {}),
+	};
 	const committed = {
 		providerId: selection.providerId,
 		modelId: selection.modelId,
 		...(Object.keys(modelInfo).length > 0 ? { modelInfo } : {}),
+		...(Object.keys(overrides).length > 0 ? { overrides } : {}),
 	};
 	return {
 		providerId: requestedProviderId,
@@ -270,6 +277,7 @@ export function patchFromModelOverrides(
 				maxTokens?: number | null;
 				contextWindow?: number | null;
 				temperature?: number | null;
+				supportsVision?: boolean | null;
 		  }
 		| null
 		| undefined,
@@ -287,6 +295,9 @@ export function patchFromModelOverrides(
 		...(typeof overrides.temperature === "number" && Number.isFinite(overrides.temperature)
 			? { temperature: overrides.temperature }
 			: {}),
+		// The vision toggle's `false` is as authoritative as its `true`: it is the user saying this model
+		// cannot see images, and dropping it would silently hand the catalog's answer back.
+		...(typeof overrides.supportsVision === "boolean" ? { supportsVision: overrides.supportsVision } : {}),
 	};
 }
 
@@ -434,6 +445,7 @@ export function registerModelsService(router: RpcRouter, deps: ModelsServiceDeps
 				maxTokens?: number | null;
 				contextWindow?: number | null;
 				temperature?: number | null;
+				supportsVision?: boolean | null;
 			} | null;
 		}) => {
 			const providerId = message?.providerId?.trim() ?? "";

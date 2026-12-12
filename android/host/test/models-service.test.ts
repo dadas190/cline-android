@@ -291,6 +291,59 @@ describe("ModelsService.writeProviderConfig / commitModelSelection", () => {
 
 		expect(reply(frames).error).toContain("are both required");
 	});
+
+	it("persists the vision override and reads it back through both mode selections", async () => {
+		const { router, frames, stored } = setup({ selection: configured });
+
+		await call(router, "commitModelSelection", {
+			providerId: "openai-compatible",
+			mode: "act",
+			modelId: "qwen3-32b",
+			overrides: { supportsVision: true },
+		});
+
+		expect(reply(frames).error).toBeUndefined();
+		expect(stored()?.supportsVision).toBe(true);
+
+		await call(router, "readProviderConfig", { value: "openai-compatible" }, "u-2");
+		const config = reply(frames, "u-2").message;
+		// The panel reads the toggle from the committed selection's overrides; both modes report the
+		// same model, so both must carry it or one tab shows the catalog's answer instead.
+		expect(config.planSelection.overrides.supportsVision).toBe(true);
+		expect(config.actSelection.overrides.supportsVision).toBe(true);
+	});
+
+	it("keeps an explicit false: the user said this model cannot see images", async () => {
+		const { router, frames, stored } = setup({ selection: { ...configured, supportsVision: true } });
+
+		await call(router, "commitModelSelection", {
+			providerId: "openai-compatible",
+			mode: "act",
+			modelId: "qwen3-32b",
+			overrides: { supportsVision: false },
+		});
+
+		expect(reply(frames).error).toBeUndefined();
+		expect(stored()?.supportsVision).toBe(false);
+
+		await call(router, "readProviderConfig", { value: "openai-compatible" }, "u-2");
+		expect(reply(frames, "u-2").message.actSelection.overrides.supportsVision).toBe(false);
+	});
+
+	it("reports no overrides when a commit carried none, so the catalog stays in charge", async () => {
+		const { router, frames } = setup({ selection: configured });
+
+		await call(router, "commitModelSelection", {
+			providerId: "openai-compatible",
+			mode: "act",
+			modelId: "qwen3-14b",
+			overrides: { contextWindow: 16384 },
+		});
+
+		expect(reply(frames).error).toBeUndefined();
+		await call(router, "readProviderConfig", { value: "openai-compatible" }, "u-2");
+		expect(reply(frames, "u-2").message.actSelection.overrides).toBeUndefined();
+	});
 });
 
 describe("ModelsService model listing", () => {

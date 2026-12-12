@@ -38,6 +38,13 @@ export interface HostProviderSelection {
 	maxOutputTokens?: number;
 	/** Sampling temperature, for endpoints that honour one. */
 	temperature?: number;
+	/**
+	 * The user's explicit "supports images" choice, from the provider panel's vision toggle. Tri-state:
+	 * `undefined` leaves the model's catalog capability in charge; an explicit boolean wins over it —
+	 * echoed back as a model override by `providerConfigResponse`, and applied at turn time through
+	 * `knownModels[modelId].supportsImages`, where the SDK gates image capability.
+	 */
+	supportsVision?: boolean;
 	/** Ask a capable model to reason, and how hard. */
 	thinking?: boolean;
 	reasoningEffort?: "low" | "medium" | "high" | "xhigh";
@@ -137,6 +144,7 @@ export function parseProviderSelection(raw: unknown): HostProviderSelection | un
 	const maxInputTokens = positiveInt(record.maxInputTokens ?? settings.maxInputTokens);
 	const maxOutputTokens = positiveInt(record.maxOutputTokens ?? record.maxTokensPerTurn ?? settings.maxOutputTokens);
 	const temperature = finiteNumber(record.temperature ?? settings.temperature);
+	const supportsVision = typeof record.supportsVision === "boolean" ? record.supportsVision : undefined;
 	const reasoning = reasoningEffort(record.reasoningEffort ?? settings.reasoningEffort);
 
 	return {
@@ -149,6 +157,7 @@ export function parseProviderSelection(raw: unknown): HostProviderSelection | un
 		...(maxInputTokens ? { maxInputTokens } : {}),
 		...(maxOutputTokens ? { maxOutputTokens } : {}),
 		...(temperature !== undefined ? { temperature } : {}),
+		...(supportsVision !== undefined ? { supportsVision } : {}),
 		...(typeof record.thinking === "boolean" ? { thinking: record.thinking } : {}),
 		...(reasoning ? { reasoningEffort: reasoning } : {}),
 	};
@@ -510,6 +519,7 @@ function parseProviderProfile(raw: unknown): HostProviderProfile | undefined {
 	const maxInputTokens = positiveInt(record.maxInputTokens ?? settings.maxInputTokens);
 	const maxOutputTokens = positiveInt(record.maxOutputTokens ?? record.maxTokensPerTurn ?? settings.maxOutputTokens);
 	const temperature = finiteNumber(record.temperature ?? settings.temperature);
+	const supportsVision = typeof record.supportsVision === "boolean" ? record.supportsVision : undefined;
 	const reasoning = reasoningEffort(record.reasoningEffort ?? settings.reasoningEffort);
 	if (!modelId && !apiKey && !baseUrl) {
 		return undefined;
@@ -523,6 +533,7 @@ function parseProviderProfile(raw: unknown): HostProviderProfile | undefined {
 		...(maxInputTokens ? { maxInputTokens } : {}),
 		...(maxOutputTokens ? { maxOutputTokens } : {}),
 		...(temperature !== undefined ? { temperature } : {}),
+		...(supportsVision !== undefined ? { supportsVision } : {}),
 		...(typeof record.thinking === "boolean" ? { thinking: record.thinking } : {}),
 		...(reasoning ? { reasoningEffort: reasoning } : {}),
 	};
@@ -826,6 +837,9 @@ function modelInfoRecord(selection: HostProviderSelection): Record<string, unkno
 		...(selection.contextWindow ? { contextWindow: selection.contextWindow } : {}),
 		...(selection.maxInputTokens ? { maxInputTokens: selection.maxInputTokens } : {}),
 		...(selection.maxOutputTokens ? { maxTokens: selection.maxOutputTokens } : {}),
+		// The vision override in the SDK's own spelling: `toSdkModelInfo` turns `supportsImages` into the
+		// `images` capability, which is what gates sending images to the model at all.
+		...(selection.supportsVision !== undefined ? { supportsImages: selection.supportsVision } : {}),
 	};
 	return Object.keys(info).length > 1 ? { knownModels: { [selection.modelId]: info } } : {};
 }
