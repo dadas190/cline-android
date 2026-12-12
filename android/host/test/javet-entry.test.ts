@@ -234,7 +234,7 @@ describe("tapped attachments stream by workspace kind", () => {
 	const makeStreams = (dest = "/data/data/ai.cline.host/files/cline-attachments/tapped.bin") => {
 		const calls: string[] = [];
 		const streams: NonNullable<NativeBridge["attachmentStreams"]> = {
-			begin: (_sessionId, fileName, mime) => {
+			begin: (_sessionId, fileName, mime, _totalBytes) => {
 				calls.push(`begin:${fileName}:${mime}`);
 				return JSON.stringify({ dest });
 			},

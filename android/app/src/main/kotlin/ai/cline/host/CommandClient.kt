@@ -80,10 +80,11 @@ class NativeSshCommandClient(
 	private val onSettleTransfer: (id: String, resultJson: String?, error: String?) -> Unit =
 		{ id, _, error -> onSettle(id, null, error ?: "this build has no sftp transfer route") },
 	/**
-	 * Bulk-transfer progress, as `(bytes on the wire, total)`. Optional and throttled by the caller (the engine
-	 * frames it at a human rate); `null` leaves an SFTP write exactly as silent as it always was.
+	 * Bulk-transfer progress, as `(bytes on the wire, total, file name or null)`. Optional and throttled by the
+	 * caller (the engine frames it at a human rate); `null` leaves SFTP transfers exactly as silent as they always
+	 * were. The name is what a fetch carries, so the page can point a progress bar at the tap that started it.
 	 */
-	private val onTransferProgress: ((sent: Long, total: Long) -> Unit)? = null,
+	private val onTransferProgress: ((sent: Long, total: Long, fileName: String?) -> Unit)? = null,
 ) : CommandClient {
 
 	private val appContext = context.applicationContext
@@ -211,8 +212,13 @@ class NativeSshCommandClient(
 			if (dest.isEmpty()) {
 				sftpErrorJson("failed", "a fetch request needs a destPath to stream into")
 			} else {
+				// The name travels with the request so progress frames can be pointed at the tap that started
+				// the fetch, the way a sink slot carries it.
+				val fileName = request.optString("fileName").ifEmpty { null }
 				val (written, failure) =
-					NativeSsh.sftpFetchToFile(appContext, connection, path, java.io.File(dest), timeoutMs)
+					NativeSsh.sftpFetchToFile(appContext, connection, path, java.io.File(dest), timeoutMs) { sent, total ->
+						onTransferProgress?.invoke(sent, total, fileName)
+					}
 				if (written == null) {
 					sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")
 				} else {
@@ -226,7 +232,7 @@ class NativeSshCommandClient(
 				path,
 				request.optString("dataBase64"),
 				timeoutMs,
-				onTransferProgress,
+				onTransferProgress?.let { progress -> { sent, total -> progress(sent, total, null) } },
 			)
 			if (written == null) {
 				sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")

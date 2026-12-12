@@ -227,7 +227,7 @@ class ClineHostEngine(private val context: Context) {
 		frameSink = onFrame
 		// The loopback route's upload direction: the target's curl pulls staged bytes, and the socket's write
 		// side is the only place that sees how much landed. Same frame channel as the SFTP route's below.
-		transfers.progressListener = { sent, total -> emitTransferProgress(sent, total) }
+		transfers.progressListener = { sent, total, fileName -> emitTransferProgress(sent, total, fileName) }
 		val connection = nativeSshTarget(targetJson)
 		if (connection == null) {
 			termux = TermuxRunCommandClient(
@@ -244,7 +244,7 @@ class ClineHostEngine(private val context: Context) {
 				connection = connection,
 				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
 				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
-				onTransferProgress = { sent, total -> emitTransferProgress(sent, total) },
+				onTransferProgress = { sent, total, fileName -> emitTransferProgress(sent, total, fileName) },
 			)
 			Log.i(TAG, "commands run on ${NativeSsh.describe(connection)} through the in-app ssh client (no Termux)")
 		}
@@ -259,15 +259,20 @@ class ClineHostEngine(private val context: Context) {
 	 * peeks at the frame's prefix to decide whether a frame produced while no page is ready can be dropped —
 	 * progress is the one frame kind whose value is entirely in being current.
 	 */
-	private fun emitTransferProgress(sentBytes: Long, totalBytes: Long) {
+	private fun emitTransferProgress(sentBytes: Long, totalBytes: Long, fileName: String? = null) {
 		if (!transferProgressThrottle.shouldEmit(sentBytes, totalBytes)) {
 			return
 		}
-		val frame = JSONObject()
+		val obj = JSONObject()
 			.put("type", "cline_transfer_progress")
 			.put("bytesSent", sentBytes)
 			.put("totalBytes", totalBytes)
-			.toString()
+		if (fileName != null) {
+			// The name is what lets the page point a bar at the tap that started this, instead of matching by a
+			// size the way the upload list does. Upload samples stay nameless and keep matching the old way.
+			obj.put("fileName", fileName)
+		}
+		val frame = obj.toString()
 		frameSink?.let { sink -> mainHandler.post { sink(frame) } }
 	}
 
@@ -345,7 +350,7 @@ class ClineHostEngine(private val context: Context) {
 				onPauseHttp = { id -> pauseHttpRequest(id) },
 				onResumeHttp = { id -> resumeHttpRequest(id) },
 				onOpenUrl = { url -> openExternalUrl(url) },
-				onBeginAttachmentStream = { sessionId, fileName, mime -> beginAttachmentStream(sessionId, fileName, mime) },
+				onBeginAttachmentStream = { sessionId, fileName, mime, totalBytes -> beginAttachmentStream(sessionId, fileName, mime, totalBytes) },
 				onReceiveAttachmentSink = { destPath -> receiveAttachmentSink(destPath) },
 				onPushAttachmentChunk = { sessionId, dataBase64 -> pushAttachmentChunk(sessionId, dataBase64) },
 				onEndAttachmentStream = { sessionId -> endAttachmentStream(sessionId) },
@@ -887,8 +892,11 @@ class ClineHostEngine(private val context: Context) {
 
 	/* ------------------------------------------------- streamed attachment sessions */
 
-	/** One tapped attachment: the file its copy lands in, and the MIME type its viewer is opened with. */
-	private class AttachmentSession(val file: File, val mime: String)
+	/**
+	 * One tapped attachment: the file its copy lands in, its MIME type, the name the page tapped it under, and the
+	 * total size the page knows up front (an image's decoded length; zero when only the wire will ever tell).
+	 */
+	private class AttachmentSession(val file: File, val mime: String, val fileName: String, val totalBytes: Long)
 
 	private val attachmentSessions = ConcurrentHashMap<String, AttachmentSession>()
 
@@ -899,7 +907,7 @@ class ClineHostEngine(private val context: Context) {
 	 * it, image chunks are appended to it — so no tap ever holds a whole file in memory, and no ceiling sits between
 	 * a tap and a viewer.
 	 */
-	private fun beginAttachmentStream(sessionId: String, fileName: String, mime: String): String {
+	private fun beginAttachmentStream(sessionId: String, fileName: String, mime: String, totalBytes: Long): String {
 		val safeName = File(fileName).name
 		if (safeName.isBlank() || safeName != fileName) {
 			return errorJson("refusing to store an attachment named \"$fileName\"")
@@ -914,7 +922,7 @@ class ClineHostEngine(private val context: Context) {
 			dir.listFiles()?.forEach { old -> if (old.lastModified() < cutoff) old.delete() }
 			val target = File(dir, safeName)
 			target.writeBytes(ByteArray(0))
-			attachmentSessions[sessionId] = AttachmentSession(target, mime)
+			attachmentSessions[sessionId] = AttachmentSession(target, mime, safeName, totalBytes)
 			JSONObject().put("dest", target.absolutePath).toString()
 		} catch (error: Exception) {
 			Log.w(TAG, "could not open an attachment session for $safeName: ${error.message}")
@@ -923,13 +931,24 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/** A slot whose pushed body streams into a session's file instead of into memory. JSON `{slot,url}` or `{error}`. */
-	private fun receiveAttachmentSink(destPath: String): String = transfers.openSink("attachment", destPath)
+	private fun receiveAttachmentSink(destPath: String): String {
+		// The slot carries the tapped file's name so its progress frames can be pointed at the tap; the session
+		// that opened the file knows it, keyed by the very path about to be sinked to. The slot token is unique
+		// per sink so two taps in flight never answer each other's PUT.
+		val session = attachmentSessions.values.firstOrNull { it.file.absolutePath == destPath }
+		return transfers.openSink("attachment-${System.nanoTime()}", destPath, session?.fileName)
+	}
 
 	/** Appends one base64 chunk to a session's file. Chunks are cut on 4-char boundaries, so each decodes alone. */
 	private fun pushAttachmentChunk(sessionId: String, dataBase64: String): String {
 		val session = attachmentSessions[sessionId] ?: return errorJson("no attachment session $sessionId is open")
 		return try {
 			FileOutputStream(session.file, true).use { it.write(Base64.decode(dataBase64, Base64.DEFAULT)) }
+			// The page already holds the whole image and is handing it over in chunks, so progress is known
+			// here: bytes landed against the total it announced. The throttle frames it at a human rate.
+			if (session.totalBytes > 0L) {
+				emitTransferProgress(session.file.length(), session.totalBytes, session.fileName)
+			}
 			""
 		} catch (error: Exception) {
 			Log.w(TAG, "could not store a chunk of ${session.file.name}: ${error.message}")
@@ -944,6 +963,8 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	private fun endAttachmentStream(sessionId: String): String {
 		val session = attachmentSessions.remove(sessionId) ?: return ""
+		// 100% is the frame the page reads as "done" — the viewer is about to take the screen anyway.
+		emitTransferProgress(session.file.length(), session.file.length(), session.fileName)
 		val intent =
 			Intent(Intent.ACTION_VIEW)
 				.setDataAndType(
@@ -964,6 +985,9 @@ class ClineHostEngine(private val context: Context) {
 	private fun abortAttachmentStream(sessionId: String): String {
 		val session = attachmentSessions.remove(sessionId)
 		if (session != null) {
+			// Clear the bar the way a finish does: the partial size as both counts. A session that died before
+			// its first byte answers (0,0), which the throttle drops — that bar expires on the page's idle guard.
+			emitTransferProgress(session.file.length(), session.file.length(), session.fileName)
 			runCatching { session.file.delete() }
 		}
 		return ""

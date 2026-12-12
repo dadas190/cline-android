@@ -79,7 +79,7 @@ export interface SftpBridge {
 	 * Stream one remote file straight into a file on the phone, bypassing [read]'s in-memory ceiling. Optional
 	 * because an app build from before the `fetch` op cannot answer it; callers fall back to [read] with its ceiling.
 	 */
-	fetch?(path: string, destPath: string): Promise<{ bytesWritten: number }>;
+	fetch?(path: string, destPath: string, fileName?: string): Promise<{ bytesWritten: number }>;
 }
 
 /**

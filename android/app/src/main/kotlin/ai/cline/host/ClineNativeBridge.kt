@@ -45,9 +45,11 @@ class ClineNativeBridge(
 	private val onOpenUrl: (url: String) -> Unit,
 	/**
 	 * Opens a session for one tapped attachment: the file its copy will land in, and the MIME type its viewer is
-	 * opened with. Answers JSON `{dest}` — the phone path every transfer direction streams into — or `{error}`.
+	 * opened with. [totalBytes] is what the page knows up front (an image's decoded length; 0 when only the wire
+	 * will tell), used to frame progress. Answers JSON `{dest}` — the phone path every transfer direction streams
+	 * into — or `{error}`.
 	 */
-	private val onBeginAttachmentStream: (sessionId: String, fileName: String, mime: String) -> String,
+	private val onBeginAttachmentStream: (sessionId: String, fileName: String, mime: String, totalBytes: Long) -> String,
 	/** Opens a loopback slot whose pushed body streams into a session's file instead of into memory. */
 	private val onReceiveAttachmentSink: (destPath: String) -> String,
 	/** Appends one base64 chunk to a session's file. Chunks arrive cut on 4-char boundaries so each decodes alone. */
@@ -204,7 +206,7 @@ class ClineNativeBridge(
 			// which is what raises Android's default app for the type. Each call answers "" or the sentence to show;
 			// `begin` and `sink` answer JSON.
 			stringResult("beginAttachmentStream") { args ->
-				onBeginAttachmentStream(args.stringAt(0), args.stringAt(1), args.stringAt(2))
+				onBeginAttachmentStream(args.stringAt(0), args.stringAt(1), args.stringAt(2), args.stringAt(3).toLongOrNull() ?: 0L)
 			},
 			stringResult("receiveAttachmentSink") { args -> onReceiveAttachmentSink(args.stringAt(0)) },
 			stringResult("pushAttachmentChunk") { args -> onPushAttachmentChunk(args.stringAt(0), args.stringAt(1)) },

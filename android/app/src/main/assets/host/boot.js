@@ -208,8 +208,8 @@
 			},
 			// Stream a remote file straight into a phone path: no size ceiling, because the bytes never wait in
 			// memory as a whole. The patience here matches the fetch script's own curl budget on the other doors.
-			fetch: function (path, destPath) {
-				return sftpCall({ op: "fetch", path: path, destPath: destPath, timeoutMs: 31 * 60 * 1000 });
+			fetch: function (path, destPath, fileName) {
+				return sftpCall({ op: "fetch", path: path, destPath: destPath, fileName: fileName || "", timeoutMs: 31 * 60 * 1000 });
 			},
 			write: function (path, dataBase64) {
 				return sftpCall({ op: "write", path: path, dataBase64: dataBase64 });
@@ -1669,8 +1669,8 @@
 						attachmentStreams:
 							typeof native.beginAttachmentStream === "function"
 								? {
-										begin: function (sessionId, fileName, mime) {
-											return native.beginAttachmentStream(sessionId, fileName, mime);
+										begin: function (sessionId, fileName, mime, totalBytes) {
+											return native.beginAttachmentStream(sessionId, fileName, mime, totalBytes || 0);
 										},
 										sink: function (destPath) {
 											return native.receiveAttachmentSink(destPath);

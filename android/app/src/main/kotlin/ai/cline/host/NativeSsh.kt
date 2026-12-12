@@ -615,13 +615,16 @@ object NativeSsh {
 		path: String,
 		destFile: File,
 		timeoutMs: Long = SFTP_TIMEOUT_MS,
+		onProgress: ((sent: Long, total: Long) -> Unit)? = null,
 	): Pair<Long?, SftpFailure?> =
 		withSftp(context, connection, timeoutMs) { channel ->
 			val attrs = channel.stat(path)
 			if (attrs.isDir) {
 				throw TransferAbort(SftpFailure("not_a_file", "$path is a directory"))
 			}
-			val sink = FileOutputStream(destFile)
+			// JSch's get writes into whatever sink it is handed and reports nothing of its own, so the count is
+			// taken on the way out; the caller throttles whatever rate this produces.
+			val sink = countingSink(FileOutputStream(destFile), attrs.size, onProgress)
 			try {
 				channel.get(path, sink)
 			} finally {
@@ -629,6 +632,30 @@ object NativeSsh {
 			}
 			destFile.length()
 		}
+
+	/** A sink that reports `(bytes so far, total)` after every block JSch hands it; plain when [onProgress] is null. */
+	private fun countingSink(
+		sink: FileOutputStream,
+		total: Long,
+		onProgress: ((sent: Long, total: Long) -> Unit)?,
+	): java.io.OutputStream {
+		if (onProgress == null) {
+			return sink
+		}
+		return object : java.io.FilterOutputStream(sink) {
+			private var sent = 0L
+			override fun write(b: ByteArray, off: Int, len: Int) {
+				out.write(b, off, len)
+				sent += len
+				onProgress(sent, total)
+			}
+			override fun write(b: Int) {
+				out.write(b)
+				sent += 1
+				onProgress(sent, total)
+			}
+		}
+	}
 
 	/**
 	 * Write bytes to a staging path on the remote workspace and report how many landed.

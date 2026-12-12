@@ -22,11 +22,12 @@ interface PendingNativeCall {
 }
 
 /**
- * A listener for the app's transfer-progress frames: `(bytes on the wire, total)`, emitted while a bulk transfer
- * moves bytes (see `ClineHostEngine.emitTransferProgress` on the Kotlin side). The composer matches them to the
- * file being attached by their total size.
+ * A listener for the app's transfer-progress frames: `(bytes on the wire, total, file name or undefined)`, emitted
+ * while a bulk transfer moves bytes (see `ClineHostEngine.emitTransferProgress` on the Kotlin side). The composer
+ * matches them to the file being attached by their total size; a named frame is a tapped file's hand-off and the
+ * open-progress bar points at it by name.
  */
-export type TransferProgressListener = (bytesSent: number, totalBytes: number) => void
+export type TransferProgressListener = (bytesSent: number, totalBytes: number, fileName?: string) => void
 
 const pending = new Map<string, PendingNativeCall>()
 const progressListeners = new Set<TransferProgressListener>()
@@ -47,6 +48,7 @@ function installReplyListener(): void {
 					type?: string
 					bytesSent?: number
 					totalBytes?: number
+					fileName?: string
 					cline_native_response?: { id?: string; ok?: boolean; value?: unknown; error?: string }
 			  }
 			| undefined
@@ -54,9 +56,10 @@ function installReplyListener(): void {
 			// Unsolicited, fire-and-forget: a listener that throws must not take the reply channel with it.
 			const bytesSent = Number(frame.bytesSent) || 0
 			const totalBytes = Number(frame.totalBytes) || 0
+			const fileName = typeof frame.fileName === "string" && frame.fileName.length > 0 ? frame.fileName : undefined
 			for (const listener of progressListeners) {
 				try {
-					listener(bytesSent, totalBytes)
+					listener(bytesSent, totalBytes, fileName)
 				} catch {
 					// One bad listener is its own problem; the rest still hear about the transfer.
 				}

@@ -2,6 +2,7 @@ import type { Boolean, EmptyRequest } from "@shared/proto/cline/common"
 import { useCallback, useEffect } from "react"
 import AccountView from "./components/account/AccountView"
 import ChatView from "./components/chat/ChatView"
+import { AttachmentOpenProgressBar } from "./components/common/AttachmentOpenProgressBar"
 import { SystemBackExitHint } from "./components/common/SystemBackExitHint"
 import HistoryView from "./components/history/HistoryView"
 import MarketplaceView from "./components/marketplace/MarketplaceView"
@@ -117,6 +118,9 @@ const AppContent = () => {
 			{/* Shown when Back has nothing left to dismiss and the host has no workspace screen to open instead; see
 			    useSystemBackNavigation. On Android, Back from here goes to the workspace picker instead. */}
 			<SystemBackExitHint visible={exitHintVisible} />
+
+			{/* The bar a tapped file streams behind: named progress frames draw it, the done frame takes it down. */}
+			<AttachmentOpenProgressBar />
 		</div>
 	)
 }

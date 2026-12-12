@@ -41,7 +41,7 @@ import org.json.JSONObject
 class LoopbackTransferServer {
 
 	/** What a slot holds: bytes waiting to be fetched, the promise that someone will push some, or a file to stream into. */
-	private class Slot(val staged: ByteArray?, val sinkFile: File? = null) {
+	private class Slot(val staged: ByteArray?, val sinkFile: File? = null, val fileName: String? = null) {
 		@Volatile var uploaded: ByteArray? = null
 		@Volatile var expiresAtMs: Long = System.currentTimeMillis() + SLOT_TTL_MS
 	}
@@ -54,7 +54,7 @@ class LoopbackTransferServer {
 	 * that wants to show an attachment's progress reads it from here. One listener, set once by the engine; the
 	 * accept loop serves one connection at a time, so samples never interleave.
 	 */
-	@Volatile var progressListener: ((sent: Long, total: Long) -> Unit)? = null
+	@Volatile var progressListener: ((sent: Long, total: Long, fileName: String?) -> Unit)? = null
 
 	@Volatile private var server: ServerSocket? = null
 	@Volatile private var acceptThread: Thread? = null
@@ -90,7 +90,7 @@ class LoopbackTransferServer {
 	 * guards that buffer, while a sink has no buffer — the only ceilings left are the disk and curl's patience. The
 	 * file is truncated here so a slot that never receives a body leaves an empty one behind for [abort] to remove.
 	 */
-	fun openSink(name: String, destPath: String): String {
+	fun openSink(name: String, destPath: String, fileName: String? = null): String {
 		val file =
 			try {
 				File(destPath).also {
@@ -100,7 +100,7 @@ class LoopbackTransferServer {
 			} catch (error: Exception) {
 				return errorJson("could not open ${destPath} for writing: ${error.message}")
 			}
-		return putSlot(Slot(null, file), name)
+		return putSlot(Slot(null, file, fileName), name)
 	}
 
 	/** The uploaded body as UTF-8 text, or "" when nothing arrived. No envelope: wrapping megabytes in JSON is pure cost. */
@@ -232,7 +232,11 @@ class LoopbackTransferServer {
 				val sinkFile = slot.sinkFile
 				if (sinkFile != null) {
 					if (expectContinue) write(connection, statusLine(100, "Continue"), ByteArray(0), null)
-					val copied = streamTo(sinkFile, input, contentLength)
+					// Progress rides the same rail as the GET direction, with the tapped file's name so the page
+					// can point a bar at it; a frame the page can't match is ignored rather than guessed at.
+					val copied = streamTo(sinkFile, input, contentLength) { copied ->
+						progressListener?.invoke(copied, contentLength.toLong(), slot.fileName)
+					}
 					write(
 						connection,
 						statusLine(200, "OK"),
@@ -259,8 +263,13 @@ class LoopbackTransferServer {
 		}
 	}
 
-	/** Copy a request body into [sinkFile] in bounded chunks; a body that ends short is a failure, not a short file. */
-	private fun streamTo(sinkFile: File, input: InputStream, contentLength: Int): Long {
+	/**
+	 * Copy a request body into [sinkFile] in bounded chunks; a body that ends short is a failure, not a short file.
+	 *
+	 * [onChunk] sees the running count after every buffer, which is where progress comes from: the caller frames it
+	 * at a human rate rather than sending a frame per buffer.
+	 */
+	private fun streamTo(sinkFile: File, input: InputStream, contentLength: Int, onChunk: (copied: Long) -> Unit): Long {
 		var remaining = contentLength
 		var total = 0L
 		val buffer = ByteArray(8192)
@@ -273,6 +282,7 @@ class LoopbackTransferServer {
 				out.write(buffer, 0, read)
 				total += read
 				remaining -= read
+				onChunk(total.toLong())
 			}
 		}
 		if (remaining > 0) {
@@ -369,7 +379,7 @@ class LoopbackTransferServer {
 			out.write(body, offset, end - offset)
 			offset = end
 			out.flush()
-			progressListener?.invoke(offset.toLong(), body.size.toLong())
+			progressListener?.invoke(offset.toLong(), body.size.toLong(), null)
 		}
 		out.flush()
 	}

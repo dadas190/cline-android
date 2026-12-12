@@ -117,7 +117,7 @@ export interface NativeBridge {
 	 * attachments.
 	 */
 	attachmentStreams?: {
-		begin(sessionId: string, fileName: string, mime: string): string;
+		begin(sessionId: string, fileName: string, mime: string, totalBytes: number): string;
 		sink(destPath: string): string;
 		push(sessionId: string, dataBase64: string): string;
 		end(sessionId: string): string;
@@ -516,7 +516,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			}
 			const fileName = absolutePath.split("/").pop() || absolutePath;
 			const sessionId = `att-${Date.now()}-${++attachmentSessionCounter}`;
-			const began = parseSessionJson(streams.begin(sessionId, fileName, mimeForFileName(fileName)));
+			const began = parseSessionJson(streams.begin(sessionId, fileName, mimeForFileName(fileName), 0));
 			if (!began.dest) {
 				streams.abort(sessionId);
 				throw new Error(began.error ?? `Could not open ${fileName}`);
@@ -528,7 +528,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 					if (!sftp?.fetch) {
 						throw new Error(`Cannot open ${absolutePath}: this build has no streaming sftp fetch.`);
 					}
-					await sftp.fetch(absolutePath, began.dest);
+					await sftp.fetch(absolutePath, began.dest, fileName);
 				} else {
 					const raw = rawFilesBackend;
 					const sink = parseSinkJson(streams.sink(began.dest));
@@ -570,7 +570,12 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				throw new Error("This build cannot open images: the app build has no viewer hand-off.");
 			}
 			const sessionId = `att-${Date.now()}-${++attachmentSessionCounter}`;
-			const began = parseSessionJson(streams.begin(sessionId, fileName, mime));
+			// The decoded length is the total for the whole hand-off: the app counts bytes landed against it and
+			// frames the percentage, which is what the page's bar reads. Base64 groups are independent 4-char
+			// blocks, so the padding only ever sits at the very end.
+			const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+			const totalBytes = (base64.length / 4) * 3 - padding;
+			const began = parseSessionJson(streams.begin(sessionId, fileName, mime, totalBytes));
 			if (!began.dest) {
 				streams.abort(sessionId);
 				throw new Error(began.error ?? `Could not open ${fileName}`);
