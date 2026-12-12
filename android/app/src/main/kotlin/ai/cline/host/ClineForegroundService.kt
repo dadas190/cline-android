@@ -390,7 +390,7 @@ class ClineForegroundService : Service() {
 			return
 		}
 		val copy =
-			attentionCopy(phase) ?: AttentionCopy("Cline finished", "Tap to see the latest").takeIf { allowQuietEndNotice } ?: return
+			attentionCopy(phase) ?: AttentionCopy("Cline finished", "Tap to see the latest message").takeIf { allowQuietEndNotice } ?: return
 		val notification = NotificationCompat.Builder(this, CHANNEL_ATTENTION)
 			.setSmallIcon(R.drawable.ic_launcher_monochrome)
 			.setContentTitle(copy.title)
