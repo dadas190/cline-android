@@ -43,6 +43,7 @@ import Thumbnails from "@/components/common/Thumbnails"
 import McpResponseDisplay from "@/components/mcp/chat-display/McpResponseDisplay"
 import McpResourceRow from "@/components/mcp/configuration/tabs/installed/server-row/McpResourceRow"
 import McpToolRow from "@/components/mcp/configuration/tabs/installed/server-row/McpToolRow"
+import { isAndroidHost } from "@/config/platform.config"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { cn } from "@/lib/utils"
 import { FileServiceClient, UiServiceClient } from "@/services/grpc-client"
@@ -922,8 +923,13 @@ export const ChatRowContent = memo(
 					case "user_feedback":
 						return (
 							<UserMessage
+								// Reset Code is a shadow-git restore, and this host keeps no shadow git:
+								// the checkpoint service answers "no" unconditionally, so the button could
+								// only ever be dead. Hide it the way the settings hide the toggle.
 								canRestoreWorkspace={
-									!currentCloudTask && canRestoreWorkspaceFromMessage(clineMessages, message.ts)
+									!isAndroidHost() &&
+									!currentCloudTask &&
+									canRestoreWorkspaceFromMessage(clineMessages, message.ts)
 								}
 								files={message.files}
 								// Edit-and-regenerate rebuilds the conversation as a local session, which
