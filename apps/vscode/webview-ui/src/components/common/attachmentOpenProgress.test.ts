@@ -1,4 +1,9 @@
-import { describe, expect, test } from "bun:test"
+/**
+ * Owned by the webview's vitest run: the bun unit runner globs `apps/vscode/src` only, so a
+ * `bun:test` import here reaches no runner — vitest cannot load it, and the file silently ran
+ * nowhere. Keep the imports on `vitest` and the timers web-compatible.
+ */
+import { describe, expect, test } from "vitest"
 import { attachmentOpenProgress, IDLE_CLEAR_MS, setIdleClearMsForTests } from "./attachmentOpenProgress"
 
 describe("attachmentOpenProgress", () => {
@@ -44,7 +49,7 @@ describe("attachmentOpenProgress", () => {
 		setIdleClearMsForTests(40)
 		attachmentOpenProgress.apply({ bytesSent: 25, totalBytes: 100, fileName: "big.bin" })
 		expect(attachmentOpenProgress.get()).not.toBeNull()
-		await Bun.sleep(90)
+		await new Promise((resolve) => setTimeout(resolve, 90))
 		expect(attachmentOpenProgress.get()).toBeNull()
 		setIdleClearMsForTests(IDLE_CLEAR_MS)
 	})
