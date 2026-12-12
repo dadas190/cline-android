@@ -674,6 +674,20 @@ export function projectDisplayMessages(
 			continue;
 		}
 
+		// Compaction's working context is model-facing, not conversation: the runtime persists the
+		// folded or summarized history as system-inserted messages — `metadata.kind: "compaction"`
+		// (basic) or `"compaction_summary"` (agentic), both carrying `displayRole: "system"` — and
+		// the divider row minted from the compaction notices is the whole UI for it. The desktop
+		// never sees these messages at all (its transcript is event-driven); this projection reads
+		// the persisted transcript, so without the skip the summary reaches the screen as an
+		// ordinary message — "compaction as a normal message in turn". Same convention as
+		// `isSyntheticUserMessage` in user-message-mapping: system-inserted content is not typed.
+		const sourceMetadata = source.metadata as Record<string, unknown> | undefined;
+		const compactionKind = sourceMetadata?.kind;
+		if (compactionKind === "compaction" || compactionKind === "compaction_summary") {
+			continue;
+		}
+
 		// The same message can arrive twice across snapshots; ids keep identity stable.
 		const id = typeof source.id === "string" ? source.id : undefined;
 		if (id) {

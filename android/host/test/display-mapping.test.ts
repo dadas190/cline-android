@@ -13,17 +13,28 @@ const textBlock = (text: string) => ({ type: "text", text });
 const entry = (
 	role: string,
 	content: unknown,
-	extra: { id?: string; ts?: number; metrics?: MessageMetricsLike; displayOnly?: boolean } = {},
+	extra: {
+		id?: string;
+		ts?: number;
+		metrics?: MessageMetricsLike;
+		displayOnly?: boolean;
+		metadata?: Record<string, unknown>;
+	} = {},
 ): DisplayMessageLike => ({
 	message: {
 		role,
 		content,
 		...(extra.id !== undefined ? { id: extra.id } : {}),
-		...(extra.ts !== undefined || extra.displayOnly !== undefined
+		...(Object.keys({
+			...(extra.ts !== undefined ? { ts: extra.ts } : {}),
+			...(extra.displayOnly !== undefined ? { displayOnly: extra.displayOnly } : {}),
+			...(extra.metadata ?? {}),
+		}).length > 0
 			? {
 					metadata: {
 						...(extra.ts !== undefined ? { ts: extra.ts } : {}),
 						...(extra.displayOnly !== undefined ? { displayOnly: extra.displayOnly } : {}),
+						...(extra.metadata ?? {}),
 					},
 				}
 			: {}),
@@ -42,6 +53,36 @@ describe("projectDisplayMessages", () => {
 
 		expect(messages.map((m) => m.say)).toEqual(["task", "text", "user_feedback"]);
 		expect(messages.map((m) => m.type)).toEqual(["say", "say", "say"]);
+	});
+
+	it("keeps compaction working-context messages out of the transcript rows", () => {
+		// The runtime persists the folded or summarized history as system-inserted messages —
+		// `kind: "compaction"` (basic) / `"compaction_summary"` (agentic), both with
+		// `displayRole: "system"` — and the divider row minted from the compaction notices is the
+		// whole UI for it. The desktop never sees these messages (event-driven transcript); this
+		// projection reads the persisted transcript, so without the skip the summary reached the
+		// screen as an ordinary message — "compaction as a normal message in turn".
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "build a parser"),
+				entry("user", "Context summary:\n\n<analysis> Chronological review: ...", {
+					id: "sum1",
+					metadata: { kind: "compaction_summary", displayRole: "system" },
+				}),
+				entry("assistant", "sure"),
+				entry("user", "folded tail", {
+					id: "fold1",
+					metadata: { kind: "compaction", displayRole: "system", messagesRemoved: 4 },
+				}),
+				entry("user", "make it faster"),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "text", "user_feedback"]);
+		expect(
+			messages.some((m) => (m.text ?? "").includes("Context summary") || (m.text ?? "").includes("folded tail")),
+		).toBe(false);
 	});
 
 	it("carries a user message's attachments on its row, rebuilt as the composer sent them", () => {
