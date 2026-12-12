@@ -756,8 +756,19 @@ export interface TurnConfigDeps {
 	systemPrompt?(context: HostSystemPromptContext): string;
 	/** How the session should reach the network. Omit to let the SDK use its own `fetch`. */
 	fetch?: HostFetch;
-	/** Defaults to `act`: the phone has no plan-mode UI yet, and every tool call is gated anyway. */
-	mode?: "plan" | "act";
+	/**
+	 * The Plan/Act selection, re-read per turn. The composer's mode toggle and the settings panel's Mode
+	 * row write it into host state, and this is the only path that carries it into a session: a task's
+	 * config feeds the system prompt, the runtime's tool preset and plan-mode guard, and the
+	 * `<user_input mode="…">` stamp on every message. It used to be a static boot-time value that no
+	 * caller ever passed, so every session ran act — a Plan-mode task got act's prompt and act's tools,
+	 * and the toggle read as a no-op ("is plan mode even working?").
+	 *
+	 * Consumed at each task start (a new task, a resumed history task); a follow-up on a live
+	 * conversation reuses the config the session was started with, the same boundary the desktop's
+	 * per-task session factory has. Defaults to `act` when no reader is wired.
+	 */
+	mode?(): "plan" | "act" | undefined;
 	/**
 	 * Git shadow-repo checkpoints. Off by default on Android: they need a working git in the
 	 * execution target, and a missing one would fail the turn for a feature the UI cannot restore.
@@ -825,7 +836,7 @@ export function buildTurnConfig(deps: TurnConfigDeps): () => Record<string, unkn
 		if (!selection) {
 			throw new MissingProviderError();
 		}
-		const mode = deps.mode ?? "act";
+		const mode = deps.mode?.() ?? "act";
 		const workspaceRoot = deps.workspaceRoot;
 		const prompt = deps.systemPrompt?.({ workspaceRoot, mode, providerId: selection.providerId });
 

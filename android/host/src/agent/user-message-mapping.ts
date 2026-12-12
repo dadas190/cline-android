@@ -23,6 +23,19 @@ import { displayUserText } from "./display-mapping";
  */
 export const ACT_MODE_CONTINUATION_PROMPT = "The user approved switching to act mode. Continue with the approved plan now.";
 
+/**
+ * The `<mode_notice>` element the desktop prepends to the first user message sent after a
+ * mid-conversation Plan/Act switch — `formatModeSwitchNotice` in `@cline/shared`, which the host
+ * bundle cannot import (see this module's header). Mirrored exactly, wording included: the
+ * model-facing system prompt explains the element to the model
+ * (`sdk/packages/shared/src/prompt/cline.ts`), the SDK delivers it through `prepareTurnInput`'s
+ * sanitize, and the display path strips it back off (`displayUserText` keeps in step with
+ * `normalizeUserInput` + `stripModeNotices`). Keep the two in mind together when either changes.
+ */
+export function formatModeSwitchNotice(from: "act" | "plan", to: "act" | "plan"): string {
+	return `<mode_notice>The user switched from ${from} mode to ${to} mode before sending this message.</mode_notice>`;
+}
+
 /** A canonical message, structural — the runtime's `MessageWithMetadata` subset this host reads. */
 export interface CanonicalMessageLike {
 	role?: unknown;

@@ -9,6 +9,7 @@
  */
 
 import { TurnTracker, type TurnPhase } from "../agent/turn-tracker";
+import type { HostClineMessage } from "../agent/display-mapping";
 import { AskCoordinator } from "../agent/approvals";
 import { PartialMessageBus } from "../agent/partial-bus";
 import { partialMessageWire } from "../agent/partial-wire";
@@ -524,9 +525,19 @@ export function registerBootServices(
 	// host wrote `mode`, so the chip could not move: the page takes mode straight from the snapshot, and the RPC
 	// that would have changed it did not exist.
 	//
-	// When the tap carries composer content — the desktop does, and ChatTextArea clears the draft on the
-	// assumption it was sent — that content starts a task in the mode being switched *to*. Answering `value:
-	// false` there would leave the page re-typing the draft into the new mode, which is not what a tap means.
+	// A tap switches mode — the one exception is the desktop's auto-continue: a switch into Act over
+	// a presented plan spends the composer's draft as the approval, and the rebuilt session carries
+	// the plan back right away (`reseedForModeSwitch`'s `continuation`). Every other switch leaves
+	// the composer alone, and the page is built for exactly that: ChatTextArea clears the draft only
+	// when this RPC answers `value: true` (see `chat-textarea-mode-toggle.ts`). Starting a task on
+	// any other tap would submit the user's half-typed prompt the moment they reached for the mode
+	// switch — and a switch is not a send, so there was no gesture that meant "run this".
+	//
+	// A switch during a live conversation rebuilds the session for the new mode (`AgentClient.
+	// reseedForModeSwitch`, the desktop's `SdkModeCoordinator` counterpart): a session's system prompt, tool
+	// preset and plan-mode guard are fixed at start, so without the rebuild the next user message would still
+	// run the mode the chip has left. The conversation continues — the resume start reuses the session id and
+	// re-seeds its history — and a running turn is aborted first, the same gesture as Cancel.
 	router.registerUnary(
 		"StateService",
 		"togglePlanActModeProto",
@@ -537,19 +548,67 @@ export function registerBootServices(
 			if (!mode) {
 				throw new Error(`togglePlanActModeProto carried a mode this host cannot use: ${JSON.stringify(message?.mode)}`);
 			}
+			const previousMode = store.get().mode;
+
+			// The desktop's auto-continue, decided before the switch is spent (`SdkModeCoordinator.
+			// performTogglePlanActMode`): a switch into Act over a presented plan is the approval, and
+			// the rebuilt session gets the plan back right away instead of waiting for the user to ask
+			// for it. The evidence is the transcript's own — the latest completion-shaped row is the
+			// plan-mode one, and the turn that closed on it is at rest. Searching for both spellings
+			// (rather than just requiring the plan one) is the desktop's guard against an accidental
+			// act -> plan -> act round trip continuing work on a stale plan.
+			const userText = message?.chatContent?.message?.trim() || undefined;
+			const userImages = message?.chatContent?.images?.length ? message.chatContent.images : undefined;
+			const userFiles = message?.chatContent?.files?.length ? message.chatContent.files : undefined;
+			const hasUserContent = !!(userText || userImages || userFiles);
+			const latestAssistantResult = (store.get().clineMessages as HostClineMessage[])
+				.slice()
+				.reverse()
+				.find((row) => row.type === "say" && (row.say === "plan_completion_result" || row.say === "completion_result"));
+			const phase = tracker.current();
+			const planPresented =
+				(phase === "idle" || phase === "completed" || phase === "awaiting_followup") &&
+				latestAssistantResult?.say === "plan_completion_result" &&
+				latestAssistantResult.partial !== true;
+			const autoContinue = mode === "act" && planPresented;
+
 			store.patch({ mode });
 			persistUserSettings(store, persistSettings, (text) => logger.warn(`[settings] ${text}`));
 
-			const text = message?.chatContent?.message?.trim();
-			if (!text) {
-				return { value: false };
+			// A same-mode tap is a no-op: there is nothing to rebuild, and rebuilding would abort a
+			// running turn for a switch that changes nothing (the desktop returns early the same way). A
+			// failed rebuild rolls the setting back — the session still has the old mode's tools, and a
+			// toggle that disagrees with them is worse than one that refused.
+			let continuationSent = false;
+			if (mode !== previousMode && agent?.reseedForModeSwitch) {
+				try {
+					continuationSent = await agent.reseedForModeSwitch(
+						{ from: previousMode, to: mode },
+						autoContinue ? { text: userText, images: userImages, files: userFiles } : undefined,
+					);
+				} catch (error) {
+					store.patch({ mode: previousMode });
+					persistUserSettings(store, persistSettings, (text) => logger.warn(`[settings] ${text}`));
+					logger.warn(
+						`[settings] mode switch to ${mode} left the live session on ${previousMode}: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				}
 			}
-			await tasks.newTask({
-				text,
-				...(message?.chatContent?.images?.length ? { images: message.chatContent.images } : {}),
-				...(message?.chatContent?.files?.length ? { files: message.chatContent.files } : {}),
-			});
-			return { value: true };
+
+			// `value: true` is the page's "consumed": ChatTextArea clears the draft and its attachments
+			// because the auto-continue just sent them. `value: false` is "not consumed": the composer
+			// keeps them for the user to send.
+			const consumed = continuationSent && hasUserContent;
+			if (!consumed && userText) {
+				// The draft stays in the composer for the user to send — but a dropped gesture should not be
+				// invisible, the way `updateSettings` names keys it has nowhere to put.
+				logger.warn(
+					`[settings] mode switch left the composer's ${userText.length}-character draft untouched; the user sends it`,
+				);
+			}
+			return { value: consumed };
 		},
 	);
 

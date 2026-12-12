@@ -299,9 +299,13 @@ class ClineForegroundService : Service() {
 				postAttention()
 			}
 
-			// `postAttention` answers nothing for "idle", so a plain stop is silent and only a real ending says so.
+			// A turn that ends without the completion tool settles on `idle`, which has no copy of its
+			// own — but from a backgrounded phone that ending is still the one thing worth a heads-up,
+			// so a transition out of WORKING gets a generic one. Every other road to `idle` (opening a
+			// stored conversation, clearing, deleting) is a foreground user action, which
+			// [postAttention] declines to interrupt anyway.
 			KeepAlive.DONE -> {
-				postAttention()
+				postAttention(allowQuietEndNotice = wasWorking)
 				stopKeepingAlive()
 			}
 		}
@@ -370,8 +374,12 @@ class ClineForegroundService : Service() {
 	/**
 	 * The heads-up the user actually needs: something is blocked on them, or the turn ended while they were elsewhere.
 	 * Nothing is posted while the app is open — the transcript already says all of it.
+	 *
+	 * [allowQuietEndNotice] is set only for a phase transition out of WORKING into a settled phase that has no copy
+	 * of its own (`idle` — a turn that ended without the completion tool). The turn still ended, and away from the
+	 * phone it is still worth saying so; the generic line stands in for the phase-specific one.
 	 */
-	private fun postAttention() {
+	private fun postAttention(allowQuietEndNotice: Boolean = false) {
 		if (ClineApplication.isForeground()) {
 			return
 		}
@@ -381,7 +389,8 @@ class ClineForegroundService : Service() {
 			Log.i(TAG, "heads-up suppressed: Cline's notification setting is off (phase '$phase')")
 			return
 		}
-		val copy = attentionCopy(phase) ?: return
+		val copy =
+			attentionCopy(phase) ?: AttentionCopy("Cline finished", "Tap to see the latest").takeIf { allowQuietEndNotice } ?: return
 		val notification = NotificationCompat.Builder(this, CHANNEL_ATTENTION)
 			.setSmallIcon(R.drawable.ic_launcher_monochrome)
 			.setContentTitle(copy.title)

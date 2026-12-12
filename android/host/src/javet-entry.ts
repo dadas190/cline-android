@@ -232,7 +232,6 @@ export interface HostStartOptions {
 		systemPrompt?(context: HostSystemPromptContext): string;
 		/** Provider transport. Required on Android, where the runtime cannot open its own sockets. */
 		fetch?: HostFetch;
-		mode?: "plan" | "act";
 		/** Git shadow-repo checkpoints; see `TurnConfigDeps`. */
 		enableCheckpoints?: boolean;
 	};
@@ -740,7 +739,12 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 								? { systemPrompt: systemPromptFor(options.provider.systemPrompt, profile) }
 								: {}),
 							...(options.provider.fetch ? { fetch: options.provider.fetch } : {}),
-							...(options.provider.mode ? { mode: options.provider.mode } : {}),
+							// The composer's Plan/Act toggle (and the settings panel's Mode row) write host state;
+							// the turn config reads it per start, so the selected mode reaches the system prompt,
+							// the runtime's tool preset and plan-mode guard, and the `<user_input mode="…">` stamp.
+							// It used to be a boot-time option that no caller passed — every session ran act no
+							// matter what the composer showed, which read as "plan mode does nothing".
+							mode: () => host.bridge.store.get().mode,
 							...(options.provider.enableCheckpoints === undefined
 								? {}
 								: { enableCheckpoints: options.provider.enableCheckpoints }),

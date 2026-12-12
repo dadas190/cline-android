@@ -15,6 +15,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { AgentClient, AgentEvent, StartTaskInput } from "../src/agent/agent-client";
+import type { TurnTracker } from "../src/agent/turn-tracker";
 import { registerBootServices, type BootServiceHooks } from "../src/rpc/boot-services";
 import { HostStateStore, sanitizeUserSettings, type HostExtensionState } from "../src/rpc/host-state";
 import { RpcRouter } from "../src/rpc/router";
@@ -22,7 +23,25 @@ import type { HostOutbound } from "../src/protocol";
 
 class FakeAgent implements AgentClient {
 	started: StartTaskInput[] = [];
+	/** Every `reseedForModeSwitch` the mode switch handed the agent, oldest first. */
+	reseeds: Array<{
+		notice?: { from?: "plan" | "act"; to?: "plan" | "act" };
+		continuation?: { text?: string; images?: string[]; files?: string[] };
+	}> = [];
+	/** When set, every rebuild rejects — standing in for a runtime that refused the switch. */
+	reseedFails = false;
 
+	async reseedForModeSwitch(
+		notice?: { from: "plan" | "act"; to: "plan" | "act" },
+		continuation?: { text?: string; images?: string[]; files?: string[] },
+	): Promise<boolean> {
+		this.reseeds.push({ ...(notice ? { notice } : {}), ...(continuation ? { continuation } : {}) });
+		if (this.reseedFails) {
+			throw new Error("the runtime refused the rebuild");
+		}
+		// The real agent hands the continuation to the rebuilt session and reports the hand-off.
+		return continuation !== undefined;
+	}
 	async startTask(input: StartTaskInput): Promise<string> {
 		this.started.push(input);
 		return `sess-${this.started.length}`;
@@ -37,6 +56,8 @@ class FakeAgent implements AgentClient {
 
 interface Harness {
 	store: HostStateStore;
+	/** The bridge's turn tracker — the toggle reads the resting phase off it to decide auto-continue. */
+	tracker: TurnTracker;
 	frames: HostOutbound[];
 	/** Each `settings.json` write, oldest first. */
 	persisted: Record<string, unknown>[];
@@ -70,6 +91,7 @@ function setup(options: { hooks?: BootServiceHooks; agent?: boolean } = {}): Har
 		});
 	return {
 		store: bridge.store,
+		tracker: bridge.tracker,
 		frames,
 		persisted,
 		warnings,
@@ -239,7 +261,7 @@ describe("StateService/togglePlanActModeProto", () => {
 		expect(agent.started).toHaveLength(0);
 	});
 
-	it("starts a task in the mode being switched to when the tap carried a draft", async () => {
+	it("switches mode without spending a draft the tap carried", async () => {
 		const harness = setup();
 
 		await harness.call("togglePlanActModeProto", {
@@ -247,14 +269,112 @@ describe("StateService/togglePlanActModeProto", () => {
 			chatContent: { message: "plan the fix", images: ["img.png"], files: ["a.ts"] },
 		});
 
-		expect(harness.result("togglePlanActModeProto").payload).toEqual({ value: true });
-		// The mode is patched before the task starts, so the turn runs as Plan — which is what the tap meant.
+		// A mode switch is not a send. The desktop only starts a task with the draft when it auto-continues
+		// into Act over a presented plan; every other switch leaves the composer alone, and the page is built
+		// for that — ChatTextArea clears the draft only when this RPC answers `value: true` (see
+		// `chat-textarea-mode-toggle.ts`). Starting the task here instead submitted the user's half-typed
+		// prompt the moment they reached for the mode switch.
+		expect(harness.result("togglePlanActModeProto").payload).toEqual({ value: false });
 		expect(harness.store.get().mode).toBe("plan");
-		expect(harness.agent.started[0]).toMatchObject({
-			text: "plan the fix",
-			images: ["img.png"],
-			files: ["a.ts"],
+		expect(harness.agent.started).toHaveLength(0);
+		// The dropped draft is at least named in the log, the way `updateSettings` names keys it cannot store.
+		expect(harness.warnings.join("\n")).toContain("draft");
+	});
+
+	it("rebuilds the live session for the new mode, carrying the switch as a notice", async () => {
+		const harness = setup();
+
+		await harness.call("togglePlanActModeProto", { mode: 0 });
+
+		// A session's mode is fixed at start — system prompt, tool preset and plan-mode guard all
+		// come from the start config — so the switch rebuilds the live session for the new mode
+		// (the desktop's `SdkModeCoordinator` does the same), and the next user message lands on a
+		// session that actually runs the mode the chip shows.
+		expect(harness.agent.reseeds).toEqual([{ notice: { from: "act", to: "plan" } }]);
+		expect(harness.store.get().mode).toBe("plan");
+	});
+
+	it("rolls the mode back when the rebuild fails", async () => {
+		const harness = setup();
+		harness.agent.reseedFails = true;
+
+		await harness.call("togglePlanActModeProto", { mode: 0 });
+
+		// The session still has the old mode's tools; a toggle that disagrees with them is worse than
+		// one that refused, so the setting goes back — and the RPC still answers, the page keeping its
+		// draft either way.
+		expect(harness.store.get().mode).toBe("act");
+		expect(harness.result("togglePlanActModeProto").error).toBeUndefined();
+		expect(harness.result("togglePlanActModeProto").payload).toEqual({ value: false });
+		expect(harness.warnings.join("\n")).toContain("left the live session on act");
+	});
+
+	it("does not rebuild for a switch to the mode already showing", async () => {
+		const harness = setup();
+
+		await harness.call("togglePlanActModeProto", { mode: 1 });
+
+		// act -> act: nothing to rebuild, and rebuilding would abort a running turn for a switch that
+		// changes nothing.
+		expect(harness.agent.reseeds).toEqual([]);
+		expect(harness.store.get().mode).toBe("act");
+	});
+
+	it("spends the composer's draft on the switch into Act over a presented plan", async () => {
+		const harness = setup();
+		// A plan was presented and the turn closed on it: the transcript's latest completion-shaped row
+		// is the plan-mode one, and nothing is running. The store starts on act, so put it on plan
+		// first — the switch under test is the one back into act.
+		harness.store.patch({ mode: "plan" });
+		harness.tracker.idle();
+		harness.store.patch({
+			clineMessages: [{ ts: 1, type: "say", say: "plan_completion_result", text: "1. Do the thing." }],
 		});
+
+		await harness.call("togglePlanActModeProto", { mode: 1, chatContent: { message: "go ahead with it" } });
+
+		// The switch is the approval: the rebuilt session is handed the draft as its first turn…
+		expect(harness.agent.reseeds).toEqual([
+			{ notice: { from: "plan", to: "act" }, continuation: { text: "go ahead with it" } },
+		]);
+		// …and `value: true` is the page's "consumed": ChatTextArea clears the draft it just sent.
+		expect(harness.result("togglePlanActModeProto").payload).toEqual({ value: true });
+	});
+
+	it("leaves the draft alone when the switch is into Plan, plan presented or not", async () => {
+		const harness = setup();
+		// The desktop only auto-continues into Act — a switch into Plan rebuilds and waits, the draft
+		// staying in the composer.
+		harness.tracker.idle();
+		harness.store.patch({
+			clineMessages: [{ ts: 1, type: "say", say: "plan_completion_result", text: "1. Do the thing." }],
+		});
+
+		await harness.call("togglePlanActModeProto", { mode: 0, chatContent: { message: "half-typed" } });
+
+		expect(harness.agent.reseeds).toEqual([{ notice: { from: "act", to: "plan" } }]);
+		expect(harness.result("togglePlanActModeProto").payload).toEqual({ value: false });
+		// The dropped draft is at least named in the log, the way `updateSettings` names keys it cannot store.
+		expect(harness.warnings.join("\n")).toContain("draft");
+	});
+
+	it("does not auto-continue over a stale plan the conversation has moved past", async () => {
+		const harness = setup();
+		harness.store.patch({ mode: "plan" });
+		harness.tracker.idle();
+		// The latest completion-shaped row is the act one: a round trip back to act must not continue
+		// work on a plan the conversation has since moved past (the desktop's guard).
+		harness.store.patch({
+			clineMessages: [
+				{ ts: 1, type: "say", say: "plan_completion_result", text: "1. Do the thing." },
+				{ ts: 2, type: "say", say: "completion_result", text: "Done." },
+			],
+		});
+
+		await harness.call("togglePlanActModeProto", { mode: 1, chatContent: { message: "go" } });
+
+		expect(harness.agent.reseeds).toEqual([{ notice: { from: "plan", to: "act" } }]);
+		expect(harness.result("togglePlanActModeProto").payload).toEqual({ value: false });
 	});
 
 	it("rejects a mode it cannot use rather than guessing", async () => {

@@ -309,6 +309,42 @@ describe("createClineCoreAgent", () => {
 		expect(store.get().turnState).toMatchObject({ phase: "idle" });
 	});
 
+	it("settles a completion-tool turn whose row landed after the last read", async () => {
+		const { core, store, agent } = setup();
+		// The production shape of the race: the turn starts from a transcript with no completion row,
+		// and the row lands in the same beat as the boundary — before any debounced refresh can carry
+		// it into the adapter's evidence. Settling off the envelope alone reads the stale value and
+		// files a completed task under "plain stop": no Start New Task, and no end-of-turn notice,
+		// which only fires for a phase the app has attention copy for.
+		await agent.startTask({ text: "x" });
+		core.transcript = [
+			{ message: { role: "user", content: "do the thing", id: "u1" } },
+			{
+				message: {
+					role: "assistant",
+					content: [{ type: "tool_use", id: "c1", name: "submit_and_exit", input: { summary: "all done" } }],
+				},
+			},
+		];
+		core.emit(chunkEvent());
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "completed" });
+	});
+
+	it("does not stamp a queued turn's start back over the boundary that preceded it", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		// The runtime drains a prompt typed mid-turn as a new turn right behind the boundary — the
+		// settle's read is still in flight when it starts. The phase belongs to the running turn.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "streaming" });
+	});
+
 
 	it("does not let a status flip steal a pending approval", async () => {
 		const { core, store, tracker, agent } = setup();
@@ -441,6 +477,80 @@ describe("createClineCoreAgent", () => {
 		expect(tracker.current()).toBe("idle");
 	});
 
+	it("honours a Cancel that was handed the previous session's id while a task is starting", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		// The warm-up gate is armed after the first task, so only the start under test parks here.
+		let releaseWarmup: (() => void) | undefined;
+		let armed = false;
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig: () => ({}),
+			beforeStart: async () => {
+				if (!armed) {
+					return;
+				}
+				await new Promise<void>((resolve) => {
+					releaseWarmup = resolve;
+				});
+			},
+		});
+		await agent.startTask({ text: "first" });
+		expect(agent.currentSessionId?.()).toBe("sess-1");
+		core.nextSessionId = "sess-2";
+		armed = true;
+
+		// The second task is inside `beforeStart` when Cancel arrives, and `currentSessionId()` still names
+		// the conversation being retired — which is exactly what `TaskService.cancelTask` hands over. Aborting
+		// that id stops nothing (the runtime holds it, but its turn is over), and starting the new task anyway
+		// is what made Cancel look ignored.
+		const started = agent.startTask({ text: "second" });
+		await nap(5);
+		await agent.abortTask("sess-1");
+
+		releaseWarmup?.();
+		const sessionId = await started;
+
+		expect(sessionId).toBe("");
+		expect(core.startInputs).toHaveLength(1);
+		expect(core.aborted).toEqual([]);
+		expect(tracker.current()).toBe("idle");
+	});
+
+	it("does not start a task that was cancelled while its predecessor was being stopped", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		// Stands in for the real runtime, where stopping the previous session can take seconds: its loop may
+		// be parked somewhere that does not notice the stop right away.
+		core.hangOnStop = true;
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig: () => ({}),
+			stopPreviousSessionMs: 30,
+		});
+		await agent.startTask({ text: "first" });
+
+		// The second task is inside `retireActiveSession` — past its cancel check, before its turn — when
+		// Cancel arrives. The intent has nowhere to fire until this start settles, and starting anyway would
+		// begin the run under a footer that already says Resume Task.
+		const started = agent.startTask({ text: "second" });
+		await nap(5);
+		await agent.abortTask("");
+
+		const sessionId = await started;
+
+		expect(sessionId).toBe("");
+		expect(core.startInputs).toHaveLength(1);
+		expect(core.aborted).toEqual([]);
+		expect(tracker.current()).toBe("idle");
+	});
+
 	it("returns to streaming when the user resumes a cancelled turn", async () => {
 
 
@@ -489,6 +599,71 @@ describe("createClineCoreAgent", () => {
 		expect(core.stopped).toEqual(["sess-1"]);
 		expect(core.unsubscribed).toBe(1);
 		expect(core.displayReads).toBe(readsAfterStart);
+	});
+
+	it("does not read a stopped conversation back while it is being stopped", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		await agent.flush();
+		const readsAfterStart = core.displayReads;
+
+		// The real runtime does not go quiet on stop: `stop` emits `ended` while it is in flight, and the
+		// adapter's refresh would read the stopped conversation back into the screen — after `clearTask`
+		// fenced it off with a new epoch, the webview keeps it forever, and the X button's first click reads
+		// as "the task reloaded instead of clearing". `stopTask` unsubscribes first, the way
+		// `retireActiveSession` does.
+		const originalStop = core.stop.bind(core);
+		core.stop = async (sessionId: string) => {
+			core.emit(endedEvent("stopped"));
+			return originalStop(sessionId);
+		};
+
+		await agent.stopTask("sess-1");
+		// The clear the X button drives, exactly as `TaskService.clearTask` does it.
+		store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
+		await agent.flush();
+		await nap(5);
+
+		expect(core.stopped).toEqual(["sess-1"]);
+		expect(core.displayReads).toBe(readsAfterStart);
+		expect(store.get().clineMessages).toEqual([]);
+	});
+
+	it("drops a refresh whose read outlived the clear that followed it", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		await agent.flush();
+		expect((store.get().clineMessages as unknown[]).length).toBeGreaterThan(0);
+
+		// A refresh already in flight when the X button is pressed — the shape of a slow device, where the
+		// transcript read lands after the clear that follows it. Publishing it would stamp the old
+		// conversation's rows into the *new* epoch, and the webview — which merges same-epoch transcripts and
+		// never truncates — would keep them on screen for good: the first click "reloading" the task it just
+		// cleared.
+		let release!: () => void;
+		const gatedRead = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let armed = true;
+		const originalRead = core.readDisplayMessages.bind(core);
+		core.readDisplayMessages = async () => {
+			if (armed) {
+				armed = false;
+				await gatedRead;
+			}
+			return originalRead();
+		};
+
+		const refresh = agent.refreshTranscript();
+		await nap(0);
+		// `TaskService.clearTask`: stop the session, then fence the screen off with a new epoch.
+		await agent.stopTask("sess-1");
+		store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
+		release();
+		await refresh;
+		await nap(0);
+
+		expect(store.get().clineMessages).toEqual([]);
 	});
 
 	it("warns once about tool results it deliberately does not render", async () => {
@@ -2170,3 +2345,248 @@ describe("manual compaction", () => {
 	});
 });
 
+describe("reseedForModeSwitch", () => {
+	/** An agent whose config carries a mode the test can move under it, the way the live host's does. */
+	const setupWithMode = (initial: "plan" | "act" = "act") => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const mode = { value: initial };
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({ providerId: "anthropic", modelId: "m", mode: mode.value }),
+		});
+		return { core, store, agent, mode };
+	};
+
+	const idleEvent = (sessionId: string): CoreSessionEventLike => ({
+		type: "status",
+		payload: { sessionId, status: "idle" },
+	});
+
+	it("rebuilds the live session for the new mode, seeded with its history", async () => {
+		const { core, agent, mode } = setupWithMode("act");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+		mode.value = "plan";
+
+		await agent.reseedForModeSwitch?.();
+
+		expect(core.stopped).toEqual(["sess-1"]);
+		expect(core.startInputs).toHaveLength(2);
+		const reseed = core.startInputs[1];
+		// The resume start names the same session and re-seeds the canonical history — the
+		// conversation continues instead of becoming a second entry in history.
+		expect(reseed?.config).toMatchObject({ sessionId: "sess-1", mode: "plan" });
+		expect(reseed?.initialMessages).toEqual([{ role: "user", content: "do the thing" }]);
+		expect(reseed?.interactive).toBe(true);
+		// A reseed carries no prompt: the rebuilt session sits idle, and the next user message is
+		// an ordinary follow-up on it.
+		expect(core.sent).toHaveLength(0);
+		await agent.sendInput("sess-1", "next");
+		expect(core.sent[0]).toMatchObject({ sessionId: "sess-1", prompt: "next" });
+	});
+
+	it("aborts a running turn before rebuilding it", async () => {
+		const { core, agent } = setupWithMode("act");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		// No `idle` was emitted: the turn is still running when the switch lands.
+		const settling = setTimeout(() => core.emit(idleEvent("sess-1")), 60);
+
+		await agent.reseedForModeSwitch?.();
+		clearTimeout(settling);
+
+		// Cancel first, the way the desktop's `cancelRunningTurnForModeChange` does: the runtime
+		// finalizes the aborted turn before the history is read back.
+		expect(core.aborted).toEqual(["sess-1"]);
+		expect(core.stopped).toEqual(["sess-1"]);
+		expect(core.startInputs).toHaveLength(2);
+	});
+
+	it("does nothing when no session is live", async () => {
+		const { core, agent } = setupWithMode();
+
+		await agent.reseedForModeSwitch?.({ from: "act", to: "plan" });
+
+		expect(core.startInputs).toHaveLength(0);
+		expect(core.stopped).toHaveLength(0);
+		expect(core.aborted).toHaveLength(0);
+	});
+
+	it("carries the recorded switch on the next message to that session as a <mode_notice>", async () => {
+		const { core, agent } = setupWithMode("act");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+
+		await agent.reseedForModeSwitch?.({ from: "act", to: "plan" });
+		await agent.sendInput("sess-1", "what is the plan?");
+
+		// The notice rides on the model-bound prompt, in the desktop's exact wording; the on-screen
+		// row stays the plain text the user typed.
+		expect(core.sent[0]?.prompt).toBe(
+			'<mode_notice>The user switched from act mode to plan mode before sending this message.</mode_notice>\nwhat is the plan?',
+		);
+		// The notice rides once: a later message is plain.
+		await agent.sendInput("sess-1", "again");
+		expect(core.sent[1]?.prompt).toBe("again");
+	});
+
+	it("cancels a round trip back to the mode the session started in", async () => {
+		const { core, agent, mode } = setupWithMode("act");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+
+		mode.value = "plan";
+		await agent.reseedForModeSwitch?.({ from: "act", to: "plan" });
+		mode.value = "act";
+		await agent.reseedForModeSwitch?.({ from: "plan", to: "act" });
+		await agent.sendInput("sess-1", "go");
+
+		// plan -> act -> plan before anything was sent: the mode the model last saw never effectively
+		// changed, so no notice rides — the round trip cancels out, the way the desktop's tracker
+		// cancels it.
+		expect(core.sent[0]?.prompt).toBe("go");
+	});
+
+	it("does not leak the notice onto another session's messages", async () => {
+		const { core, agent } = setupWithMode("act");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+		await agent.reseedForModeSwitch?.({ from: "act", to: "plan" });
+
+		// A notice belongs to the conversation it was recorded on: sending into another session must
+		// not carry it, and must not consume it.
+		await agent.sendInput("sess-2", "hi");
+		expect(core.sent[0]?.prompt).toBe("hi");
+		await agent.sendInput("sess-1", "hello");
+		expect(core.sent[1]?.prompt).toContain("<mode_notice>");
+	});
+
+	it("refuses when the runtime cannot read the transcript, leaving the session live", async () => {
+		const core = new FakeCore();
+		// The port keeps these optional so a core built without the session-store surface still
+		// satisfies it; without either, the history cannot be read back and there is nothing to
+		// re-seed the replacement with.
+		(core as Partial<FakeCore>).readMessages = undefined;
+		const store = new HostStateStore({ platform: "android" });
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({}),
+		});
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+
+		await expect(agent.reseedForModeSwitch?.({ from: "act", to: "plan" })).rejects.toThrow(
+			/cannot read a stored transcript/,
+		);
+		// The refusal leaves the session exactly as it was — still live, not stopped, not rebuilt.
+		expect(core.stopped).toHaveLength(0);
+		expect(core.startInputs).toHaveLength(1);
+		expect(agent.currentSessionId?.()).toBe("sess-1");
+	});
+
+	it("reports no hand-off when the switch carries no continuation", async () => {
+		const { core, agent } = setupWithMode("act");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+
+		expect(await agent.reseedForModeSwitch?.({ from: "act", to: "plan" })).toBe(false);
+		expect(core.sent).toHaveLength(0);
+	});
+
+	it("hands the rebuilt session the canned continuation when the switch carries no draft", async () => {
+		const { core, store, agent } = setupWithMode("plan");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+		await agent.flush();
+
+		const handedOff = await agent.reseedForModeSwitch?.({ from: "plan", to: "act" }, {});
+
+		expect(handedOff).toBe(true);
+		// Desktop's auto-continue: the rebuilt session gets its first turn right away, and the
+		// recorded switch rides on it as a <mode_notice> — the model resumes with the approval in
+		// hand instead of waiting for a message the user already sent.
+		expect(core.sent).toHaveLength(1);
+		expect(core.sent[0]?.prompt).toBe(
+			'<mode_notice>The user switched from plan mode to act mode before sending this message.</mode_notice>\nThe user approved switching to act mode. Continue with the approved plan now.',
+		);
+		// The canned prompt is synthetic on screen — no row — exactly as the desktop sends it, so
+		// the message editor's ordinals keep matching the history.
+		expect((store.get().clineMessages as HostClineMessage[]).filter((row) => row.type === "say" && row.say === "user_feedback")).toHaveLength(0);
+	});
+
+	it("sends the toggle's draft as the continuation and puts its row on screen", async () => {
+		const { core, store, agent } = setupWithMode("plan");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+		await agent.flush();
+
+		const handedOff = await agent.reseedForModeSwitch?.({ from: "plan", to: "act" }, { text: "go ahead with it" });
+
+		expect(handedOff).toBe(true);
+		expect(core.sent[0]?.prompt).toBe(
+			'<mode_notice>The user switched from plan mode to act mode before sending this message.</mode_notice>\ngo ahead with it',
+		);
+		// A typed continuation is a user message: its bubble goes up, the way any follow-up's does.
+		expect(
+			(store.get().clineMessages as HostClineMessage[]).some((row) => row.type === "say" && row.say === "user_feedback" && row.text === "go ahead with it"),
+		).toBe(true);
+	});
+
+	it("echoes an attachment-only continuation, canned text and all", async () => {
+		const { core, store, agent } = setupWithMode("plan");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+		await agent.flush();
+
+		const handedOff = await agent.reseedForModeSwitch?.({ from: "plan", to: "act" }, { images: ["img.png"] });
+
+		expect(handedOff).toBe(true);
+		expect(core.sent[0]?.prompt).toContain("The user approved switching to act mode.");
+		expect(core.sent[0]?.userImages).toEqual(["img.png"]);
+		// The attachments are a bubble: the row goes up even though the text is the canned one.
+		expect((store.get().clineMessages as HostClineMessage[]).some((row) => row.type === "say" && row.say === "user_feedback" && row.images?.length === 1)).toBe(
+			true,
+		);
+	});
+
+	it("lands the footer on Retry when the continuation send fails", async () => {
+		const { core, store, agent } = setupWithMode("plan");
+		core.canonical.set("sess-1", [{ role: "user", content: "do the thing" }]);
+
+		await agent.startTask({ text: "do the thing" });
+		core.emit(idleEvent("sess-1"));
+		await agent.flush();
+		core.send = () => {
+			throw new Error("the session is gone");
+		};
+
+		await agent.reseedForModeSwitch?.({ from: "plan", to: "act" }, {});
+		await agent.flush();
+
+		// The rebuild itself succeeded, so the session is live on the new mode — the hand-off that
+		// never happened lands on Retry instead of leaving a phantom turn in flight.
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+	});
+});

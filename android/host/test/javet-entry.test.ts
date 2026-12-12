@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { startHost, type NativeBridge } from "../src/javet-entry";
 import { FRAME_ERROR_PREFIX, FRAME_META_PREFIX } from "../src/exec/shell";
 import type { HostOutbound } from "../src/protocol";
-import type { ClineCoreLike } from "../src/agent/cline-core-adapter";
+import type { CoreSessionEventLike, ClineCoreLike } from "../src/agent/cline-core-adapter";
 import type { CoreCreateOptions } from "../src/agent/core-factory";
 
 function makeBridge() {
@@ -210,6 +210,101 @@ describe("startHost", () => {
 		expect((starts[0] as Record<string, any>).config).not.toHaveProperty("compaction");
 
 		await host.dispose();
+	});
+
+	test("carries the composer's Plan/Act choice into the session config", async () => {
+		const { native, frames } = makeBridge();
+		const starts: Array<Record<string, unknown>> = [];
+		const host = await startHost({
+			bridge: native,
+			shell,
+			target,
+			provider: { selection: () => ({ providerId: "openai-compatible", modelId: "model-a" }) },
+			newCore: async () => fakeCore(starts),
+		});
+
+		// The mode toggle as the page sends it: `0` — proto3's default, and what an omitted key reads
+		// as too — is Plan. Wait for its reply (dispatch is concurrent) so the store holds Plan
+		// before the task starts.
+		host.receive(grpcRequest("StateService", "togglePlanActModeProto", { mode: 0 }, "req-toggle"));
+		await waitFor(() => frames().some((frame) => frame.grpc_response?.request_id === "req-toggle"));
+
+		host.receive(grpcRequest("TaskService", "newTask", { text: "hi" }, "req-mode"));
+		await waitFor(() => starts.length > 0);
+
+		// The session config — and with it the system prompt, the runtime's tool preset and the
+		// `<user_input mode="plan">` stamps — carries the mode the user actually selected. The turn
+		// config used to read a boot-time value nobody passed, so every session ran act and Plan
+		// mode never reached the agent at all.
+		expect((starts[0] as Record<string, any>).config.mode).toBe("plan");
+
+		await host.dispose();
+	});
+
+	test("a mode switch rebuilds the live session so the next message runs the new mode", async () => {
+		const { native, frames } = makeBridge();
+		const starts: Array<Record<string, unknown>> = [];
+		const sent: Array<{ sessionId: string; prompt: string }> = [];
+		const listeners: Array<(event: CoreSessionEventLike) => void> = [];
+		const host = await startHost({
+			bridge: native,
+			shell,
+			target,
+			provider: { selection: () => ({ providerId: "openai-compatible", modelId: "model-a" }) },
+			newCore: async () => ({
+				async start(input: unknown) {
+					starts.push(input as Record<string, unknown>);
+					// The runtime closes the turn it was never asked to extend: the session idles.
+					// A macrotask, so it lands after the adapter has adopted the id the start returned.
+					setTimeout(() => {
+						for (const listener of listeners) {
+							listener({ type: "status", payload: { sessionId: "session-1", status: "idle" } });
+						}
+					}, 0);
+					return { sessionId: "session-1" };
+				},
+				async send(input: unknown) {
+					sent.push(input as { sessionId: string; prompt: string });
+				},
+				async abort() {},
+				async stop() {},
+				async readDisplayMessages() {
+					return [];
+				},
+				async readMessages() {
+					return [{ role: "user", content: "hi" }];
+				},
+				subscribe(listener: (event: CoreSessionEventLike) => void) {
+					listeners.push(listener);
+					return () => {
+						const index = listeners.indexOf(listener);
+						if (index >= 0) {
+							listeners.splice(index, 1);
+						}
+					};
+				},
+			}),
+		});
+
+		host.receive(grpcRequest("TaskService", "newTask", { text: "hi" }, "req-start"));
+		await waitFor(() => starts.length > 0);
+		await waitFor(() => frames().some((frame) => frame.grpc_response?.request_id === "req-start"));
+
+		// Switch to Plan while the session is live.
+		host.receive(grpcRequest("StateService", "togglePlanActModeProto", { mode: 0 }, "req-toggle"));
+		await waitFor(() => frames().some((frame) => frame.grpc_response?.request_id === "req-toggle"));
+
+		expect(starts).toHaveLength(2);
+		expect((starts[0] as Record<string, any>).config.mode).toBe("act");
+		// The rebuild is a resume start: same session id, the conversation's canonical history handed
+		// back as `initialMessages`, and the config built with the mode the switch just set — so the
+		// next user message lands on a session that actually runs Plan.
+		const reseed = starts[1] as Record<string, any>;
+		expect(reseed.config).toMatchObject({ sessionId: "session-1", mode: "plan" });
+		expect(reseed.initialMessages).toEqual([{ role: "user", content: "hi" }]);
+		// The rebuild sends nothing: the conversation continues, and the next user message is an
+		// ordinary follow-up on the rebuilt session.
+		expect(sent).toHaveLength(0);
 	});
 
 	test("frames after dispose are ignored rather than throwing into the JVM", async () => {

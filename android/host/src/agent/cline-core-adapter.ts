@@ -42,7 +42,12 @@ import { PartialStream } from "./partial-stream";
 import { isPendingAskPhase, type TurnPhase, type TurnTracker } from "./turn-tracker";
 import type { AgentClient, AgentEvent, EditAndRegenerateInput, StartTaskInput } from "./agent-client";
 import { asRecord } from "./tool-row";
-import { findUserMessageIndexByOrdinal, type CanonicalMessageLike } from "./user-message-mapping";
+import {
+	ACT_MODE_CONTINUATION_PROMPT,
+	findUserMessageIndexByOrdinal,
+	formatModeSwitchNotice,
+	type CanonicalMessageLike,
+} from "./user-message-mapping";
 
 /**
  * What the adapter passes to `ClineCore.start`, as a structural mirror of `StartSessionInput`.
@@ -113,6 +118,16 @@ export interface ClineCoreLike {
 	 * starting an empty chat under the old title.
 	 */
 	readMessages?(sessionId: string): Promise<readonly unknown[]>;
+	/**
+	 * `ClineCore.readLiveMessages` — the model-facing history, preferring the live in-memory
+	 * conversation while the session is still resident in the runtime.
+	 *
+	 * The persisted transcript only catches up at assistant-message/turn boundaries, so
+	 * `readMessages` can miss a turn that just ended — a mode-switch abort, for one. A session
+	 * rebuilt from history must be seeded with what the conversation actually holds. Optional; the
+	 * adapter falls back to `readMessages` when a core does not expose it.
+	 */
+	readLiveMessages?(sessionId: string): Promise<readonly unknown[]>;
 	/**
 	 * `ClineCore.listHistory`. Optional so a core built without the session-store surface still satisfies
 	 * the port; the history RPCs then report an empty list rather than failing.
@@ -433,6 +448,27 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * and so a Cancel pressed on an idle screen cannot poison the next task.
 	 */
 	let cancelledStartGeneration = -1;
+	/**
+	 * True from a start's entry until the new session's id is adopted from its first envelope (or the
+	 * start settles or refuses).
+	 *
+	 * A Cancel that lands in that window has nothing to abort yet, and the id the adapter can hand over —
+	 * `currentSessionId()` — belongs to the conversation being retired, not the one about to run. `core.abort`
+	 * answers a stale id with a silent no-op (`local-runtime-host.ts` drops it), so a Cancel pressed on the
+	 * send button — `TaskService.cancelTask` passes exactly that id — used to stop nothing while the new task
+	 * started anyway. The intent is held for the start instead, whichever id (if any) came with the call.
+	 */
+	let startWarmup = false;
+	/**
+	 * A user-initiated Plan/Act switch, recorded for the session it happened on, that the next
+	 * user message to that session carries as a `<mode_notice>` marking it.
+	 *
+	 * Mirrors `createModeSwitchNoticeTracker` in `@cline/shared` — which the host bundle cannot
+	 * import — including its round-trip cancellation (plan -> act -> plan before anything is sent
+	 * means the mode the model last saw never effectively changed) and its session scoping (a
+	 * notice recorded for one conversation must not leak onto another's messages).
+	 */
+	let pendingModeNotice: { sessionId: string; from: "plan" | "act"; to: "plan" | "act" } | null = null;
 
 	/**
 	 * The session this adapter deliberately left, whose events must be ignored.
@@ -839,14 +875,24 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		if (!sessionId) {
 			return;
 		}
+		// The session this read belongs to and the screen's fence, captured before the await: a read that
+		// outlives either was started for a conversation the screen no longer shows. Publishing it anyway
+		// would stamp its rows into the *new* epoch — and the webview merges same-epoch transcripts and never
+		// truncates, so the conversation the user just cleared would be back on screen for good. That is what
+		// made the X button's first click read as "the task reloaded instead of clearing".
+		const sessionAtStart = sessionId;
+		const epochAtStart = store.getTranscriptEpoch();
 		const display = await core.readDisplayMessages(sessionId);
+		if (sessionId !== sessionAtStart || store.getTranscriptEpoch() !== epochAtStart) {
+			return;
+		}
 		const projected = projectDisplayMessages(display, {
 			// The allocator, not the clock: rows minted here must not collide with ids already published for
 			// streamed or optimistic rows, which also come from `nextTs`.
 			baseTs: nextTs(),
 			// The store owns the fence: rows must carry the one the published snapshot carries, or the
 			// webview's reducer drops them as stale (and a cleared transcript could never be replaced).
-			epoch: store.getTranscriptEpoch(),
+			epoch: epochAtStart,
 			startSeq: seq,
 			identity: rowIdentity,
 			adoptTs,
@@ -944,14 +990,34 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * also what opening a stored task publishes for this same situation, so the two agree.
 	 */
 	const settleTurnEnd = (): void => {
-		if (awaitingResume || isPendingAskPhase(tracker.current())) {
+		// `turnInFlight` first: the settle runs after a transcript read (see `settleAfterRead`), and a
+		// queued prompt can start the next turn while that read is in flight. Stamping the ended turn's
+		// phase over the new turn's "Thinking…" would put the composer under work that is running.
+		if (turnInFlight || awaitingResume || isPendingAskPhase(tracker.current())) {
 			return;
 		}
-		if (completionSeenThisTurn) {
-			tracker.turnCompleted();
-		} else {
-			tracker.idle();
+		// A boundary can settle twice — the envelope's own read and a send's post-await safety net — and
+		// a second settle on unchanged evidence must not churn `seq` or re-fire the phase listener.
+		const next: TurnPhase = completionSeenThisTurn ? "completed" : "idle";
+		if (tracker.current() === next) {
+			return;
 		}
+		tracker.setPhase(next);
+	};
+
+	/**
+	 * Settle the turn boundary off the transcript's last word, not off the event that announced it.
+	 *
+	 * The completion tool's row lands moments before the runtime flips the session idle, but
+	 * `completionSeenThisTurn` only updates inside `doRefresh` — a debounced, async read. Settling
+	 * straight off the boundary event reads the previous refresh's value, and a turn that ended with
+	 * the completion tool then classifies as a plain stop: the footer loses "Start New Task", and the
+	 * end-of-turn notification — which only fires for a phase the app has attention copy for — never
+	 * fires at all. The read is local and a boundary happens once per turn, so waiting it out costs
+	 * nothing the footer can feel.
+	 */
+	const settleAfterRead = (): void => {
+		void doRefresh().finally(() => settleTurnEnd());
 	};
 
 	const handleEvent = (event: AgentEvent): void => {
@@ -984,8 +1050,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// The interactive-session twin of the `ended` guard above: a compaction aborted
 					// mid-flight surfaces here as the turn boundary instead of as a session end.
 					finalizeOpenCompaction("cancelled");
-					settleTurnEnd();
-					void doRefresh();
+					// The phase follows the transcript's last word, not this envelope: the completion
+					// tool's row lands a beat before the runtime goes idle, and the read that carries it
+					// is debounced and async. See `settleAfterRead`.
+					settleAfterRead();
 				} else if (status === "running" || status === "starting") {
 					if (awaitingResume) {
 						// A cancelled turn draining, not a new one starting: following it would put
@@ -1035,6 +1103,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// gets this far is not the abandoned one (that case returned above), so the fence moves on.
 				sessionId = eventSessionId;
 				abandonedSessionId = null;
+				// The id this adapter reports is the live session's now: a Cancel from here on aborts it
+				// directly instead of being held for the start. See `startWarmup` and `abortTask`.
+				startWarmup = false;
 				if (pendingStartAbort) {
 					pendingStartAbort = false;
 					// Cancel was pressed before there was an id to abort. Honour it now, or the turn runs to
@@ -1078,6 +1149,44 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * conversation that is about to be shown. That session's teardown events keep arriving afterwards, which is what
 	 * `abandonedSessionId` filters.
 	 */
+	/**
+	 * Mirrors `createModeSwitchNoticeTracker`'s reduce, scoped to the session the switch happened
+	 * on: a stale notice for another conversation is superseded rather than merged, and a round
+	 * trip back to the pending notice's origin cancels it.
+	 */
+	const recordModeSwitchNotice = (
+		sessionId: string,
+		notice: { from: "plan" | "act"; to: "plan" | "act" },
+	): void => {
+		if (notice.from === notice.to) {
+			return;
+		}
+		if (pendingModeNotice && pendingModeNotice.sessionId !== sessionId) {
+			pendingModeNotice = null;
+		}
+		if (pendingModeNotice) {
+			pendingModeNotice =
+				pendingModeNotice.from === notice.to ? null : { ...pendingModeNotice, to: notice.to };
+			return;
+		}
+		pendingModeNotice = { sessionId, ...notice };
+	};
+
+	/**
+	 * Polls `predicate` until it holds or the budget runs out. The waits a mode switch needs (a
+	 * start finishing its warm-up, an aborted turn reaching its boundary) both settle through
+	 * session events this adapter already handles, so there is no promise to await — and a stuck
+	 * runtime must not hold the switch hostage forever. The desktop bounds the same waits
+	 * (`togglePlanActMode`'s `waitForSessionStarts`, `waitForTurnSend`'s 3s).
+	 */
+	const waitUntil = async (predicate: () => boolean, budgetMs: number): Promise<boolean> => {
+		const deadline = Date.now() + budgetMs;
+		while (!predicate() && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		return predicate();
+	};
+
 	const retireActiveSession = async (): Promise<void> => {
 		// Leaving a conversation ends any cancel claim on it, wherever the next one starts.
 		awaitingResume = false;
@@ -1121,6 +1230,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		 * same `say` is what lets `adoptTs` recognize the row when the transcript catches up.
 		 */
 		rowSay: "task" | "user_feedback" = "user_feedback",
+		/**
+		 * Whether the row goes on screen. A user-typed follow-up always does — it is the bubble the
+		 * page confirms its optimistic copy against. The auto-continuation's canned prompt does
+		 * not: the desktop sends it without echoing, and `isSyntheticUserMessage` keeps it out of
+		 * the history's visible-user-message count, so a screen row for it would shift the message
+		 * editor's ordinals. An attachment-only continuation still echoes — the attachments are a
+		 * bubble.
+		 */
+		echoRow: boolean = true,
 	): Promise<void> => {
 		turnInFlight = true;
 		// Anything the user sends from here on is a new turn: the previous one's final message and any
@@ -1130,9 +1248,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		awaitingResume = false;
 		// A fresh turn looks for its own final row; the last one's box stays where it is.
 		promotedFinalTsThisTurn = undefined;
+		// A mode switch recorded for this session rides on the model-bound prompt as a <mode_notice>
+		// (the desktop stamps it the same way in `fireAndForgetSend`); the on-screen row stays the
+		// plain text the user typed, and the display path strips notices off persisted rows anyway.
+		const notice = pendingModeNotice?.sessionId === id ? pendingModeNotice : null;
+		if (notice) {
+			pendingModeNotice = null;
+		}
 		const feedbackText = displayUserText(text);
 
-		if (feedbackText.length > 0) {
+		if (echoRow && feedbackText.length > 0) {
 			// The attachments ride on the row for the same reason as `startTask`'s prompt row: they are
 			// what confirms the page's optimistic copy of this submission.
 			const feedbackRow: HostClineMessage = {
@@ -1158,15 +1283,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		await Promise.resolve(
 			core.send({
 				sessionId: id,
-				prompt: text,
+				prompt: notice ? `${formatModeSwitchNotice(notice.from, notice.to)}\n${text}` : text,
 				...(attachments?.images?.length ? { userImages: attachments.images } : {}),
 				...(attachments?.files?.length ? { userFiles: attachments.files } : {}),
 			}),
 		);
 		// The reply finished while we were awaiting it and nothing else claimed the boundary: land the phase now, or
-		// the footer keeps showing Thinking… + Cancel for a turn that is already over.
+		// the footer keeps showing Thinking… + Cancel for a turn that is already over. Off a fresh read, for the
+		// same reason the boundary uses one — see `settleAfterRead`.
 		if (!turnInFlight && tracker.current() === "streaming") {
-			settleTurnEnd();
+			settleAfterRead();
 		}
 		scheduleRefresh();
 
@@ -1175,6 +1301,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	return {
 		async startTask(input: StartTaskInput): Promise<string> {
 			const generation = ++startGeneration;
+			// From here the id this adapter reports names the conversation being retired, not the one about to
+			// run — a Cancel in this window holds its intent for the start instead of aborting that stale id.
+			// See `startWarmup` and `abortTask`.
+			startWarmup = true;
 			// Before the config is read: `buildConfig()` snapshots the MCP tool cache, which boot may still be filling. Never
 			// let a hook's failure cost the user their message.
 			await options.beforeStart?.().catch(() => undefined);
@@ -1184,7 +1314,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// and its own events walked the footer off Resume Task, ending on Start New Task for work nobody
 				// let run. Nothing reached the runtime, so there is nothing to resume either — the composer is
 				// what the user needs back, and `TaskService` says so in the transcript.
+				startWarmup = false;
 				cancelledStartGeneration = -1;
+				pendingStartAbort = false;
 				awaitingResume = false;
 				forgetTranscript();
 				partial.reset();
@@ -1193,6 +1325,21 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			}
 			// Interactive sessions outlive their turn, so the conversation being left still holds a live session.
 			await retireActiveSession();
+			// A Cancel that landed while the retirement was stopping the old session is still this start's
+			// Cancel: the check above ran before the retire, and stopping the previous session can take
+			// seconds. Starting anyway would begin the run under a footer that already says Resume Task — the
+			// same "Cancel looks ignored" the early refusal exists for, and the retire already stopped the
+			// conversation being left, so the refusal settles it the same way.
+			if (pendingStartAbort || cancelledStartGeneration === generation) {
+				startWarmup = false;
+				cancelledStartGeneration = -1;
+				pendingStartAbort = false;
+				awaitingResume = false;
+				forgetTranscript();
+				partial.reset();
+				tracker.idle();
+				return "";
+			}
 			// A new session is a new conversation: drop the previous one's cached transcript and row
 			// identity before anything can stream. Otherwise the first patch of the new turn composes
 			// `lastProjected` — the conversation the user just cleared — back onto the screen.
@@ -1200,7 +1347,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			partial.reset();
 			completionSeenThisTurn = false;
 			awaitingResume = false;
-			pendingStartAbort = false;
 
 			// Put the prompt on screen now, the way the desktop does. Until the transcript's first read there
 			// is nothing to anchor a row, so whatever publishes next — an approval card, a streamed paragraph —
@@ -1253,6 +1399,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				})
 				.finally(() => {
 					startingSession = false;
+					startWarmup = false;
 				});
 			sessionId = started.sessionId;
 			// The live session is known now; nothing from the one we left can be mistaken for it.
@@ -1278,8 +1425,18 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			if (!core.readMessages) {
 				throw new Error("This runtime cannot read a stored transcript, so the conversation cannot be reopened.");
 			}
-			const stored = await core.readMessages(id);
+			// The id this adapter reports names the conversation being retired until the resume start reveals
+			// the new one — a Cancel in that window holds its intent for the start. See `startWarmup`.
+			startWarmup = true;
+			let stored: readonly unknown[];
+			try {
+				stored = await core.readMessages(id);
+			} catch (error) {
+				startWarmup = false;
+				throw error;
+			}
 			if (!stored || stored.length === 0) {
+				startWarmup = false;
 				throw new Error(`Session ${id} has no stored messages to continue from.`);
 			}
 			await retireActiveSession();
@@ -1297,6 +1454,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				})
 				.finally(() => {
 					startingSession = false;
+					startWarmup = false;
 				});
 			sessionId = started.sessionId || id;
 			abandonedSessionId = null;
@@ -1322,8 +1480,18 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			if (!core.readMessages) {
 				throw new Error("This runtime cannot read a stored transcript, so the conversation cannot be edited.");
 			}
-			const stored = await core.readMessages(input.sessionId);
+			// The id this adapter reports names the conversation being replaced until the restart reveals the
+			// new one — a Cancel in that window holds its intent for the start. See `startWarmup`.
+			startWarmup = true;
+			let stored: readonly unknown[];
+			try {
+				stored = await core.readMessages(input.sessionId);
+			} catch (error) {
+				startWarmup = false;
+				throw error;
+			}
 			if (!stored || stored.length === 0) {
+				startWarmup = false;
 				throw new Error(`Session ${input.sessionId} has no stored messages to edit from.`);
 			}
 			// The ordinal the webview counted over display rows -> the index in the canonical history,
@@ -1379,6 +1547,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				})
 				.finally(() => {
 					startingSession = false;
+					startWarmup = false;
 				});
 			sessionId = started.sessionId;
 			abandonedSessionId = null;
@@ -1532,12 +1701,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// Before the abort resolves: its own teardown events (a trailing `running`, then `idle`, and an
 			// `ended` with reason "aborted") must not move the phase off Resume Task. See `awaitingResume`.
 			awaitingResume = true;
-			const target = id || sessionId || "";
+			// A start is in its warm-up, so the id in hand — if the caller has one — belongs to the conversation
+			// being retired, not the one about to run: `core.abort` answers a stale id with a silent no-op, and
+			// starting the new task anyway is what made Cancel look ignored. The intent is held for the start,
+			// whichever id (if any) came with the call. See `startWarmup`.
+			const target = startWarmup ? "" : id || sessionId || "";
 			if (target) {
 				await Promise.resolve(core.abort(target));
 			} else {
 				// Nothing to abort yet, and both windows for that are remembered rather than dropped: the runtime
-				// has started but no envelope has revealed its id (`pendingStartAbort`), or `startTask` is still in
+				// has started but no envelope has revealed its id (`pendingStartAbort`), or a start is still in
 				// its warm-up (`cancelledStartGeneration`), where that start declines to run at all.
 				pendingStartAbort = true;
 				cancelledStartGeneration = startGeneration;
@@ -1553,14 +1726,18 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				refreshTimer = undefined;
 				refreshQueued = false;
 			}
+			// Unsubscribe *before* the stop, the way `retireActiveSession` does: `stop` emits `ended`, and its
+			// refresh would read the stopped conversation back into the screen — after `clearTask` fenced it
+			// off with a new epoch, the webview keeps it forever, and the X button's first click reads as "the
+			// task reloaded instead of clearing".
+			unsubscribe?.();
+			unsubscribe = null;
+			// Its teardown events keep arriving after the stop; see `abandonedSessionId`.
+			abandonedSessionId = id;
 			await Promise.resolve(core.stop(id));
 			// A stopped session reports no boundary of its own, and nothing is owed after it.
 			turnInFlight = false;
-			unsubscribe?.();
-			unsubscribe = null;
 			sessionId = null;
-			// Its teardown events keep arriving after the stop; see `abandonedSessionId`.
-			abandonedSessionId = id;
 			partial.reset();
 			completionSeenThisTurn = false;
 
@@ -1570,6 +1747,129 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 			// `lastProjected`, and same-epoch webview merges mean those rows would never go away again.
 			forgetTranscript();
+		},
+
+		/**
+		 * Rebuild the live session for the mode the composer now shows — the mode switch a settings
+		 * RPC made before this call is already in the store, and `options.buildConfig()` reads it
+		 * per turn, so the resume start below carries the new mode's config.
+		 *
+		 * A session's system prompt, tool preset and plan-mode guard are fixed at start, so a
+		 * mid-conversation switch cannot take effect without replacing the session — the desktop's
+		 * `SdkModeCoordinator.performRebuildSessionForMode` does the same thing. The conversation
+		 * survives the swap: the resume start names the same session id and re-seeds the canonical
+		 * history (`continueStoredSession`'s mechanism), and the rows on screen are left exactly as
+		 * they are. No turn is started here — the rebuilt session sits idle, and the next user
+		 * message is an ordinary follow-up on it, carrying a `<mode_notice>` when one is pending for
+		 * this session.
+		 *
+		 * `continuation` is the desktop's auto-continue: a switch into Act over a presented plan is
+		 * the approval, so the rebuilt session gets its first turn right away instead of waiting
+		 * for a message the user already sent. Returns whether a continuation was handed to the
+		 * rebuilt session — the toggle answers the page's "was the composer's draft spent?" with
+		 * it, the way the desktop's `performRebuildSessionForMode` returns `continuationSent`.
+		 */
+		async reseedForModeSwitch(
+			notice?: { from: "plan" | "act"; to: "plan" | "act" },
+			continuation?: { text?: string; images?: string[]; files?: string[] },
+		): Promise<boolean> {
+			// A start in warm-up built its config when it was called, so a toggle landing in that
+			// window must not race it: wait it out (bounded), then treat whatever session exists as
+			// the live one. A start that never produced one leaves nothing to rebuild — its turn was
+			// refused or never began, and the next start reads the mode from the store anyway.
+			await waitUntil(() => !startingSession && !startWarmup, 5000);
+			const id = sessionId;
+			if (!id) {
+				return false;
+			}
+			if (turnInFlight) {
+				// Cancel first, the way the desktop's `cancelRunningTurnForModeChange` does: the
+				// runtime finalizes the aborted turn — flushing its messages, the user's prompt
+				// included — and the footer lands on Resume Task exactly as a plain Cancel would.
+				await this.abortTask(id);
+				// `abort` resolves as soon as the runtime signals it; the turn closes a moment
+				// later (`completeAbortedInteractiveTurn` flushes the transcript, then the
+				// `idle`/`ended` envelope clears `turnInFlight`). Seeding the replacement before
+				// that boundary would read a history still growing — the desktop waits the same
+				// window (`waitForTurnSend`) and bails when it does not settle.
+				if (!(await waitUntil(() => !turnInFlight, 5000))) {
+					throw new Error(
+						"The running turn did not settle after the abort, so the session was left as it was.",
+					);
+				}
+			}
+			const read = core.readLiveMessages?.bind(core) ?? core.readMessages?.bind(core);
+			if (!read) {
+				throw new Error(
+					"This runtime cannot read a stored transcript, so the session cannot be rebuilt for the new mode.",
+				);
+			}
+			// Live messages where the core has them: a turn that just ended exists in memory before
+			// the persisted transcript catches up, and a replacement seeded from disk would drop it.
+			const stored = await read(id);
+			if (!stored || stored.length === 0) {
+				throw new Error(`Session ${id} has no messages to rebuild from.`);
+			}
+			await retireActiveSession();
+			// Deliberately not `forgetTranscript()`, for the same reason as `continueStoredSession`:
+			// the rows on screen belong to this conversation, and dropping their identity would mint
+			// a fresh `ts` for every one of them — the webview's same-epoch merge never truncates,
+			// and the whole transcript would appear twice, permanently.
+			partial.reset();
+			startingSession = true;
+			startWarmup = true;
+			unsubscribe ??= core.subscribe(handleEnvelope);
+			const started = await core
+				.start({
+					config: { ...options.buildConfig(), sessionId: id },
+					initialMessages: stored,
+					interactive: true,
+				})
+				.finally(() => {
+					startingSession = false;
+					startWarmup = false;
+				});
+			sessionId = started.sessionId || id;
+			abandonedSessionId = null;
+			// Recorded only after the session is actually replaced: a rebuild that fails earlier
+			// leaves the session on the old mode, and a notice for a switch that never took effect
+			// would lie to the model. The desktop records at the same point.
+			if (notice) {
+				recordModeSwitchNotice(sessionId, notice);
+			}
+			if (!continuation) {
+				return false;
+			}
+			// Desktop's auto-continue (`performRebuildSessionForMode`'s `autoContinue`): the switch
+			// spends itself — the rebuilt session gets its first turn right away, carrying the
+			// `<mode_notice>` recorded above, so the model resumes with the approval in hand instead
+			// of waiting for a message the user already sent. Fire-and-forget like the desktop's
+			// `fireAndForgetSend`: the toggle answers now and the turn runs in the background, its
+			// rows and phase following like any other turn's. The user's typed prompt (if the toggle
+			// carried one, draft and attachments included) goes out verbatim and puts its row on
+			// screen; without one the canned continuation does — synthetic on screen, exactly as the
+			// desktop sends it, so the message editor's ordinals keep matching the history.
+			const userText = continuation.text?.trim() ?? "";
+			const images = continuation.images?.length ? continuation.images : undefined;
+			const files = continuation.files?.length ? continuation.files : undefined;
+			const hasUserContent = userText.length > 0 || images !== undefined || files !== undefined;
+			const prompt = userText || ACT_MODE_CONTINUATION_PROMPT;
+			void sendFollowUp(sessionId, prompt, { images, files }, "user_feedback", hasUserContent).catch(
+				(error: unknown) => {
+					// The continuation never reached the session. The rebuild itself succeeded, so
+					// the session is live on the new mode — land the footer on Retry rather than
+					// leave a phantom turn in flight. The desktop's `onAutoContinueFailed` does the
+					// same for a hand-off that never happened.
+					turnInFlight = false;
+					tracker.turnFailed();
+					warn(
+						`[host-bridge] the auto-continue send after the mode switch failed: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				},
+			);
+			return true;
 		},
 
 		// ---- Stored sessions (history screens) -------------------------------------------------------

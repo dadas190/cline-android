@@ -142,6 +142,30 @@ describe("buildTurnConfig", () => {
 		expect(config().compaction).toEqual({ enabled: true });
 	});
 
+	it("re-reads the Plan/Act selection per turn, so the composer's toggle reaches the session", () => {
+		// The mode in the turn config drives the system prompt, the runtime's tool preset and its
+		// plan-mode guard, and the `<user_input mode="…">` stamp on every message. It used to be a
+		// static boot-time value no caller passed, so every session started act no matter what the
+		// composer showed — a Plan-mode task ran act's tools under act's instructions, and the
+		// toggle read as a no-op.
+		let mode: "plan" | "act" | undefined = "act";
+		const promptModes: Array<"plan" | "act"> = [];
+		const config = buildTurnConfig({
+			...deps(SELECTION),
+			mode: () => mode,
+			systemPrompt: (context) => {
+				promptModes.push(context.mode);
+				return "prompt";
+			},
+		});
+		expect(config().mode).toBe("act");
+
+		mode = "plan";
+		expect(config().mode).toBe("plan");
+		// The system prompt is built from the same per-turn mode: plan's instructions, not act's.
+		expect(promptModes).toEqual(["act", "plan"]);
+	});
+
 	it("contributes cached MCP tools and takes the SDK's own settings loader off with them", () => {
 		// The host runtime is the device's single MCP client; its tools ride `extraTools`, and `disableMcpSettingsTools` is
 		// what stops the SDK building a second client that cannot open a socket here and would stall the turn for 30s.
@@ -189,7 +213,7 @@ describe("buildTurnConfig", () => {
 	});
 
 	it("tells a plan-mode turn it is planning", () => {
-		expect(buildTurnConfig({ ...deps(SELECTION), mode: "plan" })()).toMatchObject({ mode: "plan" });
+		expect(buildTurnConfig({ ...deps(SELECTION), mode: () => "plan" })()).toMatchObject({ mode: "plan" });
 	});
 
 	it("fails with an actionable error when nothing is configured", () => {

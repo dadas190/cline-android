@@ -144,6 +144,35 @@ export interface AgentClient {
 	 */
 	editAndRegenerate?(input: EditAndRegenerateInput): Promise<string>;
 	/**
+	 * Rebuild the live session for the mode the composer now shows — the Android counterpart of the
+	 * desktop's `SdkModeCoordinator.performRebuildSessionForMode`.
+	 *
+	 * A session's mode is fixed when it starts: the system prompt, the runtime's tool preset and
+	 * plan-mode guard, and the `<user_input mode="…">` stamp all come from the start config. A
+	 * mid-conversation switch therefore has to replace the session — the runtime's resume start
+	 * reuses the same session id and re-seeds the canonical history, so the conversation continues
+	 * and the next user message lands on a session that actually runs the new mode. A turn that is
+	 * running is aborted first (the same gesture as Cancel); the runtime finalizes it before the
+	 * history is read back.
+	 *
+	 * `notice` marks the switch as user-initiated so the next message to *this* session carries a
+	 * `<mode_notice>` (the desktop stamps the same element in `fireAndForgetSend`); a round trip
+	 * before anything is sent cancels it. Omit it to rebuild silently.
+	 *
+	 * `continuation` is the desktop's auto-continue (`SdkModeCoordinator`'s `autoContinue`): the
+	 * rebuilt session gets its first turn right away — the user's typed prompt when the switch
+	 * carried one, the canned plan-approval continuation otherwise — sent fire-and-forget so the
+	 * caller answers now. The resolved boolean is whether a continuation was handed to the session,
+	 * which is what tells the page its composer draft was spent.
+	 *
+	 * Optional because it needs the session-store surface: an agent built without `readMessages`
+	 * cannot read the history to re-seed, and the caller keeps the session on the old mode.
+	 */
+	reseedForModeSwitch?(
+		notice?: { from: "plan" | "act"; to: "plan" | "act" },
+		continuation?: { text?: string; images?: string[]; files?: string[] },
+	): Promise<boolean>;
+	/**
 	 * Manual context compaction — the `/compact` (alias `/smol`) slash command and the task header's
 	 * compact button, answered through `SlashService/condense`. The Android counterpart of the desktop's
 	 * `SdkCompactionCoordinator.compactTask`: reads the session's transcript, compacts it through the
