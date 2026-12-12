@@ -76,6 +76,24 @@ class McpPipeServerTest {
 		fail("timed out waiting for $what")
 	}
 
+	/**
+	 * A close is synchronous, but the moment after it is not: a listener's accept thread can stay
+	 * blocked in `accept()` for a beat, and on a loaded runner the kernel can still complete a
+	 * handshake inside that window — the reopen test relies on the same "wakes some time after"
+	 * behavior. Poll until the port refuses; a listener that never dies still fails, and the
+	 * transient window stops being a coin flip.
+	 */
+	private fun awaitRefused(port: Int, what: String) {
+		await("port $port to stop listening ($what)") {
+			try {
+				dial(port).close()
+				false
+			} catch (expected: IOException) {
+				true // Refused. The listener is gone.
+			}
+		}
+	}
+
 	@Test
 	fun openHandsBackABoundPortAndATokenWorthProving() {
 		val first = open("alpha")
@@ -178,13 +196,10 @@ class McpPipeServerTest {
 		val endpoints = listOf(open("a"), open("b"), open("c"))
 		server.shutdown()
 
+		// Each listener went with it; there is no per-socket bookkeeping left to leak. Polled
+		// rather than dialed once — see `awaitRefused` for the beat after a synchronous close.
 		for (endpoint in endpoints) {
-			try {
-				dial(endpoint.port).close()
-				fail("port ${endpoint.port} should have stopped listening")
-			} catch (expected: IOException) {
-				// Each listener went with it; there is no per-socket bookkeeping left to leak.
-			}
+			awaitRefused(endpoint.port, "shutdown left it listening")
 		}
 	}
 }

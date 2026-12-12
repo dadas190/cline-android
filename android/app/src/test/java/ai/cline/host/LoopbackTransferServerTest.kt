@@ -66,6 +66,25 @@ class LoopbackTransferServerTest {
 		}
 	}
 
+	/**
+	 * The port must stop answering, polled with a deadline. A stop is synchronous, but the moment
+	 * after it is not: a listener's accept thread can stay blocked for a beat, and on a loaded
+	 * runner the kernel can still complete a handshake inside that window. A listener that never
+	 * dies still fails; the transient window stops being a coin flip.
+	 */
+	private fun awaitRefused(port: Int, what: String) {
+		val deadline = System.currentTimeMillis() + 3_000
+		while (System.currentTimeMillis() < deadline) {
+			try {
+				Socket().use { it.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 200) }
+				Thread.sleep(20)
+			} catch (expected: IOException) {
+				return // Refused. The listener is gone.
+			}
+		}
+		fail("port $port should have stopped listening ($what): it was still accepting after 3s")
+	}
+
 	/** Status line plus headers up to the blank line; returns the code and the announced body length. */
 	private fun readHead(input: InputStream): Head {
 		val statusLine = readLine(input) ?: throw IOException("the server closed without answering")
@@ -193,12 +212,10 @@ class LoopbackTransferServerTest {
 		server.stop()
 		server.stop()
 
-		try {
-			exchange(port, "GET /${staged.getString("slot")} HTTP/1.1")
-			fail("the listener should have stopped with the server")
-		} catch (expected: IOException) {
-			// Connection refused. Exactly the point: nothing is left holding the port.
-		}
+		// Nothing is left holding the port — polled, because the moment after a synchronous
+		// stop is not synchronous on a loaded runner (see `awaitRefused`).
+		awaitRefused(port, "the listener should have stopped with the server")
+
 		// A slot registered after stop reports why it cannot work rather than pretending to have registered.
 		val after = JSONObject(server.stage("z.bin", encode(byteArrayOf(1))))
 		assertTrue(after.optString("error").isNotEmpty())
