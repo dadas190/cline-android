@@ -1690,6 +1690,75 @@ describe("editing a message and regenerating", () => {
 		expect(rows.find((row) => row.text === "first question (edited)")?.say).toBe("task");
 	});
 
+	it("titles the rebuilt conversation with the first user message, the way the desktop does", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("sess-1", chatCanonical);
+		core.transcript = chatTranscript.slice(0, 2);
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 2, text: "second question (edited)" });
+
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		// The replaced task carries the opening message as its history title; the rebuilt one must
+		// carry the same, or the pair lands in history under two different titles and reads as two
+		// unrelated chats. The desktop stamps `historyTitle` at start the same way.
+		expect(start.sessionMetadata).toMatchObject({ title: "first question" });
+	});
+
+	it("titles an edit of the first message with the edited text", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("sess-1", chatCanonical);
+		core.transcript = [];
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 1, text: "first question (edited)" });
+
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		// The opening message *is* the conversation's title now — the desktop's `historyTitle` for
+		// ordinal 1 is the edited text, which is also what the runtime's backfill would derive from
+		// the follow-up, so stamping it changes nothing but makes the title explicit.
+		expect(start.sessionMetadata).toMatchObject({ title: "first question (edited)" });
+	});
+
+	it("normalizes the stamped title the way a prompt-derived one is normalized", async () => {
+		const { core, agent } = setup();
+		core.canonical.set("sess-1", [
+			{
+				role: "user",
+				content: [{ type: "text", text: "<user_input mode=\"act\">first question\nsecond line</user_input>" }],
+				id: "m1",
+			},
+			{ role: "assistant", content: "first answer", id: "m2" },
+			{ role: "user", content: "second question", id: "m3" },
+		]);
+		core.nextSessionId = "sess-2";
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+
+		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 2, text: "second question (edited)" });
+
+		const start = core.startInputs[0];
+		if (!start) {
+			throw new Error("nothing was started");
+		}
+		// Envelope stripped, first line only — the shape `deriveTitleFromPrompt` gives the replaced
+		// task's title, so the rebuilt chat's title matches the one it replaces.
+		expect(start.sessionMetadata).toMatchObject({ title: "first question" });
+	});
+
 	it("refuses when there is nothing to edit from", async () => {
 		const { core, agent } = setup();
 		if (!agent.editAndRegenerate) {

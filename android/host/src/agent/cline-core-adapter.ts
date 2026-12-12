@@ -44,8 +44,10 @@ import type { AgentClient, AgentEvent, EditAndRegenerateInput, StartTaskInput } 
 import { asRecord } from "./tool-row";
 import {
 	ACT_MODE_CONTINUATION_PROMPT,
+	extractUserText,
 	findUserMessageIndexByOrdinal,
 	formatModeSwitchNotice,
+	isSyntheticUserMessage,
 	type CanonicalMessageLike,
 } from "./user-message-mapping";
 
@@ -76,6 +78,13 @@ export interface ClineCoreStartInputLike {
 	 * in history. A resume start carries no prompt — the follow-up arrives through `send`.
 	 */
 	initialMessages?: readonly unknown[];
+	/**
+	 * Metadata persisted with the session row when it is created. The desktop uses it to title a
+	 * rebuilt conversation at start (`sessionMetadata: { title: historyTitle }` in
+	 * `SdkController.performEditMessageAndRegenerate`): a seeded start carries no prompt, and the
+	 * runtime would otherwise backfill the title from the first prompt sent into the session.
+	 */
+	sessionMetadata?: Record<string, unknown>;
 }
 
 /**
@@ -162,6 +171,32 @@ function updateReportedSuccess(result: unknown): boolean {
 		return Boolean((result as { updated?: unknown }).updated);
 	}
 	return true;
+}
+
+/**
+ * The title the rebuilt conversation carries in history — the desktop's `historyTitle` in
+ * `SdkController.performEditMessageAndRegenerate`: the edited text when the opening message is
+ * the one edited, otherwise the conversation's first user message, which is the title the
+ * replaced task already carries. One title for the pair is what makes an edited chat read as a
+ * revision of the conversation it came from instead of a second, unrelated one. Normalized the
+ * way the runtime normalizes a prompt-derived title (`deriveTitleFromPrompt` in
+ * `sdk/packages/core/src/services/session-data.ts`): display text — envelopes and notices
+ * stripped — reduced to its first line.
+ */
+function editHistoryTitle(input: {
+	userOrdinal: number;
+	text: string;
+	stored: readonly CanonicalMessageLike[];
+}): string {
+	const titleLine = (text: string): string => displayUserText(text).split("\n")[0]?.trim() ?? "";
+	const edited = titleLine(input.text);
+	if (input.userOrdinal === 1) {
+		return edited;
+	}
+	const firstUserMessage = input.stored.find(
+		(message) => message.role === "user" && !!extractUserText(message) && !isSyntheticUserMessage(message),
+	);
+	return (firstUserMessage ? titleLine(extractUserText(firstUserMessage)) : "") || edited;
 }
 
 /**
@@ -1497,6 +1532,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		 * brand-new conversation persisted from those messages right away (`ensureSessionPersisted`
 		 * + `persistSessionMessages` in `local-runtime-host.ts`), so the regenerated chat is its own
 		 * history entry and the replaced one survives — the desktop's fork semantics.
+		 *
+		 * The rebuilt session is titled the way the desktop titles it (`historyTitle`): the first
+		 * user message's text — the title the replaced task carries — unless the opening message is
+		 * the one edited. A seeded start carries no prompt, and the runtime backfills the title of
+		 * a promptless session from the first prompt sent into it; without the title at start that
+		 * prompt is the edited message, and the pair lands in history under two different titles —
+		 * two chats that read as unrelated instead of one conversation's original and edited half.
 		 */
 		async editAndRegenerate(input: EditAndRegenerateInput): Promise<string> {
 			if (!core.readMessages) {
@@ -1538,6 +1580,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				throw new Error("Could not map the edited message to the conversation history");
 			}
 			const initialMessages = stored.slice(0, targetIndex);
+
+			// The title the rebuilt conversation carries in history — the desktop's `historyTitle`,
+			// computed here because the seeding start below is the only chance to set it: the runtime
+			// materializes a promptless session's row at start and backfills the title from the first
+			// prompt sent into it afterwards (the edited message), which is not the conversation's title.
+			const historyTitle = editHistoryTitle({
+				userOrdinal: input.userOrdinal,
+				text: input.text,
+				stored: stored as readonly CanonicalMessageLike[],
+			});
 
 			// The conversation on screen is about to be rewritten. Everything belonging to the dropped
 			// half goes: the projected transcript, whatever is still streaming, and the event-minted
@@ -1586,6 +1638,11 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// text goes in as a follow-up, which is what puts its row on screen before any
 					// reply can stream.
 					...(initialMessages.length > 0 ? { initialMessages } : {}),
+					// The title the desktop stamps at start. The runtime keeps a title it is given
+					// over the one it would backfill from the edited follow-up (`updateSession` in
+					// `persistence-service.ts` prefers the stored title), so history shows the
+					// rebuilt chat under the conversation's own title.
+					sessionMetadata: { title: historyTitle },
 					interactive: true,
 				})
 				.finally(() => {
