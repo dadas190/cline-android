@@ -127,7 +127,8 @@ class MainActivity : AppCompatActivity() {
 		 * up. A page that crashes its renderer on every load must not turn recovery into a reload loop; past the
 		 * cap the app stops rebuilding and shows [RendererCrashOverlay] instead — the grey screen this cap used
 		 * to leave on screen explained nothing, and the session in the host stays alive for the recovery screen's
-		 * button to restore.
+		 * button to restore. [blankPageRebuilds] — pages that load but render nothing — is capped by the same
+		 * number: the loop being broken is the same loop, whatever the page does wrong on the way.
 		 */
 		private const val MAX_RENDERER_REBUILDS = 4
 
@@ -139,11 +140,26 @@ class MainActivity : AppCompatActivity() {
 		private const val BACKGROUND_PROBE_MIN_AWAY_MS = 5_000L
 
 		/**
-		 * Per-round patience for the resume probe. A live renderer answers `document.readyState` essentially
-		 * instantly; one that has not answered in five seconds is either dead or so busy that the user would
-		 * call the page broken — and a second round gets a say before the app concludes death.
+		 * Per-round patience for the resume probe and the render health check. A live renderer answers the
+		 * probe essentially instantly; one that has not answered in five seconds is either dead or so busy
+		 * that the user would call the page broken — and a second round gets a say before the app concludes
+		 * death.
 		 */
 		private const val RENDERER_PROBE_TIMEOUT_MS = 5_000L
+
+		/**
+		 * How long after a resume the render health check looks at the page (see [scheduleRenderHealthCheck]).
+		 *
+		 * The resume probe only runs after a long-enough absence, and it checks the renderer; this check runs
+		 * after *every* resume and checks the pixels' source — whether the app has actually rendered into
+		 * `#root`. Ten seconds is past what a cold page needs to hydrate even with a large conversation
+		 * (the state snapshot is one RPC and a parse), so an empty root this long after a load is the page
+		 * being broken, not slow.
+		 */
+		private const val RENDER_HEALTH_CHECK_DELAY_MS = 10_000L
+
+		/** Patience between the two strikes of a render health check; a second look before rebuilding. */
+		private const val RENDER_HEALTH_RECHECK_DELAY_MS = 5_000L
 
 		/**
 		 * The prefix every [ClineHostEngine] transfer-progress frame carries. [deliverFrame] peeks at it while the
@@ -267,6 +283,13 @@ class MainActivity : AppCompatActivity() {
 	 * when the cap is reached.
 	 */
 	private var rendererRebuilds = 0
+
+	/**
+	 * Rebuilds triggered by pages that loaded but rendered nothing — the grey screen a live renderer can still
+	 * show when its React tree died or its hydration stalled (see [handleBlankPage]). Reset the first time a
+	 * page is observed actually rendering, so only consecutive blank rebuilds count toward the cap.
+	 */
+	private var blankPageRebuilds = 0
 
 	/** Back handling; enabled with [pageReady], because a half-loaded page cannot answer it. */
 	private var backCallback: OnBackPressedCallback? = null
@@ -602,9 +625,10 @@ class MainActivity : AppCompatActivity() {
 		val overlay = crashOverlay ?: RendererCrashOverlay(this).also { created ->
 			created.onReload = {
 				Log.i(TAG, "recovery screen: reloading the page on the user's tap")
-				// The tap is a deliberate retry, so the rebuild counter starts over: the page gets a fresh
-				// MAX_RENDERER_REBUILDS before the app gives up again.
+				// The tap is a deliberate retry, so both rebuild counters start over: the page gets a fresh
+				// MAX_RENDERER_REBUILDS for dead renderers and for blank ones before the app gives up again.
 				rendererRebuilds = 0
+				blankPageRebuilds = 0
 				dismissCrashOverlay()
 				Handler(Looper.getMainLooper()).post { rebuildWebView() }
 			}
@@ -640,7 +664,15 @@ class MainActivity : AppCompatActivity() {
 		webView?.onResume()
 		webView?.setBackgroundColor(baseSurface)
 		syncSparkle()
+		// The chat is on screen, so a heads-up about this very turn is noise the transcript has already
+		// answered — including one posted by a finished turn whose keep-alive service has since stopped:
+		// that service's foreground watcher went down with it, so nothing else would clear the notice.
+		ClineForegroundService.dismissAttention(this)
 		maybeProbeRenderer()
+		// The probe only runs after a long-enough absence and only asks whether the renderer is alive; this
+		// asks the other half of the question — whether the page rendered — after every resume, however short
+		// the absence was. A maximized app with a big conversation coming back blank is the failure this catches.
+		scheduleRenderHealthCheck()
 	}
 
 	override fun onPause() {
@@ -663,7 +695,14 @@ class MainActivity : AppCompatActivity() {
 	 * grey screen with no explanation is what that looks like from the outside, so a resume after
 	 * [BACKGROUND_PROBE_MIN_AWAY_MS] asks the page a question and rebuilds when it does not answer.
 	 *
-	 * Two rounds before declaring death: a renderer that is merely busy — restoring a huge transcript, say — answers
+	 * The question is [RendererProbe.SCRIPT], not `document.readyState` alone: a page whose renderer is alive
+	 * but whose app has stopped rendering — React unmounted under memory pressure, hydration stalled — answers
+	 * `readyState` just as sweetly as a healthy one, and trusting that answer is how a maximized big
+	 * conversation used to stay grey forever. An answer is only healthy when the document finished loading
+	 * *and* `#root` holds the app; anything else gets rounds, and a page that answers nothing at all is still
+	 * treated as a dead renderer.
+	 *
+	 * Two rounds before acting: a renderer that is merely busy — restoring a huge transcript, say — answers
 	 * late rather than never, and rebuilding a page that was about to paint is its own kind of grey screen.
 	 */
 	private fun maybeProbeRenderer() {
@@ -685,29 +724,52 @@ class MainActivity : AppCompatActivity() {
 		if (webView !== view || isFinishing || isDestroyed || !pageReady) {
 			return
 		}
-		val answered = booleanArrayOf(false)
+		val answered = arrayOfNulls<String>(1)
 		try {
-			view.evaluateJavascript("document.readyState") { answered[0] = true }
+			view.evaluateJavascript(RendererProbe.SCRIPT) { result -> answered[0] = result }
 		} catch (error: Exception) {
 			// A destroyed or detached view throws here; a dead renderer usually just never calls back.
 			Log.w(TAG, "renderer probe round $round threw; the page is not answering", error)
-			onProbeFailed(view, round)
+			onProbeFailed(view, round, RendererProbe.Outcome.SILENT)
 			return
 		}
 		Handler(Looper.getMainLooper()).postDelayed({
 			if (webView !== view || isFinishing || isDestroyed) {
 				return@postDelayed
 			}
-			if (answered[0]) {
-				Log.i(TAG, "renderer probe round $round: the page is alive after backgrounding")
-				return@postDelayed
+			val outcome = RendererProbe.outcome(answered[0])
+			when (outcome) {
+				RendererProbe.Outcome.RENDERED -> {
+					// The one answer that means the screen is what the user thinks it is. A page seen
+					// rendering is a page out of the blank-rebuild ledger: whatever filled it last time,
+					// this recovery worked.
+					blankPageRebuilds = 0
+					Log.i(TAG, "renderer probe round $round: the page is alive and rendering after backgrounding")
+				}
+
+				RendererProbe.Outcome.LOADING -> {
+					Log.w(TAG, "renderer probe round $round: the page answered but has not finished loading (${answered[0]})")
+					onProbeFailed(view, round, outcome)
+				}
+
+				RendererProbe.Outcome.EMPTY -> {
+					Log.w(
+						TAG,
+						"renderer probe round $round: the page answered but is rendering nothing — " +
+							"the grey screen (raw=${answered[0]})",
+					)
+					onProbeFailed(view, round, outcome)
+				}
+
+				RendererProbe.Outcome.SILENT -> {
+					Log.w(TAG, "renderer probe round $round: no answer within ${RENDERER_PROBE_TIMEOUT_MS}ms")
+					onProbeFailed(view, round, outcome)
+				}
 			}
-			Log.w(TAG, "renderer probe round $round: no answer within ${RENDERER_PROBE_TIMEOUT_MS}ms")
-			onProbeFailed(view, round)
 		}, RENDERER_PROBE_TIMEOUT_MS)
 	}
 
-	private fun onProbeFailed(view: WebView, round: Int) {
+	private fun onProbeFailed(view: WebView, round: Int, outcome: RendererProbe.Outcome) {
 		if (webView !== view || isFinishing || isDestroyed || !pageReady) {
 			return
 		}
@@ -715,8 +777,121 @@ class MainActivity : AppCompatActivity() {
 			probeRenderer(view, round + 1)
 			return
 		}
-		Log.w(TAG, "the page did not answer two probes; rebuilding it around the running host")
-		handleRendererDeath()
+		if (outcome == RendererProbe.Outcome.SILENT) {
+			Log.w(TAG, "the page did not answer two probes; rebuilding it around the running host")
+			handleRendererDeath()
+		} else {
+			// Alive but blank across both rounds: the renderer is not the part that is broken, the page
+			// inside it is — which is the same rebuild (the host and the session survive either way),
+			// accounted for in its own ledger so the cap sees consecutive blank pages for what they are.
+			Log.w(TAG, "the page answered two probes without rendering anything; rebuilding it around the running host")
+			handleBlankPage()
+		}
+	}
+
+	/**
+	 * One page that loaded but rendered nothing.
+	 *
+	 * The grey screen with a living renderer: the page answers script, so [onRenderProcessGone] never fires
+	 * and the old `readyState`-only probe would have called it healthy. What is on screen is the WebView's
+	 * own background — not the conversation, not the input, nothing — and the only way back is a fresh page
+	 * against the still-running host, exactly like every other rebuild here.
+	 *
+	 * Bounded by the same cap as renderer deaths, counted separately: a conversation state that breaks the
+	 * page on every render must not turn recovery into a reload loop, and past the cap [RendererCrashOverlay]
+	 * is the honest answer — the session stays alive for its button.
+	 */
+	private fun handleBlankPage() {
+		blankPageRebuilds++
+		// Stop pushing frames into a page that is not reading them, exactly as for a dead renderer.
+		pageReady = false
+		sparkleInPage = null
+		if (blankPageRebuilds > MAX_RENDERER_REBUILDS) {
+			Log.e(
+				TAG,
+				"the page has rendered nothing across $blankPageRebuilds rebuilds; " +
+					"showing the recovery screen instead of rebuilding again",
+			)
+			showCrashOverlay()
+			return
+		}
+		// A loop-turn later, for the same reason [handleRendererDeath] posts: rebuilding from a stack that
+		// just heard back from the WebView is unsafe on some builds.
+		Handler(Looper.getMainLooper()).post { rebuildWebView() }
+	}
+
+	/**
+	 * Look at the page's render output a little after every resume, whether or not the resume probe ran.
+	 *
+	 * The probe covers the long absence and the dead renderer; it deliberately skips short ones, and it
+	 * cannot see a page that answers but shows nothing (see [RendererProbe]). This is the check that covers
+	 * both gaps while the user is looking at the screen: ten seconds after coming back — past what a cold
+	 * page needs to hydrate even with a big conversation — ask again, and if `#root` is still empty, ask
+	 * once more five seconds later before rebuilding. A page that is about to paint is given its paint; a
+	 * page that stays grey is rebuilt around the running host like any other failure here.
+	 *
+	 * Runs against the WebView it was scheduled with: a rebuild in between swaps the view, and the identity
+	 * guard drops the stale check instead of judging (or rebuilding) the replacement.
+	 */
+	private fun scheduleRenderHealthCheck() {
+		val view = webView ?: return
+		Handler(Looper.getMainLooper()).postDelayed({
+			renderHealthCheck(view, strike = 1)
+		}, RENDER_HEALTH_CHECK_DELAY_MS)
+	}
+
+	private fun renderHealthCheck(view: WebView, strike: Int) {
+		if (webView !== view || isFinishing || isDestroyed) {
+			return
+		}
+		if (!pageReady) {
+			// Mid-load or mid-rebuild: there is nothing to judge yet, and whatever finishes loading gets
+			// the next resume to be checked on. Judging a page that has not arrived is a rebuild of nothing.
+			Log.d(TAG, "render health check: the page is not ready yet; leaving it be")
+			return
+		}
+		val answered = arrayOfNulls<String>(1)
+		try {
+			view.evaluateJavascript(RendererProbe.SCRIPT) { result -> answered[0] = result }
+		} catch (error: Exception) {
+			Log.w(TAG, "render health check threw; the page is not answering", error)
+			onHealthCheckFailed(view, strike, RendererProbe.Outcome.SILENT)
+			return
+		}
+		Handler(Looper.getMainLooper()).postDelayed({
+			if (webView !== view || isFinishing || isDestroyed) {
+				return@postDelayed
+			}
+			val outcome = RendererProbe.outcome(answered[0])
+			if (outcome == RendererProbe.Outcome.RENDERED) {
+				blankPageRebuilds = 0
+				Log.d(TAG, "render health check: the page is up and rendering")
+				return@postDelayed
+			}
+			Log.w(TAG, "render health check strike $strike: the page is not rendering (raw=${answered[0]}, $outcome)")
+			onHealthCheckFailed(view, strike, outcome)
+		}, RENDERER_PROBE_TIMEOUT_MS)
+	}
+
+	private fun onHealthCheckFailed(view: WebView, strike: Int, outcome: RendererProbe.Outcome) {
+		if (webView !== view || isFinishing || isDestroyed || !pageReady) {
+			return
+		}
+		if (strike < 2) {
+			Handler(Looper.getMainLooper()).postDelayed({
+				renderHealthCheck(view, strike + 1)
+			}, RENDER_HEALTH_RECHECK_DELAY_MS)
+			return
+		}
+		if (outcome == RendererProbe.Outcome.SILENT) {
+			// Went silent between the two looks: the renderer died while being watched. Same handling as
+			// the resume probe finding a dead renderer — its ledger, its cap.
+			Log.w(TAG, "the page went silent during the render health check; rebuilding it around the running host")
+			handleRendererDeath()
+		} else {
+			Log.w(TAG, "the page rendered nothing across two health checks; rebuilding it around the running host")
+			handleBlankPage()
+		}
 	}
 
 	/** The theme currently in the page, or null while nothing has been sent. Keeps [syncSparkle] from re-sending on every resume. */
