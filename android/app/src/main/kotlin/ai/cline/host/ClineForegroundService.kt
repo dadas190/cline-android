@@ -36,6 +36,11 @@ import androidx.core.content.ContextCompat
  * partial wake lock *only* while work is executing with the app off screen. A turn waiting on an approval keeps the
  * process but not the CPU: nothing is being computed, and burning battery waiting for a human is not a trade worth making.
  *
+ * When the turn *ends* while the app is away, the service stops — but the heads-up saying so outlives it. A completed,
+ * errored or cancelled turn posts its notice a heartbeat before the service comes down, and that notice is a message to
+ * the user rather than an artifact of the service (see [terminalNoticeOutlivesService]); cancelling it on the way down
+ * is what once made a finished turn leave no notification at all.
+ *
  * Phases arrive from the host runtime (`TurnTracker.onPhase` → `boot.js` → `ClineNative.onTurnState`). Kotlin never
  * infers turn state by reading transcript frames: if the host stops reporting, the last reported phase stands, and
  * [ClineHostEngine.dispose] is what ends it.
@@ -77,6 +82,20 @@ class ClineForegroundService : Service() {
 
 		/** Whether the keep-alive is up right now — for diagnostics and for anything that must not double-start it. */
 		fun isRunning(): Boolean = instance != null
+
+		/**
+		 * Clear the attention slot, for the moment the chat itself is on screen: a heads-up about a turn the
+		 * user is now looking at is noise the transcript has already answered.
+		 *
+		 * [MainActivity] calls this from its `onResume`. While the service is alive it reaches the same cancel
+		 * through its own [foregroundWatcher], but a *terminal* notice outlives the service on purpose (see
+		 * [terminalNoticeOutlivesService]) — and the watcher goes down with it, so nothing else would clear
+		 * that notice when the user comes back. Cancelling an id nothing is posted under is a no-op.
+		 */
+		fun dismissAttention(context: Context) {
+			val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+			manager.cancel(ATTENTION_NOTIFICATION_ID)
+		}
 
 		/**
 		 * Report a turn-phase change from the host runtime.
@@ -140,6 +159,25 @@ class ClineForegroundService : Service() {
 	/** [SystemClock.elapsedRealtime] when this run of work began; 0 while nothing is computing. */
 	private var workStartedAtMs = 0L
 
+	/**
+	 * Set when [postAttention] posts a *terminal* notice — one saying a turn ended (completed, errored, or was
+	 * cancelled) rather than that it is waiting on the user.
+	 *
+	 * Those notices are messages to the user, not artifacts of the service: the service stops a heartbeat after
+	 * posting one, and [onDestroy] cancelling every notification on the way out is what made a finished turn
+	 * leave nothing at all — the ongoing "working" row gone with `STOP_FOREGROUND_REMOVE`, and the "Cline
+	 * finished the task" row cancelled milliseconds after it was posted. Waiting-on-you notices keep the service
+	 * alive and so never hit that; terminal ones now outlive it.
+	 *
+	 * Outliving the service cannot leave stale debris either: the notice is auto-cancelled when tapped, the next
+	 * turn cancels it the moment work resumes, and the app coming to the foreground cancels it — [MainActivity]
+	 * clears the slot on every resume, because the chat then shows everything the notice says and no watcher
+	 * of this service is left to do it. Anything else in the attention slot — a pending approval when the
+	 * host was disposed, say — is still cancelled on the way down, because that notice describes work that no
+	 * longer exists.
+	 */
+	private var terminalNoticeOutlivesService = false
+
 	override fun onCreate() {
 		super.onCreate()
 		instance = this
@@ -184,7 +222,14 @@ class ClineForegroundService : Service() {
 		ClineApplication.removeWatcher(foregroundWatcher)
 		releaseWakeLock("service destroyed")
 		notificationManager().cancel(WORK_NOTIFICATION_ID)
-		notificationManager().cancel(ATTENTION_NOTIFICATION_ID)
+		if (!terminalNoticeOutlivesService) {
+			// Every attention row still up describes work this service is no longer keeping alive — a
+			// pending approval when the host was disposed, a question answered a different way — so it
+			// goes with the service. A terminal notice ("finished", "errored", "cancelled") is exempt:
+			// it is the message that the turn the user started is over, and cancelling it here was
+			// what left a completed turn with no notification at all. See [terminalNoticeOutlivesService].
+			notificationManager().cancel(ATTENTION_NOTIFICATION_ID)
+		}
 		super.onDestroy()
 	}
 
@@ -346,6 +391,14 @@ class ClineForegroundService : Service() {
 			.setOnlyAlertOnce(true)
 			.build()
 		notificationManager().notify(ATTENTION_NOTIFICATION_ID, notification)
+		if (keepAliveFor(phase) == KeepAlive.DONE) {
+			// A terminal notice: the service is about to stop — the DONE branch of [applyPhase] always calls
+			// [stopKeepingAlive] right after this — and this row has to survive that teardown to be seen at
+			// all, see [terminalNoticeOutlivesService]. Waiting-on-you notices keep the service up and are
+			// cancelled with it like everything else.
+			terminalNoticeOutlivesService = true
+			Log.i(TAG, "terminal notice posted for phase '$phase'; it outlives the service")
+		}
 	}
 
 	private fun buildWorkNotification(): Notification {
