@@ -116,12 +116,25 @@ const LocalModelSettings = ({
 					checked={planActSeparateModelsSetting}
 					className="mb-[5px]"
 					onChange={async (e: any) => {
-						const checked = e.target.checked === true
-						try {
-							// If unchecking the toggle, wait a bit for state to update, then sync configurations
-							if (!checked) {
+						const checked = e.target?.checked === true
+						// The FAST checkbox re-emits `change` for any observable `checked` change — including
+						// the controlled-prop write a React re-render performs, which the sync RPC below
+						// triggers by broadcasting state while this setting still holds its old value. Such an
+						// echo is not a user action: acting on it re-sent the pre-toggle value and the box
+						// snapped back checked. Only a value differing from the current setting is a real click.
+						if (checked === planActSeparateModelsSetting) {
+							return
+						}
+						if (!checked) {
+							// Best-effort: unify the plan/act configuration before leaving separate-models mode.
+							// A failure here must not block the toggle itself — the setting is the user's intent.
+							try {
 								await syncModeConfigurations(apiConfiguration, currentTab, handleFieldsChange)
+							} catch (error) {
+								console.error("Failed to sync mode configurations:", error)
 							}
+						}
+						try {
 							await StateServiceClient.updateSettings(
 								UpdateSettingsRequest.create({
 									planActSeparateModelsSetting: checked,
