@@ -276,6 +276,15 @@ describe("Reset Chat: what the webview ends up showing", () => {
 		const fenceTexts = (firstFencedSnapshot(wire)?.clineMessages ?? []).map((row) => row.text ?? "");
 		expect(fenceTexts).toContain(FIRST_USER);
 		expect(fenceTexts).not.toContain(OLD_SECOND);
+		// The edited row must be on screen before any of the reply: the gap an edit used to show —
+		// the conversation ending at the previous answer while the rebuild warms up — is exactly the
+		// window between the fence and the row, and the row is minted before the session starts.
+		const serialized = (item: WireItem): string =>
+			item.kind === "partial" ? (item.row.text ?? "") : item.json;
+		const firstSeen = (needle: string): number =>
+			wire.findIndex((item) => serialized(item).includes(needle));
+		expect(firstSeen(EDITED_SECOND)).toBeGreaterThanOrEqual(0);
+		expect(firstSeen(EDITED_SECOND)).toBeLessThan(firstSeen(NEW_ANSWER));
 	});
 
 	it("keeps the dropped half on screen when a notice from the old session lands mid-edit", async () => {

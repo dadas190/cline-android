@@ -1599,6 +1599,18 @@ describe("editing a message and regenerating", () => {
 		// The runtime has reseeded: display reads now return only the surviving prefix.
 		core.transcript = chatTranscript.slice(0, 2);
 		core.nextSessionId = "sess-2";
+		// The real core persists the edited follow-up to the transcript as part of sending it, with a
+		// message id of its own — the id is what lets the projection tell the follow-up apart from the
+		// rows above it and adopt the row the edit put on screen. The fake records sends only, so stand
+		// in for the persistence here.
+		const originalSend = core.send.bind(core);
+		core.send = (input: { sessionId: string; prompt: string }) => {
+			core.transcript = [
+				...core.transcript,
+				{ message: { role: "user", content: input.prompt, id: "m-edited-followup" } },
+			];
+			return originalSend(input);
+		};
 
 		await agent.editAndRegenerate({ sessionId: "sess-1", userOrdinal: 2, text: "second question (edited)" });
 		await agent.flush();

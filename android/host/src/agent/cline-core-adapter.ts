@@ -1219,6 +1219,45 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * the lower id; `adoptTs` passes it to the projected row when the transcript catches up, so it is not duplicated.
 	 * Same mechanism as the prompt row in `startTask`.
 	 */
+	/**
+	 * Puts the user's own row on screen before its turn can stream a single row, and remembers its
+	 * `ts` so the projection adopts it when the transcript catches up instead of minting a twin.
+	 * The attachments ride on the row for the same reason as `startTask`'s prompt row: they are what
+	 * confirms the page's optimistic copy of this submission.
+	 */
+	const echoPromptRow = (
+		rowSay: "task" | "user_feedback",
+		feedbackText: string,
+		attachments?: { images?: string[]; files?: string[] },
+	): void => {
+		// The wall clock can land on a millisecond a row already on screen holds — an edit mints this
+		// row within the same millisecond as the fence that published the prefix — and `ts` is the
+		// webview's key: a collision overwrites one of the two. Clear whatever is on screen instead.
+		const screenMax = (store.get().clineMessages as Array<{ ts?: number }>).reduce(
+			(max, row) => Math.max(max, row.ts ?? 0),
+			0,
+		);
+		const feedbackRow: HostClineMessage = {
+			ts: Math.max(nextTs(), screenMax + 1),
+			type: "say",
+			say: rowSay,
+			text: feedbackText,
+			...(attachments?.images?.length ? { images: attachments.images } : {}),
+			...(attachments?.files?.length ? { files: attachments.files } : {}),
+		};
+		lastProjected = [...lastProjected, feedbackRow];
+		streamedRows.push({
+			say: rowSay,
+			text: feedbackText,
+			ts: feedbackRow.ts,
+			adopted: false,
+			// Published once and never as a streaming row, so there is no `partial` flag to clear.
+			streamed: false,
+			retired: false,
+		});
+		store.patch({ clineMessages: composeMessages(lastProjected) });
+	};
+
 	const sendFollowUp = async (
 		id: string,
 		text: string,
@@ -1258,27 +1297,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		const feedbackText = displayUserText(text);
 
 		if (echoRow && feedbackText.length > 0) {
-			// The attachments ride on the row for the same reason as `startTask`'s prompt row: they are
-			// what confirms the page's optimistic copy of this submission.
-			const feedbackRow: HostClineMessage = {
-				ts: nextTs(),
-				type: "say",
-				say: rowSay,
-				text: feedbackText,
-				...(attachments?.images?.length ? { images: attachments.images } : {}),
-				...(attachments?.files?.length ? { files: attachments.files } : {}),
-			};
-			lastProjected = [...lastProjected, feedbackRow];
-			streamedRows.push({
-				say: rowSay,
-				text: feedbackText,
-				ts: feedbackRow.ts,
-				adopted: false,
-				// Published once and never as a streaming row, so there is no `partial` flag to clear.
-				streamed: false,
-				retired: false,
-			});
-			store.patch({ clineMessages: composeMessages(lastProjected) });
+			echoPromptRow(rowSay, feedbackText, attachments);
 		}
 		await Promise.resolve(
 			core.send({
@@ -1541,6 +1560,22 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// answer as the conversation's final message.
 			turnInFlight = true;
 
+			// The edited row goes on screen *before* the new session starts, not after: the window
+			// between the fence and `sendFollowUp` is exactly as long as retire, read and start, and
+			// without the row the conversation ends at the previous answer while the rebuild warms
+			// up. Minting here puts it in `streamedRows` so the projection adopts its `ts` when the
+			// transcript catches up — the `sendFollowUp` below passes `echoRow: false` so it does not
+			// mint a twin — and carries the `say` the projection would give it: the opening user
+			// message of the rebuilt conversation is the task, later ones are feedback.
+			echoPromptRow(
+				input.userOrdinal === 1 ? "task" : "user_feedback",
+				displayUserText(input.text),
+				{
+					...(input.images?.length ? { images: input.images } : {}),
+					...(input.files?.length ? { files: input.files } : {}),
+				},
+			);
+
 			startingSession = true;
 			unsubscribe ??= core.subscribe(handleEnvelope);
 			const started = await core
@@ -1575,6 +1610,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					...(input.files?.length ? { files: input.files } : {}),
 				},
 				input.userOrdinal === 1 ? "task" : "user_feedback",
+				// The edited row is already on screen, minted before the start above; minting again
+				// here would put the edited message under its own answer twice.
+				false,
 			);
 			return sessionId;
 		},
