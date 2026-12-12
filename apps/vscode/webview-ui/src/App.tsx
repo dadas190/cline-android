@@ -3,6 +3,7 @@ import { useCallback, useEffect } from "react"
 import AccountView from "./components/account/AccountView"
 import ChatView from "./components/chat/ChatView"
 import { AttachmentOpenProgressBar } from "./components/common/AttachmentOpenProgressBar"
+import { attachmentOpenProgress } from "./components/common/attachmentOpenProgress"
 import { SystemBackExitHint } from "./components/common/SystemBackExitHint"
 import HistoryView from "./components/history/HistoryView"
 import MarketplaceView from "./components/marketplace/MarketplaceView"
@@ -15,6 +16,7 @@ import { useClineAuth } from "./context/ClineAuthContext"
 import { useExtensionState } from "./context/ExtensionStateContext"
 import { useSystemBackNavigation } from "./hooks/useSystemBackNavigation"
 import { Providers } from "./Providers"
+import { subscribeTransferProgress } from "./services/android-native"
 import { UiServiceClient } from "./services/grpc-client"
 
 const AppContent = () => {
@@ -74,6 +76,15 @@ const AppContent = () => {
 			openClinePassSubscriptionIfPending(clineUser.appBaseUrl)
 		}
 	}, [clineUser?.uid, clineUser?.appBaseUrl])
+
+	// The app's transfer-progress frames are also the tapped-file bar's feed: a named frame is one tap's
+	// hand-off, and the store turns those into the single bar. Subscribing here is what also installs the
+	// window listener the whole rail rides on, so the bar lives or dies with the page that shows it.
+	useEffect(() => {
+		return subscribeTransferProgress((bytesSent, totalBytes, fileName) => {
+			attachmentOpenProgress.apply({ bytesSent, totalBytes, fileName })
+		})
+	}, [])
 
 	if (!didHydrateState) {
 		return null
