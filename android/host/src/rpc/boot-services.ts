@@ -109,6 +109,14 @@ export interface HostBridge {
 	attachAgent(agent: AgentClient | null): void;
 	/** The currently attached agent, for lifecycle owners that must dispose it. */
 	currentAgent(): AgentClient | null;
+	/**
+	 * The attached agent learned which session the live turn belongs to — from its first envelope,
+	 * mid-turn, before `core.start` resolves. Treated exactly like a TaskService session change: the
+	 * screen is no longer a stored conversation being read, and `currentTaskItem` must follow the live
+	 * session so the task header's delete button is actionable while the first reply is still streaming.
+	 * The adapter reaches it through `AndroidAgentDeps.bridge`.
+	 */
+	onSessionIdAdopted: (sessionId: string) => void;
 }
 
 const consoleLogger: BridgeLogger = {
@@ -277,6 +285,17 @@ export function registerBootServices(
 	// The stored conversation currently on screen, if any. Starting a task clears it: from then on the
 	// transcript belongs to a live session again.
 	const viewed = { storedSessionId: null as string | null };
+	// Any task transition means the screen is no longer just a stored conversation being read. Shared by
+	// the two signals that say so: TaskService's own session change (a task started, cleared, or rebuilt
+	// on the RPC side), and the adapter announcing the session id it adopted from the turn's first
+	// envelope — mid-turn, before `core.start` resolves. Without the second signal a new chat's task
+	// header would keep the delete button grayed out for its whole first turn: the webview reads
+	// `currentTaskItem.id` to decide whether the button is actionable, and the session's record is
+	// already in the store by then (the runtime persists it at turn start) — only the publish was late.
+	const onScreenSessionChanged = (): void => {
+		viewed.storedSessionId = null;
+		refreshHistory();
+	};
 	const tasks = registerTaskService(router, {
 		store,
 		tracker,
@@ -284,11 +303,7 @@ export function registerBootServices(
 		interactions,
 		openedSessionId: () => viewed.storedSessionId,
 		log: (message) => logger.warn(`[task] ${message}`),
-		onSessionChange: () => {
-			// Any task transition means the screen is no longer just a stored conversation being read.
-			viewed.storedSessionId = null;
-			refreshHistory();
-		},
+		onSessionChange: onScreenSessionChanged,
 	});
 
 	const history = registerHistoryService(router, {
@@ -734,6 +749,12 @@ export function registerBootServices(
 			}
 		},
 		currentAgent: () => agent,
+		// The adapter announces the session id it adopted from the turn's first envelope — same treatment
+		// as a TaskService session change: the screen is a live conversation now, and `currentTaskItem`
+		// (which the task header's delete button reads) must follow it while the first reply streams. The
+		// id itself is re-derived through the `currentSessionId` closure at refresh time, which resolves
+		// to the very id just adopted — the adapter sets it before announcing.
+		onSessionIdAdopted: () => onScreenSessionChanged(),
 	};
 }
 

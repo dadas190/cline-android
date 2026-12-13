@@ -361,6 +361,68 @@ describe("history RPCs", () => {
 		expect(currentTaskItem?.id).toBe("old");
 	});
 
+	it("sets currentTaskItem mid-turn, when the adapter announces the session it adopted", async () => {
+		const { bridge, agent } = setup();
+		// The record is in the store from the turn's start (the runtime persists it then), while
+		// `startTask` — and with it the `newTask` RPC — is still pending: the first reply is streaming.
+		agent.sessions = [record("sess-current")];
+		let endTurn: (sessionId: string) => void = () => {};
+		agent.startTask = () =>
+			new Promise<string>((resolve) => {
+				endTurn = resolve;
+			});
+		// The live id, like the adapter's once it has adopted it from the turn's first envelope.
+		agent.currentSessionId = () => "sess-current";
+
+		const starting = bridge.tasks.newTask({ text: "How are you today" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// The adapter announced the id it adopted — the host treats it like any session change.
+		bridge.onSessionIdAdopted("sess-current");
+		// Let the fire-and-forget refresh settle.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// Without the announcement the delete button would stay grayed out for the whole first turn:
+		// nothing else publishes `currentTaskItem` until `newTask` resolves.
+		const currentTaskItem = bridge.store.get().currentTaskItem as Record<string, unknown> | null | undefined;
+		expect(currentTaskItem).toBeTruthy();
+		expect(currentTaskItem?.id).toBe("sess-current");
+
+		endTurn("sess-current");
+		await starting;
+	});
+
+	it("points currentTaskItem at the new session when a new task starts over a stored conversation", async () => {
+		const { bridge, agent } = setup();
+		agent.sessions = [record("old", { metadata: { title: "old question" } }), record("new")];
+		agent.transcripts.set("old", [{ ts: 5, type: "say", say: "task", text: "saved question", partial: false }]);
+
+		await bridge.history.showTaskWithId({ value: "old" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect((bridge.store.get().currentTaskItem as Record<string, unknown>)?.id).toBe("old");
+
+		// A new task starts over the stored one — the turn is still warming up when the adapter
+		// announces the new session. The screen is no longer the stored conversation, so the item
+		// must follow the live session: the stored id still on screen would make the delete button
+		// target a conversation the user already left.
+		let endTurn: (sessionId: string) => void = () => {};
+		agent.startTask = () =>
+			new Promise<string>((resolve) => {
+				endTurn = resolve;
+			});
+		agent.currentSessionId = () => "new";
+		const starting = bridge.tasks.newTask({ text: "fresh question" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		bridge.onSessionIdAdopted("new");
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect((bridge.store.get().currentTaskItem as Record<string, unknown>)?.id).toBe("new");
+
+		endTurn("new");
+		await starting;
+	});
+
 	it("clears currentTaskItem when the task is cleared", async () => {
 		const { bridge, agent } = setup();
 		agent.sessions = [record("sess-current")];

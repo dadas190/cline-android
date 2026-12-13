@@ -270,6 +270,32 @@ describe("createAndroidAgent", () => {
 		expect(core.startInputs[0]).toMatchObject({ config: { providerId: "anthropic" }, prompt: "go" });
 	});
 
+	it("passes the bridge's session-adoption callback through to the adapter", async () => {
+		const deps = setup();
+		const { bridge } = bridgeOf(deps);
+		const core = new FakeCore();
+		const adopted: string[] = [];
+		// The turn's first envelope reveals the session while `start` is still in flight — the moment
+		// the adapter adopts the id. The boot layer's callback must reach it, or the session on screen
+		// would only be published when the turn ends (the delete button grayed out for the first turn).
+		const original = core.start.bind(core);
+		core.start = async (input: Parameters<typeof original>[0]) => {
+			const result = original(input);
+			core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+			return result;
+		};
+		const created = await createAndroidAgent({
+			newCore: async () => core,
+			bridge: { ...bridge, onSessionIdAdopted: (sessionId: string) => adopted.push(sessionId) },
+			executors: deps.executors,
+		});
+
+		await created.agent.startTask({ text: "go" });
+		expect(adopted).toEqual(["sess-1"]);
+
+		await created.dispose();
+	});
+
 	it("re-publishes normalized host events and detaches on dispose", async () => {
 		const deps = setup();
 		const { bridge, attached } = bridgeOf(deps);

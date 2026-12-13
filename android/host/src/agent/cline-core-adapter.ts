@@ -286,6 +286,21 @@ export interface ClineCoreAgentOptions {
 	 * cache those connects fill. It must not reject and must not hang — the caller treats a settled promise as permission.
 	 */
 	beforeStart?: () => Promise<void>;
+	/**
+	 * Called once per start at the moment this adapter learns which session the turn belongs to — from
+	 * the first envelope carrying a session id, which is mid-turn: `core.start` resolves only when the
+	 * turn ends. Covers every start flow that subscribes to envelopes (`startTask`, continuing a
+	 * conversation reopened from history, an edited-message rebuild, a mode-switch restart); events
+	 * from the conversation being retired are dropped before the adoption block, so this never names
+	 * one of those.
+	 *
+	 * The host uses it to publish the session on screen while the first reply is still streaming: the
+	 * webview's task header reads `currentTaskItem.id` to decide whether the delete button is
+	 * actionable, and the session's record is already in the store by then — the runtime persists it
+	 * at turn start — so a publish that waits for `core.start` to resolve leaves the button grayed out
+	 * for the whole first turn of a new chat.
+	 */
+	onSessionIdAdopted?: (sessionId: string) => void;
 	logger?: { warn(message: string): void };
 	/**
 	 * Maps a session end reason to the phase the UI should show. The SDK's `reason` is a free
@@ -1190,7 +1205,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// completion under a footer that already says Resume Task.
 					void Promise.resolve(core.abort(sessionId)).catch(() => undefined);
 				}
-
+				// Announce the adopted id so the host can publish it as the session on screen now, instead
+				// of when `core.start` resolves: the record is already in the session store (the runtime
+				// persists it at turn start), and a publish that waits for the turn to end leaves the task
+				// header's delete button grayed out for the whole first turn. Once per start — this block's
+				// `sessionId === null` gate keeps later events for the same session from reaching it.
+				options.onSessionIdAdopted?.(eventSessionId);
 			}
 		}
 		// Notices and the turn's terminal events mint or close rows of their own — compaction

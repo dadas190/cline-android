@@ -225,6 +225,14 @@ export interface AndroidAgentDeps {
 		 */
 		partialMessages?: { publish(rows: readonly HostClineMessage[]): number };
 		attachAgent(agent: AgentClient | null): void;
+		/**
+		 * The adapter learned which session the live turn belongs to — from its first envelope, mid-turn,
+		 * before `core.start` resolves. Boot treats this like any other session change, so
+		 * `currentTaskItem` follows the live session and the task header's delete button is actionable
+		 * during the first turn too. Optional: an agent built from a bridge without it simply keeps
+		 * publishing the item when the turn ends.
+		 */
+		onSessionIdAdopted?: (sessionId: string) => void;
 	};
 	executors: RemoteToolExecutors;
 	/**
@@ -287,6 +295,10 @@ export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<Androi
 		tracker: deps.bridge.tracker,
 		buildConfig: deps.buildConfig ?? defaultBuildConfig,
 		...(deps.beforeStart ? { beforeStart: deps.beforeStart } : {}),
+		// The session on screen, published as soon as the turn reveals it — not only when it ends. The
+		// boot layer treats it like any other session change, so the task header's delete button follows
+		// the new chat from its first event instead of staying grayed out for the whole first turn.
+		...(deps.bridge.onSessionIdAdopted ? { onSessionIdAdopted: deps.bridge.onSessionIdAdopted } : {}),
 		// A transcript refresh replaces the message list, so the adapter needs to know which rows
 		// the host appended (a pending approval, an answered question) and must keep.
 		interactions: deps.bridge.interactions,

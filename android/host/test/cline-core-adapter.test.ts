@@ -197,6 +197,63 @@ describe("createClineCoreAgent", () => {
 		await expect(agent.startTask({ text: "x" })).resolves.toBe("sess-1");
 	});
 
+	it("announces the session id it adopts from the first envelope, once per start", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const adopted: string[] = [];
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({}),
+			onSessionIdAdopted: (sessionId) => adopted.push(sessionId),
+		});
+		// The runtime's first envelopes reveal the session mid-turn — while `start` is still pending.
+		core.startDelayMs = 10;
+		core.duringStart = (emit) => {
+			emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+			// A second envelope for the session already adopted: the announcement is once per start.
+			emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		};
+
+		const starting = agent.startTask({ text: "x" });
+		// Let the adapter reach `core.start` (it awaits the warm-up hooks first): the announcement must
+		// land while the turn is still running — that is the point: the host publishes the session on
+		// screen (the task header's delete button reads `currentTaskItem.id`) before the reply lands,
+		// instead of waiting for `start` to resolve.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(adopted).toEqual(["sess-1"]);
+		await expect(starting).resolves.toBe("sess-1");
+	});
+
+	it("does not announce a session the start retired", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const adopted: string[] = [];
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker: new TurnTracker(store),
+			buildConfig: () => ({}),
+			onSessionIdAdopted: (sessionId) => adopted.push(sessionId),
+		});
+
+		// The first conversation ends with its id live…
+		await agent.startTask({ text: "first" });
+		// …and a second start retires it: its straggler events must not be announced — only the new
+		// session's id, or the host would publish the wrong task as the one on screen.
+		core.nextSessionId = "sess-2";
+		core.startDelayMs = 5;
+		core.duringStart = (emit) => {
+			emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+			emit({ type: "status", payload: { sessionId: "sess-2", status: "running" } });
+		};
+
+		const starting = agent.startTask({ text: "second" });
+		await expect(starting).resolves.toBe("sess-2");
+		expect(adopted).toEqual(["sess-2"]);
+	});
+
 	it("coalesces an event burst into one transcript read without dropping the last", async () => {
 		const { core, agent } = setup();
 		await agent.startTask({ text: "x" });
