@@ -514,6 +514,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 */
 	let turnInFlight = false;
 	/**
+	 * Set when the host itself starts or continues a turn (send, start, resume), cleared at every
+	 * turn boundary. A `status: running` envelope arriving without it is a turn nothing asked for —
+	 * the runtime draining a queued prompt, or a stray from a session the runtime kept around — and
+	 * is logged as such: believing one unconditionally puts Thinking… and the keep-alive over a
+	 * settled conversation, which is what a phantom "Working" notification after a finished turn is.
+	 */
+	let turnRequested = false;
+	/** When the last turn-boundary envelope (`status: idle` / `ended`) arrived; null until the first. */
+	let lastBoundaryAtMs: number | null = null;
+	/**
 	 * Whether the current turn ended with a final message (the completion tool), as read from the latest
 	 * projection (`ProjectedTranscript.completedThisTurn`).
 	 */
@@ -1177,6 +1187,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// The transcript is authoritative once the turn closes; drop the live rows so the
 				// final snapshot cannot carry a half-finished paragraph alongside the real one.
 				turnInFlight = false;
+				turnRequested = false;
+				lastBoundaryAtMs = Date.now();
 				partial.reset();
 				// A compaction divider still open when the session ends never got its terminal
 				// notice (the stop aborted it); close it the way the desktop's `done` handler does.
@@ -1197,6 +1209,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// The boundary an interactive turn closes on. Whatever a caller was waiting for,
 					// it is owed no more.
 					turnInFlight = false;
+					turnRequested = false;
+					lastBoundaryAtMs = Date.now();
 					partial.reset();
 					// The interactive-session twin of the `ended` guard above: a compaction aborted
 					// mid-flight surfaces here as the turn boundary instead of as a session end.
@@ -1211,6 +1225,17 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 						// Thinking… and Cancel back over work the user already stopped.
 						scheduleRefresh();
 						return;
+					}
+					if (!turnRequested && lastBoundaryAtMs !== null) {
+						// A turn status for a turn the host did not request: a drained queued prompt (the
+						// runtime starts it itself when the previous turn ends) or a stray envelope from a
+						// session the runtime kept alive. Log what arrived and against what — the gap since
+						// the boundary is what tells a drain (milliseconds) from a stray (minutes).
+						warn(
+							`[host-bridge] status '${status}' for session ${sessionId ?? "?"} with no turn ` +
+								`requested (phase '${tracker.current() ?? "?"}', turnInFlight=${turnInFlight}, ` +
+								`${Date.now() - lastBoundaryAtMs}ms since the last boundary)`,
+						);
 					}
 					turnInFlight = true;
 
@@ -1446,6 +1471,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		echoRow: boolean = true,
 	): Promise<void> => {
 		turnInFlight = true;
+		turnRequested = true;
 		// Anything the user sends from here on is a new turn: the previous one's final message and any
 		// cancel that preceded it stop governing what the footer says.
 		completionSeenThisTurn = false;
@@ -1583,6 +1609,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// `core.start` resolves when the turn ends, so the boundary is owed from here on — including
 			// for a session that never emits one because it was stopped instead of finished.
 			turnInFlight = true;
+			turnRequested = true;
 			unsubscribe ??= core.subscribe(handleEnvelope);
 			const started = await core
 				.start({
@@ -1757,6 +1784,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// turn starts right below, and a refresh in between must not crown the prefix's last
 			// answer as the conversation's final message.
 			turnInFlight = true;
+			turnRequested = true;
 
 			// The edited row goes on screen *before* the new session starts, not after: the window
 			// between the fence and `sendFollowUp` is exactly as long as retire, read and start, and
@@ -2060,6 +2088,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			await Promise.resolve(core.stop(id));
 			// A stopped session reports no boundary of its own, and nothing is owed after it.
 			turnInFlight = false;
+			turnRequested = false;
 			sessionId = null;
 			partial.reset();
 			completionSeenThisTurn = false;
@@ -2186,6 +2215,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// leave a phantom turn in flight. The desktop's `onAutoContinueFailed` does the
 					// same for a hand-off that never happened.
 					turnInFlight = false;
+					turnRequested = false;
 					tracker.turnFailed();
 					warn(
 						`[host-bridge] the auto-continue send after the mode switch failed: ${

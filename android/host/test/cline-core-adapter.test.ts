@@ -462,6 +462,30 @@ describe("createClineCoreAgent", () => {
 	});
 
 
+	it("does not log a status for a turn the host itself started", async () => {
+		const { core, agent, store, warnings } = setup();
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await agent.flush();
+
+		expect(warnings.some((w) => w.includes("no turn requested"))).toBe(false);
+		expect(store.get().turnState).toMatchObject({ phase: "streaming" });
+	});
+
+	it("names a turn status that arrives with no turn requested, and follows it", async () => {
+		const { core, agent, store, warnings } = setup();
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		// The boundary of the turn that just ended, then a status for a turn nothing asked for: a
+		// drained queued prompt or a stray envelope from a session the runtime kept around. It is
+		// still followed (the runtime's word governs), but named in the log — this is what puts a
+		// phantom "Working" row over a settled chat.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "streaming" });
+		expect(warnings.some((w) => w.includes("no turn requested"))).toBe(true);
+	});
 	it("does not let a status flip steal a pending approval", async () => {
 		const { core, store, tracker, agent } = setup();
 		core.duringStart = (emit) => {
