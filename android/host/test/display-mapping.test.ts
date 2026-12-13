@@ -55,6 +55,53 @@ describe("projectDisplayMessages", () => {
 		expect(messages.map((m) => m.type)).toEqual(["say", "say", "say"]);
 	});
 
+	it("renders a terminal error message as an error row, never as a text reply", () => {
+		// The runtime appends a failed provider request as a display-only assistant message carrying
+		// `metadata.displayRole === "error"` (`recordTerminalError`). It is the turn's failure notice, not
+		// a reply: projecting it as `text` is what let the caller's completion-retag crown it as a
+		// "Completed" answer — the "API error rendered as an assistant reply" bug.
+		const { messages, erroredThisTurn } = projectDisplayMessages(
+			[
+				entry("user", "build a parser"),
+				entry("assistant", "SocketException: Software caused connection abort", {
+					id: "error_1",
+					metadata: { displayOnly: true, displayRole: "error" },
+				}),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "error"]);
+		expect(messages[1]?.text).toBe("SocketException: Software caused connection abort");
+		expect(erroredThisTurn).toBe(true);
+	});
+
+	it("reports erroredThisTurn false for a turn with no terminal error", () => {
+		const { erroredThisTurn } = projectDisplayMessages(
+			[entry("user", "build a parser"), entry("assistant", "done")],
+			opts,
+		);
+		expect(erroredThisTurn).toBe(false);
+	});
+
+	it("does not let an earlier turn's error mark a later, healthy turn", () => {
+		const { erroredThisTurn, messages } = projectDisplayMessages(
+			[
+				entry("user", "first"),
+				entry("assistant", "it failed", {
+					id: "error_1",
+					metadata: { displayOnly: true, displayRole: "error" },
+				}),
+				entry("user", "second"),
+				entry("assistant", "it worked"),
+			],
+			opts,
+		);
+		expect(erroredThisTurn).toBe(false);
+		// The earlier error row is still there — it just does not govern the current turn.
+		expect(messages.map((m) => m.say)).toEqual(["task", "error", "user_feedback", "text"]);
+	});
+
 	it("keeps compaction working-context messages out of the transcript rows", () => {
 		// The runtime persists the folded or summarized history as system-inserted messages —
 		// `kind: "compaction"` (basic) / `"compaction_summary"` (agentic), both with

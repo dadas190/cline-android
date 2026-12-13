@@ -283,6 +283,14 @@ export interface ProjectedTranscript {
 	 * `apps/vscode/src/sdk/message-translator.ts`).
 	 */
 	completedThisTurn: boolean;
+	/**
+	 * Whether the conversation's last turn ended on a terminal error — the runtime's
+	 * `displayRole: "error"` message (a failed provider request, a fatal runtime error) — rather than
+	 * the completion tool or a plain stop. Reset by every user row, like `completedThisTurn`. Drives
+	 * the footer's `error` phase (the Retry affordance) and keeps the completion-retag from crowning an
+	 * error row as a finished answer.
+	 */
+	erroredThisTurn: boolean;
 	nextSeq: number;
 
 }
@@ -598,6 +606,11 @@ export function projectDisplayMessages(
 	 * completion three turns ago cannot make the current turn look finished.
 	 */
 	let completionInFinalTurn = false;
+	/**
+	 * Did the turn after the last user message end on a terminal error message? Reset by every user row,
+	 * like `completionInFinalTurn`, so an error two turns ago cannot mark a later, healthy turn.
+	 */
+	let erroredInFinalTurn = false;
 
 
 	/** Stamps identity (`ts`) plus freshness (`seq`, `epoch`) the webview merges on. */
@@ -705,6 +718,26 @@ export function projectDisplayMessages(
 		}
 
 		const blocks = readBlocks(source.content);
+
+		// Terminal turn error: the runtime appends these as display-only assistant messages carrying
+		// `metadata.displayRole === "error"` (`recordTerminalError` in the SDK's session orchestrator) —
+		// a failed provider request, a fatal runtime error. They are the turn's failure notice, not a
+		// reply, so they get an error row and nothing else: emitting them as `text` would let the
+		// caller's completion-retag (which only crowns `text` rows) crown the error as a "Completed"
+		// answer, which is exactly the "API error rendered as an assistant reply" bug. `displayOnly`
+		// also keeps them out of the model's context, so this row is purely for the user.
+		if (sourceMetadata?.displayRole === "error") {
+			erroredInFinalTurn = true;
+			const errorText = blocks
+				.map((block) => (block.type === "text" ? (block.text ?? "") : ""))
+				.join("\n")
+				.trim();
+			if (errorText.length > 0) {
+				emit((ts) => ({ ts, type: "say", say: "error", text: errorText }), "error");
+			}
+			continue;
+		}
+
 		// Collected once, before the walk: `flushText` can run before the walk reaches an image or
 		// file block (text first, attachments after), and the user row still has to carry them.
 		const attachments = role === "user" ? readUserAttachments(blocks) : { images: [], files: [] };
@@ -732,6 +765,7 @@ export function projectDisplayMessages(
 			taskRowEmitted = true;
 			// A new turn starts here: whatever the previous one ended with is no longer current.
 			completionInFinalTurn = false;
+			erroredInFinalTurn = false;
 			emit((ts) => ({
 				ts,
 				type: "say",
@@ -879,5 +913,11 @@ export function projectDisplayMessages(
 		}
 	}
 
-	return { messages, unrenderedToolResults, completedThisTurn: completionInFinalTurn, nextSeq: seq };
+	return {
+		messages,
+		unrenderedToolResults,
+		completedThisTurn: completionInFinalTurn,
+		erroredThisTurn: erroredInFinalTurn,
+		nextSeq: seq,
+	};
 }
