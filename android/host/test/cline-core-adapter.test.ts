@@ -377,6 +377,54 @@ describe("createClineCoreAgent", () => {
 		expect(store.get().turnState).toMatchObject({ phase: "idle" });
 	});
 
+	it("settles a turn that ended on a terminal error onto Retry, not Completed", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		// The runtime appends the failure as a display-only `displayRole: "error"` message and flips the
+		// interactive session idle — the turn boundary. The error is the turn's last word.
+		core.transcript = [
+			{ message: { role: "user", content: "do the thing", id: "u1" } },
+			{
+				message: {
+					role: "assistant",
+					content: "SocketException: Software caused connection abort",
+					id: "error_1",
+					metadata: { displayOnly: true, displayRole: "error" },
+				},
+			},
+		];
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+
+		// The footer offers Retry (phase `error`) — not Start New Task (completed) or nothing (idle). This
+		// is what makes the webview render the `api_req_failed` Retry button.
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+		// The failure renders as an error row and is never crowned as a completion_result — the exact
+		// "API error rendered as an assistant reply" bug this prevents.
+		const messages = store.get().clineMessages as Array<{ say: string; text?: string }>;
+		expect(messages.some((m) => m.say === "error" && (m.text ?? "").includes("connection abort"))).toBe(true);
+		expect(messages.some((m) => m.say === "completion_result")).toBe(false);
+	});
+
+	it("re-sends the last prompt when Retry arrives with no text", async () => {
+		const { core, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+		core.sent.length = 0;
+
+		// The error row's Retry button sends a bare confirmation: empty text, no attachments.
+		await agent.sendInput("sess-1", "");
+
+		// `core.send` rejects an empty prompt, so the retry re-sends what the user last submitted instead
+		// of throwing and leaving Retry dead.
+		expect(core.sent).toEqual([{ sessionId: "sess-1", prompt: "do the thing" }]);
+	});
+
+	it("throws a clear error when Retry has nothing to resend", async () => {
+		const { agent } = setup();
+		// No task was ever started, so there is no remembered prompt to retry.
+		await expect(agent.sendInput("sess-1", "")).rejects.toThrow(/no earlier message/i);
+	});
+
 	it("settles a completion-tool turn whose row landed after the last read", async () => {
 		const { core, store, agent } = setup();
 		// The production shape of the race: the turn starts from a transcript with no completion row,
@@ -1648,6 +1696,54 @@ describe("the partial-message channel", () => {
 
 		const rows = store.get().clineMessages as Array<{ text?: string; partial?: boolean }>;
 		expect(rows.some((row) => row.text === "Streaming" && row.partial === true)).toBe(true);
+	});
+
+	it("ships the finished paragraph down the channel at close, even when the coalescing window never fired", async () => {
+		const published: HostClineMessage[][] = [];
+		const { core, agent } = streamSetup({
+			publishPartial: (rows) => {
+				published.push([...rows]);
+				return 1;
+			},
+		});
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Hel" }));
+		// No tick in between: the coalescing window never fires, so the only frame that can carry this
+		// paragraph is the one at close. A question card patched at the end of the message would
+		// otherwise land above it — the webview pins a row where it first arrives and never moves it.
+		core.emit(contentStart({ type: "content_end", contentType: "text", text: "Hello there" }));
+
+		expect(published).toHaveLength(1);
+		expect(published[0]?.[0]).toMatchObject({ say: "text", text: "Hello there", partial: false });
+	});
+
+	it("carries the finished paragraph in the snapshot when nothing is subscribed", async () => {
+		const { core, store, agent } = streamSetup({ publishPartial: () => 0 });
+		await agent.startTask({ text: "go" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Hel" }));
+		core.emit(contentStart({ type: "content_end", contentType: "text", text: "Hello there" }));
+
+		const rows = store.get().clineMessages as Array<{ text?: string; partial?: boolean }>;
+		expect(rows.some((row) => row.text === "Hello there" && row.partial === false)).toBe(true);
+	});
+
+	it("does not carry a second copy when the transcript already holds the paragraph", async () => {
+		// The projection's own copy merges with the streamed row by `ts` at the next refresh; a second
+		// copy on screen could never be removed, because the webview never truncates one.
+		const { core, store, agent } = streamSetup({
+			publishPartial: () => 0,
+			transcript: [entry("user", "go"), entry("assistant", "Hello there")],
+		});
+		await agent.startTask({ text: "go" });
+		await agent.flush();
+
+		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Hel" }));
+		core.emit(contentStart({ type: "content_end", contentType: "text", text: "Hello there" }));
+
+		const rows = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "text");
+		expect(rows).toHaveLength(1);
 	});
 });
 

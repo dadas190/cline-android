@@ -26,6 +26,15 @@ export interface PartialStreamDeps {
 	nextTs(): number;
 	/** Ship a snapshot. Called at most once per `coalesceMs` while deltas stream in. */
 	onUpdate(): void;
+	/**
+	 * A block that just closed, once, as a complete row (`partial: false`) under the id it streamed
+	 * under. The last coalesced frame is only a prefix of the paragraph, and dropping the row at close
+	 * would leave that prefix on screen until the deferred transcript refresh commits the authoritative
+	 * copy — long enough for a prompt row patched in between to land above it, and the webview pins a
+	 * row where it first arrives and never moves it. The runtime ships it down the partial channel (or
+	 * the snapshot path when nobody is subscribed) before anything else can follow.
+	 */
+	onFinal?: (row: HostClineMessage) => void;
 	/** Defaults to 80ms: smooth enough to read as typing, cheap enough for Javet. */
 	coalesceMs?: number;
 }
@@ -55,13 +64,35 @@ export class PartialStream {
 	/**
 	 * The block finished. The row is dropped rather than finalized: the next transcript read
 	 * produces the authoritative row for it, and keeping both would show the same paragraph twice.
+	 *
+	 * The completed paragraph goes out once on its way out the door, though: the screen only holds
+	 * what was published, and the last coalesced frame is a prefix. Shipping the finished row here —
+	 * synchronously, at its own id — is what keeps the paragraph whole and in place ahead of anything
+	 * published next (a tool call that turns into an approval or question card).
 	 */
 	end(kind: StreamKind, finalText?: string): void {
 		if (typeof finalText === "string") {
 			this.buffer.set(kind, finalText);
 		}
+		const text = this.buffer.get(kind) ?? "";
+		const say = SAY_FOR_KIND[kind];
+		const row = this.rows.find((candidate) => candidate.say === say);
 		this.drop(kind);
+		// What is still live goes out first: the flush re-serializes the snapshot from the rows that
+		// remain, so shipping the finished row after it makes this row the last word at close — a
+		// snapshot published between the two would carry everything except the paragraph that just
+		// finished, and the next thing patched after that would land above it.
 		this.flushNow();
+		if (text.length > 0) {
+			// A block can close before its first coalesced frame ever fired (a fast reply, or a
+			// provider that writes the whole paragraph in one part): mint the id then, so the finished
+			// paragraph still reaches the screen under an id the transcript's copy can adopt.
+			this.deps.onFinal?.(
+				row !== undefined
+					? { ...row, text, partial: false }
+					: { ts: this.deps.nextTs(), type: "say", say, text, partial: false },
+			);
+		}
 	}
 
 	/** Rows currently streaming, in the order their kinds first appeared. */

@@ -54,6 +54,14 @@ export interface AskCoordinatorDeps {
 	 * construction: the profile can change between turns, and a stale root would shorten nothing.
 	 */
 	getCwd?: () => string | undefined;
+	/**
+	 * Ship live streamed rows down the wire before an ask row is patched into the store. The webview
+	 * pins a row where it first arrives and never moves it, so a card that reached the screen before
+	 * a streamed row would keep that row below it for the conversation. The runtime that owns the
+	 * partial stream supplies this; the agent adapter also attaches its own via `attachStreamFlush`,
+	 * since it is built after the coordinator.
+	 */
+	flushStream?: () => void;
 }
 
 type Pending =
@@ -118,8 +126,21 @@ export class AskCoordinator {
 	 * why, so an extra row would be a third copy of one sentence.
 	 */
 	private readonly deniedCalls = new Set<string>();
+	/** The runtime's partial-stream flush, from deps or attached later by the agent adapter. */
+	private streamFlush: (() => void) | undefined;
 
-	constructor(private readonly deps: AskCoordinatorDeps) {}
+	constructor(private readonly deps: AskCoordinatorDeps) {
+		this.streamFlush = deps.flushStream;
+	}
+
+	/**
+	 * Take the runtime's partial-stream flush. The stream lives in the agent adapter, which is built
+	 * after this coordinator, so it attaches itself rather than being injected at construction — the
+	 * same late binding `TurnTracker.onPhase` uses.
+	 */
+	attachStreamFlush(flush: () => void): void {
+		this.streamFlush = flush;
+	}
 
 	/** Rows the host owns; the adapter appends these after the projected transcript. */
 	hostRows(): readonly HostClineMessage[] {
@@ -408,6 +429,9 @@ export class AskCoordinator {
 
 	/** Publish the ask row together with its phase as a single webview snapshot. */
 	private publish(message: HostClineMessage, phase: "awaiting_approval" | "awaiting_followup"): void {
+		// Before the card, never after: a streamed row that first arrives after the card is pinned
+		// below it for the conversation, because the webview never moves a placed row.
+		this.streamFlush?.();
 		const turnState = this.deps.tracker.plan(phase, message.ts);
 		this.rows.push(message);
 		this.deps.store.patch({ clineMessages: [...this.messages(), message], turnState });

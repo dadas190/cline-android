@@ -321,6 +321,11 @@ export interface ClineCoreAgentOptions {
 		claimRetiredRow?(toolCallId: string): number | undefined;
 		/** The user pressed Reject on this call. */
 		wasDenied?(toolCallId: string): boolean;
+		/**
+		 * Receive the partial-stream flush. The adapter owns the live streamed rows; the coordinator
+		 * calls this before patching an ask row so the card never lands above them.
+		 */
+		attachStreamFlush?(flush: () => void): void;
 	};
 	/** Coalescing window for streaming snapshots; tests shrink or widen it. */
 	streamCoalesceMs?: number;
@@ -514,6 +519,18 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 */
 	let completionSeenThisTurn = false;
 	/**
+	 * Whether the current turn ended on a terminal error message (`ProjectedTranscript.erroredThisTurn`),
+	 * as read from the latest projection. Settles the footer on `error` — the Retry affordance — instead of
+	 * `completed`/`idle`, and keeps the completion-retag from crowning the error text as a finished answer.
+	 */
+	let erroredThisTurn = false;
+	/**
+	 * The last message the user actually submitted, for the error row's Retry. The core's public API has no
+	 * "continue the failed run" call — `send` requires a non-empty prompt — so a bare Retry re-sends this
+	 * rather than throwing on an empty prompt. Cleared with the conversation it belongs to.
+	 */
+	let lastUserPrompt: { text: string; images?: string[]; files?: string[] } | null = null;
+	/**
 	 * The user pressed Cancel, and nothing has started work since.
 	 *
 	 * A cancelled turn keeps talking for a moment: the runtime drains it and republishes `running`, then
@@ -671,7 +688,37 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				store.patch({ clineMessages: composeMessages(lastProjected) });
 			}
 		},
+		onFinal: (row) => {
+			// Remember the finished paragraph under the id it streamed under: the transcript's
+			// authoritative copy adopts that id instead of minting a second row for the same text,
+			// and a later correction carries the whole paragraph instead of the last prefix.
+			rememberStreamed([row]);
+			if (publishStreamingRows([row])) {
+				return;
+			}
+			// Nobody subscribed: the snapshot path carries it. A transcript that already holds the
+			// paragraph merges with the streamed row by `ts` at the next refresh, and a second copy
+			// on screen could never be removed (the webview never truncates), so only carry it when
+			// the projection has nothing to replace it with yet.
+			const tail = lastProjected[lastProjected.length - 1];
+			const carried =
+				tail !== undefined &&
+				tail.type === "say" &&
+				tail.say === row.say &&
+				isSameParagraph(tail.text, row.text);
+			if (!carried) {
+				store.patch({ clineMessages: composeMessages(lastProjected, [row]) });
+			}
+		},
 		...(options.streamCoalesceMs !== undefined ? { coalesceMs: options.streamCoalesceMs } : {}),
+	});
+	// The prompt coordinator must not patch a card past rows that are still streaming: flush them
+	// first, so everything on screen when a question or approval is asked stays above it. The webview
+	// pins a row where it first arrives and never moves it, so an inverted order is permanent.
+	options.interactions?.attachStreamFlush?.(() => {
+		if (partial.current().length > 0) {
+			partial.flushNow();
+		}
 	});
 
 	/**
@@ -691,8 +738,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		retired: boolean;
 	}> = [];
 
-	const rememberStreamed = (): void => {
-		for (const row of partial.current()) {
+	const rememberStreamed = (rows: readonly HostClineMessage[] = partial.current()): void => {
+		for (const row of rows) {
 			const existing = streamedRows.find((seen) => seen.ts === row.ts);
 			if (existing) {
 				existing.text = String(row.text ?? "");
@@ -792,8 +839,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * A partial text row and a projected text row are the same paragraph at different ages — display
 	 * messages can already carry it while deltas are still arriving. The longer one wins, so the
 	 * paragraph never shows up twice and never shortens mid-stream. Host rows (a pending approval, an
-	 * answered question) go last: nothing else can be appended while one is outstanding, because the
-	 * agent loop is blocked waiting for the answer.
+	 * answered question) go last, and the webview's first-arrival ordering makes that ordering matter:
+	 * a streamed row that first arrived after a card would be pinned below it for the conversation. So
+	 * nothing does — a finished block ships its completed row the moment it closes
+	 * (`PartialStream.end`), and the coordinator flushes live rows before patching a card.
 	 */
 	const composeMessages = (
 		projected: readonly HostClineMessage[],
@@ -1006,6 +1055,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// here rather than guessed from events — and before any early return below, or a quiet turn would
 		// report whatever the previous one ended with.
 		completionSeenThisTurn = projected.completedThisTurn;
+		// The turn's failure notice, read off the same projection: a terminal error is a property of the
+		// transcript (the runtime's `displayRole: "error"` message), so it is settled here rather than from
+		// the event that announced it. See `settleTurnEnd` and the retag gate below.
+		erroredThisTurn = projected.erroredThisTurn;
 		// A turn that has not persisted anything yet reads back empty — display messages land at
 
 		// `iteration_end`. Overwriting with nothing would erase the prompt row this adapter put on screen at
@@ -1023,7 +1076,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// completion row — the same inference desktop's `done` handler makes, and the only way an ordinary reply
 		// gets the "Completed" box. Gated on the turn being genuinely over: mid-stream, blocked on an ask,
 		// cancelled, or ended by the completion tool (which already rendered its own box) must not promote.
-		if (turnEndedQuietly()) {
+		// A turn that ended on a terminal error must never promote either — its last row is the failure notice,
+		// and crowning it is exactly the "API error rendered as a Completed reply" bug.
+		if (turnEndedQuietly() && !erroredThisTurn) {
 			const finalTs = turnFinalTextTs(composed);
 			if (finalTs !== undefined && finalTs !== promotedFinalTsThisTurn) {
 				const say = turnFinalSay(store.get().mode);
@@ -1091,7 +1146,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		}
 		// A boundary can settle twice — the envelope's own read and a send's post-await safety net — and
 		// a second settle on unchanged evidence must not churn `seq` or re-fire the phase listener.
-		const next: TurnPhase = completionSeenThisTurn ? "completed" : "idle";
+		// A terminal error outranks both: the turn did finish, but on a failure notice, so the footer offers
+		// Retry rather than Start New Task (completed) or nothing (idle). Mirrors desktop, whose turn-state
+		// coordinator lands a seen terminal error on `error` (`wasErrorSeen` -> the `api_req_failed` footer).
+		const next: TurnPhase = erroredThisTurn ? "error" : completionSeenThisTurn ? "completed" : "idle";
 		if (tracker.current() === next) {
 			return;
 		}
@@ -1391,6 +1449,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// Anything the user sends from here on is a new turn: the previous one's final message and any
 		// cancel that preceded it stop governing what the footer says.
 		completionSeenThisTurn = false;
+		erroredThisTurn = false;
+		// Remember what the user typed so a later bare Retry can re-send it (see `sendInput`). Only a real,
+		// echoed submission counts: the auto-continuation's canned prompt is not the user's, and re-sending
+		// it would answer a retry with something they never said.
+		if (echoRow && text.trim().length > 0) {
+			lastUserPrompt = { text, images: attachments?.images, files: attachments?.files };
+		}
 
 		awaitingResume = false;
 		// A fresh turn looks for its own final row; the last one's box stays where it is.
@@ -1473,6 +1538,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			forgetTranscript();
 			partial.reset();
 			completionSeenThisTurn = false;
+			erroredThisTurn = false;
+			// The opening prompt is what a Retry on this conversation re-sends, so remember it with its
+			// attachments (see `lastUserPrompt` / `sendInput`).
+			lastUserPrompt = {
+				text: input.text,
+				...(input.images?.length ? { images: input.images } : {}),
+				...(input.files?.length ? { files: input.files } : {}),
+			};
 			awaitingResume = false;
 
 			// Put the prompt on screen now, the way the desktop does. Until the transcript's first read there
@@ -1870,6 +1943,24 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			text: string,
 			attachments?: { images?: string[]; files?: string[] },
 		): Promise<void> {
+			const hasText = typeof text === "string" && text.trim().length > 0;
+			const hasAttachments = (attachments?.images?.length ?? 0) > 0 || (attachments?.files?.length ?? 0) > 0;
+			// A confirmation carrying neither text nor attachments is the error row's Retry button: the
+			// webview sends `yesButtonClicked` with nothing else (`useMessageHandlers.ts`'s `retry` case).
+			// The core's public API has no "continue the failed run" call — `send` rejects an empty prompt —
+			// so the retry re-sends the last message the user actually submitted. Without this the empty
+			// prompt throws and Retry silently does nothing.
+			if (!hasText && !hasAttachments) {
+				const retry = lastUserPrompt;
+				if (retry) {
+					await sendFollowUp(id, retry.text, {
+						...(retry.images?.length ? { images: retry.images } : {}),
+						...(retry.files?.length ? { files: retry.files } : {}),
+					});
+					return;
+				}
+				throw new Error("Cannot retry: there is no earlier message to resend");
+			}
 			await sendFollowUp(id, text, attachments);
 		},
 
@@ -1972,6 +2063,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			sessionId = null;
 			partial.reset();
 			completionSeenThisTurn = false;
+			erroredThisTurn = false;
+			lastUserPrompt = null;
 
 			awaitingResume = false;
 			pendingStartAbort = false;
@@ -2152,7 +2245,11 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// whose last turn already carries a completion-tool row gets no second box.
 			finalRowRetags = new Map();
 			promotedFinalTsThisTurn = undefined;
-			if (!projected.completedThisTurn) {
+			erroredThisTurn = projected.erroredThisTurn;
+			// A stored conversation that ended on a terminal error keeps its error row exactly as it is:
+			// crowning its last text row would misrepresent a failure as a finished answer — the same rule
+			// `doRefresh` applies to a live turn.
+			if (!projected.completedThisTurn && !projected.erroredThisTurn) {
 				const storedFinalTs = turnFinalTextTs(projected.messages);
 				if (storedFinalTs !== undefined) {
 					promotedFinalTsThisTurn = storedFinalTs;

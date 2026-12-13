@@ -567,3 +567,36 @@ describe("AskCoordinator: a question the runtime abandoned", () => {
 		expect(answered).toBe("the second one");
 	});
 });
+
+describe("AskCoordinator: prompt ordering", () => {
+	it("flushes live streamed rows before the card reaches the store", () => {
+		// The webview pins a row where it first arrives and never moves it, so a card that reached the
+		// screen before a streamed row would keep that row below it for the conversation. The flush
+		// ships what is still streaming first; the stand-in below patches a row the way that flush
+		// would, and it has to land ahead of the ask row.
+		const { store, coordinator } = setup();
+		const flushed: number[] = [];
+		coordinator.attachStreamFlush(() => {
+			flushed.push(1);
+			store.patch({
+				clineMessages: [
+					...(store.get().clineMessages as HostClineMessage[]),
+					{ ts: 5, type: "say", say: "text", text: "still streaming", partial: true },
+				],
+			});
+		});
+
+		void coordinator.askQuestion("what does the persistent notification actually say?");
+
+		const rows = store.get().clineMessages as HostClineMessage[];
+		expect(rows.map((row) => (row.type === "ask" ? "ask" : row.say))).toEqual(["text", "ask"]);
+		expect(flushed).toHaveLength(1);
+	});
+
+	it("asks without a flush attached, so a host with no partial stream still prompts", () => {
+		const { coordinator, messages } = setup();
+		void coordinator.askQuestion("which file?");
+
+		expect(messages().some((row) => row.ask === "followup")).toBe(true);
+	});
+});
