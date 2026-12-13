@@ -88,6 +88,19 @@ class ClineHostEngine(private val context: Context) {
 		// long because a live streaming completion can go quiet between chunks.
 		private const val HTTP_CONNECT_TIMEOUT_MS = 10_000
 		private const val HTTP_READ_TIMEOUT_MS = 180_000
+		/**
+		 * Read timeout for a long-lived stream (`"stream": true`): how long one `read()` may block before the socket is
+		 * treated as dead. This was unbounded (`0`), which is right for an MCP SSE channel sitting idle between
+		 * server-initiated messages — but it is also what lets a *provider completion* whose socket half-opens mid-stream
+		 * (NAT expiry, a cell handoff) park its read forever. The turn then never ends, never reports a terminal phase,
+		 * and [ClineForegroundService] keeps the "Working" notification up for a task that is already dead; the parked
+		 * thread is one of the four [HTTP_MAX_STREAMS] slots, so a few of those wedge MCP too. Bounding the idle closes
+		 * the hole: a stall surfaces as a `SocketTimeoutException`, which fails the request loudly (the turn lands on
+		 * Retry) instead of hanging. It stays far above the 180 s that once killed idle MCP channels, and an MCP server
+		 * quiet for longer than this should be run with keepalives (`--keepalive-ms`), which reset the timer every few
+		 * seconds — the same bytes a healthy completion is always sending.
+		 */
+		private const val HTTP_STREAM_READ_TIMEOUT_MS = 10 * 60_000
 		private const val HTTP_CHUNK_BYTES = 16 * 1024
 		/** How often a paused read loop re-checks its flags — resume latency only, never load. */
 		private const val HTTP_PAUSE_POLL_MS = 25L
@@ -529,7 +542,10 @@ class ClineHostEngine(private val context: Context) {
 				connection = opened
 				opened.requestMethod = method
 				opened.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-				opened.readTimeout = if (longLived) 0 else HTTP_READ_TIMEOUT_MS
+				// A stream is idle by design between chunks/messages, so it gets a far longer idle bound than an ordinary
+				// response — but still a finite one, so a half-open socket fails the turn loudly instead of parking its
+				// reader (and its "Working" notification) forever. See HTTP_STREAM_READ_TIMEOUT_MS.
+				opened.readTimeout = if (longLived) HTTP_STREAM_READ_TIMEOUT_MS else HTTP_READ_TIMEOUT_MS
 				if (longLived) {
 					streamingHttp.add(id)
 					Log.i(TAG, "http $id is a long-lived stream (${streamingHttp.size} open)")

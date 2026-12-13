@@ -238,9 +238,10 @@ under 0700 and sdcardfs/FUSE has no FIFO support. *An SSH execution target* (`Re
 declined for the same reason — connecting uploads a helper binary into `~/.cline/remote` on someone else's machine.
 
 http(s) servers are unchanged: `sse` and `streamableHttp` go through the same HTTP bridge as provider traffic, where a response
-accepted as `text/event-stream` is marked `"stream": true` so Kotlin reads with **no** read timeout (an idle SSE channel between
-server-initiated messages is normal, and the 180 s default was killing it), capped at 4 concurrent (`HTTP_MAX_STREAMS`) because
-each parks a thread forever. Someone who would rather keep a server on a laptop can still wrap it there — `npx -y supergateway
+accepted as `text/event-stream` is marked `"stream": true` so Kotlin reads with a long but **finite** read timeout (an idle SSE channel between
+server-initiated messages is normal, and the 180 s default was killing it — but leaving it unbounded let a half-open provider socket park a turn
+forever, so the stream idle bound sits well above 180 s and still expires), capped at 4 concurrent (`HTTP_MAX_STREAMS`) because
+each parks a thread while idle. Someone who would rather keep a server on a laptop can still wrap it there — `npx -y supergateway
 --stdio "npx -y <server>" --outputTransport streamableHttp --port 9321` — and reach it as `http://10.0.2.2:9321/mcp` from an
 emulator, or over USB with `adb reverse tcp:9321 tcp:9321` then `http://127.0.0.1:9321/mcp`.
 
@@ -372,7 +373,7 @@ a string, which is why no amount of provider testing surfaced it.
 
 SSE inverts the shape of the connection — the GET *is* the channel, it stays open for the whole session, and POSTs carry no reply
 body — so it puts a different demand on the bridge than a request that answers and closes. Nothing in the app changed for it:
-`Accept: text/event-stream` already selects long-lived mode (no read timeout, one parked thread per session, cap of four). Which is
+`Accept: text/event-stream` already selects long-lived mode (a long but finite read timeout, one parked thread per session, cap of four). Which is
 precisely why it was worth running rather than assuming. Point the same fixture at `{"type":"sse","url":"http://127.0.0.1:9321/sse"}`:
 
 - **Handshake.** `GET /sse` logged by the app as a long-lived stream → 200 → `event: endpoint`; then `initialize`,
