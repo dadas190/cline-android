@@ -703,13 +703,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// authoritative copy adopts that id instead of minting a second row for the same text,
 			// and a later correction carries the whole paragraph instead of the last prefix.
 			rememberStreamed([row]);
-			if (publishStreamingRows([row])) {
-				return;
-			}
-			// Nobody subscribed: the snapshot path carries it. A transcript that already holds the
-			// paragraph merges with the streamed row by `ts` at the next refresh, and a second copy
-			// on screen could never be removed (the webview never truncates), so only carry it when
-			// the projection has nothing to replace it with yet.
+			// Through the store, not the partial channel: a channel frame is buffered behind the
+			// webview's own flush window, so a question or approval card patched inside that window
+			// would pin above the paragraph — the webview never moves a placed row. A state patch
+			// shares the store's total order with everything patched after it, so the finished
+			// paragraph is on screen, at its own id, before any card can follow. The seq rides along
+			// so the row wins the reducer's merge over the partial prefix frames already pinned.
+			// A transcript that already holds the paragraph merges with the streamed row by `ts` at
+			// the next refresh, and a second copy on screen could never be removed (the webview never
+			// truncates), so only carry it when the projection has nothing to replace it with yet.
 			const tail = lastProjected[lastProjected.length - 1];
 			const carried =
 				tail !== undefined &&
@@ -717,7 +719,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				tail.say === row.say &&
 				isSameParagraph(tail.text, row.text);
 			if (!carried) {
-				store.patch({ clineMessages: composeMessages(lastProjected, [row]) });
+				store.patch({ clineMessages: composeMessages(lastProjected, [{ ...row, seq: (seq += 1) }]) });
 			}
 		},
 		...(options.streamCoalesceMs !== undefined ? { coalesceMs: options.streamCoalesceMs } : {}),

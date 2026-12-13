@@ -31,8 +31,9 @@ export interface PartialStreamDeps {
 	 * under. The last coalesced frame is only a prefix of the paragraph, and dropping the row at close
 	 * would leave that prefix on screen until the deferred transcript refresh commits the authoritative
 	 * copy — long enough for a prompt row patched in between to land above it, and the webview pins a
-	 * row where it first arrives and never moves it. The runtime ships it down the partial channel (or
-	 * the snapshot path when nobody is subscribed) before anything else can follow.
+	 * row where it first arrives and never moves it. The host ships it through the state snapshot — the
+	 * same channel a card arrives on — so its pinning order against anything patched after it cannot be
+	 * inverted by the partial channel's own buffering.
 	 */
 	onFinal?: (row: HostClineMessage) => void;
 	/** Defaults to 80ms: smooth enough to read as typing, cheap enough for Javet. */

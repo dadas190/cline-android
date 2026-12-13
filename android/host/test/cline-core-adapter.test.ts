@@ -1722,9 +1722,9 @@ describe("the partial-message channel", () => {
 		expect(rows.some((row) => row.text === "Streaming" && row.partial === true)).toBe(true);
 	});
 
-	it("ships the finished paragraph down the channel at close, even when the coalescing window never fired", async () => {
+	it("ships the finished paragraph through the snapshot at close, even when the channel has subscribers", async () => {
 		const published: HostClineMessage[][] = [];
-		const { core, agent } = streamSetup({
+		const { core, store, agent } = streamSetup({
 			publishPartial: (rows) => {
 				published.push([...rows]);
 				return 1;
@@ -1733,13 +1733,21 @@ describe("the partial-message channel", () => {
 		await agent.startTask({ text: "go" });
 
 		core.emit(contentStart({ type: "content_start", contentType: "text", accumulated: "Hel" }));
-		// No tick in between: the coalescing window never fires, so the only frame that can carry this
-		// paragraph is the one at close. A question card patched at the end of the message would
-		// otherwise land above it — the webview pins a row where it first arrives and never moves it.
+		// No tick in between: the coalescing window never fires, so the snapshot's copy is the only
+		// one that can carry this paragraph. It goes through the store rather than the channel on
+		// purpose: the channel buffers frames behind the webview's own flush window, and a question
+		// card patched inside that window would pin above the paragraph forever — a state patch
+		// shares the store's total order with everything patched after it, so the paragraph is
+		// pinned first.
 		core.emit(contentStart({ type: "content_end", contentType: "text", text: "Hello there" }));
 
-		expect(published).toHaveLength(1);
-		expect(published[0]?.[0]).toMatchObject({ say: "text", text: "Hello there", partial: false });
+		const rows = store.get().clineMessages as Array<{ text?: string; partial?: boolean; seq?: number }>;
+		const final = rows.filter((row) => row.text === "Hello there" && row.partial === false);
+		expect(final).toHaveLength(1);
+		// The seq rides along so the row wins the reducer's merge over the prefix frames already pinned.
+		expect(final[0]?.seq ?? 0).toBeGreaterThan(0);
+		// The finished row did not ride the channel: nothing else can overtake it there.
+		expect(published.flat().some((row) => row.partial === false)).toBe(false);
 	});
 
 	it("carries the finished paragraph in the snapshot when nothing is subscribed", async () => {
