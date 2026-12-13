@@ -1163,6 +1163,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			// A divider still open when the turn ends means the compaction was aborted mid-flight.
 			finalizeOpenCompaction("cancelled");
 		}
+		// Desktop parity: the message translator resets its streaming state on every
+		// `iteration_start` (`message-translator.ts`), so a new attempt opens fresh rows instead of
+		// appending to ones the previous iteration left open. An iteration can end without a
+		// `content_end` — a steered request has its reasoning parts dropped from the recorded
+		// message — and without this reset the next iteration's reasoning concatenates onto the
+		// still-open row, showing the previous attempt's fragments over and over. The envelope maps
+		// to no host event, so the coalesced refresh below still runs.
+		if (innerAgentEventOfType(envelope, "iteration_start")) {
+			partial.reset();
+		}
 		const errorEvent = innerAgentEventOfType(envelope, "error");
 		if (errorEvent && errorEvent.recoverable !== true) {
 			// Recoverable errors keep the turn alive (the desktop translator's guard), so they must

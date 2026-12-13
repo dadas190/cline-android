@@ -1158,6 +1158,34 @@ describe("streaming partial messages", () => {
 		).toHaveLength(1);
 	});
 
+	it("opens a fresh reasoning row when the next iteration starts", async () => {
+		// A steered request has its reasoning parts dropped from the recorded message, so its
+		// iteration ends without a `content_end` and the reasoning row stays open. Desktop resets
+		// streaming state on `iteration_start` for exactly this; without it the next iteration's
+		// reasoning concatenates onto the same row, repeating the previous attempt's fragments.
+		const { core, agent, store } = streamSetup({ transcript: [entry("user", "the prompt")] });
+		await agent.startTask({ text: "the prompt" });
+
+		core.emit(contentStart({ type: "content_start", contentType: "reasoning", reasoning: "first attempt" }));
+		await tick();
+		const firstTs = (store.get().clineMessages as HostClineMessage[])
+			.find((row) => row.say === "reasoning")
+			?.ts;
+		expect(firstTs).toBeDefined();
+
+		core.emit({ type: "agent_event", payload: { sessionId: "sess-1", event: { type: "iteration_start" } } });
+		core.emit(contentStart({ type: "content_start", contentType: "reasoning", reasoning: "second attempt" }));
+		await tick();
+
+		const rows = (store.get().clineMessages as HostClineMessage[]).filter((row) => row.say === "reasoning");
+		// No row carries the concatenation appending to the open row would have produced…
+		expect(rows.some((row) => (row.text ?? "").includes("first attemptsecond attempt"))).toBe(false);
+		// …and the new attempt streams on a fresh row.
+		const live = rows.find((row) => row.partial === true);
+		expect(live?.text).toBe("second attempt");
+		expect(live?.ts).not.toBe(firstTs);
+	});
+
 	it("keeps host-owned rows through a refresh", async () => {
 		const askRow: HostClineMessage = { ts: 999_999, type: "ask", ask: "tool", text: "{\"tool\":\"editor\"}", partial: false };
 		const { agent, store } = streamSetup({ hostRows: [askRow] });
