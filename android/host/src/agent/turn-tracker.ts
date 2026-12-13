@@ -35,9 +35,15 @@ export function isPendingAskPhase(phase: TurnPhase | undefined): boolean {
 	return phase === "awaiting_approval" || phase === "awaiting_followup";
 }
 
+/** Phases where a turn has settled: nothing computes, so the OS keep-alive has nothing to protect. */
+const SETTLED_PHASES: ReadonlySet<TurnPhase> = new Set<TurnPhase>(["idle", "completed", "error", "resumable"]);
+
 export class TurnTracker {
 	private seq = 0;
 	private phase: TurnPhase | undefined;
+	/** Outstanding holds on the OS keep-alive — see [holdWork]. */
+	private workHolds = 0;
+
 	/**
 	 * Notified after every transition, from [plan] — the one place a phase is ever decided.
 	 *
@@ -53,6 +59,56 @@ export class TurnTracker {
 
 	current(): TurnPhase | undefined {
 		return this.phase;
+	}
+
+	/**
+	 * Hold the OS keep-alive for work the footer does not describe, and return the one call that releases it.
+	 *
+	 * [onPhase] is what tells Android a turn is live — foreground service, plus a wake lock while work runs with the app
+	 * off screen — and it is driven by the *footer's* phase. That is right for turns and wrong for everything else that
+	 * spends CPU and a provider request: a manual `/compact`, or a compaction whose divider opened with no turn in
+	 * flight to carry it. Those run for tens of seconds at `idle`, where the service is down — so minimizing the app
+	 * mid-compaction hands the process to the low-memory killer and lets the CPU sleep under the summarizer's socket.
+	 * Measured on a device: a manual compaction posted no notification, started no service and held no wake lock for
+	 * the whole of its run.
+	 *
+	 * A hold covers that without touching the footer: the store keeps the phase the transcript is really in, while the
+	 * OS is told work is running until every holder releases. Holds are counted because they can overlap (a compaction
+	 * started by something other than the composer while a turn settles), and release is idempotent so a `finally` and
+	 * a notice handler cannot double-release the count below what was taken.
+	 *
+	 * Only a settled phase is ever masked (see [osPhase]): an approval, a question or an error still reaches the phone
+	 * mid-compaction, because those are worth interrupting for and a waiting human holds no CPU.
+	 */
+	holdWork(): () => void {
+		// Counted before the report: [osPhase] reads the count, and a hold taken at `idle` — which is precisely the case
+		// it exists for — must already read as running rather than announce the settled phase it is masking.
+		this.workHolds += 1;
+		if (this.workHolds === 1) {
+			this.onPhase?.(this.osPhase(this.phase ?? "streaming"));
+		}
+		let released = false;
+		return () => {
+			if (released) {
+				return;
+			}
+			released = true;
+			this.workHolds -= 1;
+			if (this.workHolds === 0) {
+				// Report the phase the tracker is actually in, so a transition that arrived while held — a turn that
+				// ended, an error seen — lands now rather than never.
+				this.onPhase?.(this.osPhase(this.phase ?? "idle"));
+			}
+		};
+	}
+
+	/**
+	 * The phase the operating system is told about: `phase`, except that a settled one reads as running while work is
+	 * held. Masking in only that direction keeps every heads-up intact — nothing waits on a settled phase — and means a
+	 * hold cannot prolong the shield past its last release, since the release reports what is true at that moment.
+	 */
+	private osPhase(phase: TurnPhase): TurnPhase {
+		return this.workHolds > 0 && SETTLED_PHASES.has(phase) ? "streaming" : phase;
 	}
 
 	setPhase(phase: TurnPhase, anchorTs?: number): TurnState {
@@ -74,8 +130,9 @@ export class TurnTracker {
 		this.seq += 1;
 		this.phase = phase;
 		// Every transition routes through here — including the ones published alongside a message rather than by
-		// `setPhase` — so this is the complete picture an OS keep-alive needs, and it cannot miss a turn.
-		this.onPhase?.(phase);
+		// `setPhase` — so this is the complete picture an OS keep-alive needs, and it cannot miss a turn. A settled
+		// phase reads as running while something holds the keep-alive; see [holdWork].
+		this.onPhase?.(this.osPhase(phase));
 		return anchorTs === undefined ? { phase, seq: this.seq } : { phase, anchorTs, seq: this.seq };
 	}
 

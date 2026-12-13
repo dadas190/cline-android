@@ -435,6 +435,16 @@ export class TaskService {
 		if (!text.trim() || !agent.continueStoredSession) {
 			return null;
 		}
+		// Reopening costs a hydration from disk plus a whole turn before anything streams, and this path can be entered
+		// from an ask phase — `respondToAsk` stamps the turn only when the footer was not already waiting on a card. A
+		// waiting phase keeps the process alive but lets the CPU go, which is right for a human who owes input and wrong
+		// for work the runtime is doing by itself: minimized, the hydration stalls on a suspended socket. So claim the
+		// turn for as long as this runs. A caller whose candidates all fail releases it again (`turnFailed`), and a
+		// successful reopen hands off to the resumed session's own phase reports.
+		const phase = this.deps.tracker.current();
+		if (phase !== "streaming") {
+			this.deps.tracker.turnStarted();
+		}
 		const tried = new Set<string>();
 		for (const candidate of candidates) {
 			if (!candidate || tried.has(candidate)) {

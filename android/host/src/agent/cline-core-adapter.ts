@@ -647,6 +647,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * race: the desktop coordinator drops the second with a log line (`compactInFlight`).
 	 */
 	let compactInFlight = false;
+	/**
+	 * The keep-alive held for a compaction whose divider opened with no turn phase carrying it, released by the terminal
+	 * notice or by `finalizeOpenCompaction` — whichever lands first. A one-shot holder rather than a counter because the
+	 * divider itself is one: `openCompactionTs` above already says whether one is open.
+	 */
+	let compactionKeepAlive: (() => void) | undefined;
 
 	/** Forget everything about the conversation being shown; the next one starts from nothing. */
 	const forgetTranscript = (): void => {
@@ -981,12 +987,33 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * manual one finalizes its own row inside `compactConversation`.
 	 */
 	const finalizeOpenCompaction = (status: "cancelled" | "failed"): void => {
+		releaseCompactionKeepAlive();
 		const ts = takeOpenCompactionTs();
 		if (ts === undefined) {
 			return;
 		}
 		putEventRow(buildCompactionRow({ status, mode: "auto" }, ts));
 		publishEventRows();
+	};
+
+	/**
+	 * Hold the OS keep-alive for the auto-compaction that is open, and hand it back.
+	 *
+	 * A divider row is the only record an auto-compaction leaves in the host, and its notice can land at a moment when
+	 * nothing else claims the app is busy: the turn that triggered it settles while its summarizer is still running, or
+	 * the notice arrives on a session with no turn at all. Both leave the phase `idle` — where Android takes the
+	 * foreground service and the wake lock away, so minimizing mid-compaction hands the process to the low-memory
+	 * killer and the CPU sleeps under the summarizer's socket. Held per open divider, released by whichever of the
+	 * terminal notice / turn end lands first; see `TurnTracker.holdWork`.
+	 */
+	const holdCompactionKeepAlive = (): void => {
+		compactionKeepAlive ??= tracker.holdWork();
+	};
+
+	/** Give back the auto-compaction's keep-alive. Safe to call when none is held. */
+	const releaseCompactionKeepAlive = (): void => {
+		compactionKeepAlive?.();
+		compactionKeepAlive = undefined;
 	};
 
 	/**
@@ -1002,8 +1029,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			if (info) {
 				if (info.status === "started") {
 					openCompactionTs = nextTs();
+					// The summarizer request this notice announces has not started yet — it begins after this returns,
+					// and may run long after the turn that triggered it settled. Nothing else in the host knows work is
+					// about to be happening, so the divider's own opening is what keeps the app awake for it.
+					holdCompactionKeepAlive();
 					putEventRow(buildCompactionRow(info, openCompactionTs));
 				} else {
+					releaseCompactionKeepAlive();
 					const ts = takeOpenCompactionTs() ?? nextTs();
 					putEventRow(buildCompactionRow(info, ts));
 				}
@@ -1888,6 +1920,12 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				return;
 			}
 			compactInFlight = true;
+			// A manual compaction owns no turn phase: the row it mints and the summarizer request it makes happen at
+			// whatever phase the conversation last settled in, which after a finished turn is `idle` — where Android has
+			// already taken the foreground service and the wake lock back. Measured on a device: a `/compact` posted no
+			// notification, started no service and held no wake lock for its entire 40 s run, so minimizing the app at
+			// that moment left the summarizer to the low-memory killer. Held from here to the call's end.
+			const releaseKeepAlive = tracker.holdWork();
 			try {
 				if (!options.manualCompaction || !core.readMessages || !core.updateSessionCompactionState) {
 					pushInfoRow(COMPACTION_UNSUPPORTED_MESSAGE);
@@ -1965,6 +2003,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				}
 			} finally {
 				compactInFlight = false;
+				releaseKeepAlive();
 			}
 		},
 

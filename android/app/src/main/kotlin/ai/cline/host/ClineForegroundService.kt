@@ -76,12 +76,26 @@ class ClineForegroundService : Service() {
 
 		private const val WAKE_LOCK_TAG = "Cline::TurnWork"
 
+		/**
+		 * How long a settled keep-alive lingers before stopping itself, so a turn that starts inside Android's teardown
+		 * window can take this instance over rather than be destroyed with it — see [stopIfStillSettled]. Long enough for
+		 * the host's next phase report (a send reaches one in milliseconds), short enough that an idle app hands the
+		 * process back to the low-memory killer promptly. Nothing is held meanwhile: no notification, no wake lock.
+		 */
+		private const val SETTLE_BEFORE_STOP_MS = 2_000L
+
 		/** The live instance, so a phase change is delivered in-process instead of through another service start. */
 		@Volatile
 		private var instance: ClineForegroundService? = null
 
-		/** Whether the keep-alive is up right now — for diagnostics and for anything that must not double-start it. */
-		fun isRunning(): Boolean = instance != null
+		/**
+		 * Whether the keep-alive is up right now — for diagnostics and for anything that must not double-start it.
+		 *
+		 * A service that has already handed back its notification and wake lock and is only waiting out
+		 * [SETTLE_BEFORE_STOP_MS] keeps nothing alive and does not count: whoever asks wants to know whether a turn has a
+		 * shield, and one that lost it two seconds ago must not be reported as still covered.
+		 */
+		fun isRunning(): Boolean = instance?.settling == false
 
 		/**
 		 * Clear the attention slot, for the moment the chat itself is on screen: a heads-up about a turn the
@@ -144,6 +158,18 @@ class ClineForegroundService : Service() {
 	/** The last phase the host reported. Everything this service does is derived from it. */
 	private var phase = "idle"
 
+	/**
+	 * Whether this service has handed back the shield and is waiting to be stopped — see [stopIfStillSettled].
+	 *
+	 * Volatile because [isRunning] answers from any thread while the flag is only ever written on the service's own.
+	 */
+	@Volatile
+	private var settling = false
+
+	/** The most recent start id, so a stop can be refused when a newer start has arrived since. */
+	@Volatile
+	private var lastStartId = 0
+
 	/** The workspace the chat shows, as notification subtext — which of several projects is working. */
 	private var workspaceLabel: String? = null
 
@@ -190,6 +216,11 @@ class ClineForegroundService : Service() {
 		// Android tears the service down if a `startForegroundService` is not answered with `startForeground`, so this
 		// happens before the phase is read — even for a phase that turns straight around and stops us again.
 		startAsForeground(buildWorkNotification())
+		// A start of our own reclaims the service from a stop it scheduled for itself: this is a fresh phase arriving
+		// while the old one was still winding down, which is exactly the case [stopIfStillSettled] exists to survive.
+		lastStartId = startId
+		settling = false
+		handler.removeCallbacks(stopIfStillSettled)
 		val reported = intent?.getStringExtra(EXTRA_PHASE)
 		if (reported != null) {
 			applyPhase(reported, intent.getStringExtra(EXTRA_LABEL), intent.getBooleanExtra(EXTRA_NOTIFY, notifyEnabled))
@@ -219,6 +250,7 @@ class ClineForegroundService : Service() {
 	override fun onDestroy() {
 		instance = null
 		handler.removeCallbacks(tick)
+		handler.removeCallbacks(stopIfStillSettled)
 		ClineApplication.removeWatcher(foregroundWatcher)
 		releaseWakeLock("service destroyed")
 		notificationManager().cancel(WORK_NOTIFICATION_ID)
@@ -312,15 +344,46 @@ class ClineForegroundService : Service() {
 		updateWakeLock()
 		handler.removeCallbacks(tick)
 		if (keepAliveFor(nextPhase) != KeepAlive.DONE) {
+			// A live phase reclaims the service from a stop scheduled while it looked finished, and clears the flag a
+			// concurrent [isRunning] read may already be answering from.
+			handler.removeCallbacks(stopIfStillSettled)
+			settling = false
 			handler.postDelayed(tick, WAKE_LOCK_MS)
 		}
 	}
 
-	/** End the keep-alive: no wake lock, no ongoing notification, service down. */
+	/** Fires the stop a settled phase scheduled, unless work has reclaimed this service in the meantime. */
+	private val stopIfStillSettled = Runnable {
+		if (keepAliveFor(phase) == KeepAlive.DONE) {
+			handler.removeCallbacks(tick)
+			Log.i(TAG, "keep-alive stopped: phase '$phase' settled")
+			stopSelfResult(lastStartId)
+		} else {
+			Log.i(TAG, "settled keep-alive reclaimed by phase '$phase'; not stopping")
+		}
+	}
+
+	/**
+	 * End the keep-alive — a few seconds after it settled, not on the spot.
+	 *
+	 * `stopSelf()` is unconditional, and [instance] only clears in [onDestroy], so a turn that starts inside Android's
+	 * teardown window is routed to this dying instance by [onTurnPhase]: it re-posts its notification there, sees no
+	 * reason to start a service (an instance answers), and is destroyed with it. The next thing the phone hears is that
+	 * turn's terminal notice — after a run that had neither foreground priority nor a wake lock, which is the exact
+	 * failure this class exists to prevent, arriving as silence.
+	 *
+	 * So a settled phase gives up the notification and the lock immediately (nothing is owed to them) and stops only if
+	 * nothing has claimed work since. A live phase in the window removes [stopIfStillSettled] from [applyPhase] /
+	 * [onStartCommand], which is the same re-arming those already do for a phase change inside a turn — no new state,
+	 * just a stop that can still be talked out of. `stopSelfResult` rather than `stopSelf`, so a start this service has
+	 * not seen yet also refuses the stop.
+	 */
 	private fun stopKeepingAlive() {
 		releaseWakeLock("turn settled")
 		ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-		stopSelf()
+		settling = true
+		handler.removeCallbacks(stopIfStillSettled)
+		handler.postDelayed(stopIfStillSettled, SETTLE_BEFORE_STOP_MS)
 	}
 
 	private fun updateWorkNotification() {

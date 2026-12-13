@@ -1081,13 +1081,38 @@ unrecognized phase maps to "stop", because holding a lock for a name this file h
 wrong; and `dispose` (both the JS runtime's and the engine's) reports `idle`, since a torn-down isolate never emits another
 transition and would otherwise leave the notification claiming work that ended with it.
 
+**A turn is not the only work the phone has to survive.** The phase a footer shows describes a conversation, not the
+provider request the host makes beside it — and a compaction is exactly that: `manualCompaction` and the auto summarizer
+each stream for tens of seconds with no turn phase of their own. Measured before this was fixed, a `/compact` on a device
+posted **no notification, started no service and held no wake lock** (`Wake Locks: size=0`) for its entire 40 s run, so
+minimizing the app at that moment handed the process to the low-memory killer mid-request — which is what "the notification
+comes back but not while it compacts" actually was. `TurnTracker.holdWork()` covers it: a ref-counted hold that reports
+`streaming` to `onPhase` alone, leaving the store's phase (and therefore the footer) whatever the transcript is in. Only a
+*settled* phase is masked, so an approval or a question mid-compaction still interrupts; the real phase is reported again on
+the last release, which makes a heads-up late rather than lost. Both roads take it — `compactConversation` holds from before
+it hydrates the conversation to the `finally` that ends the call, and an auto-compaction's divider claims the hold when it
+opens (`handleStatusNotice`) and hands it back on its terminal notice or on `finalizeOpenCompaction`. Reopening a
+conversation Android reclaimed (`reopenAndSend`) likewise claims the turn, since hydration of a long transcript is both the
+slowest and the most compaction-prone stretch before a first token.
+
+**The stop waits two seconds.** `stopSelf()` is unconditional while the companion's `instance` still answers, so a turn
+starting inside Android's teardown window posts its notification on a service already doomed, sees an instance and so never
+starts another, then dies with it — an entire turn unshielded, symptomless. A settled phase now releases the notification
+and the lock at once (nothing owes them) and stops only if nothing claimed work in `SETTLE_BEFORE_STOP_MS`; a live phase
+removes that stop from `applyPhase`/`onStartCommand`, and `stopSelfResult` refuses it for any start the service has not seen.
+Observed on device: `turn phase -> idle` at 20:21:02.141, `-> streaming` two milliseconds later, no stop; the next settle at
+20:21:04.205 stopped it at 20:21:06.207. `isRunning()` reports false for a service in that window — it keeps nothing.
+
 Verification lives in `host/test/keep-alive.test.ts`, which pins each link of that chain — every boundary is stringly typed,
 and a broken one looks exactly like a working feature until the phone leaves your hand (the same failure class as
 `boot-host-options.test.ts`). On a device: `adb logcat -s ClineKeepAlive` shows the phase transitions, lock changes and any
 suppressed heads-up; `adb shell dumpsys power | sed -n '/Wake Locks/,+3p'` shows whether `'Cline::TurnWork'` is held; and
 `adb shell dumpsys notification --noredact | grep -A2 ai.cline.host` says which channel is posted (4712 ongoing, 4713 the
 attention one). Reproduce a long turn with `bun host/scripts/mock-llm-server.ts --port 8123 --words 60`, and an approval with
-its `--tool run_commands` mode plus `"enabled": false` in `<filesDir>/host/approvals.json`.
+its `--tool run_commands` mode plus `"enabled": false` in `<filesDir>/host/approvals.json`. A compaction needs no long chat:
+drive `SlashService/condense` through the debug host probe and check that `ClineKeepAlive` logs `keep-alive service created`
+the moment the divider opens — before it, that transition was simply absent, which is how the gap read as "no notification
+while compacting".
 
 One known gap, inherited rather than introduced: when a turn dies inside the agent loop (a provider error mid-stream), the
 host's last transition is `completed`, not `error`. `cline-core-adapter.ts` lands `tracker.turnCompleted()` once the awaited
