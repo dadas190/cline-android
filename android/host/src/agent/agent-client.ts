@@ -102,6 +102,18 @@ export interface AgentClient {
 	abortTask(sessionId: string): Promise<void>;
 	/** Stops the session for good. */
 	stopTask(sessionId: string): Promise<void>;
+	/**
+	 * Push the saved provider selection into the live session so the next turn runs on it —
+	 * the Android counterpart of the desktop's `SdkController.updateActiveSessionModel`.
+	 *
+	 * A session snapshots its provider config at start and follow-ups carry no config, so
+	 * without this a model change made mid-conversation only takes effect after the chat is
+	 * closed and reopened (which starts a fresh session from the saved selection). An
+	 * in-flight turn keeps the connection it started with; the update lands on the next one.
+	 * Returns `false` when there is no live session to update: the selection is already
+	 * stored, and the next session start snapshots it.
+	 */
+	applyProviderSelectionToActiveSession?(): Promise<boolean>;
 	subscribe(listener: (event: AgentEvent) => void): () => void;
 	dispose?(): Promise<void>;
 	/**

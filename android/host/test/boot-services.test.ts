@@ -630,11 +630,14 @@ describe("boot services: a completed sign-in ends onboarding", () => {
  * refusal rows); this seam only has to resolve the target the way `SdkCompactionCoordinator` does.
  * ------------------------------------------------------------------------- */
 
-/** The smallest agent the condense handler can drive. */
+/** The smallest agent the condense and provider-save handlers can drive. */
 class CompactionFakeAgent implements AgentClient {
 	compacted: Array<string | undefined> = [];
 	liveSessionId: string | null = null;
 	failCompact = false;
+	/** How many times a saved provider selection was pushed into the live session. */
+	appliedProviderSelection = 0;
+	failProviderApply = false;
 
 	async startTask(_input: StartTaskInput): Promise<string> {
 		this.liveSessionId = "sess-1";
@@ -646,6 +649,13 @@ class CompactionFakeAgent implements AgentClient {
 	async sendInput(): Promise<void> {}
 	async abortTask(): Promise<void> {}
 	async stopTask(): Promise<void> {}
+	async applyProviderSelectionToActiveSession(): Promise<boolean> {
+		if (this.failProviderApply) {
+			throw new Error("live session update exploded");
+		}
+		this.appliedProviderSelection += 1;
+		return true;
+	}
 	subscribe(_listener: (event: AgentEvent) => void): () => void {
 		return () => {};
 	}
@@ -702,5 +712,81 @@ describe("boot services: SlashService/condense", () => {
 		await call(router, "SlashService", "condense");
 
 		expect(frames[0]?.grpc_response.error).toContain("compaction exploded");
+	});
+});
+
+/* ---------------------------------------------------------------------------
+ * Provider save -> the live session
+ *
+ * A session snapshots its provider config at start and `send` carries none, so saving a
+ * provider/model mid-conversation has to push the selection into the live session — otherwise the
+ * change only takes effect after the chat is closed and reopened. The desktop does the same
+ * in-place update (`SdkController.updateActiveSessionModel`).
+ * ------------------------------------------------------------------------- */
+
+describe("boot services: provider save reaches the live session", () => {
+	const setupWithAgent = (agent?: CompactionFakeAgent): TestBridge => {
+		const frames: HostOutbound[] = [];
+		const router = new RpcRouter((frame) => frames.push(frame));
+		const bridge = registerBootServices(router, { platform: "android" }, { warn: () => {} }, {
+			providerSettings: {
+				save: () => ({ providerId: "anthropic", modelId: "claude-sonnet-4-5", configured: true }),
+				current: () => ({ providerId: "anthropic", modelId: "claude-sonnet-4-5" }),
+			},
+		});
+		if (agent) {
+			bridge.attachAgent(agent);
+		}
+		return { router, frames, bridge };
+	};
+
+	it("tells the live session to adopt the selection when a model is committed", async () => {
+		const agent = new CompactionFakeAgent();
+		const { router } = setupWithAgent(agent);
+
+		await call(router, "ModelsService", "commitModelSelection", {
+			providerId: "anthropic",
+			modelId: "claude-sonnet-4-5",
+		});
+
+		expect(agent.appliedProviderSelection).toBe(1);
+	});
+
+	it("tells the live session to adopt the selection when settings are saved", async () => {
+		const agent = new CompactionFakeAgent();
+		const { router } = setupWithAgent(agent);
+
+		await call(router, "ModelsService", "updateApiConfigurationProto", {
+			apiConfiguration: { actModeApiProvider: "anthropic", actModeApiModelId: "claude-sonnet-4-5" },
+		});
+
+		expect(agent.appliedProviderSelection).toBe(1);
+	});
+
+	it("still resolves the save when the live update fails", async () => {
+		const agent = new CompactionFakeAgent();
+		agent.failProviderApply = true;
+		const { router, frames } = setupWithAgent(agent);
+
+		await call(router, "ModelsService", "commitModelSelection", {
+			providerId: "anthropic",
+			modelId: "claude-sonnet-4-5",
+		});
+
+		// The selection is stored by this point; a live update that fails is logged, not a failed
+		// save — the next session start snapshots the stored selection anyway.
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
+		expect(agent.appliedProviderSelection).toBe(0);
+	});
+
+	it("saves without complaint when no agent is attached", async () => {
+		const { router, frames } = setupWithAgent();
+
+		await call(router, "ModelsService", "commitModelSelection", {
+			providerId: "anthropic",
+			modelId: "claude-sonnet-4-5",
+		});
+
+		expect(frames[0]?.grpc_response.error).toBeUndefined();
 	});
 });

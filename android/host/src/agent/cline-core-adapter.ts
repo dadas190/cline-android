@@ -100,6 +100,34 @@ export interface CoreSessionEventLike {
 	payload?: unknown;
 }
 
+/**
+ * Structural mirror of the SDK's `SessionConnectionUpdate` (`ConnectionUpdate` in
+ * `sdk/packages/core/src/runtime/config/connection-update.ts`) — the fields
+ * `updateSessionConnection` applies to a live session's connection.
+ *
+ * Named fields rather than `Record<string, unknown>` for the same reason as
+ * `ClineCoreStartInputLike`: the real interface has to stay assignable to the port.
+ * `providerConfig` is `unknown` because the SDK's `ProviderConfig` is an interface, and
+ * interfaces get no implicit index signature — the same trap the start-input mirror documents.
+ *
+ * Field semantics are the runtime's: each is applied only when present, so an omitted field
+ * leaves the session's value untouched. An explicit `undefined` is **not** "skip" — the
+ * update's own normalization reads own-keys, so omit what the new selection does not own.
+ */
+export interface ClineCoreConnectionUpdateLike {
+	providerId?: string;
+	modelId?: string;
+	apiKey?: string;
+	baseUrl?: string;
+	headers?: Record<string, string>;
+	providerConfig?: unknown;
+	/** The SDK's `ReasoningLevel`; `null` clears the session's effort. */
+	reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+	/** `false`/`null` disables thinking and clears the effort and token budget with it. */
+	thinking?: boolean | null;
+	thinkingBudgetTokens?: number | null;
+}
+
 export interface ClineCoreLike {
 	start(input: ClineCoreStartInputLike): Promise<{ sessionId: string }>;
 	/**
@@ -158,6 +186,21 @@ export interface ClineCoreLike {
 	 * to the port (`check:sdk-conformance` is what proves it).
 	 */
 	updateSessionCompactionState?(sessionId: string, state: any): Promise<{ updated: boolean } | undefined>;
+	/**
+	 * `ClineCore.updateSessionConnection` — switches a live session's provider/model connection
+	 * in place, so the next turn runs on the new selection without replacing the session. The
+	 * Android counterpart of the desktop's `SdkController.updateActiveSessionModel`.
+	 *
+	 * A session snapshots its config at `start` and `send` carries none, so without this a
+	 * provider/model change made mid-conversation only takes effect after the chat is closed and
+	 * reopened (which starts a fresh session from the saved selection). Optional because a core
+	 * built without the session-update surface cannot do this live; the host then keeps the
+	 * change for the next session start instead.
+	 */
+	updateSessionConnection?(
+		sessionId: string,
+		updates: ClineCoreConnectionUpdateLike,
+	): Promise<unknown>;
 }
 
 /**
@@ -1831,6 +1874,62 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 			tracker.turnAborted();
 			await doRefresh();
+		},
+
+		/**
+		 * Push the saved provider selection into the live session so the next turn runs on it.
+		 *
+		 * `options.buildConfig()` is the same factory the next `start` would use, so the update
+		 * carries exactly what a freshly started session would: provider, model, credential, and —
+		 * in `providerConfig` — the bridged `fetch` and the new model's declared options. The
+		 * runtime's connection merge lets top-level fields win over `providerConfig` and only lets
+		 * a `providerConfig` contribute when its `providerId` matches, so both copies have to come
+		 * from the same fresh config (the desktop's update omits `providerConfig` and keeps the
+		 * start-time one, which is why its `knownModels` can go stale; sending ours keeps the new
+		 * model's limits and transport consistent).
+		 *
+		 * An in-flight turn keeps the connection it started with — the runtime resolves the model
+		 * per execution, so the update lands on the next one. Returns `false` when there is no live
+		 * session: the selection is already stored, and the next start snapshots it.
+		 */
+		async applyProviderSelectionToActiveSession(): Promise<boolean> {
+			const target = sessionId;
+			if (target === null) {
+				return false;
+			}
+			const updateSessionConnection = core.updateSessionConnection;
+			if (typeof updateSessionConnection !== "function") {
+				warn("core.updateSessionConnection is unavailable; the saved provider selection applies on the next session start");
+				return false;
+			}
+			const config = options.buildConfig() as {
+				providerId?: string;
+				modelId?: string;
+				apiKey?: string;
+				baseUrl?: string;
+				headers?: Record<string, string>;
+				thinking?: boolean;
+				reasoningEffort?: string;
+				providerConfig?: unknown;
+			};
+			await Promise.resolve(
+				updateSessionConnection.call(core, target, {
+					providerId: config.providerId,
+					modelId: config.modelId,
+					// Only fields the selection owns are sent: the update's own normalization reads
+					// own-keys, so an explicit `undefined` would clear a field the session holds and
+					// the new selection simply does not speak to.
+					...(config.providerConfig !== undefined ? { providerConfig: config.providerConfig } : {}),
+					...(config.apiKey !== undefined ? { apiKey: config.apiKey } : {}),
+					...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
+					...(config.headers !== undefined ? { headers: config.headers } : {}),
+					...(config.thinking !== undefined ? { thinking: config.thinking } : {}),
+					...(config.reasoningEffort !== undefined
+						? { reasoningEffort: config.reasoningEffort as ClineCoreConnectionUpdateLike["reasoningEffort"] }
+						: {}),
+				}),
+			);
+			return true;
 		},
 
 		async stopTask(id: string): Promise<void> {

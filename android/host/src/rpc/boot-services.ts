@@ -488,6 +488,19 @@ export function registerBootServices(
 			store.patch({ apiConfiguration });
 		}
 		logger.warn(`[host-bridge] provider settings saved: ${JSON.stringify(status)}`);
+		// Desktop parity (`SdkController.updateActiveSessionModel`): the saved selection also lands on the
+		// live session, so the next turn runs on the new provider/model without closing the chat. A session
+		// snapshots its config at start and `send` carries none, so without this a model change only took
+		// effect after the conversation was closed and reopened. Fire-and-forget: the selection is stored by
+		// this point, and no live session (or a failed update) must not fail the save — the next session
+		// start snapshots the stored selection anyway.
+		if (agent?.applyProviderSelectionToActiveSession) {
+			void agent.applyProviderSelectionToActiveSession().catch((error: unknown) => {
+				logger.warn(
+					`[host-bridge] provider selection saved; applying it to the live session failed: ${String(error)}`,
+				);
+			});
+		}
 	};
 
 	registerModelsService(router, {

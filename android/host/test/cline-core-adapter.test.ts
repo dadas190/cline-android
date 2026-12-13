@@ -9,6 +9,7 @@ import {
 import {
 	createClineCoreAgent,
 	toHostEvent,
+	type ClineCoreConnectionUpdateLike,
 	type ClineCoreLike,
 	type ClineCoreStartInputLike,
 	type CoreSessionEventLike,
@@ -82,6 +83,16 @@ class FakeCore implements ClineCoreLike {
 		}
 		this.compactionPersisted.push({ sessionId, state });
 		return { updated: true };
+	}
+	/** Connection updates applied to the live session, in call order — what a model switch writes. */
+	connectionUpdates: Array<{ sessionId: string; updates: ClineCoreConnectionUpdateLike }> = [];
+	/** Stands in for a runtime whose session is gone: the update rejects instead of landing. */
+	failConnectionUpdate: string | null = null;
+	async updateSessionConnection(sessionId: string, updates: ClineCoreConnectionUpdateLike): Promise<void> {
+		if (this.failConnectionUpdate) {
+			throw new Error(this.failConnectionUpdate);
+		}
+		this.connectionUpdates.push({ sessionId, updates });
 	}
 	subscribe(listener: (event: CoreSessionEventLike) => void): () => void {
 		this.listener = listener;
@@ -1193,6 +1204,127 @@ describe("streaming partial messages", () => {
 
 		const rows = store.get().clineMessages as HostClineMessage[];
 		expect(rows.at(-1)).toMatchObject({ ts: 999_999, ask: "tool" });
+	});
+});
+
+/**
+ * A session snapshots its provider config at start and `send` carries none, so a model change
+ * saved mid-conversation has to be pushed into the live session — otherwise it only takes effect
+ * after the chat is closed and reopened. The desktop does the same in-place update
+ * (`SdkController.updateActiveSessionModel`).
+ */
+describe("applying the saved provider selection to the live session", () => {
+	const providerSetup = (buildConfig: () => Record<string, unknown>) => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const warnings: string[] = [];
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig,
+			logger: { warn: (message) => warnings.push(message) },
+			streamCoalesceMs: 0,
+		});
+		if (!agent.applyProviderSelectionToActiveSession) {
+			throw new Error(
+				"the adapter must offer applyProviderSelectionToActiveSession, or a saved model cannot reach a live chat",
+			);
+		}
+		return {
+			core,
+			store,
+			tracker,
+			agent,
+			warnings,
+			applyProviderSelection: agent.applyProviderSelectionToActiveSession.bind(agent),
+		};
+	};
+
+	it("pushes the current selection into the live session", async () => {
+		const providerConfig = { providerId: "openai-compatible", modelId: "qwen3-32b", fetch: () => new Promise(() => {}) };
+		const { core, agent, applyProviderSelection } = providerSetup(() => ({
+			providerId: "openai-compatible",
+			modelId: "qwen3-32b",
+			apiKey: "sk-test",
+			baseUrl: "http://10.0.2.2:8000/v1",
+			headers: { "X-Request-ID": "r-1" },
+			thinking: true,
+			reasoningEffort: "high",
+			providerConfig,
+		}));
+		await agent.startTask({ text: "go" });
+
+		expect(await applyProviderSelection()).toBe(true);
+
+		// The update carries what the next start would have snapshotted — including the bridged
+		// `fetch` inside `providerConfig`, which the runtime's merge only credits when the
+		// providerConfig's own providerId matches.
+		expect(core.connectionUpdates).toHaveLength(1);
+		expect(core.connectionUpdates[0]?.sessionId).toBe("sess-1");
+		expect(core.connectionUpdates[0]?.updates).toEqual({
+			providerId: "openai-compatible",
+			modelId: "qwen3-32b",
+			providerConfig,
+			apiKey: "sk-test",
+			baseUrl: "http://10.0.2.2:8000/v1",
+			headers: { "X-Request-ID": "r-1" },
+			thinking: true,
+			reasoningEffort: "high",
+		});
+	});
+
+	it("sends only the fields the selection owns", async () => {
+		// A selection without thinking/reasoning must not clear what the session holds: the update's
+		// own normalization reads own-keys, so an explicit `undefined` would wipe them.
+		const { core, agent, applyProviderSelection } = providerSetup(() => ({
+			providerId: "anthropic",
+			modelId: "claude-sonnet-4-5",
+		}));
+		await agent.startTask({ text: "go" });
+
+		expect(await applyProviderSelection()).toBe(true);
+
+		expect(core.connectionUpdates[0]?.updates).toEqual({
+			providerId: "anthropic",
+			modelId: "claude-sonnet-4-5",
+		});
+	});
+
+	it("is a no-op with no live session", async () => {
+		const { core, applyProviderSelection } = providerSetup(() => ({
+			providerId: "anthropic",
+			modelId: "claude",
+		}));
+
+		expect(await applyProviderSelection()).toBe(false);
+
+		expect(core.connectionUpdates).toHaveLength(0);
+	});
+
+	it("reports false when the core cannot update a live session", async () => {
+		const { core, agent, applyProviderSelection, warnings } = providerSetup(() => ({
+			providerId: "anthropic",
+			modelId: "claude",
+		}));
+		await agent.startTask({ text: "go" });
+		(core as unknown as { updateSessionConnection?: unknown }).updateSessionConnection = undefined;
+
+		expect(await applyProviderSelection()).toBe(false);
+
+		expect(warnings.join("\n")).toContain("updateSessionConnection");
+	});
+
+	it("lets a failed update surface to the caller", async () => {
+		const { core, agent, applyProviderSelection } = providerSetup(() => ({
+			providerId: "anthropic",
+			modelId: "claude",
+		}));
+		await agent.startTask({ text: "go" });
+		core.failConnectionUpdate = "session sess-1 is gone";
+
+		await expect(applyProviderSelection()).rejects.toThrow("session sess-1 is gone");
 	});
 });
 
