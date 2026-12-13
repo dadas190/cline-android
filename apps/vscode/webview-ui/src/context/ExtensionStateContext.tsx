@@ -446,6 +446,12 @@ export const ExtensionStateContextProvider: React.FC<{
 		// Set up state subscription
 		stateSubscriptionRef.current = StateServiceClient.subscribeToState(EmptyRequest.create({}), {
 			onResponse: (response: any) => {
+				// Drain the partial channel's flush window first: a buffered frame is pinned on screen
+				// before this snapshot's rows, so a card patched right after a block closed can never
+				// pin above the paragraph whose frames were still queued. The transcript pins a row
+				// where it first arrives and never moves it, and the two channels have no ordering
+				// between them — this is the one place a snapshot can see everything before it.
+				flushPendingPartials()
 				if (response.stateJson) {
 					try {
 						const stateData = JSON.parse(response.stateJson) as ExtensionState
