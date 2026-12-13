@@ -1,9 +1,13 @@
 # In-app proot: dropping Termux, owning the guest, and a terminal
 
-Status: **Phase 0 and Phase 1 done** (2026-12-11). proot v5.5.0 cross-compiles for both ABIs and runs a
-real Alpine rootfs on the API 34 x86_64 emulator; `ProotRuntime`, `DistroStore` and
-`LocalProotCommandClient` are implemented with 27 unit tests (suite: 146, all green). Phase 2 (wire the
-kind through, delete Termux) is next. Phase 0 decisions recorded at the end of this document.
+Status: **HALTED — refuted by measurement. Do not start Phase 2.** Phase 0/1 did build the runtime
+(proot v5.5.0 cross-compiles for both ABIs and ran a real Alpine rootfs on the API 34 x86_64 emulator;
+`ProotRuntime`, `DistroStore` and `LocalProotCommandClient` exist with 27 unit tests, suite 146 green),
+but the device session that followed proved the app's own domain (`untrusted_app`, `targetSdk = 34`)
+may not `execve()` anything in app data — the guest can never start. The full evidence, every escape
+hatch checked and closed, and what still stands: **the Phase 0.5 record at the end of this document.**
+The Phase 0 record below is kept as built, including its `run-as` caveat — Phase 0.5 explains why that
+caveat was the whole ballgame.
 
 ## Why
 
@@ -37,7 +41,7 @@ add a simple in-app terminal so the user can drop into a distro and type.
 | Can proot run without Termux? | Yes. proot is plain userspace ptrace (`chroot, mount --bind, binfmt_misc without privilege`); Termux is just one host for it. UserLAnd/Andronix have shipped un-Termux'd proot for years. Termux's own proot works unprivileged on stock Android, so ptrace of our own children by an untrusted app is proven on the platform. | proot-me/proot README; Termux behaviour observed in `detach.ts` notes |
 | License? | proot is **GPL-2.0-or-later**; deps are libtalloc (LGPL) and libarchive (BSD-2-Clause). We ship proot as a *separate executable invoked as a process*, not linked into the app — bundle `COPYING` + a source-availability notice in `assets/NOTICE`. The app itself stays under its current license. | github.com/proot-me/proot (GPL-2.0 badge), releases tagged up to **v5.5.0** |
 | Which ABIs? | **arm64-v8a and x86_64 only** — not because of proot (it cross-compiles for everything) but because `build.gradle.kts` already pins those two: Javet ships `libjavet-node-android*.so` for nothing else, and the host engine cannot boot without it. 32-bit arm/x86 stays out of scope unless the JS engine changes; that is a much larger conversation. | `app/build.gradle.kts` `ndk { abiFilters … }` comment |
-| Exec a binary from `filesDir`? | Yes — this is exactly what Termux does with its whole `$PREFIX`, and what the app already does for the host bundle (`stageAsset`). Verify empirically in Phase 0 on the API 34 AVD. | `ClineHostEngine.stageAsset`, Termux's design |
+| Exec a binary from `filesDir`? | **Refuted — see the Phase 0.5 record at the end.** A `targetSdk`-34 app (`untrusted_app`) may not `execve()` anything labelled `app_data_file` (`denied { execute_no_trans }`, measured on the API 34 AVD). Termux's `$PREFIX` runs in the legacy `untrusted_app_27` domain, which keeps the pre-Android-10 grant — that is Termux's whole trick. Staging a binary into `filesDir` works; executing it does not. | Phase 0.5 AVC captures; `untrusted_app_all.te:27` vs the neverallow |
 | Rootfs sources? | Verified live 2026-12-11: **Alpine** `dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz` → HTTP 200; **Ubuntu** `cloud-images.ubuntu.com/wsl/releases/24.04/current/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz` (+ `SHA256SUMS`) listed; **debuerreotype publishes no binary rootfs assets** (release 0.17 has none), so Debian comes through the OCI route below. | curl checks recorded in the audit that produced this doc |
 | NDK available here? | Not installed, but `/opt/android-sdk/cmdline-tools/latest/bin/sdkmanager` exists and the network is up — `sdkmanager "ndk;<ver>" "cmake;<ver>"` is a one-line prerequisite. The project has no `externalNativeBuild` yet; the terminal's PTY helper adds the first one. | SDK layout inspection |
 | Docker Hub pull without credentials? | Yes (anonymous token → manifest list → per-arch manifest → layer blobs). This is what proot-distro 5.x itself does, and what `DistroSearchModel`'s search already assumes ("proot-distro installs any OCI image"). Rate limits are the known constraint (~100 pulls/6h anonymous per IP); curated tarballs stay the primary path. | proot-distro 5.x behaviour documented in `DistroManagerActivity.kt` |
@@ -273,7 +277,7 @@ proot binaries + xterm.js against the current ~260 MB); rewrite the Termux secti
    recipe), but it is the one place the spike can still hurt. Fallbacks in order: pin an older proot revision
    without them; carry the deps as static libs; last resort, the pipes-only terminal + a "no guest" degraded
    mode (unacceptable as a shipping answer, fine as a schedule valve).
-2. **ptrace/SELinux on real devices.** The pattern is proven (Termux's proot runs unprivileged on stock
+2. **ptrace/SELinux on real devices.** **[Refuted — see the Phase 0.5 record at the end: the assumption below does not hold; `untrusted_app` may not `execve()` app data at all.]** The pattern is proven (Termux's proot runs unprivileged on stock
    Android), but this app has only ever run on emulators. Phase 0 verifies on the AVD; Phase 6 adds the
    arm64-handset smoke test; the failure mode (proot refuses to trace) is loud and early, not silent.
 3. **Docker Hub anonymous rate limits.** Mitigated by curated tarballs as the primary path (verified live),
@@ -355,5 +359,167 @@ device-specific risk closes only when Phase 2 makes the real app boot a `proot` 
 /sys` mounted but the app uid could not *read* sysfs on this image — the bind is kept because
 proot-distro binds it and a failed bind is a warning, not a startup error, but guests should not
 count on `/sys` being usable.
+
+**[Superseded: this paragraph's conclusion — that an unprivileged app *can* exec from `filesDir` —
+was refuted in the device session that followed. The run passed because `run-as` is exempt; the real
+app domain denies it. See the Phase 0.5 record below.]**
+
+## Phase 0.5 record — the execve refutation (device session after the Phase 0 record; written up 2026-12-13)
+
+Numbered 0.5 because it re-judges Phase 0's go/no-go gate: the gate passed, but in the wrong SELinux
+domain. **Verdict: in-app proot is dead for a `targetSdk = 34` app — not "hard", categorically
+blocked, measured on the API 34 x86_64 AVD with SELinux Enforcing.** Phase 2 must not be attempted;
+the Termux channel remains the app's only local-compute path. The Phase 1 code stays in the tree,
+dormant and unwired (see "Repo state" below).
+
+### The blocker, precisely
+
+The app cannot `execve()` anything in its own data directory. Same file, same instant,
+`filesDir/bin/proot`, from the app's own process (`untrusted_app`):
+
+```
+denied  { execute_no_trans }  comm="cline-proot-com" path=".../files/bin/proot"  tcontext=u:object_r:app_data_file
+granted { execute }           comm="cline-proot-com" name="proot"                tcontext=u:object_r:app_data_file
+```
+
+Two different kernel permissions. `execute` is the mmap/`dlopen` permission — **granted**, which is
+why the Javet runtime loads from app data and works. `execute_no_trans` is the `execve()` permission
+— **denied**. Android 10+ grants the first and withholds the second from apps targeting API ≥ 29:
+the "app-writable storage is not executable" W^X rule. The failure chain in code:
+`ProcessBuilder.start()` → `execve` → `EACCES` → `LocalProotCommandClient.run()` throws → the app
+logs **`exit=null out=0`** (`null`, not `1` — the process never started). The guest never boots, so
+nothing inside it can run.
+
+Isolated three ways — same inode, same owner, same `0711` mode, same path, only the label changed:
+
+| Test | Result |
+| --- | --- |
+| `setenforce 0` | the guest lists and runs |
+| `setenforce 1`, file labelled `app_data_file` | `denied { execute_no_trans }`, guest never starts |
+| `setenforce 1`, the same file relabelled `apk_data_file` only | exec succeeds, guest runs |
+
+So the discriminator is the **SELinux label**, not the path, the mode bits, or proot itself.
+Everything the app can write is `app_data_file`. That is the whole problem. (The relabel needed root
+and was a diagnostic only; an app cannot `chcon` its own files.)
+
+### Why Termux works — and why that proof did not transfer
+
+Termux 0.118.3 was installed on the same emulator to check its binaries. They are ordinary
+`app_data_file`, and when Termux runs one, the AVC says:
+
+```
+avc: granted { execute_no_trans } for path="/data/data/com.termux/files/usr/bin/coreutils"
+     scontext=u:r:untrusted_app_27:s0:c193,…
+```
+
+**Granted** — and the domain is `untrusted_app_27`, not `untrusted_app`. Termux declares
+`targetSdk = 28`; this app declares `34`. Android assigns legacy domains to older-targeting apps,
+and those domains retain the pre-Android-10 permission set. Termux is not working around SELinux; it
+is inheriting an exemption. (Its `libtermux-bootstrap.so` — a tarball packed as a native library —
+is for *getting files into the extracted-lib directory*, not for execution; it relies on the legacy
+domain to actually run them.)
+
+This plan's load-bearing assumption — "Termux's proot runs unprivileged on stock Android, so the
+pattern is proven" — conflated the platform with one app's legacy exemption. It does not transfer.
+Copying it means dropping `targetSdk` to ≤ 28: Play forbids it, and it forfeits years of security
+fixes. Rejected before measurement; the measurement confirmed there is no alternative.
+
+### Why the Phase 0 gate could never have failed
+
+The "App-uid gate" in the record above ran under `run-as`, i.e. in the `runas_app` domain, and
+`private/runas_app.te:11` says:
+
+```
+allow runas_app app_data_file:file execute_no_trans;
+```
+
+`run-as` testing is **structurally incapable** of reproducing the denial — it is a third exemption,
+alongside the legacy-target domains. The caveat recorded at the time ("the residual device-specific
+risk closes only when Phase 2 makes the real app boot") was not a caveat; it was the whole ballgame.
+Any future spike must run as the app's own uid in `untrusted_app` — never `run-as`, never a root
+shell. (As root, proot + the same rootfs + a clean env runs perfectly: `id` → uid 0, `ls /` lists
+all 19 root dirs, `uname -m` → x86_64. The rootfs and proot are sound; the app domain is the wall.)
+
+### Every escape hatch, checked and closed
+
+| Idea | Verdict | Why |
+| --- | --- | --- |
+| Loop-mount a rootfs image | Dead | No `cap_sys_admin` anywhere in `untrusted_app`; `loop_control`/`loop_device` are granted only to `vold`, `init`, `gsid`, `otapreopt_chroot`; there is no mount policy for `untrusted_app` at all. And labels attach to inodes — mounting would not change the exec verdict even with root. |
+| `memfd_create` + `fexecve` | Dead | The only tmpfs exec grants in the whole policy are `app_zygote_tmpfs` (for `app_zygote`) and `appdomain_tmpfs` (the `shell` domain only). There is no memfd type and no rule letting `untrusted_app` execve any tmpfs-backed object — and it is conceptually the same violation the neverallow targets: writable memory becoming executable. |
+| `app_exec_data_file`, the one "supported" exec type | Dead | `untrusted_app_all` *can* execute it, but a `neverallow` forbids apps from writing it, and the only producer is RenderScript, whose own policy notes it is deprecated. |
+| Ship proot as `jniLibs/<abi>/libproot.so`, extracted to `nativeLibraryDir` (`apk_data_file`, where exec **is** allowed) | Does not save the distro | Fixes only proot's own launch. proot's entire job is to `ptrace` + `execve()` the **guest** binaries — `/bin/sh`, the busybox applets, `apk`, `gcc` — which live in the rootfs under `filesDir` → `app_data_file` → denied identically. The failure moves one step later; same wall. |
+| Lower `targetSdk` to ≤ 28 (the Termux exemption) | Rejected | Play Store requires far higher; forfeits years of security fixes; re-enables deprecated behaviors. |
+
+The structural version of the `.so`-route failure, worth memorising: **for `apk add`/`gcc` to work
+the guest must *write* its rootfs, and anything the app writes is app-writable storage, which is
+never executable.** "The guest can write its rootfs" and "the guest can exec what is in its rootfs"
+are mutually exclusive for a normal app. A distro is a writable rootfs by definition.
+
+Noted for the record: `nativeLibraryDir` (`/data/app/~~…/ai.cline.host-…/lib/<abi>/`) is
+`apk_data_file`, system-owned, mode `drwxr-xr-x`, and exec **is** allowed there — the relabel test
+above proved it. It is empty today because `useLegacyPackaging = false` keeps Javet's 123 MB `.so`
+*Stored* inside the APK and `dlopen`ed from there, never extracted. Turning extraction on would drag
+those 123 MB out on every install (it is a per-APK setting), and `chmod` on an extracted lib is
+denied (`avc: denied { setattr }` — `markExecutable()` would have to be skipped there). Packaging
+taxes that buy nothing the table above has not already ruled out.
+
+### The one crack in the wall — and why a userspace "execve-replacement loader" is not it
+
+`private/untrusted_app_all.te:27` grants:
+
+```
+allow untrusted_app_all app_data_file:file { r_file_perms execute };
+```
+
+Apps **can** mmap-execute app data; they just cannot `execve()` it. The W^X line is drawn at *process
+creation*, not at *code mapping*. The neverallow's own comment explains why `execute` survived:
+"execute cannot be blocked on all of app_data_file without causing backwards compatibility issues
+(b/237289679)" — so the asymmetry is deliberate, stable policy, not an oversight. It rules out
+proot's model (which needs a real `execve` for separate address spaces), but it invites the question
+this record was originally asked with: could a userspace loader *replace* `execve` — fork a child,
+map the guest ELF, jump to its entry, never exec? ("I heard proot already does something like that
+in some versions.")
+
+No:
+
+1. **proot does not do this, in any version.** proot is a ptrace interceptor that rewrites syscall
+   *arguments* (paths, for the fake root) and passes `execve` through to the kernel. The kernel —
+   not userspace — renders the permission verdict from the target file's label. A userspace loader
+   sits *underneath* that check; nothing it does changes the label or the policy. The denial above
+   happened on a file with correct owner, correct mode and correct path — the label alone killed it.
+2. **A loader that never calls `execve` means abandoning proot entirely** and writing a user-mode
+   kernel: intercepting *every* `execve` in *every* forked descendant (real workloads fork+exec
+   constantly — `sh -c 'a && b'`, gcc → `cc1`, install scripts), acting as the guest's dynamic
+   linker (`DT_NEEDED`, TLS, auxv, vDSO, PIE vs non-PIE), and living with the child's process
+   identity: the app's domain and uid (the point, but it means no honest `ps`, no separate
+   `/proc/self`), the zygote seccomp filter (mostly transparent — Termux lives under the same one —
+   but a new surface to debug), the shared mount namespace, and the app's fd lineage. That is
+   QEMU-user/CheerpX-class effort — team-years — for a fraction of Linux compatibility.
+3. The empirical anchor: the only in-process execution this app does is `dlopen` (Javet), and it
+   works precisely because `dlopen` needs `execute`, not `execute_no_trans`. Extending that model to
+   *libraries* is a real, bounded idea (below); extending it to a *distro* is the user-mode-kernel
+   project.
+
+### What still stands after the refutation
+
+| Path | Status |
+| --- | --- |
+| SSH target (`NativeSshCommandClient`) | Works, untouched — the only *in-app* execution path that needs no second app and no exemption. |
+| Termux channel (status quo on `main`) | Works, with the pain the "Why" section above describes: two reapers above every background job, no real detach, no cancel. The `JobRegistry` + foreground-service design in "Why background jobs get actually fixed" is still the right cure — it just needs processes that can exist. |
+| Embedded in-process runtimes (extend the Javet `dlopen` model: node, git, python as libraries) | Possible — no exec involved, `execute` is granted. Not a distro: no fork/exec semantics, no package manager, and every tool must exist as a library someone maintains. |
+| VM route — bundled `qemu-system` via `jniLibs` (extracted to `nativeLibraryDir`, exec allowed), or AVF/pKVM | The only structurally sound way to get real guest processes: inside a VM the *guest kernel* does the `execve`, and host SELinux never sees guest binaries. Unverified: apps cannot use `/dev/kvm`, so QEMU would be TCG-only (~10–50× slower); AVF's third-party API availability is unconfirmed (developer.android.com virtualization URLs 404 as of 2026-12-13; historically gated — Google's own Linux Terminal ships as a system feature). Any spike must run as the app's own uid — never `run-as`. |
+
+### Repo state after the reset (2026-12-13)
+
+- `main` carries Phase 1 (`71c91cafb`: `ProotRuntime`, `DistroStore`, `LocalProotCommandClient`,
+  tests green) but **nothing wires it**: `ClineHostEngine` never references the proot client, and
+  `exec/types.ts` still ships `"termux" | "termux-proot" | "ssh"`. The code is dormant, and under
+  `targetSdk = 34` it could not execute a command even if wired.
+- The full Termux removal (`992aeb7b3` … `8aa44c841`) lives on `backup/pre-termux-reset`.
+  **Do not merge it** — its premise is refuted above.
+- `docs/background-execution.md`'s two-reaper analysis remains the accurate description of today's
+  Termux-channel pain and needs no correction.
+- This document's Phase 0/1 records and the "Phases" section are kept as history: what was built,
+  and what would have been built had the gate held. The Phase 0.5 record supersedes their conclusions.
 
 
