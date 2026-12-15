@@ -1773,19 +1773,13 @@ class MainActivity : AppCompatActivity() {
 			replyToNative(id)
 			return
 		}
-		if (kind == "switch_page") {
-			// The page's edge chaining: a drag ran past the end of a horizontally scrollable card and the
-			// finger's further travel has nowhere to go inside it, so the page asks for the next or
-			// previous page instead. The page sends the direction it was dragged in; the pager takes it
-			// from there, coerced so a drag at the ends of the page list turns nothing.
-			val direction = payload.optInt("direction", 0)
-			val pager = viewPager
-			if (pager != null && direction != 0) {
-				val count = pager.adapter?.itemCount ?: 0
-				if (count > 0) {
-					pager.setCurrentItem((pager.currentItem + direction).coerceIn(0, count - 1), true)
-				}
-			}
+		if (kind == "release_page_claim") {
+			// The page's edge handoff: a drag ran to the end of a horizontally scrollable card and gave
+			// the rest of the gesture back. The gate stops treating the claim as absolute and hands the
+			// still-down gesture to the pager on its next horizontal move, so the new page follows the
+			// finger from the handover point instead of jumping to it. Fire-and-forget from the page, like
+			// the claim: an empty id answers with silence.
+			gestureGate?.releaseForPage()
 			replyToNative(id)
 			return
 		}

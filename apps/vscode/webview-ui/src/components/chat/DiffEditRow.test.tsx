@@ -10,10 +10,10 @@ vi.mock("@shared/proto/cline/common", () => ({
 }))
 
 const claimPageGesture = vi.fn()
-const switchPageGesture = vi.fn()
+const releasePageClaim = vi.fn()
 vi.mock("@/services/android-native", () => ({
 	claimPageGesture: () => claimPageGesture(),
-	switchPageGesture: (direction: number) => switchPageGesture(direction),
+	releasePageClaim: () => releasePageClaim(),
 }))
 
 import { DiffEditRow } from "./DiffEditRow"
@@ -42,9 +42,9 @@ describe("DiffEditRow", () => {
 		expect(screen.queryByTitle("Open file in editor")).toBeNull()
 	})
 
-	it("claims the gesture, then turns the page only past a deliberate drag beyond the card's edge", () => {
+	it("claims the gesture, then gives it back only past a deliberate drag beyond the card's edge", () => {
 		claimPageGesture.mockClear()
-		switchPageGesture.mockClear()
+		releasePageClaim.mockClear()
 		render(<DiffEditRow patch={patch} path="src/app.ts" />)
 
 		const scroller = document.querySelector<HTMLElement>(".overflow-x-auto")
@@ -56,19 +56,19 @@ describe("DiffEditRow", () => {
 		expect(claimPageGesture).toHaveBeenCalled()
 
 		// jsdom has no layout, so the scroller reports zero width and every position is "at the edge":
-		// the escape needs its deliberate distance, and no less. A 40px move pans and stops there.
+		// the handoff needs its deliberate distance, and no less. A 40px move pans and stops there.
 		fireEvent.touchMove(scroller as HTMLElement, { touches: touches(160) })
-		expect(switchPageGesture).not.toHaveBeenCalled()
+		expect(releasePageClaim).not.toHaveBeenCalled()
 
-		// The next move carries the gesture 80px past the edge in total — enough to ask for the next
-		// page: the finger travelled left, which uncovers the lines to the right.
+		// The next move carries the gesture 80px past the edge in total — enough to give the gesture
+		// back: the app's gate hands it to the pager on the next horizontal move, and the new page
+		// follows the finger from there.
 		fireEvent.touchMove(scroller as HTMLElement, { touches: touches(80) })
-		expect(switchPageGesture).toHaveBeenCalledTimes(1)
-		expect(switchPageGesture).toHaveBeenCalledWith(1)
+		expect(releasePageClaim).toHaveBeenCalledTimes(1)
 
-		// Latched once per gesture: the page is already turning under the finger, and a second ask
-		// would turn it twice.
+		// Latched once per gesture: the gesture is already on its way to the pager, and a second
+		// giving-back would hand it over twice.
 		fireEvent.touchMove(scroller as HTMLElement, { touches: touches(0) })
-		expect(switchPageGesture).toHaveBeenCalledTimes(1)
+		expect(releasePageClaim).toHaveBeenCalledTimes(1)
 	})
 })

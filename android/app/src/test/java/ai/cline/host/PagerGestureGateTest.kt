@@ -5,10 +5,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The gate's verdict on a flick — the one piece of [PagerGestureGate] that is arithmetic rather than
- * plumbing, pinned without a device. The bars are the gate's own constants scaled the way this app's
- * screens scale them; what matters is the shape of the answer: a slow drag across the page's content
- * stays the page's, however far it travels, and only a fast sideways flick is taken back.
+ * The gate's verdicts — the flick's and the edge handoff's — the two pieces of [PagerGestureGate] that
+ * are arithmetic rather than plumbing, pinned without a device. The bars are the gate's own constants
+ * scaled the way this app's screens scale them; what matters is the shape of the answer: a slow drag
+ * across the page's content stays the page's, however far it travels, and only a fast sideways flick is
+ * taken back — or a gesture the page itself gives back at the end of its scrollable card.
  */
 class PagerGestureGateTest {
 
@@ -59,5 +60,25 @@ class PagerGestureGateTest {
 		assertFalse(PagerGestureGate.shouldLift(120f, 8f, bar * 0.5f, pageSlop, bar))
 		assertFalse(PagerGestureGate.shouldLift(-300f, 20f, bar * 0.9f, pageSlop, bar))
 		assertTrue(PagerGestureGate.shouldLift(80f, 10f, bar * 1.5f, pageSlop, bar))
+	}
+
+	@Test
+	fun anEdgeHandOffHandsOverOnAnyHorizontalMove() {
+		// The card ran the gesture to the end of its scroll and gave it back; from there the handover
+		// follows the finger in either direction, however slow the move — the pager drags the page with
+		// the hand from the handover point instead of jumping to it.
+		assertTrue(PagerGestureGate.shouldHandOff(10f, 2f))
+		assertTrue(PagerGestureGate.shouldHandOff(-10f, 1f))
+		assertTrue(PagerGestureGate.shouldHandOff(1f, 0f))
+	}
+
+	@Test
+	fun aVerticalMoveAfterTheHandOffStaysThePages() {
+		// The chat behind the card still scrolls: a vertical move never hands the gesture over, however
+		// far the card's edge is behind it, and a perfectly diagonal move is not horizontal-dominant
+		// either.
+		assertFalse(PagerGestureGate.shouldHandOff(2f, 10f))
+		assertFalse(PagerGestureGate.shouldHandOff(0f, 5f))
+		assertFalse(PagerGestureGate.shouldHandOff(5f, 5f))
 	}
 }

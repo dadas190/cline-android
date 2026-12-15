@@ -2,7 +2,7 @@ import { StringRequest } from "@shared/proto/cline/common"
 import { FilePlus, FileText, FileX, SquareArrowOutUpRightIcon } from "lucide-react"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
-import { claimPageGesture, switchPageGesture } from "@/services/android-native"
+import { claimPageGesture, releasePageClaim } from "@/services/android-native"
 import { FileServiceClient } from "@/services/grpc-client"
 
 interface Patch {
@@ -25,8 +25,9 @@ const MARKERS = {
 
 /**
  * How far a drag must continue past the card's scroll edge — in CSS pixels, roughly a sixth of a
- * phone's width — before the app turns the page. Short enough that a reading drag never reaches it
- * inside the card, long enough that bumping an edge and stopping does not turn anything.
+ * phone's width — before the card gives the gesture back to the pager. Short enough that a reading
+ * drag never reaches it inside the card, long enough that bumping an edge and stopping gives nothing
+ * back.
  */
 const EDGE_ESCAPE_PX = 72
 
@@ -118,22 +119,22 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 		// events arrive. The [touch-action: pan-y] on the container is what makes the two schemes
 		// coexist: the browser keeps panning vertically — the card's own overflow, then the chat
 		// behind it — while sideways gestures are delivered here instead of being half-handled
-		// natively. A fast sideways flick still belongs to the pager: the native gesture gate
-		// lifts the page's lock, the RecyclerView claims the gesture, and this element receives
-		// touchcancel, which ends the pan.
+		// natively. The pager takes the gesture back only when the page itself gives it back — at the end
+		// of the card's scroll, the edge handoff in the move handler below — or when a flick beats the
+		// claim's landing; either way this element receives touchcancel, which ends the pan.
 		const lastTouchXRef = useRef<number | null>(null)
 		const lastTouchYRef = useRef<number | null>(null)
 
-		// Edge chaining state, per gesture: how far the finger has travelled past the card's scroll edge
-		// in a direction the card cannot follow, and whether the page has already been asked to turn.
+		// Edge handoff state, per gesture: how far the finger has travelled past the card's scroll edge
+		// in a direction the card cannot follow, and whether the gesture has already been given back.
 		const pastEdgePxRef = useRef(0)
-		const edgeSwitchFiredRef = useRef(false)
+		const edgeHandoffSentRef = useRef(false)
 
 		const handleDiffTouchStart = (event: React.TouchEvent) => {
 			lastTouchXRef.current = event.touches.length === 1 ? event.touches[0].clientX : null
 			lastTouchYRef.current = event.touches.length === 1 ? event.touches[0].clientY : null
 			pastEdgePxRef.current = 0
-			edgeSwitchFiredRef.current = false
+			edgeHandoffSentRef.current = false
 			// The app's pager gate hears this gesture is the card's before the finger has travelled: on a
 			// horizontally scrollable card a reading drag and a page flick are the same motion, and only
 			// the page knows what is under the finger. The claim is a no-op off the Android host, where
@@ -156,13 +157,15 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 			lastTouchXRef.current = x
 			lastTouchYRef.current = y
 
-			// Edge chaining: once the rows have reached the end of the card in the drag's direction, the
-			// finger's further travel has nowhere to go inside the card, so past a deliberate distance it
-			// belongs to the pager — the app turns to the next or previous page instead of the drag
-			// dead-ending against the edge. Only horizontal-dominant moves count, so a diagonal scroll of
-			// the chat behind the card cannot trigger it, and the ask is latched once per gesture: the
-			// page is already turning under the finger, and a second ask would turn it twice.
-			if (edgeSwitchFiredRef.current || Math.abs(dx) <= Math.abs(dy)) {
+			// Edge handoff: once the rows have reached the end of the card in the drag's direction, the
+			// finger's further travel has nowhere to go inside the card, so past a deliberate distance the
+			// card gives the gesture back: the app's gate hands the still-down gesture to the pager on its
+			// next horizontal move, and the new page follows the finger from the handover point — at the
+			// finger's own speed, not a jump. Only horizontal-dominant moves count toward the distance, so
+			// a diagonal scroll of the chat behind the card cannot trigger it, and the giving-back is
+			// latched once per gesture: the gesture is already the pager's, and a second ask would hand it
+			// over twice.
+			if (edgeHandoffSentRef.current || Math.abs(dx) <= Math.abs(dy)) {
 				return
 			}
 			const atLeftEdge = container.scrollLeft <= 1
@@ -174,10 +177,8 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 			}
 			pastEdgePxRef.current += Math.abs(dx)
 			if (pastEdgePxRef.current >= EDGE_ESCAPE_PX) {
-				edgeSwitchFiredRef.current = true
-				// The finger travelling left uncovers the lines to the right and asks for the next page;
-				// right does the mirror.
-				switchPageGesture(dx < 0 ? 1 : -1)
+				edgeHandoffSentRef.current = true
+				releasePageClaim()
 			}
 		}
 
@@ -185,7 +186,7 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 			lastTouchXRef.current = null
 			lastTouchYRef.current = null
 			pastEdgePxRef.current = 0
-			edgeSwitchFiredRef.current = false
+			edgeHandoffSentRef.current = false
 		}
 
 		const handleOpenFile = (event: React.MouseEvent) => {

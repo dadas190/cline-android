@@ -44,6 +44,13 @@ import kotlin.math.abs
  * reading drag is always the page's; only a flick thrown fast enough to cover the slop bar before the
  * claim lands can still take the page back — and a flick that fast is a flick either way.
  *
+ * A claimed gesture has one way back, and it is the page's to choose: a drag that runs to the end of a
+ * scrollable card has nowhere left to go inside the card, so the page gives the gesture back
+ * ([releaseForPage]) and the gate hands it to the pager on the next horizontal move, however slow — the
+ * new page follows the finger from the handover point, at the finger's own speed, instead of jumping to
+ * it. The handover is the page's admission that the gesture has outgrown the card; it never happens by
+ * speed or distance alone.
+ *
  * [MotionEvent.ACTION_DOWN] and [MotionEvent.ACTION_UP] pass through untouched, so taps reach the pages
  * unchanged, and no move is ever withheld: the gate adds no lag of its own — the pager is simply not
  * listening for most of them.
@@ -73,6 +80,19 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	@Volatile
 	private var pageClaimed = false
 
+	/**
+	 * True once the page has given this gesture back at the end of what the card can show
+	 * ([releaseForPage]); the claim stops being absolute and the next horizontal move hands the gesture
+	 * to the pager. Volatile for the same reason as [pageClaimed]: the release arrives on the bridge
+	 * thread.
+	 */
+	@Volatile
+	private var pageReleased = false
+
+	/** The finger's position at the previous move — the handoff judges each move on its own direction. */
+	private var lastMoveX = 0f
+	private var lastMoveY = 0f
+
 	/** Whether this gesture has already reported its suppressed lift, so the log stays one line per gesture. */
 	private var claimLogged = false
 
@@ -88,7 +108,10 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 				downY = ev.y
 				lifted = false
 				pageClaimed = false
+				pageReleased = false
 				claimLogged = false
+				lastMoveX = ev.x
+				lastMoveY = ev.y
 				sampleCount = 0
 				val handled = super.dispatchTouchEvent(ev)
 				// The pages own the gesture from the first pixel: the pager's interceptor is flagged off
@@ -109,12 +132,28 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 
 			MotionEvent.ACTION_MOVE -> {
 				recordSample(ev)
+				val moveDx = ev.x - lastMoveX
+				val moveDy = ev.y - lastMoveY
+				lastMoveX = ev.x
+				lastMoveY = ev.y
 				// One finger only: a pinch is the page's business, never the pager's.
 				if (!lifted && ev.pointerCount == 1) {
 					// Re-asserted on every move, so the claim survives whatever might clear it mid-gesture:
 					// the pager must not see a single move without the flag on.
 					pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
-					if (pageClaimed) {
+					if (pageReleased && shouldHandOff(moveDx, moveDy)) {
+						// The edge handoff: the page ran this gesture to the end of its scrollable card and
+						// gave the rest of it back. The next horizontal move — however slow — hands the
+						// still-down gesture to the pager, which claims it mid-drag and lets the new page
+						// follow the finger from this point, at the finger's own speed. Vertical moves are
+						// left to the page: the chat behind the card still scrolls.
+						lifted = true
+						Log.i(TAG, "lift: edge handoff — moveDx=$moveDx moveDy=$moveDy")
+						// The flag is off before the pager sees this very move, and the pager claims the
+						// gesture — which has by now travelled far past its own slop — from the finger's
+						// current position, so the page starts with it instead of jumping to it.
+						pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
+					} else if (pageClaimed) {
 						// The page owns this gesture for its whole length — a reading drag on a scrollable
 						// card is the page's by the page's own word, whatever the finger's speed says.
 						if (!claimLogged) {
@@ -155,6 +194,19 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	fun claimForPage() {
 		pageClaimed = true
 		Log.i(TAG, "claim: the page owns the gesture")
+	}
+
+	/**
+	 * The page's word that the current gesture has reached the end of what the page can show: a drag ran
+	 * to the end of a horizontally scrollable card and has nowhere left to go inside it. The claim stops
+	 * being absolute — the gate hands the still-down gesture to the pager on its next horizontal move,
+	 * however slow, so the new page follows the finger from the handover point at the finger's own speed
+	 * instead of jumping to it. The pager claims a gesture it has already been dragging from the finger's
+	 * current position, so the handover starts the page over and moves it with the hand.
+	 */
+	fun releaseForPage() {
+		pageReleased = true
+		Log.i(TAG, "release: the page gave the gesture back at its edge")
 	}
 
 	/**
@@ -236,5 +288,13 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 			val ay = abs(dy)
 			return ax >= pageSlop && ax >= ay && speedPxPerSecond >= liftVelocity
 		}
+
+		/**
+		 * Whether a single move hands a released gesture to the pager: horizontal-dominant travel, in
+		 * either direction — the pager follows the finger, so a finger travelling back drags the page back
+		 * too. A vertical move never hands over, however far the card's edge is behind it: the chat behind
+		 * the card keeps scrolling.
+		 */
+		fun shouldHandOff(moveDx: Float, moveDy: Float): Boolean = abs(moveDx) > abs(moveDy)
 	}
 }

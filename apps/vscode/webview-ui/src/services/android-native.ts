@@ -170,15 +170,15 @@ export function claimPageGesture(): void {
 }
 
 /**
- * Ask the app to turn to the next (+1) or previous (-1) page, smoothly.
+ * Give the current gesture back to the app's pager.
  *
- * This is edge chaining: a drag that ran to the end of a horizontally scrollable card has nowhere left
- * to go inside the card, so the finger's further travel belongs to the pager instead. The page decides
- * when the gesture has run past the edge; the app decides which page that is, and ignores a direction
- * that would leave the ends of the page list.
+ * This is the edge handoff: a drag ran to the end of a horizontally scrollable card and has nowhere left
+ * to go inside it. The app's gesture gate stops treating the page's claim as absolute and hands the
+ * still-down gesture to the pager on its next horizontal move, so the new page follows the finger from
+ * the handover point — at the finger's own speed — instead of jumping to it.
  *
- * A no-op on any host without the bridge, where there is no pager to turn.
+ * A no-op on any host without the bridge, where there is no pager to hand to.
  */
-export function switchPageGesture(direction: number): void {
-	fireAndForgetNativeRequest("switch_page", { direction })
+export function releasePageClaim(): void {
+	fireAndForgetNativeRequest("release_page_claim")
 }
