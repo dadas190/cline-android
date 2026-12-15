@@ -514,16 +514,45 @@ class TerminalEmulatorTest {
 	/* --------------------------------------------------------------- resize */
 
 	@Test
-	fun resizeKeepsContentAndResetsTheRegion() {
+	fun resizeShrinkingDropsTheTopAndResetsTheRegion() {
 		val t = term(cols = 10, rows = 4)
-		feed(t, "keep\r\nme")
+		feed(t, "top\r\nkeep\r\nme\r\nlast")
 		t.resize(8, 3)
 		assertEquals(8, t.cols)
 		assertEquals(3, t.rows)
+		// Bottom-anchored: the oldest row fell off the top, the bottom row — where prompts live — survived.
 		assertEquals("keep", rowText(t, 0))
 		assertEquals("me", rowText(t, 1))
+		assertEquals("last", rowText(t, 2))
+		assertEquals(2, t.cursorRow) // the caret came down with its line
 		// The region is full screen again: a newline at the bottom scrolls the screen, history and all.
 		feed(t, "\u001B[3;1H\n")
 		assertEquals(1, t.scrollbackCount)
+	}
+
+	@Test
+	fun shrinkingForTheKeyboardKeepsThePromptLineVisible() {
+		val t = term(cols = 20, rows = 4)
+		feed(t, "one\r\ntwo\r\nthree\r\nroot@host:~# ")
+		t.resize(20, 3) // the keyboard opens
+		assertEquals("two", rowText(t, 0))
+		assertEquals("root@host:~#", rowText(t, 2)) // the prompt survived — this is what gets typed into
+		assertEquals(2, t.cursorRow)
+		assertEquals(13, t.cursorCol)
+	}
+
+	@Test
+	fun resizeGrowingPadsOnTopAndTheCaretStaysWithItsLine() {
+		val t = term(cols = 10, rows = 4)
+		feed(t, "a\r\nb\r\nc\r\nd")
+		t.resize(10, 3) // keyboard opens: "a" falls off the top, "d" stays at the bottom
+		assertEquals("b", rowText(t, 0))
+		assertEquals("d", rowText(t, 2))
+		assertEquals(2, t.cursorRow)
+		t.resize(10, 4) // keyboard closes: a blank row returns on top, "d" is back at the bottom
+		assertEquals("", rowText(t, 0))
+		assertEquals("b", rowText(t, 1))
+		assertEquals("d", rowText(t, 3))
+		assertEquals(3, t.cursorRow)
 	}
 }

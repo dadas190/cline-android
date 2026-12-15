@@ -728,30 +728,41 @@ class TerminalEmulator(initialCols: Int = 80, initialRows: Int = 24) {
 		decoder.reset()
 	}
 
-	/** Grow or shrink the grid, keeping the top-left content. The scroll region resets to the full screen — a
-	 * region sized for the old grid would be meaningless — and the session tells the far side through its
-	 * window-change, which is what makes `top` redraw at the new size. */
+	/** Grow or shrink the grid with the content anchored to the bottom edge, the way xterm does it: when the
+	 * window shrinks — the keyboard opening is the common case — the rows that fall off are the oldest ones at
+	 * the top, and the prompt line the caret sits on survives to be typed into. The far side learns about the
+	 * change through the window-change the session sends and redraws its prompt at the new size, so the two grids
+	 * have to agree on where the bottom is; anchoring the top instead would drop the prompt locally while the
+	 * shell redraws it, which reads as the screen scrambling itself. The scroll region resets to the full screen
+	 * — a region sized for the old grid would be meaningless. */
 	fun resize(newCols: Int, newRows: Int) {
 		val c = newCols.coerceIn(2, 500)
 		val r = newRows.coerceIn(2, 500)
 		if (c == cols && r == rows) return
-		val newPrimary = resizeGrid(primary, c, r)
-		val newAlternate = resizeGrid(alternate, c, r)
+		val rowShift = rows - r // positive when shrinking: that many rows fall off the top
+		val newPrimary = resizeGrid(primary, c, r, rowShift)
+		val newAlternate = resizeGrid(alternate, c, r, rowShift)
 		cols = c
 		rows = r
 		primary = newPrimary
 		alternate = newAlternate
 		screen = if (onAlternate) newAlternate else newPrimary
-		cursorRow = cursorRow.coerceIn(0, r - 1)
+		// The caret travels with its line: up when rows fell off above it, down when blanks appeared above it.
+		cursorRow = (cursorRow - rowShift).coerceIn(0, r - 1)
 		cursorCol = cursorCol.coerceIn(0, c)
 		regionTop = 0
 		regionBottom = r - 1
 	}
 
-	private fun resizeGrid(grid: Array<Line>, c: Int, r: Int): Array<Line> {
+	/** Copies the old grid into a [c]×[r] one, bottom-aligned: new row `row` takes old row `row + rowShift`, so the
+	 * last row of both grids line up — shrinking drops rows from the top, growing pads blanks above. Rows wider
+	 * than the new grid are truncated, narrower ones padded, the same rule the renderer applies. */
+	private fun resizeGrid(grid: Array<Line>, c: Int, r: Int, rowShift: Int): Array<Line> {
 		val out = Array(r) { Line.blank(c) }
-		for (row in 0 until minOf(grid.size, r)) {
-			val src = grid[row]
+		for (row in 0 until r) {
+			val srcIndex = row + rowShift
+			if (srcIndex !in grid.indices) continue // grown past the old grid: the new top rows stay blank
+			val src = grid[srcIndex]
 			val dst = out[row]
 			val copy = minOf(src.chars.size, c)
 			System.arraycopy(src.chars, 0, dst.chars, 0, copy)
