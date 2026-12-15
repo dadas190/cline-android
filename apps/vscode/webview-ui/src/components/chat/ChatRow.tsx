@@ -798,6 +798,10 @@ export const ChatRowContent = memo(
 								<div onClick={(e) => e.stopPropagation()}>
 									<McpToolRow
 										serverName={useMcpServer.serverName}
+										// Compact by design: a server's tool description can run to several
+										// paragraphs, and in the transcript that drowns everything else.
+										// The tool name plus the arguments below say what the call does.
+										showDescription={false}
 										tool={{
 											name: useMcpServer.toolName || "",
 											description:

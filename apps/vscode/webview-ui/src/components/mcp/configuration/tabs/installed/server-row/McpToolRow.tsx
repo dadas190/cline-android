@@ -8,6 +8,13 @@ import { McpServiceClient } from "@/services/grpc-client"
 type McpToolRowProps = {
 	tool: McpTool
 	serverName?: string
+	/**
+	 * Chat rows reuse this component but must stay compact: a server's tool
+	 * description can be a multi-paragraph blurb that drowns the transcript, so
+	 * chat passes `false` and shows only the tool name plus its arguments. The
+	 * settings page keeps the description (the default).
+	 */
+	showDescription?: boolean
 }
 
 // Per-tool MCP auto-approve checkboxes are hidden for now: the SDK approval
@@ -16,7 +23,7 @@ type McpToolRowProps = {
 // SDK ever gains per-tool approval granularity.
 export const SHOW_MCP_PER_TOOL_AUTO_APPROVE = false
 
-const McpToolRow = ({ tool, serverName }: McpToolRowProps) => {
+const McpToolRow = ({ tool, serverName, showDescription = true }: McpToolRowProps) => {
 	const { autoApprovalSettings } = useExtensionState()
 
 	const { setMcpServers } = useExtensionState()
@@ -53,7 +60,7 @@ const McpToolRow = ({ tool, serverName }: McpToolRowProps) => {
 				onClick={(e) => e.stopPropagation()}
 				style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "4px" }}>
 				<div style={{ display: "flex", alignItems: "center", minWidth: 0, flex: "1 1 auto" }}>
-					<span className="codicon codicon-symbol-method" style={{ marginRight: "6px", flexShrink: 0 }}></span>
+					<span className="codicon codicon-symbol-method" style={{ marginRight: "6px", flexShrink: 0 }} />
 					<span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis" }}>{tool.name}</span>
 				</div>
 				{SHOW_MCP_PER_TOOL_AUTO_APPROVE && serverName && autoApprovalSettings.actions.useMcp && (
@@ -66,7 +73,7 @@ const McpToolRow = ({ tool, serverName }: McpToolRowProps) => {
 					</VSCodeCheckbox>
 				)}
 			</div>
-			{tool.description && (
+			{showDescription && tool.description && (
 				<div
 					style={{
 						marginLeft: "0px",
