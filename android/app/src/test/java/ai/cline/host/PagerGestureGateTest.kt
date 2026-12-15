@@ -1,57 +1,50 @@
 package ai.cline.host
 
-import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The gate's verdicts — the one piece of [PagerGestureGate] that is arithmetic rather than plumbing, pinned
- * without a device. The slop values stand in for the platform's own (~21px at the densities this app runs
- * at); what matters is the shape of the answers: a scroll with sideways drift stays a scroll, and a page
- * switch has to travel.
+ * The gate's verdict on a flick — the one piece of [PagerGestureGate] that is arithmetic rather than
+ * plumbing, pinned without a device. The bars are the gate's own constants scaled the way this app's
+ * screens scale them; what matters is the shape of the answer: a slow drag across the page's content
+ * stays the page's, however far it travels, and only a fast sideways flick is taken back.
  */
 class PagerGestureGateTest {
 
 	private val pageSlop = 52f
-	private val scrollSlop = 21f
+	private val liftVelocity = 790f
 
 	@Test
-	fun aScrollWithSidewaysDriftStaysAScroll() {
-		// The complaint the gate exists for: scrolling up while the thumb wanders a few pixels sideways.
-		assertEquals(PagerGestureGate.Intent.SCROLL, PagerGestureGate.classify(6f, -80f, pageSlop, scrollSlop))
-		assertEquals(PagerGestureGate.Intent.SCROLL, PagerGestureGate.classify(-9f, 45f, pageSlop, scrollSlop))
-		assertEquals(PagerGestureGate.Intent.SCROLL, PagerGestureGate.classify(0f, -25f, pageSlop, scrollSlop))
+	fun aSlowDragAcrossThePageKeepsTheGesture() {
+		// The complaint this gate exists for, sideways: reading a wide diff is a slow drag, however far
+		// it travels, and it must scroll the diff rather than switch pages.
+		assertFalse(PagerGestureGate.shouldLift(120f, 8f, 150f, pageSlop, liftVelocity))
+		assertFalse(PagerGestureGate.shouldLift(-300f, 20f, 90f, pageSlop, liftVelocity))
 	}
 
 	@Test
-	fun aDeliberateSidewaysSwipeIsAPageSwitch() {
-		assertEquals(PagerGestureGate.Intent.PAGE, PagerGestureGate.classify(60f, 4f, pageSlop, scrollSlop))
-		assertEquals(PagerGestureGate.Intent.PAGE, PagerGestureGate.classify(-75f, -12f, pageSlop, scrollSlop))
-		// Exactly on the bar counts: the gate must not wait forever on a clean horizontal flick.
-		assertEquals(PagerGestureGate.Intent.PAGE, PagerGestureGate.classify(52f, 0f, pageSlop, scrollSlop))
+	fun aFastSidewaysFlickIsTakenBack() {
+		assertTrue(PagerGestureGate.shouldLift(60f, 5f, 1200f, pageSlop, liftVelocity))
+		assertTrue(PagerGestureGate.shouldLift(-80f, -30f, 900f, pageSlop, liftVelocity))
+		// On the bars exactly counts: a flick must not wait forever on the edge of a threshold.
+		assertTrue(PagerGestureGate.shouldLift(52f, 0f, 790f, pageSlop, liftVelocity))
 	}
 
 	@Test
-	fun travelUnderBothBarsIsWithheldNotGuessed() {
-		assertEquals(PagerGestureGate.Intent.UNDECIDED, PagerGestureGate.classify(10f, 5f, pageSlop, scrollSlop))
-		// A slow start to a sideways swipe: under the page bar, so not yet a swipe — and too flat to lock
-		// into a scroll.
-		assertEquals(PagerGestureGate.Intent.UNDECIDED, PagerGestureGate.classify(20f, 2f, pageSlop, scrollSlop))
-		// A true diagonal under the page bar belongs to neither yet; the gesture develops into one.
-		assertEquals(PagerGestureGate.Intent.UNDECIDED, PagerGestureGate.classify(30f, 30f, pageSlop, scrollSlop))
+	fun aFastVerticalFlingIsNeverATakeBack() {
+		// Scrolling the chat fast is vertical and fast; the horizontal bar alone must not claim it.
+		assertFalse(PagerGestureGate.shouldLift(6f, 200f, 2000f, pageSlop, liftVelocity))
 	}
 
 	@Test
-	fun verticalIntentMustClearThePlatformSlop() {
-		// Under the slop: still undecided, whatever the direction.
-		assertEquals(PagerGestureGate.Intent.UNDECIDED, PagerGestureGate.classify(2f, 15f, pageSlop, scrollSlop))
-		// On the slop and dominant: a scroll.
-		assertEquals(PagerGestureGate.Intent.SCROLL, PagerGestureGate.classify(2f, 21f, pageSlop, scrollSlop))
+	fun travelUnderTheSlopIsNotAFlick() {
+		assertFalse(PagerGestureGate.shouldLift(30f, 2f, 2000f, pageSlop, liftVelocity))
 	}
 
 	@Test
-	fun aTiltedPastThePageBarIsAPageSwitch() {
-		// Past the page bar and no longer dominated by vertical travel: the pager claims it, tilt or no
-		// tilt — the same claim the platform would have made sooner.
-		assertEquals(PagerGestureGate.Intent.PAGE, PagerGestureGate.classify(60f, 55f, pageSlop, scrollSlop))
+	fun aTiltedFlickPastTheBarsIsTakenBack() {
+		// Fast and sideways-dominant, however tilted: the pager's claim.
+		assertTrue(PagerGestureGate.shouldLift(70f, 55f, 1500f, pageSlop, liftVelocity))
 	}
 }

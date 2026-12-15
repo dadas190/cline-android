@@ -8,88 +8,76 @@ import android.widget.FrameLayout
 import kotlin.math.abs
 
 /**
- * The pager's gesture gate: no page switch happens until the finger has declared that it means one.
+ * The pager's gesture gate: the pages keep every horizontal gesture unless a flick takes it back.
  *
  * ViewPager2's drag interceptor claims a gesture on sideways travel alone — a page drag starts as soon as
  * the finger has moved past the platform's touch slop, roughly 8dp, with no check that the gesture is not
- * primarily vertical. The first page is a WebView that scrolls vertically, and a thumb scrolling it never
- * travels perfectly straight: the slight sideways drift of a scroll-up used to be enough to rip the
- * gesture out of the chat and fling it into a tab switch. The terminal and the shell's chip row already
- * lock their gestures in for the same reason ([TerminalView], [ShellView]); this settles the same fight
- * once, at the pager's edge, instead of per page.
+ * primarily vertical, and no check that it belongs to the page under the finger. Both misses showed up as
+ * the same broken feel: a scroll-up whose thumb drifted sideways got ripped into a tab switch, and a slow
+ * drag across a wide diff in the chat — the only gesture that can read a line the screen is too narrow to
+ * show — switched pages instead of scrolling the diff sideways.
  *
- * The gate wraps the pager and withholds a gesture's [MotionEvent.ACTION_MOVE]s until one of two things
- * fires — see [classify]:
+ * The gate wraps the pager and flags its RecyclerView against intercepting for the whole of every
+ * gesture, so the pages win their gestures by default, exactly as they would with no pager at all: the
+ * chat's WebView and its horizontally scrollable cards scroll, the terminal keeps its drags, the file
+ * screens keep their lists. The one thing the gate takes back is a page swipe, and it takes it back only
+ * from a flick — sideways travel past [PAGE_SLOP_MULTIPLIER]x the platform's slop *and* horizontal speed
+ * at or past [LIFT_VELOCITY_DP_PER_SECOND]. A slow drag, however far, stays the page's: reading a wide
+ * diff is a drag, and a drag must never be mistaken for a request to leave the page.
  *
- *  - the gesture declares itself vertical ([Intent.SCROLL]): the withheld moves are released, the page
- *    scrolls them, and the pager's RecyclerView is flagged against intercepting for the rest of the
- *    gesture, so sideways wobble cannot hijack a scroll half-finished;
- *  - the gesture declares itself horizontal ([Intent.PAGE]): the pager sees its first move only once the
- *    travel is [PAGE_SLOP_MULTIPLIER]x the platform's slop — a deliberate swipe, not a drift — and the
- *    drag then starts from the finger's landing point, as if nothing had been withheld.
+ * Speed, not distance, is the discriminator on purpose. The gesture that must reach the pager and the
+ * gesture that must not look alike at every distance — a person reading content drags it slowly, and a
+ * person leaving a page flicks it away, so speed is the one thing that tells them apart.
  *
- * [MotionEvent.ACTION_DOWN] and [MotionEvent.ACTION_UP] pass straight through, so taps reach the pages
- * unchanged — and because the small moves a tap makes are withheld, a jittery tap is no longer cancelled
- * by its own wobble.
- *
- * The trade: a gesture that starts vertical and then curves into a sideways swipe stays a scroll — the
- * pager waits for the next one. That is the lock-in the terminal already accepts, and the lesser evil
- * beside a pager that switches pages out from under a reading thumb.
+ * [MotionEvent.ACTION_DOWN] and [MotionEvent.ACTION_UP] pass through untouched, so taps reach the pages
+ * unchanged, and no move is ever withheld: the gate adds no lag of its own — the pager is simply not
+ * listening for most of them.
  */
 class PagerGestureGate(context: Context) : FrameLayout(context) {
 
-	/** Where the platform would start a page drag; this gate waits [PAGE_SLOP_MULTIPLIER] times as long. */
+	/** Where a flick's sideways travel starts counting: the platform's slop, multiplied into deliberateness. */
 	private val pageSlop = ViewConfiguration.get(context).scaledTouchSlop * PAGE_SLOP_MULTIPLIER
 
-	/** Where vertical intent counts — the platform's own slop, so a scroll gains no lag over native feel. */
-	private val scrollSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+	private val density = resources.displayMetrics.density
+
+	/** The flick's speed bar in px/s — the density-independent bar, scaled to this screen. */
+	private val liftVelocity = LIFT_VELOCITY_DP_PER_SECOND * density
 
 	private var downX = 0f
 	private var downY = 0f
 
-	/** True once the gesture has declared itself and its moves flow to the pager again. */
-	private var released = false
+	/** True once this gesture has been handed to the pager; a gesture is handed over at most once. */
+	private var lifted = false
 
-	/** True while a scroll-declared gesture must not be claimed by the pager's interceptor. */
-	private var scrollLocked = false
-
-	/** The withheld moves, oldest first — bounded, because a finger can dwell just under both bars. */
-	private val withheld = ArrayList<MotionEvent>(WITHHELD_CAP)
+	/** The finger's recent moves — x and timestamp, oldest first — the flick's evidence. */
+	private val sampleX = FloatArray(SAMPLES)
+	private val sampleTimeNs = LongArray(SAMPLES)
+	private var sampleCount = 0
 
 	override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
 		when (ev.actionMasked) {
 			MotionEvent.ACTION_DOWN -> {
 				downX = ev.x
 				downY = ev.y
-				released = false
-				releaseScrollLock()
-				clearWithheld()
-				// The down passes through: the pages track the gesture from where the finger landed, so a
-				// tap is a tap, and a released gesture resumes onto targets the pages already know.
+				lifted = false
+				sampleCount = 0
+				// The pages own the gesture from the first pixel: the pager's interceptor is flagged off
+				// until the finger proves, with a flick, that it wants a page.
+				pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
 				return super.dispatchTouchEvent(ev)
 			}
 
 			MotionEvent.ACTION_MOVE -> {
-				if (released) return super.dispatchTouchEvent(ev)
-				val intent = classify(ev.x - downX, ev.y - downY, pageSlop, scrollSlop)
-				if (intent == Intent.UNDECIDED) {
-					withhold(ev)
-					return true
+				recordSample(ev)
+				// One finger only: a pinch is the page's business, never the pager's.
+				if (!lifted && ev.pointerCount == 1 &&
+					shouldLift(ev.x - downX, ev.y - downY, flickSpeed(), pageSlop, liftVelocity)
+				) {
+					lifted = true
+					// The flick: let the interceptor listen again. On the next move the pager claims the
+					// gesture — which has by now travelled far past its own slop — and the page follows the finger.
+					pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
 				}
-				released = true
-				if (intent == Intent.SCROLL) lockScrollAgainstPager()
-				// Release the whole travel at once, oldest move first: whatever takes the gesture — the
-				// chat's WebView or the pager itself — sees the motion from where the finger landed, not
-				// from where the gate finished deciding.
-				for (move in withheld) super.dispatchTouchEvent(move)
-				clearWithheld()
-				return super.dispatchTouchEvent(ev)
-			}
-
-			MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-				released = false
-				releaseScrollLock()
-				clearWithheld()
 				return super.dispatchTouchEvent(ev)
 			}
 		}
@@ -97,84 +85,74 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	}
 
 	/**
-	 * Flag the pager's own interceptor off for the rest of this gesture.
-	 *
-	 * The flag has to land on the RecyclerView the pager runs on — the view that actually intercepts —
-	 * which is *below* the gate, not above it: walking up like [ShellView] does would flag the gate's
-	 * ancestors and miss the one view doing the hijacking. ViewPager2's single child is that RecyclerView;
-	 * if the shape is ever not as expected the lock is skipped rather than guessed at.
+	 * The pager is the gate's only child; its RecyclerView is its only child. If the shape is ever not as
+	 * expected the gate simply flags nothing, and the pager falls back to its native behaviour — degraded,
+	 * but not broken.
 	 */
-	private fun lockScrollAgainstPager() {
-		pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
-		scrollLocked = true
-	}
-
-	private fun releaseScrollLock() {
-		if (!scrollLocked) return
-		scrollLocked = false
-		pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
-	}
-
-	/** The pager is the gate's only child; its RecyclerView is its only child. */
 	private fun pagerRecyclerView(): ViewGroup? {
 		val pager = getChildAt(0) as? ViewGroup ?: return null
 		return if (pager.childCount == 1) pager.getChildAt(0) as? ViewGroup else null
 	}
 
-	/** Keep a copy of a withheld move: the framework recycles the original the moment this returns. */
-	private fun withhold(ev: MotionEvent) {
-		if (withheld.size >= WITHHELD_CAP) withheld.removeAt(0).recycle()
-		withheld.add(MotionEvent.obtain(ev))
+	/** Keeps the last [SAMPLES] moves, shifting the window along when it is full. */
+	private fun recordSample(ev: MotionEvent) {
+		if (sampleCount == SAMPLES) {
+			for (index in 1 until SAMPLES) {
+				sampleX[index - 1] = sampleX[index]
+				sampleTimeNs[index - 1] = sampleTimeNs[index]
+			}
+			sampleCount = SAMPLES - 1
+		}
+		sampleX[sampleCount] = ev.x
+		sampleTimeNs[sampleCount] = ev.eventTime
+		sampleCount++
 	}
 
-	private fun clearWithheld() {
-		for (move in withheld) move.recycle()
-		withheld.clear()
-	}
-
-	/** What a gesture's travel from its landing point says it is. */
-	enum class Intent {
-		/** Neither axis has declared yet — the move is withheld, not dropped. */
-		UNDECIDED,
-
-		/** Sideways past the deliberate-swipe bar: let the pager drag pages. */
-		PAGE,
-
-		/** Vertical past the platform's slop and dominant: let the page scroll, lock the pager out. */
-		SCROLL,
+	/** The finger's horizontal speed over the recent window, in px/s — zero until there are two samples. */
+	private fun flickSpeed(): Float {
+		if (sampleCount < 2) return 0f
+		val newest = sampleCount - 1
+		var oldest = newest
+		while (oldest > 0 && sampleTimeNs[newest] - sampleTimeNs[oldest - 1] <= SPEED_WINDOW_NS) oldest--
+		val spanNs = sampleTimeNs[newest] - sampleTimeNs[oldest]
+		if (spanNs <= 0) return 0f
+		return abs(sampleX[newest] - sampleX[oldest]) * 1_000_000_000f / spanNs
 	}
 
 	companion object {
 
 		/**
-		 * How many times the platform's touch slop a gesture must travel sideways before the gate calls it
-		 * a page swipe. The pager's own interceptor waits about one slop with no regard for the gesture's
-		 * other axis; this is the deliberate-swipe bar instead. Raise it to make switching even less
-		 * twitchy, lower it to let shorter flicks through.
+		 * How many times the platform's touch slop a flick must travel sideways before the gate will
+		 * consider it a page swipe. Raise it to make switching even less twitchy, lower it to let shorter
+		 * flicks through.
 		 */
 		const val PAGE_SLOP_MULTIPLIER = 2.5f
 
-		/** Cap on the withheld moves: a dwell under both bars cannot grow the buffer without bound. */
-		private const val WITHHELD_CAP = 64
+		/**
+		 * The flick's speed bar, in dp/s. A person reading content drags it below this; a person leaving a
+		 * page flicks above it. Raise it if reading drags still get snatched into page switches, lower it
+		 * if page swipes feel like they need a harder throw.
+		 */
+		const val LIFT_VELOCITY_DP_PER_SECOND = 300f
+
+		/** The speed window's length: a flick is judged on its last moments, not its whole life. */
+		private const val SPEED_WINDOW_NS = 120_000_000L
+
+		/** How many recent moves the speed window sees. */
+		private const val SAMPLES = 8
 
 		/**
-		 * Classify a gesture by its total travel from where the finger landed.
+		 * Whether a gesture at this travel and this speed is a page swipe the gate takes back from the page
+		 * under the finger: sideways past the slop bar, at least as much sideways as up or down, and fast
+		 * enough to read as a flick rather than a drag.
 		 *
 		 * The bars are arguments rather than constants so the arithmetic can be pinned in a unit test
 		 * without a [Context]; the gate passes its own [ViewConfiguration]-derived values in.
 		 */
-		fun classify(dx: Float, dy: Float, pageSlop: Float, scrollSlop: Float): Intent {
+		fun shouldLift(dx: Float, dy: Float, speedPxPerSecond: Float, pageSlop: Float, liftVelocity: Float): Boolean {
 			val ax = abs(dx)
 			val ay = abs(dy)
-			return when {
-				// Sideways past the deliberate-swipe bar and at least as much as the finger moved
-				// vertically: a page swipe, even on a slightly tilted path.
-				ax >= pageSlop && ax >= ay -> Intent.PAGE
-				// Vertical past the platform's slop and strictly dominant: a scroll. Strict dominance
-				// keeps a gesture still leaning sideways from being locked into scrolling.
-				ay >= scrollSlop && ay > ax -> Intent.SCROLL
-				else -> Intent.UNDECIDED
-			}
+			return ax >= pageSlop && ax >= ay && speedPxPerSecond >= liftVelocity
 		}
 	}
 }

@@ -1076,8 +1076,9 @@ class MainActivity : AppCompatActivity() {
 	 * from its window can drop them — the chat would appear frozen the moment the user swiped to browse.
 	 *
 	 * The pager rides inside a [PagerGestureGate] rather than straight in the host: the gate is what makes the pager
-	 * safe to live beside a vertically scrolling WebView — page switches wait for a deliberate swipe, so a scrolling
-	 * thumb's sideways drift no longer rips the gesture into a tab change.
+	 * safe to live beside pages that scroll and pan on their own — every gesture belongs to the page under the finger
+	 * until a fast sideways flick takes it back, so a scrolling thumb's drift no longer rips the gesture into a tab
+	 * change, and a slow drag across a wide diff scrolls the diff instead of leaving the page.
 	 */
 	private fun buildPagerHost(chatPage: View): FrameLayout {
 		val commands = WorkspaceCommands(this)

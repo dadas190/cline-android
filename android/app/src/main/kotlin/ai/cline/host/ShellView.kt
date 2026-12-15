@@ -152,9 +152,13 @@ class ShellView(context: Context) : LinearLayout(context) {
 		// being stolen by the pager — which then snapped back at the last page, leaving the row looking broken.
 		// Claiming the touch from the moment it lands makes the row deterministic: horizontal gestures inside it
 		// scroll the row, full stop. Vertical gestures elsewhere on the page still page-swipe as before.
+		// The claim is re-asserted on every move because the pager's gesture gate lifts its own lock on a fast
+		// sideways flick — without the re-assertion a flick starting on the row would take the row's gesture with
+		// it, and "full stop" would stop being full stop.
 		specialScrollView.setOnTouchListener { _, event ->
 			when (event.actionMasked) {
-				MotionEvent.ACTION_DOWN -> specialScrollView.parent?.requestDisallowInterceptTouchEvent(true)
+				MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+					specialScrollView.parent?.requestDisallowInterceptTouchEvent(true)
 				MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
 					specialScrollView.parent?.requestDisallowInterceptTouchEvent(false)
 			}
@@ -629,6 +633,9 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private fun dragTouch(chip: TextView, event: MotionEvent): Boolean {
 		when (event.actionMasked) {
 			MotionEvent.ACTION_MOVE -> {
+				// Re-asserted on every move: the pager's gesture gate lifts its lock on a fast sideways flick,
+				// and a reorder dragged quickly must not be stolen mid-gesture.
+				setAncestorIntercept(true)
 				val rowLocation = IntArray(2)
 				specialRow.getLocationOnScreen(rowLocation)
 				val slot = insertionSlotFor(event.rawX - rowLocation[0])
