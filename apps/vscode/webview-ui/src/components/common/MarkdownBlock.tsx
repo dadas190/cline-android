@@ -12,6 +12,7 @@ import { visit } from "unist-util-visit"
 import MermaidBlock from "@/components/common/MermaidBlock"
 import { Button } from "@/components/ui/button"
 import { useExtensionState } from "@/context/ExtensionStateContext"
+import { useHorizontalPanDelegate } from "@/hooks/useHorizontalTouchPan"
 import { cn } from "@/lib/utils"
 import { FileServiceClient, StateServiceClient } from "@/services/grpc-client"
 import { WithCopyButton } from "./CopyButton"
@@ -412,8 +413,17 @@ const InlineCodeWithFileCheck: React.FC<ComponentProps<"code"> & { [key: string]
 }
 
 const MarkdownBlock = memo(({ markdown, compact, showCursor }: MarkdownBlockProps) => {
+	// Code blocks inside the markdown arrive as raw HTML and cannot carry handlers of their own; the
+	// delegate resolves the <pre> under the finger per gesture and pans it — claiming the gesture only
+	// when it lands on a code block, so a flick over plain prose still belongs to the pager.
+	const panDelegate = useHorizontalPanDelegate()
 	return (
-		<div className="inline-markdown-block">
+		<div
+			className="inline-markdown-block"
+			onTouchCancel={panDelegate.onTouchEnd}
+			onTouchEnd={panDelegate.onTouchEnd}
+			onTouchMove={panDelegate.onTouchMove}
+			onTouchStart={panDelegate.onTouchStart}>
 			<span
 				className={cn("inline [&>p]:mt-0", {
 					"inline-cursor-container": showCursor,

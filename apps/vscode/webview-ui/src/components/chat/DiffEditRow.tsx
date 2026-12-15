@@ -1,8 +1,8 @@
 import { StringRequest } from "@shared/proto/cline/common"
 import { FilePlus, FileText, FileX, SquareArrowOutUpRightIcon } from "lucide-react"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { useHorizontalTouchPan } from "@/hooks/useHorizontalTouchPan"
 import { cn } from "@/lib/utils"
-import { claimPageGesture, releasePageClaim } from "@/services/android-native"
 import { FileServiceClient } from "@/services/grpc-client"
 
 interface Patch {
@@ -22,14 +22,6 @@ const MARKERS = {
 	NEW_END: "*** End Patch",
 	FILE_PATTERN: /^\*\*\* (Add|Update|Delete) File: (.+)$/m,
 } as const
-
-/**
- * How far a drag must continue past the card's scroll edge — in CSS pixels, roughly a sixth of a
- * phone's width — before the card gives the gesture back to the pager. Short enough that a reading
- * drag never reaches it inside the card, long enough that bumping an edge and stopping gives nothing
- * back.
- */
-const EDGE_ESCAPE_PX = 72
 
 // Style mappings for actions
 const ACTION_STYLES = {
@@ -82,7 +74,12 @@ export const DiffEditRow = memo<DiffEditRowProps>(({ patch, path, isLoading, sta
 const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: number; canOpenFile: boolean }>(
 	({ file, isStreaming, startLineNumber, canOpenFile }) => {
 		const [isExpanded, setIsExpanded] = useState(true)
-		const scrollContainerRef = useRef<HTMLDivElement>(null)
+		const {
+			containerRef: scrollContainerRef,
+			onTouchEnd: handleDiffTouchEnd,
+			onTouchMove: handleDiffTouchMove,
+			onTouchStart: handleDiffTouchStart,
+		} = useHorizontalTouchPan<HTMLDivElement>()
 		const shouldFollowRef = useRef(true)
 		const isProgrammaticScrollRef = useRef(false)
 
@@ -111,83 +108,16 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 			shouldFollowRef.current = Math.abs(scrollHeight - clientHeight - scrollTop) < 10
 		}
 
-		// Sideways panning of the diff rows is done in JavaScript rather than left to the
-		// WebView's native touch panning. The scroller below is a plain overflow-x container,
-		// and the same DOM pans with a touch drag in Chromium — but on some device WebViews the
-		// gesture never reaches the panning code, and the wide rows stay clipped for good. The
-		// handlers move scrollLeft by the finger's own delta, so the rows pan wherever touch
-		// events arrive. The [touch-action: pan-y] on the container is what makes the two schemes
-		// coexist: the browser keeps panning vertically — the card's own overflow, then the chat
-		// behind it — while sideways gestures are delivered here instead of being half-handled
-		// natively. The pager takes the gesture back only when the page itself gives it back — at the end
-		// of the card's scroll, the edge handoff in the move handler below — or when a flick beats the
-		// claim's landing; either way this element receives touchcancel, which ends the pan.
-		const lastTouchXRef = useRef<number | null>(null)
-		const lastTouchYRef = useRef<number | null>(null)
-
-		// Edge handoff state, per gesture: how far the finger has travelled past the card's scroll edge
-		// in a direction the card cannot follow, and whether the gesture has already been given back.
-		const pastEdgePxRef = useRef(0)
-		const edgeHandoffSentRef = useRef(false)
-
-		const handleDiffTouchStart = (event: React.TouchEvent) => {
-			lastTouchXRef.current = event.touches.length === 1 ? event.touches[0].clientX : null
-			lastTouchYRef.current = event.touches.length === 1 ? event.touches[0].clientY : null
-			pastEdgePxRef.current = 0
-			edgeHandoffSentRef.current = false
-			// The app's pager gate hears this gesture is the card's before the finger has travelled: on a
-			// horizontally scrollable card a reading drag and a page flick are the same motion, and only
-			// the page knows what is under the finger. The claim is a no-op off the Android host, where
-			// there is no pager gate to hear it.
-			claimPageGesture()
-		}
-
-		const handleDiffTouchMove = (event: React.TouchEvent) => {
-			const container = scrollContainerRef.current
-			const lastX = lastTouchXRef.current
-			const lastY = lastTouchYRef.current
-			if (!container || lastX === null || lastY === null || event.touches.length !== 1) {
-				return
-			}
-			const x = event.touches[0].clientX
-			const y = event.touches[0].clientY
-			const dx = x - lastX
-			const dy = y - lastY
-			container.scrollLeft -= dx
-			lastTouchXRef.current = x
-			lastTouchYRef.current = y
-
-			// Edge handoff: once the rows have reached the end of the card in the drag's direction, the
-			// finger's further travel has nowhere to go inside the card, so past a deliberate distance the
-			// card gives the gesture back: the app's gate hands the still-down gesture to the pager on its
-			// next horizontal move, and the new page follows the finger from the handover point — at the
-			// finger's own speed, not a jump. Only horizontal-dominant moves count toward the distance, so
-			// a diagonal scroll of the chat behind the card cannot trigger it, and the giving-back is
-			// latched once per gesture: the gesture is already the pager's, and a second ask would hand it
-			// over twice.
-			if (edgeHandoffSentRef.current || Math.abs(dx) <= Math.abs(dy)) {
-				return
-			}
-			const atLeftEdge = container.scrollLeft <= 1
-			const atRightEdge = container.scrollLeft >= container.scrollWidth - container.clientWidth - 1
-			const blockedAtEdge = (dx < 0 && atRightEdge) || (dx > 0 && atLeftEdge)
-			if (!blockedAtEdge) {
-				pastEdgePxRef.current = 0
-				return
-			}
-			pastEdgePxRef.current += Math.abs(dx)
-			if (pastEdgePxRef.current >= EDGE_ESCAPE_PX) {
-				edgeHandoffSentRef.current = true
-				releasePageClaim()
-			}
-		}
-
-		const handleDiffTouchEnd = () => {
-			lastTouchXRef.current = null
-			lastTouchYRef.current = null
-			pastEdgePxRef.current = 0
-			edgeHandoffSentRef.current = false
-		}
+		// Sideways panning of the diff rows is done in JavaScript rather than left to the WebView's
+		// native touch panning: the same DOM pans with a touch drag in Chromium, but on some device
+		// WebViews the gesture never reaches the panning code, and the wide rows stay clipped for good.
+		// [useHorizontalTouchPan] moves scrollLeft by the finger's own delta, claims the gesture for the
+		// card so a reading drag is not mistaken for a page flick, and gives the gesture back to the app's
+		// pager once the drag has run far past the card's edge — the handover details live in the hook.
+		// The [touch-action: pan-y] on the container is what makes the two schemes coexist: the browser
+		// keeps panning vertically — the card's own overflow, then the chat behind it — while sideways
+		// gestures are delivered here instead of being half-handled natively. When the pager takes the
+		// gesture back mid-gesture this element receives touchcancel, which ends the pan.
 
 		const handleOpenFile = (event: React.MouseEvent) => {
 			event.stopPropagation()

@@ -1,6 +1,7 @@
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 import { memo, useMemo } from "react"
 import CodeBlock from "@/components/common/CodeBlock"
+import { useHorizontalTouchPan } from "@/hooks/useHorizontalTouchPan"
 import { cn } from "@/lib/utils"
 import { getLanguageFromPath } from "@/utils/getLanguageFromPath"
 import { Button } from "../ui/button"
@@ -48,6 +49,11 @@ const CodeAccordian = ({
 		return undefined
 	}, [code])
 
+	// The expanded code block is horizontally scrollable on the Android host: pan it with the finger,
+	// claim the gesture for the block so a reading drag is not mistaken for a page flick, and give the
+	// gesture back to the pager once the drag has run far past the block's edge — see the hook.
+	const codePan = useHorizontalTouchPan<HTMLDivElement>()
+
 	return (
 		<div className="bg-code overflow-hidden rounded-xs border border-editor-group-border">
 			{(path || isFeedback || isConsoleLogs) && (
@@ -93,7 +99,13 @@ const CodeAccordian = ({
 				</Button>
 			)}
 			{(!(path || isFeedback || isConsoleLogs) || isExpanded) && (
-				<div className="overflow-x-auto overflow-y-hidden max-w-full">
+				<div
+					className="overflow-x-auto overflow-y-hidden max-w-full [touch-action:pan-y]"
+					onTouchCancel={codePan.onTouchEnd}
+					onTouchEnd={codePan.onTouchEnd}
+					onTouchMove={codePan.onTouchMove}
+					onTouchStart={codePan.onTouchStart}
+					ref={codePan.containerRef}>
 					<CodeBlock
 						source={`${"```"}${diff !== undefined ? "diff" : inferredLanguage}\n${(
 							code ?? diff ?? ""

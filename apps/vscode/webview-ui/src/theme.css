@@ -296,6 +296,10 @@
 
 		pre {
 			@apply bg-code rounded-xs overflow-x-auto overflow-y-hidden;
+
+			/* Sideways gestures belong to the JS panning in useHorizontalPanDelegate; vertical stays native. */
+			touch-action: pan-y;
+
 			margin: 13px 0;
 			padding: 10px 10px;
 			max-width: calc(100vw - 20px);
