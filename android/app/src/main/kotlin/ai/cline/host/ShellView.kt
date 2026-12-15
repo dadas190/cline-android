@@ -110,6 +110,13 @@ class ShellView(context: Context) : LinearLayout(context) {
 		var autoReconnects = 0
 		/** The pending self-restart, if any — cancelled when the tab closes, so it cannot resurrect a gone shell. */
 		var reconnectRunnable: Runnable? = null
+		// ——— Diagnostics: the counters renderDiag reads. Volatile because the recv counter is written from
+		// JSch's reader thread; a stale read would be a wrong number on a diagnostic line, nothing more.
+		@Volatile var diagKeys = 0
+		@Volatile var diagSent = 0L
+		@Volatile var diagRecv = 0L
+		@Volatile var diagWriteErr: String? = null
+		var diagGrid = "–"
 	}
 	private val shells = mutableListOf<ShellTab>()
 	private var activeShell = -1
@@ -128,6 +135,20 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private val statusView = ScreenUi.body(context, "").apply {
 		setPadding(0, ScreenUi.dp(context, 8), 0, 0)
 		isVisible = false
+	}
+	/** Live counters for the open shell — what the keyboard committed, what left for the far side, what came
+	 *  back, the grid's shape, and the state — the page's own evidence when a keystroke seems to vanish. */
+	private val diagView = TextView(context).apply {
+		setTextColor(ScreenUi.MUTED)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+		isVisible = false
+	}
+	private var diagTicking = false
+	private val diagTicker = object : Runnable {
+		override fun run() {
+			renderDiag()
+			postDelayed(this, 500)
+		}
 	}
 	private val outputScroll = ScrollView(context)
 	private val outputContainer = LinearLayout(context)
@@ -156,6 +177,12 @@ class ShellView(context: Context) : LinearLayout(context) {
 		addView(ScreenUi.heading(context, "Shell"))
 		addView(ledeView)
 		addView(statusView)
+		addView(
+			diagView,
+			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 4)
+			},
+		)
 
 		// The manual door: nothing opens itself on an SSH workspace — this button is the difference between a
 		// shell the user opened and a shell that opened itself.
@@ -258,6 +285,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 					if (!terminalMode || suppressingTextWatcher) return
 					val typed = text?.toString().orEmpty()
 					if (typed.isEmpty()) return
+					shells.getOrNull(activeShell)?.let { it.diagKeys++ }
 					suppressingTextWatcher = true
 					inputField.setText("")
 					inputField.setSelection(0)
@@ -417,6 +445,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		inputField.hint = "type…"
 		runButton.contentDescription = "Send Enter"
 		setStatus("", ScreenUi.MUTED)
+		stopDiagTicker()
 	}
 
 	/** Open one more shell on the workspace's connection: a screen, a session of its own, and a tab to call it. */
@@ -428,13 +457,20 @@ class ShellView(context: Context) : LinearLayout(context) {
 		}
 		val view = TerminalView(context)
 		val tab = ShellTab(nextShellNumber++, view)
+		tab.diagGrid = "${view.emulator.cols}×${view.emulator.rows}"
 		tab.session = terminalSessionFor(
 			context = context.applicationContext,
 			connection = connection,
-			onOutput = { bytes, offset, length -> tab.view.feed(bytes, offset, length) },
+			onOutput = { bytes, offset, length ->
+				tab.diagRecv += length
+				tab.view.feed(bytes, offset, length)
+			},
 			onState = { state -> handleShellState(tab, state) },
 		)
-		view.onResize = { cols, rows -> tab.session.resize(cols, rows) }
+		view.onResize = { cols, rows ->
+			tab.diagGrid = "${cols}×${rows}"
+			tab.session.resize(cols, rows)
+		}
 		view.onTap = { raiseKeyboardForTerminal() }
 		// A program waiting on a device reply is answered by the shell that asked — not by whichever tab the
 		// user has since switched to.
@@ -464,6 +500,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		inputField.isEnabled = true
 		rebuildTabRow()
 		renderShellStatus()
+		startDiagTicker()
 	}
 
 	/** Hang up the shell on screen. The last one closed returns the page to its Connect button. */
@@ -494,6 +531,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		activeShell = -1
 		nextShellNumber = 1
 		tabScrollView.isVisible = false
+		stopDiagTicker()
 	}
 
 	/** The tab row: one numbered chip per shell, then the two controls that are never a shell — "+ new" and "close". */
@@ -562,6 +600,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 				is TerminalSession.State.Connecting -> Unit
 			}
 			if (shells.getOrNull(activeShell) === tab) renderShellStatus()
+			renderDiag()
 		}
 	}
 
@@ -635,18 +674,58 @@ class ShellView(context: Context) : LinearLayout(context) {
 		tab.session.connect(tab.view.emulator.cols, tab.view.emulator.rows)
 	}
 
+	/** The diagnostic line: the active shell's counters, refreshed by [diagTicker] while a shell is open. */
+	private fun renderDiag() {
+		val tab = shells.getOrNull(activeShell)
+		if (tab == null || !terminalMode) {
+			diagView.isVisible = false
+			return
+		}
+		val state = when (val s = tab.state) {
+			is TerminalSession.State.Connecting -> "connecting"
+			is TerminalSession.State.Ready -> "ready"
+			is TerminalSession.State.Ended -> "ended"
+		}
+		val focus = if (inputField.hasFocus()) "focus" else "NOFOCUS"
+		val err = tab.diagWriteErr?.let { " · write-fail: $it" }.orEmpty()
+		diagView.text =
+			"diag · keys ${tab.diagKeys} ($focus) · sent ${formatBytes(tab.diagSent)} · recv ${formatBytes(tab.diagRecv)}" +
+				" · ${tab.diagGrid} · $state$err"
+		diagView.isVisible = true
+	}
+
+	private fun formatBytes(n: Long): String =
+		if (n < 1000) "$n B" else String.format(java.util.Locale.US, "%.1f KB", n / 1024.0)
+
+	private fun startDiagTicker() {
+		if (diagTicking) return
+		diagTicking = true
+		postDelayed(diagTicker, 500)
+	}
+
+	private fun stopDiagTicker() {
+		if (!diagTicking) return
+		diagTicking = false
+		removeCallbacks(diagTicker)
+		diagView.isVisible = false
+	}
+
 	private fun raiseKeyboardForTerminal() {
 		inputField.requestFocus()
 		val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
 		imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
 	}
 
-	private fun sendToTerminal(text: String) {
-		shells.getOrNull(activeShell)?.session?.write(text.toByteArray(Charsets.UTF_8))
-	}
+	private fun sendToTerminal(text: String) = sendToTerminalBytes(text.toByteArray(Charsets.UTF_8))
 
 	private fun sendToTerminalBytes(bytes: ByteArray) {
-		shells.getOrNull(activeShell)?.session?.write(bytes)
+		val tab = shells.getOrNull(activeShell) ?: return
+		tab.diagSent += bytes.size
+		// The reason a write did not go out is recorded, not discarded — a keystroke that vanishes should leave
+		// a trace on the diagnostic line, not evaporate.
+		val result = tab.session.write(bytes)
+		if (result.isNotEmpty()) tab.diagWriteErr = result
+		renderDiag()
 	}
 
 	/** Release every open shell when the host goes away — a session of its own would otherwise ride until the
