@@ -183,14 +183,15 @@ class MainActivity : AppCompatActivity() {
 		private const val WORKSPACE_UNUSABLE = "the selected workspace cannot be used"
 
 		/**
-		 * The pager's pages, in swipe order: the chat's WebView, the file manager, the file viewer. The viewer is
-		 * never swiped to on its own — it is entered from a file tap — but it still occupies a page of its own so the
-		 * manager's list keeps its scroll position behind it and Back can walk the way it came.
+		 * The pager's pages, in swipe order: the chat's WebView, the file manager, the changes list, the file viewer,
+		 * the shell. The viewer is never swiped to on its own — it is entered from a file tap — but it still occupies
+		 * a page of its own so the list behind it keeps its scroll position and Back can walk the way it came.
 		 */
 		private const val PAGE_CHAT = 0
 		private const val PAGE_FILE_MANAGER = 1
-		private const val PAGE_FILE_VIEWER = 2
-		private const val PAGE_SHELL = 3
+		private const val PAGE_CHANGES = 2
+		private const val PAGE_FILE_VIEWER = 3
+		private const val PAGE_SHELL = 4
 
 		/** How long the pager dots stay lit after a page change before fading back into the background. */
 		private const val PAGE_DOTS_VISIBLE_MS = 1_400L
@@ -321,8 +322,9 @@ class MainActivity : AppCompatActivity() {
 	private var rootLayout: FrameLayout? = null
 
 	/**
-	 * The swipeable pages: [PAGE_CHAT] (the WebView), [PAGE_FILE_MANAGER], [PAGE_FILE_VIEWER], [PAGE_SHELL]. Built in
-	 * [buildPagerHost]; null only between [onCreate] starting and that call finishing, and nothing reads it before.
+	 * The swipeable pages: [PAGE_CHAT] (the WebView), [PAGE_FILE_MANAGER], [PAGE_CHANGES], [PAGE_FILE_VIEWER],
+	 * [PAGE_SHELL]. Built in [buildPagerHost]; null only between [onCreate] starting and that call finishing, and
+	 * nothing reads it before.
 	 */
 	private var viewPager: ViewPager2? = null
 
@@ -340,8 +342,12 @@ class MainActivity : AppCompatActivity() {
 	private var workspaceCommands: WorkspaceCommands? = null
 	private var fileOps: WorkspaceFileOps? = null
 	private var fileManagerView: FileManagerView? = null
+	private var changesView: ChangesView? = null
 	private var fileViewerView: FileViewerView? = null
 	private var shellView: ShellView? = null
+
+	/** Which list the viewer was opened from — its arrow and a confirmed Back walk back to this page. */
+	private var viewerOriginPage = PAGE_FILE_MANAGER
 
 	/** The recovery screen shown once [MAX_RENDERER_REBUILDS] is exhausted; null while nothing is up. */
 	private var crashOverlay: RendererCrashOverlay? = null
@@ -1001,12 +1007,16 @@ class MainActivity : AppCompatActivity() {
 		val callback = object : OnBackPressedCallback(false) {
 			override fun handleOnBackPressed() {
 				// A workspace page is not the chat page. Back walks the pager the way it came — the viewer asks about
-				// unsaved text first (the viewer owns that dialog), the manager and the shell slide back to the chat —
-				// and the chat's own back script is never consulted while one of them is up.
+				// unsaved text first (the viewer owns that dialog), the manager, the changes list and the shell slide
+				// back to the chat — and the chat's own back script is never consulted while one of them is up.
 				val pager = viewPager
 				if (pager != null) {
 					when (pager.currentItem) {
 						PAGE_FILE_MANAGER -> {
+							pager.setCurrentItem(PAGE_CHAT, false)
+							return
+						}
+						PAGE_CHANGES -> {
 							pager.setCurrentItem(PAGE_CHAT, false)
 							return
 						}
@@ -1072,23 +1082,32 @@ class MainActivity : AppCompatActivity() {
 		fileOps = ops
 
 		val manager = FileManagerView(this)
+		val changes = ChangesView(this)
 		val viewer = FileViewerView(this)
 		val shell = ShellView(this)
 		fileManagerView = manager
+		changesView = changes
 		fileViewerView = viewer
 		shellView = shell
 
 		// A tap on a file slides to the viewer with that file already loading; the viewer's arrow walks back to the
-		// list, which keeps its scroll position behind the page.
+		// list it came from, which keeps its scroll position behind the page. The changes list arrives with the line
+		// ranges to tint, so it records itself as the origin the same way the manager does.
 		manager.onOpenFile = { path, entry ->
+			viewerOriginPage = PAGE_FILE_MANAGER
 			viewer.open(path, entry)
 			viewPager?.setCurrentItem(PAGE_FILE_VIEWER, true)
 		}
-		viewer.onBackToFiles = { viewPager?.setCurrentItem(PAGE_FILE_MANAGER, true) }
+		changes.onOpenFile = { path, entry, changedLines ->
+			viewerOriginPage = PAGE_CHANGES
+			viewer.open(path, entry, changedLines)
+			viewPager?.setCurrentItem(PAGE_FILE_VIEWER, true)
+		}
+		viewer.onBackToList = { viewPager?.setCurrentItem(viewerOriginPage, true) }
 
 		val pager = ViewPager2(this)
 		pager.offscreenPageLimit = 1
-		pager.adapter = FilePagerAdapter(listOf(chatPage, manager, viewer, shell))
+		pager.adapter = FilePagerAdapter(listOf(chatPage, manager, changes, viewer, shell))
 		pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
 			override fun onPageSelected(position: Int) {
 				updatePageDots(position)
@@ -1129,7 +1148,7 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	/**
-	 * The four dots under the pager. Built once, tinted on page changes, faded back out after a beat so they mark
+	 * The five dots under the pager. Built once, tinted on page changes, faded back out after a beat so they mark
 	 * the pages without becoming a permanent row of chrome — the chat's own bottom bar lives under this overlay.
 	 *
 	 * Not clickable on purpose: the dots advertise the pages, the swipe moves between them, and a tappable dot over
@@ -1141,7 +1160,7 @@ class MainActivity : AppCompatActivity() {
 			gravity = Gravity.CENTER
 			isClickable = false
 		}
-		for (index in 0..3) {
+		for (index in 0..4) {
 			val dot = View(this).apply {
 				background = android.graphics.drawable.GradientDrawable().apply {
 					shape = android.graphics.drawable.GradientDrawable.OVAL
@@ -1190,6 +1209,7 @@ class MainActivity : AppCompatActivity() {
 	 */
 	private fun configureWorkspacePages(profile: WorkspaceProfile?) {
 		val manager = fileManagerView ?: return
+		val changes = changesView ?: return
 		val viewer = fileViewerView ?: return
 		val shell = shellView ?: return
 		val ops = fileOps ?: return
@@ -1204,12 +1224,14 @@ class MainActivity : AppCompatActivity() {
 			null -> null
 		}
 		manager.bind(ops, target, profile)
+		changes.bind(commands, target, profile)
 		viewer.bind(ops, target)
 		shell.bind(commands, target, profile)
 	}
 
 	/**
-	 * Four pages, each built exactly once: the chat container, the file manager, the file viewer, the shell.
+	 * Five pages, each built exactly once: the chat container, the file manager, the changes list, the file viewer,
+	 * the shell.
 	 *
 	 * [getItemViewType] is the page index, and the holder adopts its page into its own item view when created — the
 	 * pages outlive the pager, so nothing may re-parent them on a later bind (a WebView torn out of its container is
@@ -1570,6 +1592,7 @@ class MainActivity : AppCompatActivity() {
 		workspaceCommands?.dispose()
 		workspaceCommands = null
 		fileManagerView = null
+		changesView = null
 		fileViewerView = null
 		viewPager = null
 		webView?.destroy()

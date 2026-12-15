@@ -5,7 +5,10 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Editable
+import android.text.Spannable
+import android.text.SpannableStringBuilder
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -20,10 +23,11 @@ import android.widget.TextView
  * The third page of the pager: one file, open — text you can fix, a picture you can look at, anything else honestly
  * labelled as such.
  *
- * The host slides here from a [FileManagerView] tap, so this view owns no navigation of its own; it owns the file.
- * What it carries from the manager is a path and the row's [FileCommands.FileEntry], and what it spends on the far
- * side is [WorkspaceFileOps.read] — whole file up to the kind's ceiling, chunks and all — which is why opening a
- * file shows a percentage rather than a spinner that cannot tell ten seconds from ten minutes over SSH.
+ * The host slides here from a [FileManagerView] or [ChangesView] tap, so this view owns no navigation of its own; it
+ * owns the file. What it carries over is a path, the row's [FileCommands.FileEntry], and — from the changes page —
+ * the line ranges to tint as changed; what it spends on the far side is [WorkspaceFileOps.read] — whole file up to
+ * the kind's ceiling, chunks and all — which is why opening a file shows a percentage rather than a spinner that
+ * cannot tell ten seconds from ten minutes over SSH.
  *
  * Editing rules, because a phone editor that lies is worse than none:
  *
@@ -35,8 +39,9 @@ import android.widget.TextView
  */
 class FileViewerView(context: Context) : LinearLayout(context) {
 
-	/** Set by the host: the header arrow and a confirmed Back both land on the file manager. */
-	var onBackToFiles: (() -> Unit)? = null
+	/** Set by the host: the header arrow and a confirmed Back both land on the list the file was opened from —
+	 * the file manager or the changes list. */
+	var onBackToList: (() -> Unit)? = null
 
 	private var ops: WorkspaceFileOps? = null
 	private var target: WorkspaceTarget? = null
@@ -51,6 +56,13 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 
 	/** Whether the editor accepts typing — false for read-only previews. */
 	private var editable = false
+
+	/**
+	 * The 1-based inclusive line ranges to tint once a text file is on screen — the changes page's answer to "which
+	 * lines are new". Empty for every open that did not come from there, and clamped to the file as read: a diff
+	 * computed seconds ago can still name a line this file no longer has.
+	 */
+	private var pendingHighlights: List<IntRange> = emptyList()
 
 	/** Whether the text on screen differs from what was loaded or saved. */
 	private var dirty = false
@@ -91,7 +103,7 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 			gravity = Gravity.CENTER_VERTICAL
 		}
 		header.addView(
-			ScreenUi.iconButton(context, R.drawable.ic_arrow_back, "Back to the file list") { requestBack() },
+			ScreenUi.iconButton(context, R.drawable.ic_arrow_back, "Back to the list") { requestBack() },
 		)
 		val titleColumn = LinearLayout(context).apply {
 			orientation = VERTICAL
@@ -210,8 +222,8 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 		this.target = target
 	}
 
-	/** Open [path] — the manager's tap, the pager slide, and this screen's whole job in one call. */
-	fun open(path: String, entry: FileCommands.FileEntry) {
+	/** Open [path] — the manager's or the changes list's tap, and this screen's whole job in one call. */
+	fun open(path: String, entry: FileCommands.FileEntry, changedLines: List<IntRange> = emptyList()) {
 		val workspace = target
 		val operations = ops
 		currentPath = path
@@ -220,6 +232,7 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 		val myGeneration = generation
 		dirty = false
 		editable = false
+		pendingHighlights = changedLines
 		updateSaveButton()
 		nameView.text = entry.name
 		pathView.text = path
@@ -297,8 +310,9 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 
 	private fun showText(bytes: ByteArray, whole: Boolean) {
 		editable = whole
+		val text = String(bytes, Charsets.UTF_8)
 		settingText = true
-		editText.setText(String(bytes, Charsets.UTF_8))
+		editText.setText(text)
 		settingText = false
 		dirty = false
 		updateSaveButton()
@@ -319,6 +333,42 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 		editText.isFocusableInTouchMode = whole
 		editText.isCursorVisible = whole
 		editText.setTextIsSelectable(!whole)
+		// The changed lines go on last: spans over the final text, then the scroll to the first of them. Only a
+		// whole file gets them — a truncated preview would tint lines the far side never sent.
+		if (whole && pendingHighlights.isNotEmpty()) {
+			applyChangeHighlights(text)
+		}
+	}
+
+	/**
+	 * Tint the lines the changes page said differ, and scroll to the first one.
+	 *
+	 * The spans go on a copy of the text and replace it in one set, under the [settingText] guard like any other
+	 * programmatic change — the watcher must not read our own annotation as the user's typing. Editing afterwards
+	 * keeps the spans (a [SpannableStringBuilder] moves them with the text), and saving writes the text, never the
+	 * tint: the highlight is a comment about the diff, not a part of the file.
+	 */
+	private fun applyChangeHighlights(text: String) {
+		val spans = ChangesCommands.highlightOffsets(text, pendingHighlights)
+		if (spans.isEmpty()) {
+			return
+		}
+		val builder = SpannableStringBuilder(editText.text)
+		for ((from, to) in spans) {
+			builder.setSpan(BackgroundColorSpan(highlightFill), from, to, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+		}
+		settingText = true
+		editText.setText(builder)
+		settingText = false
+		setStatus("Highlighted lines are the ones that changed.", ScreenUi.MUTED)
+		// Scroll to the first changed line once the text has been laid out; a view that has not measured yet keeps
+		// its current position rather than guessing at an offset.
+		val firstLine = pendingHighlights.minOf { it.first }.coerceAtLeast(1)
+		editText.post {
+			val layout = editText.layout ?: return@post
+			val index = (firstLine - 1).coerceIn(0, (layout.lineCount - 1).coerceAtLeast(0))
+			(findViewById<View>(VIEW_TEXT) as? ScrollView)?.scrollTo(0, layout.getLineTop(index).coerceAtLeast(0))
+		}
 	}
 
 	private fun showImage(bitmap: android.graphics.Bitmap) {
@@ -405,7 +455,7 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 	 */
 	fun requestBack() {
 		if (!dirty) {
-			onBackToFiles?.invoke()
+			onBackToList?.invoke()
 			return
 		}
 		val name = currentEntry?.name ?: "this file"
@@ -416,9 +466,9 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 			.setNeutralButton("Discard") { _, _ ->
 				dirty = false
 				updateSaveButton()
-				onBackToFiles?.invoke()
+				onBackToList?.invoke()
 			}
-			.setPositiveButton("Save and close") { _, _ -> save(afterSave = { onBackToFiles?.invoke() }) }
+			.setPositiveButton("Save and close") { _, _ -> save(afterSave = { onBackToList?.invoke() }) }
 			.show()
 	}
 
@@ -449,5 +499,12 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 
 		/** A preview decoded beyond this is sharper than any phone screen shows and costs twice the memory. */
 		private const val VIEWER_MAX_DIM = 2048
+
+		/**
+		 * The tint for changed lines: the theme's own green at a quarter opacity — enough to read as "here" on the
+		 * code surface without swallowing the text under it, and following Sparkle mode's palette like everything
+		 * else here.
+		 */
+		private val highlightFill: Int get() = (ScreenUi.OK and 0x00FFFFFF) or 0x45000000
 	}
 }
