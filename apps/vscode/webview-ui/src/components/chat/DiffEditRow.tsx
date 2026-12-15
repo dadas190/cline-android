@@ -102,6 +102,38 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 			shouldFollowRef.current = Math.abs(scrollHeight - clientHeight - scrollTop) < 10
 		}
 
+		// Sideways panning of the diff rows is done in JavaScript rather than left to the
+		// WebView's native touch panning. The scroller below is a plain overflow-x container,
+		// and the same DOM pans with a touch drag in Chromium — but on some device WebViews the
+		// gesture never reaches the panning code, and the wide rows stay clipped for good. The
+		// handlers move scrollLeft by the finger's own delta, so the rows pan wherever touch
+		// events arrive. The [touch-action: pan-y] on the container is what makes the two schemes
+		// coexist: the browser keeps panning vertically — the card's own overflow, then the chat
+		// behind it — while sideways gestures are delivered here instead of being half-handled
+		// natively. A fast sideways flick still belongs to the pager: the native gesture gate
+		// lifts the page's lock, the RecyclerView claims the gesture, and this element receives
+		// touchcancel, which ends the pan.
+		const lastTouchXRef = useRef<number | null>(null)
+
+		const handleDiffTouchStart = (event: React.TouchEvent) => {
+			lastTouchXRef.current = event.touches.length === 1 ? event.touches[0].clientX : null
+		}
+
+		const handleDiffTouchMove = (event: React.TouchEvent) => {
+			const container = scrollContainerRef.current
+			const lastX = lastTouchXRef.current
+			if (!container || lastX === null || event.touches.length !== 1) {
+				return
+			}
+			const x = event.touches[0].clientX
+			container.scrollLeft -= x - lastX
+			lastTouchXRef.current = x
+		}
+
+		const handleDiffTouchEnd = () => {
+			lastTouchXRef.current = null
+		}
+
 		const handleOpenFile = (event: React.MouseEvent) => {
 			event.stopPropagation()
 
@@ -179,8 +211,12 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 
 				{isExpanded && (
 					<div
-						className="border-t border-code-block-background max-h-80 overflow-y-auto overflow-x-auto"
+						className="border-t border-code-block-background max-h-80 overflow-y-auto overflow-x-auto [touch-action:pan-y]"
 						onScroll={handleScroll}
+						onTouchCancel={handleDiffTouchEnd}
+						onTouchEnd={handleDiffTouchEnd}
+						onTouchMove={handleDiffTouchMove}
+						onTouchStart={handleDiffTouchStart}
 						ref={scrollContainerRef}>
 						<div className="font-mono text-xs w-max min-w-full">
 							{file.lines.map((line, index) => (
