@@ -1,6 +1,7 @@
 package ai.cline.host
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,7 +12,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.webkit.ConsoleMessage
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -26,10 +30,13 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
@@ -176,6 +183,19 @@ class MainActivity : AppCompatActivity() {
 		private const val WORKSPACE_UNUSABLE = "the selected workspace cannot be used"
 
 		/**
+		 * The pager's pages, in swipe order: the chat's WebView, the file manager, the file viewer. The viewer is
+		 * never swiped to on its own — it is entered from a file tap — but it still occupies a page of its own so the
+		 * manager's list keeps its scroll position behind it and Back can walk the way it came.
+		 */
+		private const val PAGE_CHAT = 0
+		private const val PAGE_FILE_MANAGER = 1
+		private const val PAGE_FILE_VIEWER = 2
+		private const val PAGE_SHELL = 3
+
+		/** How long the pager dots stay lit after a page change before fading back into the background. */
+		private const val PAGE_DOTS_VISIBLE_MS = 1_400L
+
+		/**
 		 * Runs before the webview's own scripts. `ClineAndroid` is installed by [installBridge] — a
 		 * script handler exposing exactly one method on WebViews that support it, and the reflective
 		 * interface only on pre-Chrome-93 fallbacks.
@@ -300,6 +320,29 @@ class MainActivity : AppCompatActivity() {
 	/** The container the WebView lives in; the recovery overlay covers the page inside it, not the window. */
 	private var rootLayout: FrameLayout? = null
 
+	/**
+	 * The swipeable pages: [PAGE_CHAT] (the WebView), [PAGE_FILE_MANAGER], [PAGE_FILE_VIEWER], [PAGE_SHELL]. Built in
+	 * [buildPagerHost]; null only between [onCreate] starting and that call finishing, and nothing reads it before.
+	 */
+	private var viewPager: ViewPager2? = null
+
+	/** The three dots under the pager; index matches the page. Faded in on a page change, faded out again after a beat. */
+	private var pageDots: List<View> = emptyList()
+
+	/** Cancels a pending dot fade-out so a fast second swipe does not leave the dots dark while the finger is up. */
+	private var dotsFade: Runnable? = null
+
+	/**
+	 * The workspace pages' shared machinery: one [WorkspaceCommands] (one queue against Termux's serial command runner) and
+	 * one [WorkspaceFileOps] over it, built once in [buildPagerHost] and bound to a target whenever the gate settles
+	 * on a workspace — the same profile the engine boots with, mapped the same way the picker maps it.
+	 */
+	private var workspaceCommands: WorkspaceCommands? = null
+	private var fileOps: WorkspaceFileOps? = null
+	private var fileManagerView: FileManagerView? = null
+	private var fileViewerView: FileViewerView? = null
+	private var shellView: ShellView? = null
+
 	/** The recovery screen shown once [MAX_RENDERER_REBUILDS] is exhausted; null while nothing is up. */
 	private var crashOverlay: RendererCrashOverlay? = null
 
@@ -314,10 +357,13 @@ class MainActivity : AppCompatActivity() {
 		val container = FrameLayout(this)
 		val view = WebView(this)
 		container.addView(view)
-		setContentView(container)
 		rootLayout = container
 		view.setBackgroundColor(baseSurface)
 		webView = view
+
+		// The chat page is the pager's first page. [buildPagerHost] also builds the file pages and returns the host
+		// that becomes the content view, so the gate below can bind them as soon as it settles on a workspace.
+		setContentView(buildPagerHost(container))
 
 		installBackNavigation()
 		wireUpWebView(view)
@@ -333,12 +379,17 @@ class MainActivity : AppCompatActivity() {
 				// The picker asks for the Termux grant as it opens, so this screen deliberately does not ask alongside it: only
 				// one permission request per app can be pending, and the loser comes back denied with no dialog — which is how a
 				// first-run "Grant permission" button ends up looking like it does nothing.
+				//
+				// The workspace pages bind to nothing until there is an answer: they say so in words rather than showing a
+				// stale folder, and the gate below re-binds them after `recreate()`.
+				configureWorkspacePages(null)
 				Log.i(TAG, "asking where to work before starting the host (${gate.reason ?: "every launch asks"})")
 				openWorkspacePicker(gate.reason)
 			}
 
 			is LaunchGate.BootWorkspace -> {
 				Log.i(TAG, "booting workspace ${gate.profile.id} — ${gate.reason}")
+				configureWorkspacePages(gate.profile)
 				bootHost(gate.profile)
 				// Last, so it can never race the Run Command request inside [bootHost] for Android's one pending dialog.
 				// While the picker is up instead, this waits: that screen may be holding the request itself.
@@ -949,6 +1000,26 @@ class MainActivity : AppCompatActivity() {
 	private fun installBackNavigation() {
 		val callback = object : OnBackPressedCallback(false) {
 			override fun handleOnBackPressed() {
+				// A workspace page is not the chat page. Back walks the pager the way it came — the viewer asks about
+				// unsaved text first (the viewer owns that dialog), the manager and the shell slide back to the chat —
+				// and the chat's own back script is never consulted while one of them is up.
+				val pager = viewPager
+				if (pager != null) {
+					when (pager.currentItem) {
+						PAGE_FILE_MANAGER -> {
+							pager.setCurrentItem(PAGE_CHAT, false)
+							return
+						}
+						PAGE_FILE_VIEWER -> {
+							fileViewerView?.requestBack()
+							return
+						}
+						PAGE_SHELL -> {
+							pager.setCurrentItem(PAGE_CHAT, false)
+							return
+						}
+					}
+				}
 				// Read the field, not a captured view: a dead renderer replaces the WebView (see
 				// [rebuildWebView]), and a script must never run against a view that has been destroyed.
 				// With no view at all — mid-rebuild, or after [onDestroy] — Back does what it means.
@@ -979,6 +1050,207 @@ class MainActivity : AppCompatActivity() {
 		}
 		backCallback = callback
 		onBackPressedDispatcher.addCallback(this, callback)
+	}
+
+	/**
+	 * The content view: the chat WebView as page one, the file manager, the file viewer and the shell after it, and the
+	 * page dots floating at the bottom edge.
+	 *
+	 * ViewPager2 rather than a hand-rolled gesture layer, for one reason above all: the first page is a WebView, and
+	 * a RecyclerView-based pager is the one that settles the tug-of-war over a horizontal drag against a view that
+	 * scrolls vertically — flinging a chat sideways is a gesture people reach for once they see the dots, and a
+	 * pager that loses that fight to the WebView's own scrolling is worse than no pager.
+	 *
+	 * `offscreenPageLimit = 1` keeps the chat *attached* while the file pages are up. Detached would be worse than
+	 * slow: frames from a turn in flight are delivered by `evaluateJavascript` on the WebView, and a page detached
+	 * from its window can drop them — the chat would appear frozen the moment the user swiped to browse.
+	 */
+	private fun buildPagerHost(chatPage: View): FrameLayout {
+		val commands = WorkspaceCommands(this)
+		val ops = WorkspaceFileOps(commands)
+		workspaceCommands = commands
+		fileOps = ops
+
+		val manager = FileManagerView(this)
+		val viewer = FileViewerView(this)
+		val shell = ShellView(this)
+		fileManagerView = manager
+		fileViewerView = viewer
+		shellView = shell
+
+		// A tap on a file slides to the viewer with that file already loading; the viewer's arrow walks back to the
+		// list, which keeps its scroll position behind the page.
+		manager.onOpenFile = { path, entry ->
+			viewer.open(path, entry)
+			viewPager?.setCurrentItem(PAGE_FILE_VIEWER, true)
+		}
+		viewer.onBackToFiles = { viewPager?.setCurrentItem(PAGE_FILE_MANAGER, true) }
+
+		val pager = ViewPager2(this)
+		pager.offscreenPageLimit = 1
+		pager.adapter = FilePagerAdapter(listOf(chatPage, manager, viewer, shell))
+		pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+			override fun onPageSelected(position: Int) {
+				updatePageDots(position)
+				// The shell's keyboard belongs to the shell; carrying it onto another page would cover whatever
+				// the user swiped to. Every other page raises its own input on demand.
+				if (position != PAGE_SHELL) {
+					hideSoftKeyboard()
+				}
+				// The workspace pages answer Back even before the chat page has run its bundle — they do not need the
+				// page to answer. Back on the chat page restores the old rule: only a ready page answers.
+				backCallback?.isEnabled = pageReady || position != PAGE_CHAT
+			}
+		})
+		viewPager = pager
+
+		val host = FrameLayout(this)
+		host.addView(pager, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+		val dots = buildPageDots()
+		host.addView(
+			dots,
+			FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+				.apply { bottomMargin = ScreenUi.dp(this@MainActivity, 12) },
+		)
+		return host
+	}
+
+	/**
+	 * Put the soft keyboard away, wherever it currently is.
+	 *
+	 * Called on every page change away from the shell: the keyboard the shell raised belongs to the shell's input,
+	 * and carrying it onto the chat or the file list would cover the very thing the user swiped to see. Hiding an
+	 * already-hidden keyboard is a no-op, so this does not need to know whose keyboard is up.
+	 */
+	private fun hideSoftKeyboard() {
+		val manager = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+		val focus = currentFocus ?: return
+		manager.hideSoftInputFromWindow(focus.windowToken, 0)
+	}
+
+	/**
+	 * The four dots under the pager. Built once, tinted on page changes, faded back out after a beat so they mark
+	 * the pages without becoming a permanent row of chrome — the chat's own bottom bar lives under this overlay.
+	 *
+	 * Not clickable on purpose: the dots advertise the pages, the swipe moves between them, and a tappable dot over
+	 * the keyboard area would eat taps meant for the chat.
+	 */
+	private fun buildPageDots(): LinearLayout {
+		val dots = LinearLayout(this).apply {
+			orientation = LinearLayout.HORIZONTAL
+			gravity = Gravity.CENTER
+			isClickable = false
+		}
+		for (index in 0..3) {
+			val dot = View(this).apply {
+				background = android.graphics.drawable.GradientDrawable().apply {
+					shape = android.graphics.drawable.GradientDrawable.OVAL
+					setColor(if (index == PAGE_CHAT) ScreenUi.LINK else ScreenUi.MUTED)
+				}
+				layoutParams = LinearLayout.LayoutParams(ScreenUi.dp(context, 7), ScreenUi.dp(context, 7)).apply {
+					marginStart = ScreenUi.dp(context, 4)
+					marginEnd = ScreenUi.dp(context, 4)
+				}
+			}
+			dots.addView(dot)
+		}
+		pageDots = (0 until dots.childCount).map { dots.getChildAt(it) }
+		return dots
+	}
+
+	/** Tint the dots for [selected], light the row, and schedule the fade that sinks it back into the page. */
+	private fun updatePageDots(selected: Int) {
+		val dots = pageDots
+		if (dots.isEmpty()) {
+			return
+		}
+		for ((index, dot) in dots.withIndex()) {
+			(dot.background as? android.graphics.drawable.GradientDrawable)?.setColor(
+				if (index == selected) ScreenUi.LINK else ScreenUi.MUTED,
+			)
+		}
+		val host = dots[0].parent as? View ?: return
+		// Cancel a pending fade first: a fast second swipe must not leave the dots dark while the finger is still up.
+		dotsFade?.let { host.removeCallbacks(it) }
+		host.animate().cancel()
+		host.alpha = 1f
+		val fade = Runnable { host.animate().alpha(0f).setDuration(400L).start() }
+		dotsFade = fade
+		host.postDelayed(fade, PAGE_DOTS_VISIBLE_MS)
+	}
+
+	/**
+	 * Point the workspace pages at the workspace the gate settled on — the same profile the engine boots with, mapped to
+	 * a target the way the picker maps one (Termux, a proot distro, an SSH connection).
+	 *
+	 * Unlike the picker's `choiceOf`, a profile that can no longer be mapped — an SSH connection forgotten while the
+	 * app was away — maps to *nothing* rather than falling back to Termux: showing Termux's folders under a remote
+	 * workspace's name would be a lie, and the pages say the workspace is unreachable instead, which is also what
+	 * sends the user back to the picker to repair it.
+	 */
+	private fun configureWorkspacePages(profile: WorkspaceProfile?) {
+		val manager = fileManagerView ?: return
+		val viewer = fileViewerView ?: return
+		val shell = shellView ?: return
+		val ops = fileOps ?: return
+		val commands = workspaceCommands ?: return
+		val sshStore = SshConnectionStore(this)
+		val target: WorkspaceTarget? = when (profile?.kind) {
+			WorkspaceKind.TERMUX -> WorkspaceTarget.Termux
+			WorkspaceKind.PROOT -> profile?.prootDistro
+				?.takeIf { TargetCommands.isDistroName(it) }
+				?.let { WorkspaceTarget.Distro(it) }
+			WorkspaceKind.SSH -> profile?.sshConnectionId?.let { sshStore.get(it) }?.let { WorkspaceTarget.Connection(it) }
+			null -> null
+		}
+		manager.bind(ops, target, profile)
+		viewer.bind(ops, target)
+		shell.bind(commands, target, profile)
+	}
+
+	/**
+	 * Four pages, each built exactly once: the chat container, the file manager, the file viewer, the shell.
+	 *
+	 * [getItemViewType] is the page index, and the holder adopts its page into its own item view when created — the
+	 * pages outlive the pager, so nothing may re-parent them on a later bind (a WebView torn out of its container is
+	 * a page that never comes back).
+	 */
+	private inner class FilePagerAdapter(private val pages: List<View>) :
+		RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+		override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+			// The item view is named before the holder so the page can be adopted into it below: `itemView` on the
+			// holder is typed as a plain View, and only this reference knows it is a FrameLayout.
+			//
+			// match_parent from the start, because that is not a style choice but a rule: ViewPager2 inspects its
+			// direct children as they attach and throws `IllegalStateException` on anything that does not fill the
+			// pager — a wrap_content item view is a crash, not a layout.
+			val item = FrameLayout(parent.context).apply {
+				layoutParams = FrameLayout.LayoutParams(
+					ViewGroup.LayoutParams.MATCH_PARENT,
+					ViewGroup.LayoutParams.MATCH_PARENT,
+				)
+			}
+			return object : RecyclerView.ViewHolder(item) {
+				init {
+					val page = pages[viewType]
+					if (page.parent == null) {
+						item.addView(
+							page,
+							FrameLayout.LayoutParams(
+								ViewGroup.LayoutParams.MATCH_PARENT,
+								ViewGroup.LayoutParams.MATCH_PARENT,
+							),
+						)
+					}
+				}
+			}
+		}
+
+		override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) = Unit
+
+		override fun getItemCount(): Int = pages.size
+
+		override fun getItemViewType(position: Int): Int = position
 	}
 
 	/**
@@ -1291,6 +1563,15 @@ class MainActivity : AppCompatActivity() {
 	override fun onDestroy() {
 		engine?.dispose()
 		engine = null
+		// The file pages' queue and any listing or thumbnail still in flight: dropping them here stops an answer
+		// from landing on a view whose activity is gone. `recreate()` rebuilds the pager and with it both.
+		fileOps?.dispose()
+		fileOps = null
+		workspaceCommands?.dispose()
+		workspaceCommands = null
+		fileManagerView = null
+		fileViewerView = null
+		viewPager = null
 		webView?.destroy()
 		webView = null
 		pageReady = false
