@@ -358,12 +358,14 @@ describe("installing and removing", () => {
 		expect(calls).toEqual([]);
 	});
 
-	test("a process cannot be installed onto a workspace that runs elsewhere", async () => {
+	test("a process cannot be installed when this app build cannot start one", async () => {
+		// `canRunStdio` is false only when the app has no pipe bridge at all — an SSH workspace now runs a process over a
+		// channel (McpSshPipeServer), so it is no longer a reason to refuse.
 		const { port, calls } = fakePort([], { canRunStdio: false });
 		const { failure } = harness({ port, log: () => {} });
 
 		const message = await failure("installMarketplaceEntry", { entry: entry({ install: { args: ["aikido", "--", "npx", "-y", "p"] } }) });
-		expect(message).toContain("another machine");
+		expect(message).toContain("no pipe bridge");
 		expect(calls).toEqual([]);
 
 		// The same refusal must not stop a remote entry, which is exactly what that workspace should use.

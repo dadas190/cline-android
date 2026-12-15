@@ -78,6 +78,15 @@ export interface McpRuntimeOptions {
 	/** Run a stdio server inside this proot-distro guest instead of native Termux — where `node`/`npx` usually live. */
 	distroAlias?: string;
 	/**
+	 * Stdio servers run on another machine, reached over SSH, rather than on this phone.
+	 *
+	 * The pipe bridge is the same one — `openMcpPipe` / `writeMcpPipe` / `closeMcpPipe` — but the app opens an exec channel
+	 * on the session it already holds instead of binding a loopback socket, because nothing on another machine can dial
+	 * `127.0.0.1` here. {@link STDIO_UNSUPPORTED} and the "remote workspace cannot reach the app" refusal in `service.ts`
+	 * therefore no longer apply to an SSH workspace; what applies is what the far side does not have installed.
+	 */
+	remote?: boolean;
+	/**
 	 * Runs one shell script on the workspace target and answers with its stdout and exit code, so a stdio server's command can
 	 * be checked for before it is launched (see {@link StdioCommandProbe}). Without it a missing `npx` still fails — it just
 	 * fails with core's generic "process exited" sentence instead of one that says what to install.
@@ -272,6 +281,9 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 	const pipes = options.pipe ? new PipeRegistry(options.pipe, log) : undefined;
 	pipes?.install();
 	const canRunStdio = pipes !== undefined;
+	/** Which side of the wall a stdio server runs on. Decided by boot.js from `__clinePaths.stdioTransport`, which the
+	 * engine writes — so it can never disagree with the app about where commands go. */
+	const remote = options.remote === true;
 	const idleTimeoutMs = options.idleTimeoutMs ?? MCP_IDLE_TIMEOUT_MS;
 	const now = options.now ?? Date.now;
 
@@ -330,10 +342,14 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 									env: userEnvFor(spec.serverName),
 									cwd: spec.cwd,
 									distroAlias: options.distroAlias,
+									// Which side of the wall: an SSH workspace gets a channel on the session the app already holds,
+									// everything else gets a loopback socket the target dials into.
+									remote,
 									persistent: wantsPersistent(spec.serverName),
 									// Off unless the settings file asks for it: nothing reads these files, and an append with no cap or
-									// rotation is a poor trade for the bytes nobody looks at. See STDIO_LOGGING_SETTING.
-									logPath: readStdioLogging(filePath) ? undefined : null,
+									// rotation is a poor trade for the bytes nobody looks at. See STDIO_LOGGING_SETTING. On an SSH
+									// workspace stderr arrives on the channel instead, so there is no file to point it at.
+									logPath: remote || !readStdioLogging(filePath) ? null : undefined,
 								}),
 								spec.serverName,
 							) as unknown as McpStdioProcess,
@@ -560,11 +576,11 @@ export function createMcpRuntime(options: McpRuntimeOptions): McpRuntime {
 				// A command that is not on the target never becomes a process, so nothing downstream can say *command not
 				// found* — core only sees a socket whose peer hung up. Asking `command -v` first turns that into advice. An
 				// inconclusive probe (Termux blocked, watchdog fired) launches anyway: this may only sharpen a message, never
-				// withhold a server.
+				// withhold a server. On an SSH workspace the question is asked on that host, over the same command channel.
 				if (stdioProbe) {
 					const entry = readRawEntries(filePath, log)[name] as RawEntry | undefined;
 					if (entry && transportOf(entry) === "stdio" && typeof entry.command === "string") {
-						const blocker = await stdioProbe.check(entry.command, options.distroAlias);
+						const blocker = await stdioProbe.check(entry.command, options.distroAlias, remote);
 						if (blocker) {
 							stdioBlockers.set(name, blocker);
 							log(`[mcp] not starting ${name}: ${blocker}`);

@@ -9,8 +9,14 @@
  *                               coreBundle:  "/data/.../cline-core.cjs" | null,
  *                               targetJson:  "{...}" | null,
  *                               providerJson:"/data/.../files/host/provider.json" | null,
- *                               homeDir:     "/data/.../files"
+ *                               homeDir:     "/data/.../files",
+ *                               stdioTransport: "loopback" | "ssh"
  *                             }
+ *
+ * `stdioTransport` is the one field that is a decision rather than a location: the engine writes "ssh" exactly when it
+ * resolved a saved connection for this workspace, which is the same condition that decides where every command runs. JS
+ * reads it instead of re-deriving it from `targetJson.kind`, so the two sides can never disagree about which machine a
+ * stdio MCP server belongs on (see `exec/pipe.ts` and `McpSshPipeServer.kt`).
  *
  * Everything crossing the V8 <-> JVM boundary is a string. Java objects marshalled into JS are a
  * source of subtle breakage (proxies, lifetime, method resolution), and the frames on this boundary
@@ -1036,29 +1042,38 @@
 		if (mcpRuntime !== null || !core || typeof core.createMcpRuntime !== "function") {
 			return mcpRuntime;
 		}
-		// Where a stdio server would run: native Termux, or the guest the project lives in (that is where `node` and `npx`
-		// usually are). Read from the same target descriptor `createWorkspaceTransport` was built from.
-		let stdioTarget = { distroAlias: undefined, remote: false };
+		// Where a stdio server would run. Two questions, answered from two different places on purpose:
+		//
+		// - **Which guest** it runs in, if any: from the same target descriptor `createWorkspaceTransport` was built from,
+		//   because that is the project’s own setting.
+		// - **Which side of the wall**: from `paths.stdioTransport`, which the engine wrote. It is "ssh" exactly when
+		//   `ClineHostEngine.start()` resolved a saved connection for this workspace — the same condition that decides where
+		//   every other command runs. Re-deriving it here from `target.kind` would be a second guess, and the one mistake it
+		//   could make is to believe a server is remote while the app dials a loopback socket for it, or the reverse.
+		let stdioTarget = { distroAlias: undefined, remote: false, refused: false };
 		try {
 			const target = paths.targetJson ? JSON.parse(paths.targetJson) : null;
 			if (target && target.kind === "termux-proot") {
 				stdioTarget.distroAlias = target.prootDistro || undefined;
-			} else if (target && target.kind === "ssh") {
-				stdioTarget.remote = true;
 			}
 		} catch (error) {
+			// A target we cannot read is a target we cannot place a process on: guessing "native Termux" would launch a
+			// server in the wrong shell for a distro workspace, so this stays refused rather than wrong.
 			native.log("warn", "[mcp] workspace target unreadable, stdio servers will not start: " + String(error));
-			stdioTarget.remote = true;
+			stdioTarget.refused = true;
 		}
+		stdioTarget.remote = !stdioTarget.refused && paths.stdioTransport === "ssh";
 		try {
 			mcpRuntime = core.createMcpRuntime({
 				fetch: clineFetch,
-				// A stdio server cannot be forked here, so the app binds a loopback socket and the server is launched on
-				// Termux with its stdin/stdout dialled back to it (exec/pipe.ts + McpPipeServer.kt). The launch goes
-				// through the raw command path, not runProjectCommand: the dial-in script does its own `proot-distro login`
-				// around the runtime only, so that the socket redirection happens in native bash where /dev/tcp exists.
+				// A stdio server cannot be forked here, so the app starts one for it and its stdin/stdout ride a pipe. Which
+				// pipe depends on `stdioTarget.remote`: a loopback socket the target dials into (exec/pipe.ts +
+				// McpPipeServer.kt), or an exec channel on the SSH session the app already holds (McpSshPipeServer.kt). The
+				// launch goes through the raw command path, not runProjectCommand: the dial-in script does its own
+				// `proot-distro login` around the runtime only, so that the socket redirection happens in native bash where
+				// /dev/tcp exists — and an SSH workspace never reaches that branch at all, because there is no dial-in.
 				pipe:
-					!stdioTarget.remote && typeof native.openMcpPipe === "function" && typeof native.beginCommand === "function"
+					!stdioTarget.refused && typeof native.openMcpPipe === "function" && typeof native.beginCommand === "function"
 						? {
 								openMcpPipe: function (id, json) {
 									return native.openMcpPipe(id, json);
@@ -1075,6 +1090,8 @@
 							}
 						: undefined,
 				distroAlias: stdioTarget.distroAlias,
+				// Which side of the wall, from the engine rather than from a second guess here — see `stdioTarget` above.
+				remote: stdioTarget.remote,
 				// Before a stdio server is launched, ask the target whether its command exists. Stock Termux ships no Node and
 				// a distro has only what was installed into it, so an `npx`/`uvx` row used to start and die in the same instant
 				// with "process exited (code=null)" — a sentence that never says *command not found*, because no process existed
@@ -1083,7 +1100,8 @@
 				//
 				// Raw `runCommand`, not `runProjectCommand`: for a distro the script does its own `proot-distro login` around the
 				// check, exactly like the dial-in script does around the server, so wrapping it here would nest one guest inside
-				// another. An SSH workspace has no stdio servers at all, so this never runs there.
+				// another. On an SSH workspace the same raw path carries the check to that host, which is exactly where the
+				// question belongs — the server will be looked up in *its* PATH, not this phone's.
 				stdioProbe:
 					typeof native.beginCommand === "function"
 						? function (script) {

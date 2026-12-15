@@ -194,6 +194,16 @@ class ClineHostEngine(private val context: Context) {
 	private val mcpPipes = McpPipeServer()
 
 	/**
+	 * The same job for a workspace on another machine: one exec channel per server, on the session [commands] already holds
+	 * (see [McpSshPipeServer]). Null unless [start] resolved a saved SSH connection for this workspace — the decision that
+	 * picks [commands] picks this, so the two can never disagree about which side of the wall a server runs on.
+	 *
+	 * Volatile because it is written on the main thread in [start] and read from the host thread by the bridge callbacks.
+	 */
+	@Volatile
+	private var mcpSshPipes: McpSshPipeServer? = null
+
+	/**
 	 * Loopback listeners for MCP OAuth redirects (see [McpOAuthListener]). The isolate cannot hold a socket — libuv does not
 	 * run here, so `node:http` binds nothing — which means the redirect that a browser posts to 127.0.0.1 has to be caught by
 	 * Kotlin and handed back in.
@@ -243,6 +253,9 @@ class ClineHostEngine(private val context: Context) {
 		transfers.progressListener = { sent, total, fileName -> emitTransferProgress(sent, total, fileName) }
 		val connection = nativeSshTarget(targetJson)
 		if (connection == null) {
+			// Cleared, not left over: this engine can be started again for a different workspace, and a stale channel
+			// server would keep routing an SSH workspace's stdio pipes to a session that no longer exists.
+			mcpSshPipes = null
 			termux = TermuxRunCommandClient(
 				context = context,
 				postToHostThread = { task -> hostHandler.post(task) },
@@ -252,6 +265,14 @@ class ClineHostEngine(private val context: Context) {
 			commands = termux
 		} else {
 			sshConnectionId = connection.id
+			// A server on this workspace cannot dial a loopback port on the phone, so the pipe is reversed: the app opens an
+			// exec channel and the channel *is* the server's stdin/stdout. Same decision that picked [commands] above.
+			mcpSshPipes = McpSshPipeServer(
+				destination = NativeSsh.describe(connection),
+				channelOpener = { command, onStdout, onStderr ->
+					NativeSsh.openStdioChannel(context, connection, command, onStdout, onStderr)
+				},
+			)
 			commands = NativeSshCommandClient(
 				context = context,
 				connection = connection,
@@ -342,6 +363,10 @@ class ClineHostEngine(private val context: Context) {
 			// Bytes from a dialled-in stdio MCP server go back into JS on the host thread, like every other evaluation.
 			mcpPipes.sink = { id, base64 -> settleOnHostThread("__clineMcpPipeData", id, base64, null) }
 			mcpPipes.closer = { id, reason -> settleOnHostThread("__clineMcpPipeClosed", id, reason, null) }
+			// The same two seams for a channel on an SSH workspace — the host cannot tell the difference, and neither can
+			// `exec/pipe.ts`: both answer non-empty until their server is up, so the queue drains the same way.
+			mcpSshPipes?.sink = { id, base64 -> settleOnHostThread("__clineMcpPipeData", id, base64, null) }
+			mcpSshPipes?.closer = { id, reason -> settleOnHostThread("__clineMcpPipeClosed", id, reason, null) }
 			// The redirect a browser posted to our loopback port goes back into JS the same way: on the host thread, because
 			// the accept happens on Kotlin's own socket thread and an evaluate must not race the command queue.
 			mcpOAuth.deliver = { id, payloadJson -> settleOnHostThread("__clineSettleMcpOAuth", id, payloadJson, null) }
@@ -386,11 +411,23 @@ class ClineHostEngine(private val context: Context) {
 						client.beginSftp(id, requestJson)
 					}
 				},
-				// stdio MCP: the app binds a loopback socket and the target dials in (see [McpPipeServer]). Binding is
-				// synchronous because the port and token have to ride into the launch command, which JS builds next.
-				onOpenMcpPipe = { id -> mcpPipes.open(id) },
-				onWriteMcpPipe = { id, base64 -> mcpPipes.write(id, base64) },
-				onCloseMcpPipe = { id -> mcpPipes.close(id) },
+				// stdio MCP: which side of the wall a server runs on was decided once, when [start] resolved this
+				// workspace's connection — the same decision that picked [commands]. A loopback workspace binds a socket the
+				// target dials into ([McpPipeServer]); an SSH workspace runs the server on the far side over a channel of the
+				// session we already hold ([McpSshPipeServer]), because nothing out there can dial the phone. The request JSON
+				// carries the command line for the second and is ignored by the first, which generates its own port and token.
+				onOpenMcpPipe = { id, requestJson ->
+					val remote = mcpSshPipes
+					if (remote != null) remote.open(id, requestJson) else mcpPipes.open(id)
+				},
+				onWriteMcpPipe = { id, base64 ->
+					val remote = mcpSshPipes
+					if (remote != null) remote.write(id, base64) else mcpPipes.write(id, base64)
+				},
+				onCloseMcpPipe = { id ->
+					val remote = mcpSshPipes
+					if (remote != null) remote.close(id) else mcpPipes.close(id)
+				},
 				// An MCP sign-in: the app holds the loopback socket the provider redirects to (see [McpOAuthListener]), and the
 				// browser is opened through [openExternalUrl] by boot.js. Binding is synchronous because the port has to ride
 				// into the authorization URL, which JS builds from this answer.
@@ -422,6 +459,11 @@ class ClineHostEngine(private val context: Context) {
 				// The runtime's home directory. Without `HOME` libuv reports `/data`, which the app cannot
 				// write, and every session write fails with EACCES (see boot.js, "data directory").
 				.put("homeDir", context.filesDir.absolutePath)
+				// Where a stdio MCP server runs, decided here rather than re-derived in JS: "ssh" exactly when
+				// [start] resolved a saved connection for this workspace. `exec/pipe.ts` needs to know so it skips the
+				// dial-in script — and a second guess over there could disagree with this one about which side of the
+				// wall a server is on, which is the one mistake that produces a server nobody can reach.
+				.put("stdioTransport", if (mcpSshPipes != null) "ssh" else "loopback")
 			evaluate(newRuntime, "globalThis.__clinePaths = $paths;")
 			evaluate(newRuntime, readAsset("host/boot.js"))
 			evaluate(newRuntime, "globalThis.__clineHost.start(${JSONObject.quote(seedJson)});")
@@ -781,6 +823,10 @@ class ClineHostEngine(private val context: Context) {
 		// Every stdio MCP server is killed by its socket closing, so this is the whole teardown — and it must happen, or a
 		// relaunched host finds listeners it never opened holding ports.
 		mcpPipes.shutdown()
+		// Channels first, before the session goes: a server on another machine is killed by its channel closing, exactly as
+		// a local one is by its socket, and `NativeSsh.close` below would otherwise take the session out from under them.
+		mcpSshPipes?.shutdown()
+		mcpSshPipes = null
 		// A sign-in page left open in Chrome must not keep a port bound past this runtime, and a pending flow has nobody left
 		// to hand its code to.
 		mcpOAuth.shutdown()

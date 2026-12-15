@@ -276,13 +276,15 @@ describe("adding a server", () => {
 		expect(message.mcpServers.map((server) => server.name)).toEqual(["Echo"]);
 	});
 
-	test("refuses a local server this host cannot run, or cannot launch", async () => {
-		const noTermux = fakePort([], { canRunStdio: false });
-		const first = harness({ port: noTermux.port, log: () => {} });
+	test("refuses a local server this app build cannot start, or cannot launch", async () => {
+		// `canRunStdio` is false only when the app has no pipe bridge at all. It used to also cover "this workspace is on
+		// another machine", which stopped being true once SSH workspaces got channels instead of dial-ins (McpSshPipeServer).
+		const noPipe = fakePort([], { canRunStdio: false });
+		const first = harness({ port: noPipe.port, log: () => {} });
 		expect((await first.call("addLocalMcpServer", { serverName: "Echo", command: "node" })).grpc_response.error).toContain(
-			"workspace on this phone",
+			"no pipe bridge",
 		);
-		expect(noTermux.calls).toEqual([]);
+		expect(noPipe.calls).toEqual([]);
 
 		const { port, calls } = fakePort([]);
 		const second = harness({ port, log: () => {} });

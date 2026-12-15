@@ -17,8 +17,11 @@ import {
 	interpretProbe,
 	pipeLogPath,
 	probeCommandScript,
+	remoteStdioRequest,
+	remoteStdioScript,
 	type PipeNative,
 } from "../src/exec/pipe";
+import { shq } from "../src/exec/shell";
 import { findShellGroupErrors } from "./support/shell-syntax";
 
 interface FakeOptions {
@@ -26,6 +29,11 @@ interface FakeOptions {
 	token?: string;
 	/** What `openMcpPipe` answers instead of a socket — the app refusing or failing to bind. */
 	openError?: string;
+	/**
+	 * A raw answer for `openMcpPipe`, overriding the port/token shape. An SSH channel needs neither — there is nothing to
+	 * dial into and nobody to authenticate to — so a test exercising that path answers `{}` the way `McpSshPipeServer` does.
+	 */
+	openAnswer?: string;
 	/** The exception the launcher raises, e.g. Termux refusing a second command. */
 	launchThrows?: string;
 	/**
@@ -39,11 +47,18 @@ function fakeNative(options: FakeOptions = {}) {
 	const launched: string[] = [];
 	const written: [string, string][] = [];
 	const closed: string[] = [];
+	/** Every `openMcpPipe` call as `[id, requestJson]` — on an SSH workspace the request *is* the command line. */
+	const opened: [string, string][] = [];
 	const native: PipeNative = {
-		openMcpPipe: () =>
-			options.openError
-				? JSON.stringify({ error: options.openError })
-				: JSON.stringify({ port: options.port ?? 41_234, token: options.token ?? "tok" }),
+		openMcpPipe: (id, json) => {
+			opened.push([id, json]);
+			return (
+				options.openAnswer ??
+				(options.openError
+					? JSON.stringify({ error: options.openError })
+					: JSON.stringify({ port: options.port ?? 41_234, token: options.token ?? "tok" }))
+			);
+		},
 		writeMcpPipe: (id, base64) => {
 			if (options.writesAccepted && !options.writesAccepted()) {
 				return `nothing has connected to ${id} yet`;
@@ -61,7 +76,7 @@ function fakeNative(options: FakeOptions = {}) {
 			launched.push(json);
 		},
 	};
-	return { native, launched, written, closed };
+	return { native, launched, written, closed, opened };
 }
 
 /** The command line the app will hand Termux, decoded out of the launch request. */
@@ -143,6 +158,147 @@ describe("dialInScript", () => {
 		});
 
 		expect(findShellGroupErrors(script)).toEqual([]);
+	});
+});
+
+describe("remoteStdioScript", () => {
+	test("starts a server on a channel that is already its stdin and stdout", () => {
+		const script = remoteStdioScript({ name: "echo", command: "node", args: ["/home/srv.js"] });
+
+		// No socket, no token, no dial-in: there is nothing on this side to launch and nothing to prove to.
+		expect(script).not.toContain("/dev/tcp");
+		expect(script).not.toContain(">&3");
+		expect(script).not.toContain("proot-distro");
+		// `exec` in front of the runtime is still what makes EOF reach the server: a wrapper left in between would be the
+		// thing handed SIGPIPE when the channel closes, and the server would keep running behind it.
+		expect(script).toBe("exec 'node' '/home/srv.js'");
+	});
+
+	test("leaves stderr on the channel instead of pointing it at a file", () => {
+		const script = remoteStdioScript({ name: "echo", command: "node", args: [], logPath: "/tmp/echo.log" });
+
+		// The log file exists because bash needs somewhere to put stderr. A channel has a second stream, and
+		// `McpSshPipeServer` keeps the tail of it to answer "why did this server die" — so a redirect here would trade a
+		// stream for a file nobody has a shell on the far side to open.
+		expect(script).not.toContain("2>");
+		expect(script).not.toContain("/tmp/echo.log");
+	});
+
+	test("sets the environment only when there is something to set", () => {
+		expect(remoteStdioScript({ name: "a", command: "npx", args: ["-y", "mcp"] })).not.toContain(" env ");
+		expect(remoteStdioScript({ name: "a", command: "node", args: [], env: { LOG_LEVEL: "debug" } })).toBe(
+			"exec env 'LOG_LEVEL=debug' 'node'",
+		);
+	});
+
+	test("changes directory without refusing to start when it is missing", () => {
+		const script = remoteStdioScript({ name: "a", command: "node", args: [], cwd: "/data/x y" });
+
+		expect(script).toBe("cd '/data/x y' 2>/dev/null || true; exec 'node'");
+	});
+
+	test("parses as shell", () => {
+		const script = remoteStdioScript({
+			name: "a b",
+			command: "node",
+			args: ["one two", "it's"],
+			cwd: "/tmp/a b",
+			env: { K: "v" },
+		});
+
+		expect(findShellGroupErrors(script)).toEqual([]);
+	});
+});
+
+describe("remoteStdioRequest", () => {
+	test("travels as one quoted `sh -c` argument, the way every other remote script does", () => {
+		const request = remoteStdioRequest({ name: "echo", command: "node", args: ["srv.js"] });
+
+		expect(request.name).toBe("echo");
+		// Wrapped the same way `nativeSshTransport` wraps everything else: a login shell that is not `sh` would choke on
+		// the quoting, and the far side's PATH is what the server gets looked up in.
+		expect(request.command).toBe(`sh -c ${shq("exec 'node' 'srv.js'")}`);
+		expect(request.command).not.toContain("/dev/tcp");
+	});
+
+	test("parses as shell once the quote is put back", () => {
+		const request = remoteStdioRequest({ name: "echo", command: "node", args: ["it's", "a b"] });
+
+		expect(findShellGroupErrors(request.command)).toEqual([]);
+	});
+});
+
+describe("a pipe on an SSH workspace", () => {
+	test("opens a channel and launches nothing — there is no dial-in to fire", () => {
+		const { native, launched, opened } = fakeNative({ openAnswer: JSON.stringify({ channel: true }) });
+		const registry = new PipeRegistry(native);
+		registry.install();
+
+		const pipe = registry.open({ name: "echo", command: "node", args: ["srv.js"], remote: true });
+
+		expect(pipe.id).toContain("mcp-echo");
+		expect(launched).toEqual([]);
+		// The command line is what the app needs — it opens the channel with it — so it rides in the open request rather
+		// than in a launch script fired afterwards.
+		const [id, json] = opened[0] ?? ["", "{}"];
+		expect(id).toBe(pipe.id);
+		const request = JSON.parse(json) as { name: string; command: string };
+		expect(request.name).toBe("echo");
+		// The request is the script wrapped as one `sh -c` argument, exactly the way `nativeSshTransport` wraps every other
+		// command — so the far side runs `sh` explicitly rather than whatever its login shell happens to be.
+		const spec = { name: "echo", command: "node", args: ["srv.js"] };
+		expect(remoteStdioScript(spec)).toBe("exec 'node' 'srv.js'");
+		expect(request.command).toBe(`sh -c ${shq(remoteStdioScript(spec))}`);
+	});
+
+	test("needs no port and no token in the answer", () => {
+		// `McpSshPipeServer` answers `{channel:true}`, but anything without an `error` is an answer: there is nothing here
+		// that could be dialled into or authenticated to, so there is nothing to demand back.
+		const { native, launched } = fakeNative({ openAnswer: "{}" });
+		const registry = new PipeRegistry(native);
+		registry.install();
+
+		expect(() => registry.open({ name: "echo", command: "node", remote: true })).not.toThrow();
+		expect(launched).toEqual([]);
+	});
+
+	test("still refuses when the app could not open a channel", () => {
+		const { native, launched } = fakeNative({ openError: "could not reach user@host:22" });
+		const registry = new PipeRegistry(native);
+
+		expect(() => registry.open({ name: "echo", command: "node", remote: true })).toThrow("could not reach user@host:22");
+		expect(launched).toEqual([]);
+	});
+
+	test("names the channel, not the socket, when the app does not answer", () => {
+		const { native } = fakeNative({ openAnswer: "" });
+		const registry = new PipeRegistry(native);
+
+		expect(() => registry.open({ name: "echo", command: "node", remote: true })).toThrow(
+			"did not answer when asked for a channel",
+		);
+	});
+
+	test("carries bytes and the far side's own words about why it died", () => {
+		const { native } = fakeNative({ openAnswer: JSON.stringify({ channel: true }) });
+		const registry = new PipeRegistry(native);
+		registry.install();
+
+		const pipe = registry.open({ name: "echo", command: "node", remote: true });
+		const globals = globalThis as unknown as {
+			__clineMcpPipeData: (id: string, base64: string) => void;
+			__clineMcpPipeClosed: (id: string, reason?: string) => void;
+		};
+		const seen: string[] = [];
+		pipe.onData((bytes) => seen.push(Buffer.from(bytes).toString("utf8")));
+		globals.__clineMcpPipeData(pipe.id, Buffer.from("hello\n").toString("base64"));
+
+		const reasons: string[] = [];
+		pipe.onClosed((reason) => reasons.push(reason));
+		globals.__clineMcpPipeClosed(pipe.id, "the server exited with code 1: command not found");
+
+		expect(seen).toEqual(["hello\n"]);
+		expect(reasons).toEqual(["the server exited with code 1: command not found"]);
 	});
 });
 
@@ -437,6 +593,30 @@ describe("checking for a server's command before launching it", () => {
 		const probe = new StdioCommandProbe(target.runner);
 
 		expect(await probe.check("uvx")).toMatch(/uv — `uvx` ships with it/);
+	});
+
+	test("on a remote host, says where and stops rather than naming a package manager", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		const blocker = await probe.check("npx", undefined, true);
+
+		// We have a shell on that host and nothing else, so `pkg install nodejs` would be a guess — and a wrong
+		// instruction is worse than none, which is the whole reason this message exists.
+		expect(blocker).toMatch(/"npx" is not installed on the remote host this workspace runs on/);
+		expect(blocker).not.toMatch(/Termux|pkg install/);
+		// The question itself is unchanged: `command -v` travels the same command channel, so the answer is just as good.
+		expect(target.calls).toEqual([probeCommandScript("npx")]);
+	});
+
+	test("does not let a remote verdict answer for Termux", async () => {
+		const target = fakeTarget(() => ({ stdout: "cline-missing\n", exitCode: 0 }));
+		const probe = new StdioCommandProbe(target.runner);
+
+		expect(await probe.check("npx", undefined, true)).toMatch(/remote host/);
+		// Same command, different wall: the two hosts have different PATHs, so a cached answer must not cross over.
+		expect(await probe.check("npx")).toMatch(/Node\.js/);
+		expect(target.calls).toHaveLength(2);
 	});
 
 	test("names the distro when that is where the command would have run, with a command that works inside it", async () => {

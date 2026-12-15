@@ -94,13 +94,17 @@ class ClineNativeBridge(
 	 */
 	private val onBeginSftp: (id: String, requestJson: String) -> Unit,
 	/**
-	 * The three halves of a stdio MCP pipe, backed by [McpPipeServer].
+	 * The three halves of a stdio MCP pipe, backed by [McpPipeServer] on a loopback workspace and [McpSshPipeServer] on an
+	 * SSH one — the engine routes on which it resolved in `start()`, so JS only ever sees one pair of names.
 	 *
-	 * `openMcpPipe` answers **inside** the callback — binding a loopback socket is instant, and the port and token have to
-	 * ride into the command that dials in, which JS builds from this answer. Bytes then flow the other way on
-	 * `__clineMcpPipeData` / `__clineMcpPipeClosed`, like a command result, because the server may not connect at all.
+	 * `openMcpPipe` answers **inside** the callback, because JS needs the answer to build the launch: for a loopback pipe
+	 * that is the port and token, which ride into the command that dials in. For an SSH pipe the answer is only the fact
+	 * that a channel is being opened — opening one is a TCP connection and a key exchange, so it happens on a worker and a
+	 * server that never arrives is reported through `__clineMcpPipeClosed`, the same seam a dial-in that never arrives uses.
+	 * Bytes flow the other way on `__clineMcpPipeData` / `__clineMcpPipeClosed`, like a command result, because the server
+	 * may not connect at all.
 	 */
-	private val onOpenMcpPipe: (id: String) -> String,
+	private val onOpenMcpPipe: (id: String, requestJson: String) -> String,
 	private val onWriteMcpPipe: (id: String, base64: String) -> String,
 	private val onCloseMcpPipe: (id: String) -> Unit,
 	/**
@@ -256,7 +260,7 @@ class ClineNativeBridge(
 			),
 			// stdio MCP pipes. The names must match `exec/pipe.ts` exactly: an unbound one reads as "this app cannot
 			// start a local server", which is what the panel says rather than what is wrong.
-			stringResult("openMcpPipe") { args -> onOpenMcpPipe(args.stringAt(0)) },
+			stringResult("openMcpPipe") { args -> onOpenMcpPipe(args.stringAt(0), args.stringAt(1)) },
 			stringResult("writeMcpPipe") { args -> onWriteMcpPipe(args.stringAt(0), args.stringAt(1)) },
 			JavetCallbackContext(
 				"closeMcpPipe",

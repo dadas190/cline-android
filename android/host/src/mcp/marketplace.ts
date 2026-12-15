@@ -503,8 +503,8 @@ export function registerMarketplaceService(router: RpcRouter, deps: MarketplaceD
 		}
 		if (install.transport === "stdio" && runtime.canRunStdio && !runtime.canRunStdio()) {
 			throw new Error(
-				`"${name}" runs as a process, and this workspace is on another machine that cannot reach the app's pipe. ` +
-					`Expose the server over http(s) instead, or pick a remote entry.`,
+				`"${name}" runs as a process, and this app build has no pipe bridge to start one on. ` +
+					`Update the app, or expose the server over http(s) instead.`,
 			);
 		}
 		await runtime.addServer({

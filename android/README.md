@@ -225,9 +225,27 @@ external in both bundles, so nothing compares this object to `ChildProcessWithou
 [`test/mcp-stdio-process.test.ts`](host/test/mcp-stdio-process.test.ts) (fake socket, no SDK needed) is what pins it, including
 that `stdin.end()` really closes the socket — `disconnect()` ends stdin and waits 250 ms for a `close` that never comes otherwise.
 
-**An SSH workspace cannot have stdio servers**, and that is the transport's shape rather than a missing feature: nothing on a
-remote host can dial the phone. Those entries stay listed with `STDIO_UNSUPPORTED`, and `addLocalMcpServer` refuses with the
-same sentence before writing anything. The other route to a remote server is http(s), like everything else.
+**On an SSH workspace the channel *is* the pipe.** The dial-in above exists only because Termux and the app are separate
+processes that still share a machine; across a network there is nothing to dial back to, so the socket disappears and the
+direction inverts. `McpSshPipeServer.kt` opens a JSch `ChannelExec` on the session the workspace already holds and makes it the
+server's stdin and stdout. Two JSch details are load-bearing and neither is visible from the call site: `getOutputStream()`
+allocates a *new* buffering stream per call, so `NativeSsh.openStdioChannel` fetches it once and holds it, and `flush()` is
+what puts bytes on the wire, so it is called after every write. There is no port, no token and no log file — the command is the
+loopback script minus its `/dev/tcp` dial and minus its `2>` redirect (`remoteStdioScript`, handed over as one quoted `sh -c`),
+and the tail of the channel's stderr (the last 4 000 characters, `StderrTail`) is what says *why it died*, which is the
+question the Termux log file exists for. Two behaviours are pinned in `McpSshPipeServerTest.kt`. `open` answers
+`{channel: true}` **at once** and opens on a daemon worker, because a channel is a TCP connection plus a key exchange and the
+caller is the host thread that carries webview frames; a failure arrives through `closer`, the seam a dial-in that never
+connected already uses. And `write` has to answer **non-empty** while the channel is still coming up, and empty once it is
+up: the queue in `exec/pipe.ts` buffers against any refusal until the first write lands and reads that first success as
+"connected", after which a refusal is fatal. Backwards is the silent failure — a write answered with `""` before the channel
+exists marks the pipe live and hands the SDK an `initialize` that went nowhere, with nothing on either side of the wall to
+say so. The wording is the loopback server's, kept so a failure reads the same on either transport, and pinned for that
+reason rather than because anything branches on it. Which side of the wall a server belongs on is **told, not guessed**: the
+engine writes
+`__clinePaths.stdioTransport` (`"ssh"` | `"loopback"`) and `boot.js` reads it, so the two halves cannot disagree about which
+machine a server is on. The channel itself is not covered by any of this — see the scope note under *Three things this does not
+do yet*.
 
 **What was ruled out first, and why it stayed ruled out.** *Redirecting stdio through files* cannot work: `RUN_COMMAND` returns
 output only when the command exits, inside a Binder bundle capped at 96 KiB (`TERMUX_MAX_OUTPUT_BYTES`), there is no fd on our
@@ -401,7 +419,7 @@ Two details there matter to anyone writing another SSE server for this client:
 
 Three things this does not do yet, each stated where the user would otherwise guess:
 
-- **stdio servers** — see above: they run on Termux with their stdin/stdout dialled back to a loopback socket, and stay refused (with the reason) when the workspace is a remote host.
+- **stdio on an SSH workspace has never met a device.** Both routes are built and unit-tested on this side of the wall — Termux dials a loopback socket, a remote workspace gets an exec channel — but nothing here can reach the far side: that bytes written to a channel's output stream reach the process, that `flush()` is what puts them on the wire, and that closing the channel kills the server. Those are JSch's contract and sshd's behaviour, and the first device run is what will say whether they hold. What *is* known is that the plumbing around the channel behaves: a pipe is registered before its channel opens, a channel that never comes up is reported through the close rather than thrown, and a stale worker cannot drop the pipe that replaced it.
 - **OAuth sign-in** (`authenticateMcpServer`) throws a sentence instead of failing silently: the redirect needs a local
   listener to receive the code, and this runtime cannot serve a socket. Put an access token in the server's `headers` and it
   works today.

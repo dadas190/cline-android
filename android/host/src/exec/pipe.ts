@@ -14,6 +14,11 @@
  * Termux : bash -lc 'exec 3<>/dev/tcp/127.0.0.1/<port>; printf TOKEN >&3; exec proot-distro login <d> -- node x.js <&3 >&3'
  * ```
  *
+ * **On an SSH workspace the direction reverses**, because nothing on another machine can dial a loopback port on this
+ * phone. The app already holds an SSH session for that workspace, so it opens an exec channel on it and the channel *is*
+ * the server's stdin and stdout — no port, no token, no dial-in (see {@link PipeProcessSpec.remote} and
+ * `McpSshPipeServer.kt`). Everything below describes the loopback case, which is still the default.
+ *
  * Three things follow from that shape and are load-bearing:
  *
  * - **The port is the kernel's.** `ServerSocket(0)` plus `localPort`: Android's ephemeral range is already 32768-60999, so
@@ -50,6 +55,21 @@ export interface PipeProcessSpec {
 	cwd?: string;
 	/** When set, the process runs inside this proot-distro guest rather than in native Termux. */
 	distroAlias?: string;
+	/**
+	 * The server runs on another machine, reached over SSH, rather than on this phone.
+	 *
+	 * Nothing out there can dial a loopback socket on the device, so the arrangement is reversed: the app opens an exec
+	 * channel on the session it already holds and the channel *is* the server's stdin and stdout (see `McpSshPipeServer.kt`).
+	 * Three consequences for this spec:
+	 *
+	 * - **No dial-in.** {@link PipeRegistry.open} skips the launch script, because there is nothing on this side to launch
+	 *   and nothing to prove — the session is already authenticated with a key in the app's private storage.
+	 * - **No {@link logPath}.** The loopback path has to point stderr at a file because bash needs somewhere to put it and
+	 *   stdout belongs to the protocol. A channel has a second stream, so stderr arrives on it and is quoted in the close
+	 *   reason instead; `logStdioOutput` therefore does not apply here.
+	 * - **No {@link distroAlias}.** A proot guest lives on the phone, and an SSH workspace is by definition not the phone.
+	 */
+	remote?: boolean;
 	/**
 	 * Keep the bridge open however long the server has been quiet. Off by default: a live server is a process holding memory
 	 * and (with `proot-distro`) a mount, which costs battery for as long as the app runs, and the next turn pays only a fresh
@@ -136,6 +156,47 @@ export function dialInScript(spec: PipeProcessSpec & { port: number; token: stri
 /** The JSON handed to {@link PipeNative.runCommand} to launch a dial-in. Background: it must never be waited on. */
 export function dialInRequest(script: string, timeoutMs = 30_000): string {
 	return JSON.stringify({ command: script, timeoutMs, background: true });
+}
+
+/**
+ * The command that starts a server on another machine, on a channel that is already its stdin and stdout.
+ *
+ * Written for `sh -c` rather than {@link dialInScript}'s `bash -lc` because there is nothing bash-shaped about it: no
+ * `/dev/tcp`, no token to write. It still travels as one quoted `sh -c` argument (see `exec/target-transport.ts`) — a
+ * login shell that is not `sh` would choke on the quoting, and the far side's `PATH` is what the server is looked up in.
+ *
+ * **No `2>` redirect.** The loopback script has to send stderr somewhere because bash needs it and stdout belongs to the
+ * protocol. Here stderr is the channel's own second stream, and `McpSshPipeServer.kt` keeps the tail of it to answer
+ * "why did this server die" — the question the log file exists for on Termux. Redirecting it into a file on the far side
+ * would trade a stream for a file nobody has a shell to open.
+ */
+export function remoteStdioScript(spec: PipeProcessSpec): string {
+	const runtime = [spec.command, ...(spec.args ?? [])].map((part) => shq(part)).join(" ");
+	// `env` only when there is something to set, so a server with no variables resolves its command the plain way.
+	const envPrefix =
+		spec.env && Object.keys(spec.env).length > 0
+			? `env ${Object.entries(spec.env)
+					.map(([key, value]) => shq(`${key}=${value ?? ""}`))
+					.join(" ")} `
+			: "";
+	return [
+		// A missing cwd is the server's problem to report, not a reason to refuse to start it.
+		spec.cwd ? `cd ${shq(spec.cwd)} 2>/dev/null || true` : "",
+		`exec ${envPrefix}${runtime}`,
+	]
+		.filter((line) => line.length > 0)
+		.join("; ");
+}
+
+/**
+ * The JSON handed to `openMcpPipe` for a server that runs on an SSH workspace: the command line, wrapped exactly the way
+ * `nativeSshTransport` wraps every other script, so the far side runs `sh` explicitly rather than whatever its login
+ * shell happens to be.
+ *
+ * No port and no token ride along — see {@link PipeProcessSpec.remote} for why there is nothing to prove.
+ */
+export function remoteStdioRequest(spec: PipeProcessSpec): { name: string; command: string } {
+	return { name: spec.name, command: `sh -c ${shq(remoteStdioScript(spec))}` };
 }
 
 /**
@@ -249,11 +310,20 @@ export class PipeRegistry {
 	 *
 	 * A server that fails to start surfaces as {@link TargetPipe.onClosed} naming its stderr log, the same shape as desktop
 	 * when the binary is missing.
+	 *
+	 * **On an SSH workspace there is nothing to bind and nothing to launch.** The app opens an exec channel instead, and the
+	 * channel is the server's stdin and stdout, so this hands back the pipe at once and the bytes arrive whenever the channel
+	 * is. A channel that never comes up surfaces through the same {@link TargetPipe.onClosed}, with the far side's own stderr
+	 * quoted in it.
 	 */
 	open(spec: PipeProcessSpec): TargetPipe {
 		const id = `mcp-${spec.name}-${Date.now().toString(36)}`;
-		const answer = this.native.openMcpPipe?.(id, JSON.stringify({ name: spec.name })) ?? "";
-		const opened = parseOpen(id, answer);
+		// The request carries the command line for a remote pipe and a name for a local one: the loopback side generates its
+		// own port and token, which is the only thing it needs to answer with.
+		const remote = spec.remote === true;
+		const answer =
+			this.native.openMcpPipe?.(id, JSON.stringify(remote ? remoteStdioRequest(spec) : { name: spec.name })) ?? "";
+		const opened = parseOpen(id, answer, remote);
 		if ("error" in opened) {
 			throw new Error(opened.error);
 		}
@@ -266,6 +336,11 @@ export class PipeRegistry {
 		this.pending.set(id, record);
 		this.lifetime.set(id, { name: spec.name, persistent: spec.persistent === true, lastActivity: Date.now() });
 
+		if ("channel" in opened) {
+			// Nothing to launch: the app is already opening the channel, and a server that never arrives comes back through
+			// `onClosed` with the far side's own words — the same shape as a dial-in that fails.
+			return record;
+		}
 		try {
 			this.native.runCommand(dialInRequest(dialInScript({ ...spec, port: opened.port, token: opened.token })));
 		} catch (error) {
@@ -287,19 +362,34 @@ export class PipeRegistry {
 	}
 }
 
-function parseOpen(id: string, json: string): { port: number; token: string } | { error: string } {
+/**
+ * Read `openMcpPipe`'s answer.
+ *
+ * A loopback answer must carry the port and token, because the launch command is built from them and a pipe with no port is
+ * a pipe nothing can reach. An SSH answer carries neither — there is nothing to dial into and nobody to authenticate to — so
+ * only a refusal is interesting.
+ */
+function parseOpen(
+	id: string,
+	json: string,
+	remote: boolean,
+): { port: number; token: string } | { channel: true } | { error: string } {
+	const what = remote ? "channel" : "loopback socket";
 	if (!json) {
-		return { error: `${id}: the app did not answer when asked for a loopback socket.` };
+		return { error: `${id}: the app did not answer when asked for a ${what}.` };
 	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(json);
 	} catch {
-		return { error: `${id}: the loopback socket answer was not JSON.` };
+		return { error: `${id}: the ${what} answer was not JSON.` };
 	}
 	const record = (parsed ?? {}) as { port?: unknown; token?: unknown; error?: unknown };
 	if (typeof record.error === "string" && record.error) {
 		return { error: record.error };
+	}
+	if (remote) {
+		return { channel: true };
 	}
 	if (typeof record.port !== "number" || typeof record.token !== "string" || !record.token) {
 		return { error: `${id}: the loopback socket answer carried no port or token.` };
@@ -602,8 +692,17 @@ const GUEST_PACKAGES: Record<string, string> = {
  *
  * It names the command, says where it looked, and gives one concrete thing to run — because "exited with code null" sent people
  * to reinstall Cline, while this sends them to Termux with the right package name.
+ *
+ * `remote` is the one case with no concrete thing to run: we have a shell on that host and nothing else, so naming a package
+ * manager there would be a guess. It says where and stops.
  */
-export function missingRuntimeMessage(command: string, distroAlias?: string): string {
+export function missingRuntimeMessage(command: string, distroAlias?: string, remote = false): string {
+	if (remote) {
+		return (
+			`MCP command "${command}" is not installed on ${targetLabel(distroAlias, true)}. ` +
+			`Install it there, or change this server's command to one that host does have.`
+		);
+	}
 	if (distroAlias) {
 		const pkg = GUEST_PACKAGES[command];
 		const how = pkg
@@ -644,14 +743,18 @@ export class StdioCommandProbe {
 	 *
 	 * Only a `missing` verdict produces text; a probe that could not run logs and returns `null`, because refusing to start a
 	 * server on the strength of a broken channel is worse than the vague message this replaces.
+	 *
+	 * `remote` says the probe ran on another machine — which changes the advice, not the question: `command -v` travels the
+	 * same command channel there, so the answer is just as good, but "open Termux and run `pkg install`" is not.
 	 */
-	async check(command: string, distroAlias?: string): Promise<string | null> {
-		const key = `${distroAlias ?? "native"}\u0000${command}`;
+	async check(command: string, distroAlias?: string, remote = false): Promise<string | null> {
+		// The remote host is its own wall: a verdict cached for it must never answer for Termux, or for a distro.
+		const key = `${remote ? "remote" : (distroAlias ?? "native")}\u0000${command}`;
 		const cached = this.cache.get(key);
 		if (cached) {
 			const budget = cached.state === "missing" ? MISSING_TTL_MS : PRESENT_TTL_MS;
 			if (this.now() - cached.at < budget) {
-				return cached.state === "missing" ? missingRuntimeMessage(command, distroAlias) : null;
+				return cached.state === "missing" ? missingRuntimeMessage(command, distroAlias, remote) : null;
 			}
 			this.cache.delete(key);
 		}
@@ -669,7 +772,7 @@ export class StdioCommandProbe {
 			return null;
 		}
 		this.cache.set(key, { state: verdict.state, at: this.now() });
-		return verdict.state === "missing" ? missingRuntimeMessage(command, distroAlias) : null;
+		return verdict.state === "missing" ? missingRuntimeMessage(command, distroAlias, remote) : null;
 	}
 
 	/**
@@ -689,7 +792,10 @@ export class StdioCommandProbe {
 	}
 }
 
-function targetLabel(distroAlias?: string): string {
+function targetLabel(distroAlias?: string, remote = false): string {
+	if (remote) {
+		return "the remote host this workspace runs on";
+	}
 	return distroAlias ? `the "${distroAlias}" distro this workspace uses` : "Termux, where this server would run";
 }
 

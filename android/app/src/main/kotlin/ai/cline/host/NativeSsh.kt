@@ -541,6 +541,76 @@ object NativeSsh {
 		}
 	}
 
+	/* --------------------------------------------------------------- channels */
+
+	/**
+	 * Open a long-lived exec channel on the cached session for [connection], with everything the far side sends pushed
+	 * into [onStdout] and [onStderr] as JSch's own reader thread receives it.
+	 *
+	 * [run] is the wrong shape for a process that outlives a command: it waits for an exit status, which a stdio MCP
+	 * server never sends. So the channel is handed back the moment it is open and lives until either side closes it —
+	 * and, unlike [run], **the session lock is not held across that life**. A command is finished when it returns; an
+	 * MCP bridge is not, and holding the lock for as long as the server runs would block every other command on the
+	 * workspace for the whole session.
+	 *
+	 * Pushed rather than pulled, for the reason [exec] documents: a server that answers in the time it takes to open
+	 * the channel would otherwise have its first bytes discarded by a channel that is already closed.
+	 *
+	 * @return the connected channel, or the reason one could not be opened. The caller owns it from here — writing
+	 *   goes through [ChannelExec.getOutputStream], which builds a new stream on every call and must be fetched once
+	 *   and held.
+	 */
+	fun openStdioChannel(
+		context: Context,
+		connection: SshConnection,
+		commandLine: String,
+		onStdout: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
+		onStderr: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
+		timeoutMs: Long = CONNECT_TIMEOUT_MS.toLong(),
+	): Pair<ChannelExec?, String?> {
+		if (!hasKey(context, connection) && ensureKey(context, connection) == null) {
+			return null to "this device could not create a key for ${describe(connection)}"
+		}
+		val slot = slots.getOrPut(connection.id) { Slot() }
+		synchronized(slot.lock) {
+			if (slot.session?.isConnected != true) {
+				val (opened, reason) = openOrReason(context, connection, slot, quick = false)
+				if (opened == null) {
+					return null to (reason ?: "could not reach ${describe(connection)}")
+				}
+			}
+			val session = slot.session ?: return null to "could not reach ${describe(connection)}"
+			return try {
+				val channel = session.openChannel("exec") as ChannelExec
+				channel.setCommand(commandLine)
+				channel.setOutputStream(pushSink(onStdout))
+				channel.setErrStream(pushSink(onStderr))
+				channel.connect(minOf(CONNECT_TIMEOUT_MS.toLong(), timeoutMs.coerceAtLeast(1_000L)).toInt())
+				channel to null
+			} catch (error: Exception) {
+				Log.w(TAG, "an exec channel to ${describe(connection)} failed: ${messageOf(error)}")
+				null to messageOf(error)
+			}
+		}
+	}
+
+	/**
+	 * Adapt a push callback to the [java.io.OutputStream] JSch writes into from its reader thread.
+	 *
+	 * The slice is handed over as it arrives rather than copied: the callback consumes it synchronously inside this
+	 * call, so a buffer JSch reuses afterwards cannot matter.
+	 */
+	private fun pushSink(onBytes: (bytes: ByteArray, offset: Int, length: Int) -> Unit): java.io.OutputStream =
+		object : java.io.OutputStream() {
+			override fun write(value: Int) = onBytes(byteArrayOf(value.toByte()), 0, 1)
+
+			override fun write(buffer: ByteArray, offset: Int, length: Int) {
+				if (length > 0) {
+					onBytes(buffer, offset, length)
+				}
+			}
+		}
+
 	/* ---------------------------------------------------------------------- sftp */
 
 	/**

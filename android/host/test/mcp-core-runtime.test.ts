@@ -198,6 +198,55 @@ suite("MCP runtime against the real settings file", () => {
 		// Not disposed: nothing answers this pipe, so `dispose` would sit on the pending initialize for its full 10 s budget.
 	});
 
+	test("an SSH workspace launches the server on a channel and fires no dial-in", async () => {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ mcpServers: { ddgs: { type: "stdio", command: "ddgs", args: ["mcp"] } } }),
+		);
+
+		const opened: [string, string][] = [];
+		const launched: string[] = [];
+		const runtime = createMcpRuntime!({
+			fetch: refusingFetch(),
+			settingsPath,
+			autoConnect: false,
+			// Told, not guessed: boot.js reads this from `__clinePaths.stdioTransport`, which the engine writes when it
+			// resolved a saved connection for the workspace — the same decision that decides where every command runs.
+			remote: true,
+			pipe: {
+				openMcpPipe: (id: string, json: string) => {
+					opened.push([id, json]);
+					// What `McpSshPipeServer` answers: a channel is being opened, and there is no port or token to hand back.
+					return JSON.stringify({ channel: true });
+				},
+				writeMcpPipe: () => "",
+				closeMcpPipe: () => undefined,
+				runCommand: (json: string) => {
+					launched.push(json);
+				},
+			},
+		});
+
+		// The open happens before the handshake, so wait for that rather than for the connect to settle — nothing answers
+		// this pipe, so the connect never settles.
+		const pending = runtime.restartServer("ddgs") as Promise<void>;
+		pending.catch(() => undefined);
+		for (let attempt = 0; attempt < 100 && opened.length === 0; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+
+		const [id, json] = opened[0] ?? ["", "{}"];
+		expect(id).toContain("mcp-ddgs");
+		const request = JSON.parse(json) as { name: string; command: string };
+		expect(request.name).toBe("ddgs");
+		// The command line rides in the open request, because the app opens the channel with it.
+		expect(request.command).toContain("sh -c ");
+		expect(request.command).toContain("ddgs");
+		// The whole point of the reversal: nothing dials in, because nothing on the far side can reach a loopback port on
+		// this phone. A dial-in script fired here would be a server that never starts and a 25 s wait to find out.
+		expect(launched).toEqual([]);
+	});
+
 	test("a stdio command that is not on the target reports what to install instead of dying silently", async () => {
 		writeFileSync(
 			settingsPath,

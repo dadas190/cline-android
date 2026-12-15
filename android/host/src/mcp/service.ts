@@ -128,7 +128,7 @@ export function registerMcpService(router: RpcRouter, deps: McpServiceDeps): voi
 			const runtime = requirePort();
 			if (runtime.canRunStdio && !runtime.canRunStdio()) {
 				throw new Error(
-					"A local MCP server needs a workspace on this phone: the process runs in Termux and dials back to the app. A remote workspace cannot reach it — expose the server over http(s) instead.",
+					"A local MCP server needs a workspace this app can start a process on, and this app build has no pipe bridge. Update the app — or expose the server over http(s) and add that URL instead.",
 				);
 			}
 			await runtime.addServer({
