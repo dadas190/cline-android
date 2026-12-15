@@ -594,8 +594,12 @@ class ShellView(context: Context) : LinearLayout(context) {
 			if (!shells.contains(tab)) return@post
 			tab.state = state
 			when (state) {
-				// It stayed up: the budget is fresh, and the next death is the first one.
-				is TerminalSession.State.Ready -> tab.autoReconnects = 0
+				// It stayed up: the budget is fresh, the last write-fail trace belongs to the shell that just
+				// died, and the next death is the first one.
+				is TerminalSession.State.Ready -> {
+					tab.autoReconnects = 0
+					tab.diagWriteErr = null
+				}
 				is TerminalSession.State.Ended -> scheduleAutoReconnect(tab)
 				is TerminalSession.State.Connecting -> Unit
 			}

@@ -652,11 +652,20 @@ object NativeSsh {
 				runCatching { session.disconnect() }
 				throw error
 			}
-			TerminalHandle(channel) {
-				standaloneTerminals[connection.id]?.remove(session)
-				runCatching { channel.disconnect() }
-				runCatching { session.disconnect() }
-			} to null
+			// The channel's own closed flag flips only on a proper close exchange, which a transport that dies
+			// mid-path never sends; the session's flag flips when JSch's read loop notices the socket is gone.
+			// Either one ending the terminal is enough — and a death neither of them sees is caught by the
+			// failed write (TerminalSession.write), which ends the session and reconnects the shell.
+			TerminalHandle(
+				isClosedProbe = { channel.isClosed || !session.isConnected },
+				resizeProbe = { cols, rows -> channel.setPtySize(cols, rows, 0, 0) },
+				streamProvider = { channel.outputStream },
+				release = {
+					standaloneTerminals[connection.id]?.remove(session)
+					runCatching { channel.disconnect() }
+					runCatching { session.disconnect() }
+				},
+			) to null
 		} catch (error: Exception) {
 			Log.w(TAG, "a standalone terminal to ${describe(connection)} failed: ${messageOf(error)}")
 			null to messageOf(error)

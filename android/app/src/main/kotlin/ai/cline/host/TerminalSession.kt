@@ -2,8 +2,8 @@ package ai.cline.host
 
 import android.content.Context
 import android.util.Log
-import com.jcraft.jsch.ChannelShell
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * One interactive terminal session over SSH: a pty-backed shell channel, its stdin, and a watcher that reports when
@@ -21,25 +21,34 @@ import java.io.OutputStream
  */
 
 /**
- * One open terminal: the channel to write to and watch, and the hangup that ends it.
+ * One open terminal: the way to ask whether the far side is gone, how to resize it, the stream it is written with,
+ * and the hangup that ends it.
  *
  * The handle exists so [TerminalSession] never touches a JSch channel directly — and so a terminal on a
  * session of its own can carry the session down with it: [disconnect] closes the channel *and* the socket
  * underneath, which is the whole of what "close the shell" means when the shell owns its own connection.
+ *
+ * **Why probes and not a channel.** The obvious liveness flag — the channel's own `isClosed` — only flips on a
+ * proper channel-close exchange, and a transport that dies mid-path (a phone's Wi-Fi handing off, a NAT dropping
+ * the mapping) never sends one: the flag reads "open" for as long as anyone watches, which is exactly how a shell
+ * came to sit at "ready" while every write to it failed. So [isClosedProbe] is the wiring's decision — the
+ * production probe is the channel's flag *or* the session's — and this class stays a seam the tests can drive.
  */
 class TerminalHandle internal constructor(
-	private val channel: ChannelShell,
+	private val isClosedProbe: () -> Boolean,
+	private val resizeProbe: (cols: Int, rows: Int) -> Unit,
+	private val streamProvider: () -> OutputStream,
 	private val release: () -> Unit,
 ) {
-	fun isClosed(): Boolean = channel.isClosed
+	fun isClosed(): Boolean = isClosedProbe()
 
 	/**
-	 * Fetched once and held: `Channel.getOutputStream()` builds a *new* buffering stream on every call, and two
-	 * of them would each hold half a keystroke — the same trap [McpSshPipeServer] documents.
+	 * Fetched once and held: the provider builds a *new* buffering stream on every call, and two of them would
+	 * each hold half a keystroke — the same trap [McpSshPipeServer] documents.
 	 */
-	fun outputStream(): OutputStream = channel.outputStream
+	fun outputStream(): OutputStream = streamProvider()
 
-	fun resize(cols: Int, rows: Int) = runCatching { channel.setPtySize(cols, rows, 0, 0) }
+	fun resize(cols: Int, rows: Int) = runCatching { resizeProbe(cols, rows) }
 
 	fun disconnect() = release()
 }
@@ -62,11 +71,16 @@ class TerminalSession(
 		data class Ended(val reason: String) : State()
 	}
 
-	/** One connection attempt: the open terminal, the stream it is written with, and how hard we are stopping it. */
+	/** One connection attempt: the open terminal, the stream it is written with, how hard we are stopping it,
+	 *  and whether its death has already been reported. */
 	private class Attempt {
 		@Volatile var handle: TerminalHandle? = null
 		@Volatile var output: OutputStream? = null
 		@Volatile var stopping = false
+
+		/** The watcher and a failed write can discover the same death at the same moment; a reconnect must be
+		 *  scheduled exactly once, so the report is claimed with a compare-and-set. */
+		val deathReported = AtomicBoolean(false)
 	}
 
 	@Volatile private var current: Attempt? = null
@@ -136,7 +150,7 @@ class TerminalSession(
 					}
 				}
 				if (attempt.stopping) return@Thread
-				if (current === attempt) onState(State.Ended("the session ended"))
+				reportEnded(attempt, "the session ended")
 			},
 			"cline-terminal-watch",
 		).apply {
@@ -145,9 +159,11 @@ class TerminalSession(
 		}
 	}
 
-	/** Queue bytes for the far side. `""` means they went out; anything else is why they did not. */
+	/** Queue bytes for the far side. `""` means they went out; anything else is why they did not — and a failure
+	 *  is not merely reported, it is treated as the death it is: the session ends, and the shell reconnects. */
 	fun write(bytes: ByteArray): String {
-		val output = current?.output ?: return "the terminal is not connected"
+		val attempt = current ?: return "the terminal is not connected"
+		val output = attempt.output ?: return "the terminal is not connected"
 		return try {
 			output.write(bytes)
 			// Mandatory, not defensive: JSch accumulates what it is handed and only puts a packet on the wire when
@@ -157,8 +173,22 @@ class TerminalSession(
 			""
 		} catch (error: Exception) {
 			Log.d(TAG, "terminal write failed: ${error.message}")
+			// A write that could not even be handed to JSch is the most honest liveness probe there is. The
+			// watcher's flags can keep reading "alive" for minutes after the transport is gone — the channel's
+			// closed flag waits for a close exchange a mid-path death never sends, and the session's own flag
+			// only flips when its read loop happens to wake — so the keystroke that failed is what ends the
+			// session here, once, and the shell's auto-reconnect picks the pieces up.
+			reportEnded(attempt, "the session ended — the last write failed: ${error.message}")
 			"writing to the terminal failed: ${error.message}"
 		}
+	}
+
+	/** Report [State.Ended] for [attempt] exactly once, and only while it is still the current attempt — the
+	 *  watcher's poll and a failed write are two witnesses to one death, and the shell must reconnect once. */
+	private fun reportEnded(attempt: Attempt, reason: String) {
+		if (current !== attempt) return
+		if (!attempt.deathReported.compareAndSet(false, true)) return
+		onState(State.Ended(reason))
 	}
 
 	/** Tell the far side the window changed shape — the SIGWINCH `top`, `vim` and bash's redraw wait for. */
