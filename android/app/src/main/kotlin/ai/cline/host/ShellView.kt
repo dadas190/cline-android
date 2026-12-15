@@ -70,6 +70,13 @@ class ShellView(context: Context) : LinearLayout(context) {
 		/** A cap on open shells: each one is a session, a screen and a watcher thread, and closing them at
 		 *  will is the escape hatch — not a reason to hold the phone's memory for a forgotten tab. */
 		const val MAX_SHELLS = 8
+
+		/** How many times a shell that died on its own restarts itself before it offers the manual link. A
+		 *  reconnect that reaches Ready spends nothing, so only a connection that will not stay up at all
+		 *  ever runs out of attempts. */
+		const val MAX_AUTO_RECONNECTS = 3
+		/** The pauses between self-restarts widen, so a server that is truly gone is not hammered. */
+		val AUTO_RECONNECT_DELAYS = longArrayOf(750L, 2_000L, 5_000L)
 	}
 
 	private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -99,6 +106,10 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private class ShellTab(val number: Int, val view: TerminalView) {
 		lateinit var session: TerminalSession
 		var state: TerminalSession.State = TerminalSession.State.Connecting
+		/** How many times this tab has restarted itself after a death it did not choose; reaching Ready resets it. */
+		var autoReconnects = 0
+		/** The pending self-restart, if any — cancelled when the tab closes, so it cannot resurrect a gone shell. */
+		var reconnectRunnable: Runnable? = null
 	}
 	private val shells = mutableListOf<ShellTab>()
 	private var activeShell = -1
@@ -458,6 +469,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 	/** Hang up the shell on screen. The last one closed returns the page to its Connect button. */
 	private fun closeActiveShell() {
 		val tab = shells.getOrNull(activeShell) ?: return
+		cancelPendingReconnect(tab)
 		tab.session.close()
 		terminalHost.removeView(tab.view)
 		shells.removeAt(activeShell)
@@ -474,6 +486,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 	 *  numbering starts fresh, because the tabs that carried the old numbers are gone. */
 	private fun closeAllShells() {
 		for (tab in shells) {
+			cancelPendingReconnect(tab)
 			tab.session.close()
 		}
 		shells.clear()
@@ -542,16 +555,51 @@ class ShellView(context: Context) : LinearLayout(context) {
 		post {
 			if (!shells.contains(tab)) return@post
 			tab.state = state
+			when (state) {
+				// It stayed up: the budget is fresh, and the next death is the first one.
+				is TerminalSession.State.Ready -> tab.autoReconnects = 0
+				is TerminalSession.State.Ended -> scheduleAutoReconnect(tab)
+				is TerminalSession.State.Connecting -> Unit
+			}
 			if (shells.getOrNull(activeShell) === tab) renderShellStatus()
 		}
 	}
 
-	/** The status line is the shell on screen's state: connecting, quiet while it works, or the sentence for
-	 *  why it is gone with the tap that starts it over. */
+	/** The link between phone and server is not a leased line — the server's own log shows connections dying
+	 *  every few minutes — so a shell that dies on its own should not demand a tap. It restarts itself, in the
+	 *  same tab, with widening pauses; a reconnect that reaches Ready spends nothing, so only a connection that
+	 *  will not stay up at all ever runs out of attempts and falls back to the link. */
+	private fun scheduleAutoReconnect(tab: ShellTab) {
+		cancelPendingReconnect(tab)
+		if (tab.autoReconnects >= MAX_AUTO_RECONNECTS) return
+		tab.autoReconnects++
+		tab.state = TerminalSession.State.Connecting
+		val delay = AUTO_RECONNECT_DELAYS[(tab.autoReconnects - 1).coerceAtMost(AUTO_RECONNECT_DELAYS.size - 1)]
+		val attempt = Runnable {
+			// The tab may have closed during the pause — then there is nothing to restart.
+			if (!shells.contains(tab)) return@Runnable
+			tab.view.reset()
+			renderShellStatus()
+			tab.session.connect(tab.view.emulator.cols, tab.view.emulator.rows)
+		}
+		tab.reconnectRunnable = attempt
+		postDelayed(attempt, delay)
+	}
+
+	private fun cancelPendingReconnect(tab: ShellTab) {
+		tab.reconnectRunnable?.let { removeCallbacks(it) }
+		tab.reconnectRunnable = null
+	}
+
+	/** The status line is the shell on screen's state: connecting or reconnecting, quiet while it works, or the
+	 *  sentence for why it is gone with the tap that starts it over. */
 	private fun renderShellStatus() {
 		val tab = shells.getOrNull(activeShell) ?: return setStatus("", ScreenUi.MUTED)
 		when (val state = tab.state) {
-			is TerminalSession.State.Connecting -> setStatus("connecting…", ScreenUi.LINK)
+			is TerminalSession.State.Connecting -> setStatus(
+				if (tab.autoReconnects > 0) "reconnecting…" else "connecting…",
+				ScreenUi.LINK,
+			)
 			is TerminalSession.State.Ready -> setStatus("", ScreenUi.MUTED)
 			is TerminalSession.State.Ended -> showReconnect(tab, state.reason)
 		}
@@ -579,6 +627,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 	}
 
 	private fun reconnectShell(tab: ShellTab) {
+		cancelPendingReconnect(tab)
+		tab.autoReconnects = 0
 		tab.state = TerminalSession.State.Connecting
 		tab.view.reset()
 		renderShellStatus()
