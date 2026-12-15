@@ -1074,6 +1074,10 @@ class MainActivity : AppCompatActivity() {
 	 * `offscreenPageLimit = 1` keeps the chat *attached* while the file pages are up. Detached would be worse than
 	 * slow: frames from a turn in flight are delivered by `evaluateJavascript` on the WebView, and a page detached
 	 * from its window can drop them — the chat would appear frozen the moment the user swiped to browse.
+	 *
+	 * The pager rides inside a [PagerGestureGate] rather than straight in the host: the gate is what makes the pager
+	 * safe to live beside a vertically scrolling WebView — page switches wait for a deliberate swipe, so a scrolling
+	 * thumb's sideways drift no longer rips the gesture into a tab change.
 	 */
 	private fun buildPagerHost(chatPage: View): FrameLayout {
 		val commands = WorkspaceCommands(this)
@@ -1124,7 +1128,17 @@ class MainActivity : AppCompatActivity() {
 		viewPager = pager
 
 		val host = FrameLayout(this)
-		host.addView(pager, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+		// The pager rides inside the gesture gate, and the gate is the host's first child: the dots are added
+		// after it, so they stay on top and take their own taps without passing through the gate.
+		val gate = PagerGestureGate(this)
+		gate.addView(
+			pager,
+			FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+		)
+		host.addView(
+			gate,
+			FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+		)
 		val dots = buildPageDots()
 		host.addView(
 			dots,
