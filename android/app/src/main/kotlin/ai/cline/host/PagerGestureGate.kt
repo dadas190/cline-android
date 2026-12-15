@@ -1,6 +1,7 @@
 package ai.cline.host
 
 import android.content.Context
+import android.util.Log
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -35,6 +36,14 @@ import kotlin.math.abs
  * gesture that must not look alike at every distance — a person reading content drags it slowly, and a
  * person leaving a page flicks it away, so speed is the one thing that tells them apart.
  *
+ * Speed alone has one blind spot, and it is the one that matters on the chat page: on a horizontally
+ * scrollable card — a file-edit diff — a reading drag and a page flick are the same motion, and no bar
+ * set above the reading drags stays below the flicks forever. So the gate also listens for the page's
+ * word: [claimForPage] marks the current gesture as the page's, and a claimed gesture is never lifted,
+ * whatever it does. The card claims from its first touch, well ahead of the finger's first pixels, so a
+ * reading drag is always the page's; only a flick thrown fast enough to cover the slop bar before the
+ * claim lands can still take the page back — and a flick that fast is a flick either way.
+ *
  * [MotionEvent.ACTION_DOWN] and [MotionEvent.ACTION_UP] pass through untouched, so taps reach the pages
  * unchanged, and no move is ever withheld: the gate adds no lag of its own — the pager is simply not
  * listening for most of them.
@@ -55,6 +64,18 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	/** True once this gesture has been handed to the pager; a gesture is handed over at most once. */
 	private var lifted = false
 
+	/**
+	 * True once the page has claimed this gesture ([claimForPage]); a claimed gesture is never lifted.
+	 * Volatile because the fallback bridge delivers the claim on the JavaBridge thread rather than the
+	 * UI thread — the primary listener delivers on the UI thread, and either way the flag is a single
+	 * boolean read on the UI thread and written from wherever the claim arrives.
+	 */
+	@Volatile
+	private var pageClaimed = false
+
+	/** Whether this gesture has already reported its suppressed lift, so the log stays one line per gesture. */
+	private var claimLogged = false
+
 	/** The finger's recent moves — x and timestamp, oldest first — the flick's evidence. */
 	private val sampleX = FloatArray(SAMPLES)
 	private val sampleTimeNs = LongArray(SAMPLES)
@@ -66,13 +87,23 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 				downX = ev.x
 				downY = ev.y
 				lifted = false
+				pageClaimed = false
+				claimLogged = false
 				sampleCount = 0
 				val handled = super.dispatchTouchEvent(ev)
 				// The pages own the gesture from the first pixel: the pager's interceptor is flagged off
 				// until the finger proves, with a flick, that it wants a page. The claim is made after the
 				// down has been dispatched — the framework clears the flag when a down arrives, so a claim
 				// made before the dispatch would be wiped before it could do anything.
-				pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
+				val rv = pagerRecyclerView()
+				if (rv == null) {
+					// Loud, because this is the shape of a silently dead gate: every gesture reverts to
+					// the pager's raw behaviour and nothing in the UI says why.
+					Log.w(TAG, "down: the pager's RecyclerView was not found — this gesture is unguarded")
+				} else {
+					Log.i(TAG, "down: guarding against ${rv.javaClass.simpleName}")
+				}
+				rv?.requestDisallowInterceptTouchEvent(true)
 				return handled
 			}
 
@@ -83,18 +114,47 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 					// Re-asserted on every move, so the claim survives whatever might clear it mid-gesture:
 					// the pager must not see a single move without the flag on.
 					pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
-					if (shouldLift(ev.x - downX, ev.y - downY, flickSpeed(), pageSlop, liftVelocity)) {
-						lifted = true
-						// The flick: let the interceptor listen again. The flag is off before the pager sees
-						// this very move, and the pager claims the gesture — which has by now travelled far
-						// past its own slop — and the page follows the finger.
-						pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
+					if (pageClaimed) {
+						// The page owns this gesture for its whole length — a reading drag on a scrollable
+						// card is the page's by the page's own word, whatever the finger's speed says.
+						if (!claimLogged) {
+							claimLogged = true
+							Log.i(TAG, "move: lift suppressed — the page claimed the gesture")
+						}
+					} else {
+						val dx = ev.x - downX
+						val dy = ev.y - downY
+						val speed = flickSpeed()
+						if (shouldLift(dx, dy, speed, pageSlop, liftVelocity)) {
+							lifted = true
+							Log.i(
+								TAG,
+								"lift: dx=$dx dy=$dy speed=${speed.toInt()}px/s bar=${liftVelocity.toInt()}px/s pageSlop=$pageSlop",
+							)
+							// The flick: let the interceptor listen again. The flag is off before the pager sees
+							// this very move, and the pager claims the gesture — which has by now travelled far
+							// past its own slop — and the page follows the finger.
+							pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
+						}
 					}
 				}
 				return super.dispatchTouchEvent(ev)
 			}
 		}
 		return super.dispatchTouchEvent(ev)
+	}
+
+	/**
+	 * The page's word for the current gesture: it is the page's, for its whole length. Called from the
+	 * bridge when a horizontally scrollable card — a file-edit diff — feels a finger land on it, because
+	 * on such a card a reading drag and a page flick are the same motion and speed alone cannot tell
+	 * them apart. The claim races the finger's first pixels and usually wins by a wide margin; a flick
+	 * thrown fast enough to cover the slop bar before the claim lands still takes the page back, which
+	 * is what a flick of that speed is for anyway.
+	 */
+	fun claimForPage() {
+		pageClaimed = true
+		Log.i(TAG, "claim: the page owns the gesture")
 	}
 
 	/**
@@ -133,6 +193,8 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	}
 
 	companion object {
+
+		private const val TAG = "ClinePagerGate"
 
 		/**
 		 * How many times the platform's touch slop a flick must travel sideways before the gate will

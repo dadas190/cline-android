@@ -137,3 +137,27 @@ export function callAndroidNative<T = unknown>(kind: string, payload: Record<str
 		)
 	})
 }
+
+/**
+ * Tell the app that this page's touch handler owns the current gesture.
+ *
+ * The app's pager gate decides page switches by finger speed, but on a horizontally scrollable card — a
+ * file-edit diff — a reading drag and a page flick are the same motion, and only the page knows the
+ * finger landed on scrollable content. Firing this from a touchstart makes the gate leave the gesture
+ * to the page for its whole length; a reading drag then pans the card instead of turning the page.
+ *
+ * Fire-and-forget by design: there is nothing to wait for, the claim must not queue behind a reply, and
+ * the empty id is what lets the app answer it with silence instead of a frame nobody is listening for.
+ * A no-op on any host without the bridge — the card's own touch panning works everywhere either way.
+ */
+export function claimPageGesture(): void {
+	if (!hasAndroidNativeBridge()) {
+		return
+	}
+	window.ClineAndroid?.postMessage(
+		JSON.stringify({
+			type: "cline_native_request",
+			cline_native_request: { id: "", kind: "claim_page_gesture", payload: {} },
+		}),
+	)
+}

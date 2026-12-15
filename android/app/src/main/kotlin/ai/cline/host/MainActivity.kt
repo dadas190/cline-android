@@ -328,6 +328,12 @@ class MainActivity : AppCompatActivity() {
 	 */
 	private var viewPager: ViewPager2? = null
 
+	/**
+	 * The pager's gesture gate, so the native bridge can hand it the page's word on a gesture: a card
+	 * under the finger claims it, and the gate stops considering a lift for the rest of that gesture.
+	 */
+	private var gestureGate: PagerGestureGate? = null
+
 	/** The three dots under the pager; index matches the page. Faded in on a page change, faded out again after a beat. */
 	private var pageDots: List<View> = emptyList()
 
@@ -1132,6 +1138,7 @@ class MainActivity : AppCompatActivity() {
 		// The pager rides inside the gesture gate, and the gate is the host's first child: the dots are added
 		// after it, so they stay on top and take their own taps without passing through the gate.
 		val gate = PagerGestureGate(this)
+		gestureGate = gate
 		gate.addView(
 			pager,
 			FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
@@ -1613,6 +1620,7 @@ class MainActivity : AppCompatActivity() {
 		changesView = null
 		fileViewerView = null
 		viewPager = null
+		gestureGate = null
 		webView?.destroy()
 		webView = null
 		pageReady = false
@@ -1756,6 +1764,15 @@ class MainActivity : AppCompatActivity() {
 		val id = request.optString("id")
 		val kind = request.optString("kind")
 		val payload = request.optJSONObject("payload") ?: JSONObject()
+		if (kind == "claim_page_gesture") {
+			// The page's touch handler has taken this gesture — a horizontally scrollable card under the
+			// finger, where a reading drag and a page flick are the same motion. The gate stops considering
+			// a lift for the rest of the gesture. Fire-and-forget from the page: an empty id answers with
+			// silence, and [replyToNative] already treats that as a no-op.
+			gestureGate?.claimForPage()
+			replyToNative(id)
+			return
+		}
 		if (kind != "save_file") {
 			// Loud, because a silent no-op is what makes a button look dead: the page is waiting on a reply.
 			Log.w(TAG, "unknown native request kind: $kind")

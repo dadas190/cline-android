@@ -2,6 +2,7 @@ import { StringRequest } from "@shared/proto/cline/common"
 import { FilePlus, FileText, FileX, SquareArrowOutUpRightIcon } from "lucide-react"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
+import { claimPageGesture } from "@/services/android-native"
 import { FileServiceClient } from "@/services/grpc-client"
 
 interface Patch {
@@ -117,6 +118,11 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 
 		const handleDiffTouchStart = (event: React.TouchEvent) => {
 			lastTouchXRef.current = event.touches.length === 1 ? event.touches[0].clientX : null
+			// The app's pager gate hears this gesture is the card's before the finger has travelled: on a
+			// horizontally scrollable card a reading drag and a page flick are the same motion, and only
+			// the page knows what is under the finger. The claim is a no-op off the Android host, where
+			// there is no pager gate to hear it.
+			claimPageGesture()
 		}
 
 		const handleDiffTouchMove = (event: React.TouchEvent) => {
