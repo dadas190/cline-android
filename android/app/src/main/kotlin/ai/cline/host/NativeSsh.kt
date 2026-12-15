@@ -135,6 +135,13 @@ object NativeSsh {
 
 	private val slots = ConcurrentHashMap<String, Slot>()
 
+	/**
+	 * Standalone terminal sessions per connection — the shell page's, off the cache above. [close] hangs them
+	 * up with the connection they belong to: a forgotten or edited connection is the one outside reason to end
+	 * a terminal that belongs to it.
+	 */
+	private val standaloneTerminals = ConcurrentHashMap<String, MutableSet<Session>>()
+
 	@Volatile
 	private var providerInstalled = false
 
@@ -245,15 +252,17 @@ object NativeSsh {
 
 	/* --------------------------------------------------------------- sessions */
 
-	/** Drop a cached session — after the connection is edited or forgotten, or when the engine shuts down. */
+	/** Drop a cached session — after the connection is edited or forgotten, or when the engine shuts down.
+	 *  The standalone terminals of that connection go with it: they belong to it. */
 	fun close(connectionId: String) {
 		slots.remove(connectionId)?.let { slot -> synchronized(slot.lock) { slot.session?.disconnect() } }
+		standaloneTerminals.remove(connectionId)?.forEach { session -> runCatching { session.disconnect() } }
 		// A folder that existed on one session may not exist on the next (a container restarted, a mount gone), so the
 		// directory cache dies with the socket it described.
 		knownDirs.remove(connectionId)
 	}
 
-	fun closeAll() = slots.keys.toList().forEach { close(it) }
+	fun closeAll() = (slots.keys + standaloneTerminals.keys).toList().forEach { close(it) }
 
 	/** `user@host:port`, for status lines and Logcat. */
 	fun describe(connection: SshConnection): String = "${connection.user}@${connection.host}:${connection.port}"
@@ -596,52 +605,61 @@ object NativeSsh {
 	}
 
 	/**
-	 * Open an interactive shell channel with a real pty — the transport the shell page's terminal mode runs on.
+	 * Open an interactive terminal with a real pty on a session of its own — the transport the shell page's
+	 * terminal mode runs on, and deliberately *not* on the cached session [run] shares with the agent.
 	 *
-	 * The difference from [openStdioChannel] is the pty: the far side's login shell starts attached to a terminal, so
-	 * it prints a prompt, echoes what is typed back, and programs like `top` get the escape sequences they draw with.
-	 * stderr needs no second sink here — a pty merges both streams the way a physical terminal always did.
+	 * The cache is the agent's to churn: [run] replaces a session when a command finds it dead, engine teardown
+	 * closes it, re-authorizing a key closes it — and a terminal riding the cache died with every one of those
+	 * moves, which read from the far side of the screen as the shell fighting the agent. A session of its own
+	 * is the terminal's to keep: only its own hangup ends it. The price is one more TCP connection and key
+	 * exchange, which a shell that outlives commands is glad to pay.
 	 *
-	 * The channel is handed back the moment it is open and lives until either side closes it; the session lock is not
-	 * held across that life, for the reason [openStdioChannel] documents. [cols] and [rows] are the starting window
-	 * size — grow or shrink it later with `ChannelShell.setPtySize`, which sends the window-change request the far
-	 * side's SIGWINCH handlers (`top`, `vim`, bash's own redraw) are waiting for.
+	 * The channel is handed back the moment it is open and lives until either side closes it; the session lock
+	 * is not held across that life, for the reason [openStdioChannel] documents. [cols] and [rows] are the
+	 * starting window size — grow or shrink it later with `ChannelShell.setPtySize`, which sends the
+	 * window-change request the far side's SIGWINCH handlers (`top`, `vim`, bash's own redraw) are waiting for.
 	 *
-	 * @return the connected channel, or the reason one could not be opened.
+	 * @return the connected terminal — its [TerminalHandle.disconnect] hangs the channel *and* the session up
+	 *   together — or the reason one could not be opened.
 	 */
-	fun openTerminalChannel(
+	fun openStandaloneTerminal(
 		context: Context,
 		connection: SshConnection,
 		cols: Int,
 		rows: Int,
 		onStdout: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
 		timeoutMs: Long = CONNECT_TIMEOUT_MS.toLong(),
-	): Pair<ChannelShell?, String?> {
+	): Pair<TerminalHandle?, String?> {
 		if (!hasKey(context, connection) && ensureKey(context, connection) == null) {
 			return null to "this device could not create a key for ${describe(connection)}"
 		}
-		val slot = slots.getOrPut(connection.id) { Slot() }
-		synchronized(slot.lock) {
-			if (slot.session?.isConnected != true) {
-				val (opened, reason) = openOrReason(context, connection, slot, quick = false)
-				if (opened == null) {
-					return null to (reason ?: "could not reach ${describe(connection)}")
-				}
-			}
-			val session = slot.session ?: return null to "could not reach ${describe(connection)}"
-			return try {
-				val channel = session.openChannel("shell") as ChannelShell
-				channel.setPty(true)
+		return try {
+			val session = newSession(context, connection, null, CONNECT_TIMEOUT_MS)
+			standaloneTerminals.getOrPut(connection.id) { mutableSetOf() }.add(session)
+			val channel = try {
+				val shell = session.openChannel("shell") as ChannelShell
+				shell.setPty(true)
 				// TERM is what makes the far side's ncurses believe it is talking to something it knows: xterm with
 				// the 256-colour palette is the dialect every modern program degrades from.
-				channel.setPtyType("xterm-256color", cols.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
-				channel.setOutputStream(pushSink(onStdout))
-				channel.connect(minOf(CONNECT_TIMEOUT_MS.toLong(), timeoutMs.coerceAtLeast(1_000L)).toInt())
-				channel to null
+				shell.setPtyType("xterm-256color", cols.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
+				shell.setOutputStream(pushSink(onStdout))
+				shell.connect(minOf(CONNECT_TIMEOUT_MS.toLong(), timeoutMs.coerceAtLeast(1_000L)).toInt())
+				shell
 			} catch (error: Exception) {
-				Log.w(TAG, "a shell channel to ${describe(connection)} failed: ${messageOf(error)}")
-				null to messageOf(error)
+				// A session with no channel on it is a leak with a socket in it: hang up the registration and
+				// the session, then let the caller's catch turn the failure into a reason.
+				standaloneTerminals[connection.id]?.remove(session)
+				runCatching { session.disconnect() }
+				throw error
 			}
+			TerminalHandle(channel) {
+				standaloneTerminals[connection.id]?.remove(session)
+				runCatching { channel.disconnect() }
+				runCatching { session.disconnect() }
+			} to null
+		} catch (error: Exception) {
+			Log.w(TAG, "a standalone terminal to ${describe(connection)} failed: ${messageOf(error)}")
+			null to messageOf(error)
 		}
 	}
 

@@ -32,10 +32,13 @@ import androidx.core.view.isVisible
  * **Two shells live on this page, and the workspace picks.** An SSH workspace gets a real terminal: a pty-backed
  * shell channel ([TerminalSession]), its output drawn cell by cell by [TerminalView] from the escape-sequence
  * parser in [TerminalEmulator] — `top`, `htop` and `vim` work, the caret blinks, and the chip row and keyboard feed
- * the byte sequences a terminal hand expects. Everything else — Termux's `RUN_COMMAND` and proot both hand over a
- * whole buffer and have no stdin to speak into — keeps the one-shot line this page grew up with: type a command,
- * press enter, see what it printed, walk back through history, and edit the line with the bindings a shell hand
- * already knows ([ShellReadline]). Pretending a pipe is a pty would mean drawing a fake prompt and lying about
+ * the byte sequences a terminal hand expects. The terminal is opened by hand, never on arrival: a Connect button
+ * opens the first shell, "+ new" opens more, and numbered tabs switch between them — each shell on a session of
+ * its own, so the agent's connection churn (a command that finds its session dead, an engine restart, a forgotten
+ * connection) cannot take an open shell down with it. Everything else — Termux's `RUN_COMMAND` and proot both hand
+ * over a whole buffer and have no stdin to speak into — keeps the one-shot line this page grew up with: type a
+ * command, press enter, see what it printed, walk back through history, and edit the line with the bindings a shell
+ * hand already knows ([ShellReadline]). Pretending a pipe is a pty would mean drawing a fake prompt and lying about
  * interactivity, so the page says what each transport can do and does exactly that.
  *
  * The special-key row is where the phone keyboard's weaknesses actually are. Arrows, PgUp/PgDn and friends are one
@@ -63,6 +66,10 @@ class ShellView(context: Context) : LinearLayout(context) {
 
 		/** How much of one command's stdout the scrollback renders; the transport's caps shape what arrives. */
 		const val MAX_OUTPUT_DISPLAY = 64_000
+
+		/** A cap on open shells: each one is a session, a screen and a watcher thread, and closing them at
+		 *  will is the escape hatch — not a reason to hold the phone's memory for a forgotten tab. */
+		const val MAX_SHELLS = 8
 	}
 
 	private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -83,12 +90,24 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private var generation = 0
 
 	// ——— Terminal mode: an SSH workspace's pty, the one transport that can carry a real terminal ———
+	// Opened by hand, never on arrival: a shell that connects itself eats a session before anyone asked for
+	// one, and the shells that result are the user's to number, switch between, and close.
 	private var terminalMode = false
-	private var terminalSession: TerminalSession? = null
 	private var terminalConnection: SshConnection? = null
-	private var terminalProfile: WorkspaceProfile? = null
-	private var terminalTarget: WorkspaceTarget? = null
-	private var terminalView: TerminalView? = null
+
+	/** One open shell: its screen, its session, and the state the status line reads. */
+	private class ShellTab(val number: Int, val view: TerminalView) {
+		lateinit var session: TerminalSession
+		var state: TerminalSession.State = TerminalSession.State.Connecting
+	}
+	private val shells = mutableListOf<ShellTab>()
+	private var activeShell = -1
+	private var nextShellNumber = 1
+
+	private val connectButton = ScreenUi.primaryButton(context, "Connect") { openShell() }
+	private val tabScrollView = HorizontalScrollView(context)
+	private val tabRow = LinearLayout(context)
+	private val terminalHost = FrameLayout(context)
 
 	/** Guards the TextWatcher against its own clearing: feeding a keystroke to the pty must not re-enter as text. */
 	private var suppressingTextWatcher = false
@@ -108,6 +127,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		// Enter, in both modes: run the line, or send CR down the pty.
 		if (terminalMode) sendToTerminal("\r") else runCommand(inputField.text.toString())
 	}
+	private val inputRow = buildInputRow()
 
 	/** The chip currently being dragged, or null. Its key rides along as the view's tag. */
 	private var draggingChip: TextView? = null
@@ -126,6 +146,42 @@ class ShellView(context: Context) : LinearLayout(context) {
 		addView(ledeView)
 		addView(statusView)
 
+		// The manual door: nothing opens itself on an SSH workspace — this button is the difference between a
+		// shell the user opened and a shell that opened itself.
+		connectButton.isVisible = false
+		addView(
+			connectButton,
+			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 12)
+			},
+		)
+		// The tab row: one numbered chip per open shell, then "+ new" and "close" — the controls that are never
+		// a shell. Same pager conflict as the special-key row, same claim: horizontal gestures here stay here.
+		tabScrollView.isHorizontalScrollBarEnabled = false
+		tabScrollView.isVisible = false
+		tabScrollView.setOnTouchListener { _, event ->
+			when (event.actionMasked) {
+				MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+					tabScrollView.parent?.requestDisallowInterceptTouchEvent(true)
+				MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+					tabScrollView.parent?.requestDisallowInterceptTouchEvent(false)
+			}
+			false
+		}
+		tabScrollView.addView(
+			tabRow,
+			FrameLayout.LayoutParams(
+				FrameLayout.LayoutParams.WRAP_CONTENT,
+				FrameLayout.LayoutParams.WRAP_CONTENT,
+			),
+		)
+		addView(
+			tabScrollView,
+			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 8)
+			},
+		)
+
 		outputContainer.orientation = VERTICAL
 		outputScroll.addView(
 			outputContainer,
@@ -137,15 +193,9 @@ class ShellView(context: Context) : LinearLayout(context) {
 		outputScroll.isFillViewport = true
 		addView(outputScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-		// The terminal, built once and kept dark until an SSH workspace asks for it: same page, same chip row,
-		// same input field — the field just stops editing a line and starts feeding a pty instead.
-		terminalView = TerminalView(context).apply {
-			isVisible = false
-			onResize = { cols, rows -> terminalSession?.resize(cols, rows) }
-			onTap = { raiseKeyboardForTerminal() }
-		}.also { view ->
-			addView(view, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-		}
+		// The terminal bodies: one view per open shell, stacked in a host with the active one showing. Built
+		// on demand — the Connect button opens the first, "+ new" opens the rest.
+		addView(terminalHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
 		specialScrollView.isHorizontalScrollBarEnabled = false
 		// The pager's RecyclerView and this row want the same horizontal gesture, and a fast fling on the row was
@@ -261,7 +311,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		})
 
 		addView(
-			buildInputRow(),
+			inputRow,
 			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
 				topMargin = ScreenUi.dp(context, 4)
 			},
@@ -284,8 +334,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 	 * Rebinding abandons any in-flight command's output: the late answer would be noise dressed up as a result.
 	 */
 	fun bind(commands: WorkspaceCommands, target: WorkspaceTarget?, profile: WorkspaceProfile?) {
-		// A rebind owns the screen: any terminal from the previous workspace goes with it, session and all.
-		stopTerminal()
+		// A rebind owns the screen: every open shell from the previous workspace goes with it, session and all.
+		closeAllShells()
 		commandsRef = commands
 		this.target = target
 		generation++
@@ -295,12 +345,16 @@ class ShellView(context: Context) : LinearLayout(context) {
 
 		val connection = (target as? WorkspaceTarget.Connection)?.connection
 		if (target != null && profile != null && connection != null) {
-			startTerminalMode(connection, profile, target)
+			// The SSH workspace arms the terminal page — and waits. The shell opens when the user says so.
+			armTerminalMode(profile, connection, target)
 			return
 		}
 		// Back to the one-shot line — the same page for the transports that cannot carry a pty.
 		terminalMode = false
-		terminalView?.isVisible = false
+		terminalHost.isVisible = false
+		connectButton.isVisible = false
+		tabScrollView.isVisible = false
+		setPageControls(true)
 		outputScroll.isVisible = true
 		runButton.contentDescription = "Run"
 		inputField.hint = "command…"
@@ -329,54 +383,189 @@ class ShellView(context: Context) : LinearLayout(context) {
 	// ——— Terminal mode ———
 
 	/**
-	 * Hand the page to a real terminal: a pty-backed shell channel on the workspace's SSH connection, the far side's
-	 * output drawn by [TerminalView], and this page's chips and keyboard turned into the byte sequences a terminal
-	 * hand expects. The one-shot line stays where the other workspaces are — this is what an SSH transport is for.
+	 * Point the page at an SSH workspace without opening anything: the shell is the user's to start. The old
+	 * behaviour — a channel the moment the page bound — ate a session before anyone asked for one, and died
+	 * with every connection churn the agent causes. The Connect button is the difference between a shell the
+	 * user opened and a shell that opened itself.
 	 */
-	private fun startTerminalMode(connection: SshConnection, profile: WorkspaceProfile, target: WorkspaceTarget) {
+	private fun armTerminalMode(profile: WorkspaceProfile, connection: SshConnection, target: WorkspaceTarget) {
 		terminalMode = true
 		terminalConnection = connection
-		terminalProfile = profile
-		terminalTarget = target
 		outputScroll.isVisible = false
-		val view = terminalView ?: return
-		view.isVisible = true
-		view.reset()
-		runButton.contentDescription = "Send Enter"
-		inputField.hint = "type…"
-		inputField.isEnabled = true
+		terminalHost.isVisible = false
 		ledeView.text = "${profile.name} · ${TargetCommands.label(target)}"
-		view.emulator.onDeviceReply = { reply -> sendToTerminal(reply) }
-		val session = terminalSessionFor(
-			context = context.applicationContext,
-			connection = connection,
-			onOutput = { bytes, offset, length -> view.feed(bytes, offset, length) },
-			onState = { state -> handleTerminalState(state) },
-		)
-		terminalSession = session
-		session.connect(view.emulator.cols, view.emulator.rows)
+		enterConnectState()
 	}
 
-	/** State changes arrive on the session's worker — every word of them goes through [post] onto the UI thread. */
-	private fun handleTerminalState(state: TerminalSession.State) {
-		post {
-			when (state) {
-				is TerminalSession.State.Connecting -> setStatus("connecting…", ScreenUi.LINK)
-				is TerminalSession.State.Ready -> setStatus("", ScreenUi.MUTED)
-				is TerminalSession.State.Ended -> showReconnect(state.reason)
-			}
+	/** The nothing-open state: one button, and nothing that looks like a shell until there is one. */
+	private fun enterConnectState() {
+		connectButton.isVisible = true
+		tabScrollView.isVisible = false
+		setPageControls(false)
+		inputField.isEnabled = false
+		inputField.hint = "type…"
+		runButton.contentDescription = "Send Enter"
+		setStatus("", ScreenUi.MUTED)
+	}
+
+	/** Open one more shell on the workspace's connection: a screen, a session of its own, and a tab to call it. */
+	private fun openShell() {
+		val connection = terminalConnection ?: return
+		if (shells.size >= MAX_SHELLS) {
+			setStatus("$MAX_SHELLS shells is the cap — close one first.", ScreenUi.MUTED)
+			return
+		}
+		val view = TerminalView(context)
+		val tab = ShellTab(nextShellNumber++, view)
+		tab.session = terminalSessionFor(
+			context = context.applicationContext,
+			connection = connection,
+			onOutput = { bytes, offset, length -> tab.view.feed(bytes, offset, length) },
+			onState = { state -> handleShellState(tab, state) },
+		)
+		view.onResize = { cols, rows -> tab.session.resize(cols, rows) }
+		view.onTap = { raiseKeyboardForTerminal() }
+		// A program waiting on a device reply is answered by the shell that asked — not by whichever tab the
+		// user has since switched to.
+		view.emulator.onDeviceReply = { reply -> tab.session.write(reply.toByteArray(Charsets.UTF_8)) }
+		shells.add(tab)
+		terminalHost.addView(
+			view,
+			FrameLayout.LayoutParams(
+				FrameLayout.LayoutParams.MATCH_PARENT,
+				FrameLayout.LayoutParams.MATCH_PARENT,
+			),
+		)
+		activateShell(shells.lastIndex)
+		tab.session.connect(view.emulator.cols, view.emulator.rows)
+	}
+
+	/** Show one shell and hide the rest: the screen, the status line, and everything that feeds the pty. */
+	private fun activateShell(index: Int) {
+		if (index !in shells.indices) return
+		activeShell = index
+		for ((position, tab) in shells.withIndex()) {
+			tab.view.isVisible = position == index
+		}
+		terminalHost.isVisible = true
+		connectButton.isVisible = false
+		setPageControls(true)
+		inputField.isEnabled = true
+		rebuildTabRow()
+		renderShellStatus()
+	}
+
+	/** Hang up the shell on screen. The last one closed returns the page to its Connect button. */
+	private fun closeActiveShell() {
+		val tab = shells.getOrNull(activeShell) ?: return
+		tab.session.close()
+		terminalHost.removeView(tab.view)
+		shells.removeAt(activeShell)
+		activeShell = if (shells.isEmpty()) -1 else activeShell.coerceAtMost(shells.lastIndex)
+		if (shells.isEmpty()) {
+			terminalHost.isVisible = false
+			enterConnectState()
+		} else {
+			activateShell(activeShell)
 		}
 	}
 
-	/** A dead session gets one link and nothing else: the reason in the far side's own words, and the tap that
-	 * starts it over. */
-	private fun showReconnect(reason: String) {
+	/** Hang up every open shell — a rebind or a [dispose]: the screens go with their workspace, and the
+	 *  numbering starts fresh, because the tabs that carried the old numbers are gone. */
+	private fun closeAllShells() {
+		for (tab in shells) {
+			tab.session.close()
+		}
+		shells.clear()
+		terminalHost.removeAllViews()
+		activeShell = -1
+		nextShellNumber = 1
+		tabScrollView.isVisible = false
+	}
+
+	/** The tab row: one numbered chip per shell, then the two controls that are never a shell — "+ new" and "close". */
+	private fun rebuildTabRow() {
+		tabRow.removeAllViews()
+		for ((index, tab) in shells.withIndex()) {
+			val selected = index == activeShell
+			val suffix = if (selected) ", open" else ""
+			tabRow.addView(
+				shellChip(
+					label = tab.number.toString(),
+					description = "Shell ${tab.number}$suffix",
+					selected = selected,
+				) { activateShell(index) },
+			)
+		}
+		if (shells.isNotEmpty()) {
+			tabRow.addView(shellChip("+ new", "Open another shell") { openShell() })
+			tabRow.addView(shellChip("close", "Close this shell") { closeActiveShell() })
+		}
+		tabScrollView.isVisible = shells.isNotEmpty()
+	}
+
+	/** One chip in the tab row — the special row's chip, sized for a number. */
+	private fun shellChip(label: String, description: String, selected: Boolean = false, onClick: () -> Unit): TextView =
+		TextView(context).apply {
+			text = label
+			contentDescription = description
+			setTextColor(if (selected) ScreenUi.LINK else ScreenUi.MUTED)
+			setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+			gravity = Gravity.CENTER
+			val padX = ScreenUi.dp(context, 12)
+			val padY = ScreenUi.dp(context, 7)
+			setPadding(padX, padY, padX, padY)
+			minWidth = ScreenUi.dp(context, 44)
+			background = ScreenUi.roundedSurface(context, 999, ScreenUi.CARD, ScreenUi.BORDER)
+			isFocusable = false
+			alpha = if (selected) 1f else 0.92f
+			layoutParams = LinearLayout.LayoutParams(
+				LayoutParams.WRAP_CONTENT,
+				LayoutParams.WRAP_CONTENT,
+			).apply { marginEnd = ScreenUi.dp(context, 6) }
+			setOnClickListener {
+				performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+				onClick()
+			}
+		}
+
+	/** The chip row and the input line: things that act on a shell. With no shell open there is nothing for
+	 *  them to act on, and the Connect button is the only control the state has. */
+	private fun setPageControls(visible: Boolean) {
+		specialScrollView.isVisible = visible
+		inputRow.isVisible = visible
+	}
+
+	/** State changes arrive on the session's worker — every word of them goes through [post] onto the UI thread,
+	 *  and a shell closed while it was connecting reports to nobody. */
+	private fun handleShellState(tab: ShellTab, state: TerminalSession.State) {
+		post {
+			if (!shells.contains(tab)) return@post
+			tab.state = state
+			if (shells.getOrNull(activeShell) === tab) renderShellStatus()
+		}
+	}
+
+	/** The status line is the shell on screen's state: connecting, quiet while it works, or the sentence for
+	 *  why it is gone with the tap that starts it over. */
+	private fun renderShellStatus() {
+		val tab = shells.getOrNull(activeShell) ?: return setStatus("", ScreenUi.MUTED)
+		when (val state = tab.state) {
+			is TerminalSession.State.Connecting -> setStatus("connecting…", ScreenUi.LINK)
+			is TerminalSession.State.Ready -> setStatus("", ScreenUi.MUTED)
+			is TerminalSession.State.Ended -> showReconnect(tab, state.reason)
+		}
+	}
+
+	/** A dead shell gets one link and nothing else: the reason in the far side's own words, and the tap that
+	 *  starts it over — in the same tab, so the number stays the number. */
+	private fun showReconnect(tab: ShellTab, reason: String) {
 		val builder = SpannableStringBuilder("$reason — ")
 		val start = builder.length
 		builder.append("reconnect")
 		builder.setSpan(
 			object : ClickableSpan() {
-				override fun onClick(widget: View) = reconnectTerminal()
+				override fun onClick(widget: View) = reconnectShell(tab)
 				override fun updateDrawState(ds: TextPaint) {
 					ds.color = ScreenUi.LINK
 					ds.isUnderlineText = true
@@ -389,22 +578,11 @@ class ShellView(context: Context) : LinearLayout(context) {
 		statusView.movementMethod = LinkMovementMethod.getInstance()
 	}
 
-	private fun reconnectTerminal() {
-		val connection = terminalConnection ?: return
-		val profile = terminalProfile ?: return
-		val target = terminalTarget ?: return
-		stopTerminal()
-		startTerminalMode(connection, profile, target)
-	}
-
-	/** Hang up the current session, if any. Idempotent — bind calls it before everything else. */
-	private fun stopTerminal() {
-		terminalSession?.close()
-		terminalSession = null
-		terminalConnection = null
-		terminalProfile = null
-		terminalTarget = null
-		terminalMode = false
+	private fun reconnectShell(tab: ShellTab) {
+		tab.state = TerminalSession.State.Connecting
+		tab.view.reset()
+		renderShellStatus()
+		tab.session.connect(tab.view.emulator.cols, tab.view.emulator.rows)
 	}
 
 	private fun raiseKeyboardForTerminal() {
@@ -414,17 +592,17 @@ class ShellView(context: Context) : LinearLayout(context) {
 	}
 
 	private fun sendToTerminal(text: String) {
-		terminalSession?.write(text.toByteArray(Charsets.UTF_8))
+		shells.getOrNull(activeShell)?.session?.write(text.toByteArray(Charsets.UTF_8))
 	}
 
 	private fun sendToTerminalBytes(bytes: ByteArray) {
-		terminalSession?.write(bytes)
+		shells.getOrNull(activeShell)?.session?.write(bytes)
 	}
 
-	/** Release the session when the host goes away — the channel would otherwise ride the cached SSH connection
-	 * until the server noticed. */
+	/** Release every open shell when the host goes away — a session of its own would otherwise ride until the
+	 * server noticed. */
 	fun dispose() {
-		stopTerminal()
+		closeAllShells()
 		commandsRef = null
 		target = null
 	}

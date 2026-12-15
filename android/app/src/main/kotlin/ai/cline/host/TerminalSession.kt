@@ -15,10 +15,34 @@ import java.io.OutputStream
  * sentence a person can read. The shape is the same — open on a worker, push output as it lands, poll for the hangup
  * — because that shape is what JSch's channel actually supports; the plumbing around it is not worth sharing.
  *
- * **The output stream is fetched once and held.** `Channel.getOutputStream()` builds a *new* buffering stream on
- * every call, and two of them would each hold half a keystroke — the same trap [McpSshPipeServer] documents and the
- * same reason this class keeps one.
+ * **The far end is a [TerminalHandle], not a bare channel.** The terminal rides a session of its own
+ * ([NativeSsh.openStandaloneTerminal]), so closing it means closing the socket underneath the channel too —
+ * the handle carries that hangup, and this class never touches a JSch type directly.
  */
+
+/**
+ * One open terminal: the channel to write to and watch, and the hangup that ends it.
+ *
+ * The handle exists so [TerminalSession] never touches a JSch channel directly — and so a terminal on a
+ * session of its own can carry the session down with it: [disconnect] closes the channel *and* the socket
+ * underneath, which is the whole of what "close the shell" means when the shell owns its own connection.
+ */
+class TerminalHandle internal constructor(
+	private val channel: ChannelShell,
+	private val release: () -> Unit,
+) {
+	fun isClosed(): Boolean = channel.isClosed
+
+	/**
+	 * Fetched once and held: `Channel.getOutputStream()` builds a *new* buffering stream on every call, and two
+	 * of them would each hold half a keystroke — the same trap [McpSshPipeServer] documents.
+	 */
+	fun outputStream(): OutputStream = channel.outputStream
+
+	fun resize(cols: Int, rows: Int) = runCatching { channel.setPtySize(cols, rows, 0, 0) }
+
+	fun disconnect() = release()
+}
 class TerminalSession(
 	private val destination: String,
 	/**
@@ -26,7 +50,7 @@ class TerminalSession(
 	 * reason [McpSshPipeServer] takes one: the lifecycle around the channel — the hangup, the write that lands
 	 * before the channel is up — is what can quietly break here, and none of it needs a device to test.
 	 */
-	private val channelOpener: (cols: Int, rows: Int, onOutput: (ByteArray, Int, Int) -> Unit) -> Pair<ChannelShell?, String?>,
+	private val channelOpener: (cols: Int, rows: Int, onOutput: (ByteArray, Int, Int) -> Unit) -> Pair<TerminalHandle?, String?>,
 	private val onOutput: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
 	private val onState: (State) -> Unit,
 ) {
@@ -38,9 +62,9 @@ class TerminalSession(
 		data class Ended(val reason: String) : State()
 	}
 
-	/** One connection attempt: the channel, the stream it is written with, and how hard we are stopping it. */
+	/** One connection attempt: the open terminal, the stream it is written with, and how hard we are stopping it. */
 	private class Attempt {
-		@Volatile var channel: ChannelShell? = null
+		@Volatile var handle: TerminalHandle? = null
 		@Volatile var output: OutputStream? = null
 		@Volatile var stopping = false
 	}
@@ -59,26 +83,26 @@ class TerminalSession(
 		onState(State.Connecting)
 		val worker = Thread(
 			{
-				val (opened, reason) = channelOpener(cols, rows) { bytes, offset, length ->
+				val (handle, reason) = channelOpener(cols, rows) { bytes, offset, length ->
 					// A slice of a buffer JSch reuses on the next packet: the consumer copies what it keeps.
 					if (!attempt.stopping) onOutput(bytes, offset, length)
 				}
-				attempt.channel = opened
-				if (opened == null) {
+				attempt.handle = handle
+				if (handle == null) {
 					if (current === attempt) onState(State.Ended(reason ?: "could not open a terminal to $destination"))
 					return@Thread
 				}
 				attempt.output = try {
-					opened.outputStream
+					handle.outputStream()
 				} catch (error: Exception) {
 					null
 				}
 				if (attempt.stopping) {
-					runCatching { opened.disconnect() }
+					handle.disconnect()
 					return@Thread
 				}
 				if (attempt.output == null) {
-					runCatching { opened.disconnect() }
+					handle.disconnect()
 					if (current === attempt) {
 						onState(State.Ended("the terminal to $destination opened but cannot be written to"))
 					}
@@ -100,10 +124,10 @@ class TerminalSession(
 	 * whenever there is anything to type.
 	 */
 	private fun watch(attempt: Attempt) {
-		val channel = attempt.channel ?: return
+		val handle = attempt.handle ?: return
 		Thread(
 			{
-				while (!attempt.stopping && !channel.isClosed) {
+				while (!attempt.stopping && !handle.isClosed()) {
 					try {
 						Thread.sleep(WATCH_INTERVAL_MS)
 					} catch (error: InterruptedException) {
@@ -139,14 +163,14 @@ class TerminalSession(
 
 	/** Tell the far side the window changed shape — the SIGWINCH `top`, `vim` and bash's redraw wait for. */
 	fun resize(cols: Int, rows: Int) {
-		runCatching { current?.channel?.setPtySize(cols, rows, 0, 0) }
+		current?.handle?.resize(cols, rows)
 	}
 
-	/** Hang up. Idempotent, and safe to call before anything connected. */
+	/** Hang up — channel and session together, through the handle. Idempotent, and safe to call before anything connected. */
 	fun close() {
 		current?.let { attempt ->
 			attempt.stopping = true
-			runCatching { attempt.channel?.disconnect() }
+			runCatching { attempt.handle?.disconnect() }
 		}
 		current = null
 	}
@@ -159,7 +183,8 @@ class TerminalSession(
 	}
 }
 
-/** The production wiring: a session whose channel opens through [NativeSsh.openTerminalChannel]. */
+/** The production wiring: a session whose terminal opens through [NativeSsh.openStandaloneTerminal] — a
+ *  session of the terminal's own, off the cache the agent's commands churn. */
 fun terminalSessionFor(
 	context: Context,
 	connection: SshConnection,
@@ -167,7 +192,7 @@ fun terminalSessionFor(
 	onState: (TerminalSession.State) -> Unit,
 ): TerminalSession = TerminalSession(
 	destination = NativeSsh.describe(connection),
-	channelOpener = { cols, rows, sink -> NativeSsh.openTerminalChannel(context, connection, cols, rows, sink) },
+	channelOpener = { cols, rows, sink -> NativeSsh.openStandaloneTerminal(context, connection, cols, rows, sink) },
 	onOutput = onOutput,
 	onState = onState,
 )
