@@ -246,7 +246,12 @@ class McpSshPipeServer(
 
 	/** Close everything — engine teardown. */
 	fun shutdown() {
-		for (id in pipes.keys.toList()) close(id)
+		// Snapshot through the array form of the entry set rather than walking `pipes.keys`: a concurrent map's
+		// iterators are weakly consistent, and a worker thread removing its own pipe mid-walk can invalidate the
+		// walk outright — a `NoSuchElementException` out of `KeyIterator.next`, seen for real in teardown when a
+		// gated worker was still closing its pipe. The array conversion does not iterate, and `close` on an
+		// already-gone id is a no-op, so the snapshot going stale in the meantime is harmless.
+		for (id in HashMap(pipes).keys) close(id)
 	}
 
 	private fun errorJson(message: String): String = JSONObject().put("error", message).toString()
