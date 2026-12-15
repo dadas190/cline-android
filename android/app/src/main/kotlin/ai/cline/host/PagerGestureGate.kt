@@ -25,6 +25,12 @@ import kotlin.math.abs
  * at or past [LIFT_VELOCITY_DP_PER_SECOND]. A slow drag, however far, stays the page's: reading a wide
  * diff is a drag, and a drag must never be mistaken for a request to leave the page.
  *
+ * The claim is made after each down event has been dispatched, and re-asserted on every move: the
+ * framework clears the disallow-intercept flag when a down arrives, so a claim made before the dispatch
+ * never survives it. This gate learned that the hard way — an early version armed the flag before the
+ * dispatch, the framework wiped it, and the pager quietly reverted to claiming every gesture at its raw
+ * slop.
+ *
  * Speed, not distance, is the discriminator on purpose. The gesture that must reach the pager and the
  * gesture that must not look alike at every distance — a person reading content drags it slowly, and a
  * person leaving a page flicks it away, so speed is the one thing that tells them apart.
@@ -61,22 +67,29 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 				downY = ev.y
 				lifted = false
 				sampleCount = 0
+				val handled = super.dispatchTouchEvent(ev)
 				// The pages own the gesture from the first pixel: the pager's interceptor is flagged off
-				// until the finger proves, with a flick, that it wants a page.
+				// until the finger proves, with a flick, that it wants a page. The claim is made after the
+				// down has been dispatched — the framework clears the flag when a down arrives, so a claim
+				// made before the dispatch would be wiped before it could do anything.
 				pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
-				return super.dispatchTouchEvent(ev)
+				return handled
 			}
 
 			MotionEvent.ACTION_MOVE -> {
 				recordSample(ev)
 				// One finger only: a pinch is the page's business, never the pager's.
-				if (!lifted && ev.pointerCount == 1 &&
-					shouldLift(ev.x - downX, ev.y - downY, flickSpeed(), pageSlop, liftVelocity)
-				) {
-					lifted = true
-					// The flick: let the interceptor listen again. On the next move the pager claims the
-					// gesture — which has by now travelled far past its own slop — and the page follows the finger.
-					pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
+				if (!lifted && ev.pointerCount == 1) {
+					// Re-asserted on every move, so the claim survives whatever might clear it mid-gesture:
+					// the pager must not see a single move without the flag on.
+					pagerRecyclerView()?.requestDisallowInterceptTouchEvent(true)
+					if (shouldLift(ev.x - downX, ev.y - downY, flickSpeed(), pageSlop, liftVelocity)) {
+						lifted = true
+						// The flick: let the interceptor listen again. The flag is off before the pager sees
+						// this very move, and the pager claims the gesture — which has by now travelled far
+						// past its own slop — and the page follows the finger.
+						pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
+					}
 				}
 				return super.dispatchTouchEvent(ev)
 			}
