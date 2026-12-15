@@ -145,8 +145,15 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 		 * The flick's speed bar, in dp/s. A person reading content drags it below this; a person leaving a
 		 * page flicks above it. Raise it if reading drags still get snatched into page switches, lower it
 		 * if page swipes feel like they need a harder throw.
+		 *
+		 * 300 was the first guess and it failed on real hands: a natural drag across a wide diff sustains
+		 * 400–700dp/s, and the 120ms window catches exactly that kind of sustained motion, so reading
+		 * drags were lifted into page switches on the device. 800 sits above any sustained reading drag
+		 * and below any deliberate throw — a page-switch flick crosses most of the screen in a fraction
+		 * of a second and peaks well past this, while a finger reading content never holds a 120ms window
+		 * anywhere near it.
 		 */
-		const val LIFT_VELOCITY_DP_PER_SECOND = 300f
+		const val LIFT_VELOCITY_DP_PER_SECOND = 800f
 
 		/** The speed window's length: a flick is judged on its last moments, not its whole life. */
 		private const val SPEED_WINDOW_NS = 120_000_000L
