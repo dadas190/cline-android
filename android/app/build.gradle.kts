@@ -74,6 +74,26 @@ val stageWebview by tasks.registering(Sync::class) {
 					"cd apps/vscode && bun run build:webview",
 			)
 		}
+		// Platform, not just presence. `vite.config.ts` defaults PLATFORM to vscode, and the reused
+		// webview picks its host bridge from the compile-time `__PLATFORM__`: a vscode-flavoured
+		// bundle posts through acquireVsCodeApi(), which this host never injects, so the page comes
+		// up, never speaks to the Kotlin half, and the app sits stuck after the workspace chooser.
+		// The constant survives minification next to its log line, so check it here instead of
+		// trusting whichever command last built the bundle.
+		val bundle = File(webviewBuild, "assets/index.js")
+		if (bundle.isFile) {
+			val text = bundle.readText()
+			val marker = text.indexOf("Build platform:")
+			val standaloneAt = if (marker >= 0) text.indexOf("\"standalone\"", marker) else -1
+			if (marker < 0 || standaloneAt < 0 || standaloneAt > marker + 64) {
+				throw GradleException(
+					"$bundle was not built with PLATFORM=standalone, and this APK would hang after the " +
+						"workspace chooser: the page would post through the vscode bridge this host never " +
+						"injects. Rebuild it with `cd apps/vscode/webview-ui && PLATFORM=standalone bun run " +
+						"build` (or ./build-assets.sh), then run this again.",
+				)
+			}
+		}
 	}
 }
 
