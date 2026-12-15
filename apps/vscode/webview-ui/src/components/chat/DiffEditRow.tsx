@@ -2,7 +2,7 @@ import { StringRequest } from "@shared/proto/cline/common"
 import { FilePlus, FileText, FileX, SquareArrowOutUpRightIcon } from "lucide-react"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
-import { claimPageGesture } from "@/services/android-native"
+import { claimPageGesture, switchPageGesture } from "@/services/android-native"
 import { FileServiceClient } from "@/services/grpc-client"
 
 interface Patch {
@@ -22,6 +22,13 @@ const MARKERS = {
 	NEW_END: "*** End Patch",
 	FILE_PATTERN: /^\*\*\* (Add|Update|Delete) File: (.+)$/m,
 } as const
+
+/**
+ * How far a drag must continue past the card's scroll edge — in CSS pixels, roughly a sixth of a
+ * phone's width — before the app turns the page. Short enough that a reading drag never reaches it
+ * inside the card, long enough that bumping an edge and stopping does not turn anything.
+ */
+const EDGE_ESCAPE_PX = 72
 
 // Style mappings for actions
 const ACTION_STYLES = {
@@ -115,9 +122,18 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 		// lifts the page's lock, the RecyclerView claims the gesture, and this element receives
 		// touchcancel, which ends the pan.
 		const lastTouchXRef = useRef<number | null>(null)
+		const lastTouchYRef = useRef<number | null>(null)
+
+		// Edge chaining state, per gesture: how far the finger has travelled past the card's scroll edge
+		// in a direction the card cannot follow, and whether the page has already been asked to turn.
+		const pastEdgePxRef = useRef(0)
+		const edgeSwitchFiredRef = useRef(false)
 
 		const handleDiffTouchStart = (event: React.TouchEvent) => {
 			lastTouchXRef.current = event.touches.length === 1 ? event.touches[0].clientX : null
+			lastTouchYRef.current = event.touches.length === 1 ? event.touches[0].clientY : null
+			pastEdgePxRef.current = 0
+			edgeSwitchFiredRef.current = false
 			// The app's pager gate hears this gesture is the card's before the finger has travelled: on a
 			// horizontally scrollable card a reading drag and a page flick are the same motion, and only
 			// the page knows what is under the finger. The claim is a no-op off the Android host, where
@@ -128,16 +144,48 @@ const FileBlock = memo<{ file: Patch; isStreaming: boolean; startLineNumber?: nu
 		const handleDiffTouchMove = (event: React.TouchEvent) => {
 			const container = scrollContainerRef.current
 			const lastX = lastTouchXRef.current
-			if (!container || lastX === null || event.touches.length !== 1) {
+			const lastY = lastTouchYRef.current
+			if (!container || lastX === null || lastY === null || event.touches.length !== 1) {
 				return
 			}
 			const x = event.touches[0].clientX
-			container.scrollLeft -= x - lastX
+			const y = event.touches[0].clientY
+			const dx = x - lastX
+			const dy = y - lastY
+			container.scrollLeft -= dx
 			lastTouchXRef.current = x
+			lastTouchYRef.current = y
+
+			// Edge chaining: once the rows have reached the end of the card in the drag's direction, the
+			// finger's further travel has nowhere to go inside the card, so past a deliberate distance it
+			// belongs to the pager — the app turns to the next or previous page instead of the drag
+			// dead-ending against the edge. Only horizontal-dominant moves count, so a diagonal scroll of
+			// the chat behind the card cannot trigger it, and the ask is latched once per gesture: the
+			// page is already turning under the finger, and a second ask would turn it twice.
+			if (edgeSwitchFiredRef.current || Math.abs(dx) <= Math.abs(dy)) {
+				return
+			}
+			const atLeftEdge = container.scrollLeft <= 1
+			const atRightEdge = container.scrollLeft >= container.scrollWidth - container.clientWidth - 1
+			const blockedAtEdge = (dx < 0 && atRightEdge) || (dx > 0 && atLeftEdge)
+			if (!blockedAtEdge) {
+				pastEdgePxRef.current = 0
+				return
+			}
+			pastEdgePxRef.current += Math.abs(dx)
+			if (pastEdgePxRef.current >= EDGE_ESCAPE_PX) {
+				edgeSwitchFiredRef.current = true
+				// The finger travelling left uncovers the lines to the right and asks for the next page;
+				// right does the mirror.
+				switchPageGesture(dx < 0 ? 1 : -1)
+			}
 		}
 
 		const handleDiffTouchEnd = () => {
 			lastTouchXRef.current = null
+			lastTouchYRef.current = null
+			pastEdgePxRef.current = 0
+			edgeSwitchFiredRef.current = false
 		}
 
 		const handleOpenFile = (event: React.MouseEvent) => {

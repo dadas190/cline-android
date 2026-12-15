@@ -139,6 +139,23 @@ export function callAndroidNative<T = unknown>(kind: string, payload: Record<str
 }
 
 /**
+ * Send one native request the app answers with silence: nothing to wait for, nothing to correlate, and
+ * the empty id is what lets the app's reply layer drop the frame instead of answering a listener that
+ * never asked.
+ */
+function fireAndForgetNativeRequest(kind: string, payload: Record<string, unknown> = {}): void {
+	if (!hasAndroidNativeBridge()) {
+		return
+	}
+	window.ClineAndroid?.postMessage(
+		JSON.stringify({
+			type: "cline_native_request",
+			cline_native_request: { id: "", kind, payload },
+		}),
+	)
+}
+
+/**
  * Tell the app that this page's touch handler owns the current gesture.
  *
  * The app's pager gate decides page switches by finger speed, but on a horizontally scrollable card — a
@@ -146,18 +163,22 @@ export function callAndroidNative<T = unknown>(kind: string, payload: Record<str
  * finger landed on scrollable content. Firing this from a touchstart makes the gate leave the gesture
  * to the page for its whole length; a reading drag then pans the card instead of turning the page.
  *
- * Fire-and-forget by design: there is nothing to wait for, the claim must not queue behind a reply, and
- * the empty id is what lets the app answer it with silence instead of a frame nobody is listening for.
  * A no-op on any host without the bridge — the card's own touch panning works everywhere either way.
  */
 export function claimPageGesture(): void {
-	if (!hasAndroidNativeBridge()) {
-		return
-	}
-	window.ClineAndroid?.postMessage(
-		JSON.stringify({
-			type: "cline_native_request",
-			cline_native_request: { id: "", kind: "claim_page_gesture", payload: {} },
-		}),
-	)
+	fireAndForgetNativeRequest("claim_page_gesture")
+}
+
+/**
+ * Ask the app to turn to the next (+1) or previous (-1) page, smoothly.
+ *
+ * This is edge chaining: a drag that ran to the end of a horizontally scrollable card has nowhere left
+ * to go inside the card, so the finger's further travel belongs to the pager instead. The page decides
+ * when the gesture has run past the edge; the app decides which page that is, and ignores a direction
+ * that would leave the ends of the page list.
+ *
+ * A no-op on any host without the bridge, where there is no pager to turn.
+ */
+export function switchPageGesture(direction: number): void {
+	fireAndForgetNativeRequest("switch_page", { direction })
 }
