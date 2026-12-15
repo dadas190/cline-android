@@ -25,6 +25,20 @@ class WorkspaceCommands(private val context: Context) {
 	private var termux: TermuxUiRunner? = null
 	private var sshPool = Executors.newCachedThreadPool { runnable -> Thread(runnable, "cline-workspace-ssh").apply { isDaemon = true } }
 
+	/**
+	 * Whether the Termux-backed runner is busy, and the commands waiting for it.
+	 *
+	 * [TermuxUiRunner] refuses overlapping commands — the right rule for the picker's tap-driven screens, each of
+	 * which disables its own buttons while one is in flight — but the workspace pages share one runner and load
+	 * independently of each other: at boot the file manager's listing and the changes list's script fire together,
+	 * and the refusal turned one of them into "Another command is still running." Queuing here keeps the runner's
+	 * one-at-a-time rule and never drops a caller; the order is the order the screens asked.
+	 *
+	 * Main-thread confined: every caller is a screen or a chained file operation, and both live there.
+	 */
+	private var termuxBusy = false
+	private val termuxQueue = ArrayDeque<() -> Unit>()
+
 	private companion object {
 		const val TAG = "ClineWorkspaceCmds"
 	}
@@ -34,6 +48,8 @@ class WorkspaceCommands(private val context: Context) {
 		if (!disposed.compareAndSet(false, true)) {
 			return
 		}
+		termuxQueue.clear()
+		termuxBusy = false
 		termux?.dispose()
 		termux = null
 		sshPool.shutdownNow()
@@ -62,6 +78,7 @@ class WorkspaceCommands(private val context: Context) {
 	 *
 	 * @param onDone the captured output, on the main thread. A target that cannot run anything answers with a non-zero
 	 *   exit code and the reason on stderr rather than throwing, because every caller already knows how to show that.
+	 *   A Termux-backed command that finds the runner busy is not dropped — it waits its turn (see [termuxBusy]).
 	 */
 	fun run(target: WorkspaceTarget, script: String, timeoutMs: Long = 30_000L, onDone: (TermuxUiRunner.Output) -> Unit) {
 		if (disposed.get()) {
@@ -69,7 +86,7 @@ class WorkspaceCommands(private val context: Context) {
 		}
 		val connection = (target as? WorkspaceTarget.Connection)?.connection
 		if (connection == null) {
-			termuxRunner().run(script, timeoutMs, onDone)
+			enqueueForTermux(script, timeoutMs, onDone)
 			return
 		}
 		submit {
@@ -81,6 +98,40 @@ class WorkspaceCommands(private val context: Context) {
 				"cmd=\"${script.take(160)}\"")
 			post { onDone(TermuxUiRunner.Output(result.stdout, text, result.exitCode, null)) }
 		}
+	}
+
+	/** Run [script] on the Termux-backed runner when it is free, or behind whatever is already in flight. */
+	private fun enqueueForTermux(script: String, timeoutMs: Long, onDone: (TermuxUiRunner.Output) -> Unit) {
+		fun start() {
+			termuxRunner().run(script, timeoutMs) { output ->
+				// The caller's answer goes out before the queue drains: a chained command — the file operations'
+				// chunk loop, most importantly — then enqueues itself behind whatever already waits, which is the
+				// fairness the order promises. The finally is what keeps a throwing callback from wedging the
+				// runner busy forever.
+				try {
+					onDone(output)
+				} finally {
+					drainTermuxQueue()
+				}
+			}
+		}
+		if (termuxBusy) {
+			termuxQueue.addLast { start() }
+			return
+		}
+		termuxBusy = true
+		start()
+	}
+
+	/** Hand the runner to the next waiter, or declare it free. Main-thread only, like [run]. */
+	private fun drainTermuxQueue() {
+		val next = termuxQueue.removeFirstOrNull()
+		if (next == null) {
+			termuxBusy = false
+			return
+		}
+		// Stay busy: the next command owns the runner until its own answer lands.
+		next()
 	}
 
 	/**
