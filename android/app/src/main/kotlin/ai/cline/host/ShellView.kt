@@ -71,12 +71,17 @@ class ShellView(context: Context) : LinearLayout(context) {
 		 *  will is the escape hatch — not a reason to hold the phone's memory for a forgotten tab. */
 		const val MAX_SHELLS = 8
 
-		/** How many times a shell that died on its own restarts itself before it offers the manual link. A
-		 *  reconnect that reaches Ready spends nothing, so only a connection that will not stay up at all
+		/** How many times a shell that died on its own restarts itself before it offers the manual link. A shell
+		 *  that stayed up [STABLE_SHELL_MS] spends nothing, so only a connection that will not stay up at all
 		 *  ever runs out of attempts. */
 		const val MAX_AUTO_RECONNECTS = 3
 		/** The pauses between self-restarts widen, so a server that is truly gone is not hammered. */
 		val AUTO_RECONNECT_DELAYS = longArrayOf(750L, 2_000L, 5_000L)
+
+		/** How long a shell must stay up for its next death to count as the first one. A shell that dies inside
+		 *  this window is one that will not stay up — its restarts spend the budget; a shell that lived past it
+		 *  was working, and the link merely blipped. */
+		const val STABLE_SHELL_MS = 30_000L
 	}
 
 	private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -106,8 +111,15 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private class ShellTab(val number: Int, val view: TerminalView) {
 		lateinit var session: TerminalSession
 		var state: TerminalSession.State = TerminalSession.State.Connecting
-		/** How many times this tab has restarted itself after a death it did not choose; reaching Ready resets it. */
+		/** How many times this tab has restarted itself after a death it did not choose. A shell that stayed up
+		 *  long enough spends nothing — see [scheduleAutoReconnect] — so only a shell that will not stay up at
+		 *  all ever runs out of attempts. */
 		var autoReconnects = 0
+
+		/** When the current shell reached Ready. A death seconds after this means the shell never stood a chance;
+		 *  a death long after it means the shell was working and the link blipped. The budget is spent on the
+		 *  second, reset on the first — decided in [scheduleAutoReconnect], not here. */
+		var lastReadyAt = 0L
 		/** The pending self-restart, if any — cancelled when the tab closes, so it cannot resurrect a gone shell. */
 		var reconnectRunnable: Runnable? = null
 		// ——— Diagnostics: the counters renderDiag reads. Volatile because the recv counter is written from
@@ -594,10 +606,11 @@ class ShellView(context: Context) : LinearLayout(context) {
 			if (!shells.contains(tab)) return@post
 			tab.state = state
 			when (state) {
-				// It stayed up: the budget is fresh, the last write-fail trace belongs to the shell that just
-				// died, and the next death is the first one.
+				// It stayed up: the last write-fail trace belongs to the shell that just died. The reconnect
+				// budget is deliberately *not* reset here — only a shell that stayed up long enough spends
+				// nothing, and that is decided where the budget is spent, not where it is earned.
 				is TerminalSession.State.Ready -> {
-					tab.autoReconnects = 0
+					tab.lastReadyAt = System.currentTimeMillis()
 					tab.diagWriteErr = null
 				}
 				is TerminalSession.State.Ended -> scheduleAutoReconnect(tab)
@@ -610,10 +623,17 @@ class ShellView(context: Context) : LinearLayout(context) {
 
 	/** The link between phone and server is not a leased line — the server's own log shows connections dying
 	 *  every few minutes — so a shell that dies on its own should not demand a tap. It restarts itself, in the
-	 *  same tab, with widening pauses; a reconnect that reaches Ready spends nothing, so only a connection that
-	 *  will not stay up at all ever runs out of attempts and falls back to the link. */
+	 *  same tab, with widening pauses.
+	 *
+	 *  But a shell that dies seconds after Ready has not earned a fresh budget. Resetting it on every Ready —
+	 *  the first idea — loops forever over a connection the phone kills on sight: each restart reaches Ready,
+	 *  resets the count, dies again, and the tab hammers the very link that is struggling, a new connection per
+	 *  second or two, until the phone's network gives up on all of them. So the budget is spent only on a shell
+	 *  that stayed up [STABLE_SHELL_MS]: one that will not stay up at all runs out of attempts and falls back to
+	 *  the link, which is the user's to tap when the network is worth it again. */
 	private fun scheduleAutoReconnect(tab: ShellTab) {
 		cancelPendingReconnect(tab)
+		if (System.currentTimeMillis() - tab.lastReadyAt >= STABLE_SHELL_MS) tab.autoReconnects = 0
 		if (tab.autoReconnects >= MAX_AUTO_RECONNECTS) return
 		tab.autoReconnects++
 		tab.state = TerminalSession.State.Connecting
