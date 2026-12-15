@@ -519,7 +519,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private fun closeActiveShell() {
 		val tab = shells.getOrNull(activeShell) ?: return
 		cancelPendingReconnect(tab)
-		tab.session.close()
+		tab.session.shutdown()
 		terminalHost.removeView(tab.view)
 		shells.removeAt(activeShell)
 		activeShell = if (shells.isEmpty()) -1 else activeShell.coerceAtMost(shells.lastIndex)
@@ -536,7 +536,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private fun closeAllShells() {
 		for (tab in shells) {
 			cancelPendingReconnect(tab)
-			tab.session.close()
+			tab.session.shutdown()
 		}
 		shells.clear()
 		terminalHost.removeAllViews()

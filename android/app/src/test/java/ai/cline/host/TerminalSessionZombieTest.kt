@@ -8,17 +8,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The zombie terminal, pinned down.
+ * The zombie terminal, pinned down — and the thread the bytes travel on.
  *
  * A phone terminal once sat at "ready" for ten minutes while every keystroke written to it failed — the transport
  * had died seconds after the shell opened, but nothing in the app noticed. The reason is JSch's split brain: the
  * channel's `isClosed` waits for a close exchange that a mid-path death never sends, and the session's own flag
  * only flips when its read loop happens to wake — so the flags a watcher polls can all read "alive" over a corpse.
  *
- * What these tests hold are the two witnesses that cannot be fooled that way. A write that fails *is* the session's
+ * What these tests hold are the witnesses that cannot be fooled that way. A write that fails *is* the session's
  * death, reported once — the failed keystroke itself is the liveness probe — and a handle that says "closed" ends
  * the session through the watcher. Both are driven through the handle's probes, the same seam production fills with
  * `channel.isClosed || !session.isConnected`, so neither a device nor an SSH host is needed.
+ *
+ * And because the "typing does nothing" report turned out to be Android refusing the socket write itself —
+ * `NetworkOnMainThreadException`, every keystroke, from the TextWatcher's thread — one test pins the fix: the
+ * stream is touched on the terminal's writer thread, never on the caller's.
  *
  * What these cannot cover is the wiring itself — that the production probe really consults the session — and the
  * reconnect's timing, which is ShellView's and needs a phone.
@@ -87,8 +91,8 @@ class TerminalSessionZombieTest {
 		s.connect(80, 24)
 		assertEquals(TerminalSession.State.Ready, awaitState { it === TerminalSession.State.Ready })
 
-		val result = s.write("ls\n".toByteArray())
-		assertTrue("the failed write must be reported to the caller: $result", result.isNotEmpty())
+		// The write is handed to the writer thread — accepted at once, the failure discovered there.
+		assertEquals("", s.write("ls\n".toByteArray()))
 
 		val ended = awaitState { it is TerminalSession.State.Ended }
 		assertTrue("a failed write must end the session: $ended", ended is TerminalSession.State.Ended)
@@ -101,6 +105,36 @@ class TerminalSessionZombieTest {
 		s.write("ls\n".toByteArray())
 		Thread.sleep(300)
 		assertEquals("exactly one Ended", 1, states.count { it is TerminalSession.State.Ended })
+		s.close()
+	}
+
+	@Test
+	fun `the socket write happens on the writer thread, never the caller`() {
+		// The bug behind "typing does nothing" on every release: JSch's channel write is a socket write, and
+		// Android's StrictMode throws NetworkOnMainThreadException on the main thread — so the stream must be
+		// touched on the terminal's writer, a queue-cycle away from the keystroke that asked for it.
+		val caller = Thread.currentThread().name
+		val writers = CopyOnWriteArrayList<String>()
+		val recording = object : OutputStream() {
+			override fun write(value: Int) {
+				writers.add(Thread.currentThread().name)
+			}
+
+			override fun write(buffer: ByteArray, offset: Int, length: Int) {
+				writers.add(Thread.currentThread().name)
+			}
+		}
+		val s = session(handle(stream = recording))
+		s.connect(80, 24)
+		assertEquals(TerminalSession.State.Ready, awaitState { it === TerminalSession.State.Ready })
+
+		assertEquals("", s.write("ls\n".toByteArray()))
+
+		val deadline = System.currentTimeMillis() + 5_000
+		while (writers.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+		assertTrue("the writer thread must do the write", writers.isNotEmpty())
+		assertTrue("no write may happen on the caller's thread: $writers", writers.none { it == caller })
+		assertTrue("the write happens on the terminal's writer: $writers", writers.all { it.startsWith("cline-terminal-writer") })
 		s.close()
 	}
 

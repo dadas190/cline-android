@@ -3,6 +3,8 @@ package ai.cline.host
 import android.content.Context
 import android.util.Log
 import java.io.OutputStream
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -85,6 +87,71 @@ class TerminalSession(
 
 	@Volatile private var current: Attempt? = null
 
+	/** What the writer owes the far side: keystrokes in the order they were typed, and the occasional resize.
+	 *  Both are channel requests — socket writes — and both are asked for from the UI thread. */
+	private sealed class Outbound {
+		abstract val attempt: Attempt
+		class Bytes(override val attempt: Attempt, val data: ByteArray) : Outbound()
+		class Resize(override val attempt: Attempt, val cols: Int, val rows: Int) : Outbound()
+	}
+
+	private val outbound = LinkedBlockingQueue<Outbound>()
+
+	@Volatile private var writerRunning = true
+
+	/**
+	 * The one thread that owns every socket write the terminal makes.
+	 *
+	 * **Why this thread exists.** JSch's channel write is a socket write, and Android refuses socket writes
+	 * from the main thread — `NetworkOnMainThreadException`, every keystroke, on every release. That is the
+	 * "connected, prompt visible, typing does nothing" bug in its entirety: the input path was always correct,
+	 * the bytes simply never left the phone. (The diagnostic line showed `Already closed` instead, because that
+	 * was the *last* failure — on a dead session JSch's own closed check throws before the socket write is ever
+	 * reached — and the healthy-session exception it overwrote was the real story.)
+	 *
+	 * So the UI enqueues and this thread flushes. One thread keeps the bytes in order without any locking
+	 * beyond the queue itself, and a write that fails still ends the session exactly as before — only discovered
+	 * a queue-cycle later, which for reconnect purposes is the same thing. The resize rides along because
+	 * `setPtySize` is the same kind of socket write the same caller was asking for.
+	 */
+	private val writerThread = Thread(
+		{
+			while (writerRunning) {
+				val item = outbound.poll(WRITER_POLL_MS, TimeUnit.MILLISECONDS) ?: continue
+				val attempt = item.attempt
+				if (attempt.stopping) continue
+				if (item is Outbound.Bytes && attempt.output == null) continue
+				try {
+					when (item) {
+						is Outbound.Bytes -> {
+							val output = attempt.output ?: continue
+							output.write(item.data)
+							// Mandatory, not defensive: JSch accumulates what it is handed and only puts a packet
+							// on the wire when the buffer fills or `flush` is called — a lone keystroke would
+							// otherwise sit here until enough typed behind it.
+							output.flush()
+						}
+
+						is Outbound.Resize -> attempt.handle?.resize(item.cols, item.rows)
+					}
+				} catch (error: Exception) {
+					Log.d(TAG, "terminal write failed: ${error.message}")
+					// A write that could not even be handed to JSch is the most honest liveness probe there is.
+					// The watcher's flags can keep reading "alive" for minutes after the transport is gone — the
+					// channel's closed flag waits for a close exchange a mid-path death never sends, and the
+					// session's own flag only flips when its read loop happens to wake — so the keystroke that
+					// failed is what ends the session here, once, and the shell's auto-reconnect picks up the
+					// pieces.
+					reportEnded(attempt, "the session ended — the last write failed: ${error.message}")
+				}
+			}
+		},
+		"cline-terminal-writer",
+	).apply {
+		isDaemon = true
+		start()
+	}
+
 	/**
 	 * Open the channel and report through [onState] as the connection comes up or fails. The open itself is a TCP
 	 * connection and a key exchange — seconds on a cold phone — so it happens on a worker and the caller gets the
@@ -159,28 +226,24 @@ class TerminalSession(
 		}
 	}
 
-	/** Queue bytes for the far side. `""` means they went out; anything else is why they did not — and a failure
-	 *  is not merely reported, it is treated as the death it is: the session ends, and the shell reconnects. */
+	/** Hand bytes to the writer for the far side. `""` means the writer took them; anything else is why they
+	 *  were not taken. A write that later fails on the wire is not merely reported — it is treated as the death
+	 *  it is: the session ends, and the shell reconnects. */
 	fun write(bytes: ByteArray): String {
 		val attempt = current ?: return "the terminal is not connected"
-		val output = attempt.output ?: return "the terminal is not connected"
-		return try {
-			output.write(bytes)
-			// Mandatory, not defensive: JSch accumulates what it is handed and only puts a packet on the wire when
-			// the buffer fills or `flush` is called — a lone keystroke would otherwise sit here until enough typed
-			// behind it.
-			output.flush()
-			""
-		} catch (error: Exception) {
-			Log.d(TAG, "terminal write failed: ${error.message}")
-			// A write that could not even be handed to JSch is the most honest liveness probe there is. The
-			// watcher's flags can keep reading "alive" for minutes after the transport is gone — the channel's
-			// closed flag waits for a close exchange a mid-path death never sends, and the session's own flag
-			// only flips when its read loop happens to wake — so the keystroke that failed is what ends the
-			// session here, once, and the shell's auto-reconnect picks the pieces up.
-			reportEnded(attempt, "the session ended — the last write failed: ${error.message}")
-			"writing to the terminal failed: ${error.message}"
-		}
+		attempt.output ?: return "the terminal is not connected"
+		if (!writerRunning) return "the terminal is closed"
+		outbound.add(Outbound.Bytes(attempt, bytes))
+		return ""
+	}
+
+	/** Tell the far side the window changed shape — the SIGWINCH `top`, `vim` and bash's redraw wait for. Queued
+	 *  to the writer like every other byte: `setPtySize` is a channel request, which is a socket write, and the
+	 *  caller is the UI thread. */
+	fun resize(cols: Int, rows: Int) {
+		val attempt = current ?: return
+		if (!writerRunning) return
+		outbound.add(Outbound.Resize(attempt, cols, rows))
 	}
 
 	/** Report [State.Ended] for [attempt] exactly once, and only while it is still the current attempt — the
@@ -189,11 +252,6 @@ class TerminalSession(
 		if (current !== attempt) return
 		if (!attempt.deathReported.compareAndSet(false, true)) return
 		onState(State.Ended(reason))
-	}
-
-	/** Tell the far side the window changed shape — the SIGWINCH `top`, `vim` and bash's redraw wait for. */
-	fun resize(cols: Int, rows: Int) {
-		current?.handle?.resize(cols, rows)
 	}
 
 	/** Hang up — channel and session together, through the handle. Idempotent, and safe to call before anything connected. */
@@ -205,11 +263,22 @@ class TerminalSession(
 		current = null
 	}
 
+	/** Stop for good: the writer thread exits at its next poll and the queue is dropped. Use when a tab closes
+	 *  for the last time — a reconnect keeps the same writer, because the session outlives its attempts. */
+	fun shutdown() {
+		close()
+		writerRunning = false
+		outbound.clear()
+	}
+
 	companion object {
 		private const val TAG = "ClineTerminal"
 
 		/** How often the watcher notices the channel is gone. */
 		private const val WATCH_INTERVAL_MS = 250L
+
+		/** How long the writer sleeps between queue polls when idle — also how quickly [shutdown] takes effect. */
+		private const val WRITER_POLL_MS = 250L
 	}
 }
 
