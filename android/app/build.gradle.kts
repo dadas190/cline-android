@@ -197,6 +197,15 @@ dependencies {
 	// WebViewAssetLoader (serve the webview over https:// so ES modules load) and
 	// addDocumentStartJavaScript / addWebMessageHandler for the injected bridge.
 	implementation("androidx.webkit:webkit:1.12.1")
+	/**
+	 * The swipeable pages around the chat: the file manager and the file viewer live beside the WebView in one
+	 * [androidx.viewpager2.widget.ViewPager2], so a horizontal swipe moves between them. ViewPager2 rather than a
+	 * hand-rolled gesture layer because the first page is a WebView — a RecyclerView-based pager is the one that
+	 * settles the tug-of-war over a horizontal drag against a view that scrolls vertically, and keeps the offscreen
+	 * pages attached (`offscreenPageLimit = 1` in MainActivity) so the chat keeps receiving frames while files are
+	 * being browsed.
+	 */
+	implementation("androidx.viewpager2:viewpager2:1.1.0")
 
 	/**
 	 * The built-in SSH client, so a remote workspace needs nothing installed on this phone.

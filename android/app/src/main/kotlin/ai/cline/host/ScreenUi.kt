@@ -186,6 +186,16 @@ object ScreenUi {
 		}
 
 	/**
+	 * The background of a list row in the file screens: ripple only, no fill and no edge.
+	 *
+	 * A filled tile per row would turn a folder of a hundred entries into a hundred boxes; these screens list on the
+	 * plain surface and let the touch alone say "this row is alive". [boxedSurface] stays for the controls that are
+	 * controls, and [tileBackground] for the rows that can be *chosen* — this one is only ever tapped through.
+	 */
+	fun rowRipple(context: Context): Drawable =
+		RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null)
+
+	/**
 	 * The arrow that leaves a sub-screen back to the workspace picker.
 	 *
 	 * Icon-only on purpose: it sits above a heading that already names the screen, and three copies of "Back to workspace
