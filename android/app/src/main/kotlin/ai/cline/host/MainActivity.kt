@@ -1591,6 +1591,9 @@ class MainActivity : AppCompatActivity() {
 		fileOps = null
 		workspaceCommands?.dispose()
 		workspaceCommands = null
+		// The terminal's channel would otherwise ride the cached SSH connection until the server noticed.
+		shellView?.dispose()
+		shellView = null
 		fileManagerView = null
 		changesView = null
 		fileViewerView = null

@@ -10,7 +10,14 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewParent
+import android.text.Editable
+import android.text.SpannableStringBuilder
+import android.text.TextPaint
+import android.text.TextWatcher
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.FrameLayout
@@ -22,12 +29,14 @@ import androidx.core.view.isVisible
  * The shell page: a command line for the workspace this profile points at — Termux on the phone, a proot distro, or
  * a machine over SSH — with the system keyboard and a row of special keys above it.
  *
- * It is deliberately *not* a terminal emulator. The app's transports are one-shot: a script goes out, the captured
- * output comes back when the command finishes, and nothing streams in between — Termux's `RUN_COMMAND` hands over a
- * whole buffer, and the SSH side does the same over a session that was never a pty. Pretending otherwise would mean
- * drawing a fake prompt and lying about interactivity. What this view does instead is the honest version of the same
- * gesture: type a command, press enter, see what it printed, walk back through history, and edit the line with the
- * bindings a shell hand already knows ([ShellReadline]).
+ * **Two shells live on this page, and the workspace picks.** An SSH workspace gets a real terminal: a pty-backed
+ * shell channel ([TerminalSession]), its output drawn cell by cell by [TerminalView] from the escape-sequence
+ * parser in [TerminalEmulator] — `top`, `htop` and `vim` work, the caret blinks, and the chip row and keyboard feed
+ * the byte sequences a terminal hand expects. Everything else — Termux's `RUN_COMMAND` and proot both hand over a
+ * whole buffer and have no stdin to speak into — keeps the one-shot line this page grew up with: type a command,
+ * press enter, see what it printed, walk back through history, and edit the line with the bindings a shell hand
+ * already knows ([ShellReadline]). Pretending a pipe is a pty would mean drawing a fake prompt and lying about
+ * interactivity, so the page says what each transport can do and does exactly that.
  *
  * The special-key row is where the phone keyboard's weaknesses actually are. Arrows, PgUp/PgDn and friends are one
  * tap away instead of two, ctrl/alt go sticky so ctrl-A or alt-D reach the line, and the characters every shell needs
@@ -73,6 +82,17 @@ class ShellView(context: Context) : LinearLayout(context) {
 	/** Bumped on every run and on every rebind, so an answer from a command nobody is waiting for lands nowhere. */
 	private var generation = 0
 
+	// ——— Terminal mode: an SSH workspace's pty, the one transport that can carry a real terminal ———
+	private var terminalMode = false
+	private var terminalSession: TerminalSession? = null
+	private var terminalConnection: SshConnection? = null
+	private var terminalProfile: WorkspaceProfile? = null
+	private var terminalTarget: WorkspaceTarget? = null
+	private var terminalView: TerminalView? = null
+
+	/** Guards the TextWatcher against its own clearing: feeding a keystroke to the pty must not re-enter as text. */
+	private var suppressingTextWatcher = false
+
 	// ——— The pieces ———
 	private val ledeView = ScreenUi.lede(context, "Choose a workspace first…")
 	private val statusView = ScreenUi.body(context, "").apply {
@@ -85,7 +105,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private val specialRow = LinearLayout(context)
 	private val inputField = ScreenUi.field(context, "command…")
 	private val runButton = ScreenUi.iconButton(context, R.drawable.ic_chevron_right, "Run") {
-		runCommand(inputField.text.toString())
+		// Enter, in both modes: run the line, or send CR down the pty.
+		if (terminalMode) sendToTerminal("\r") else runCommand(inputField.text.toString())
 	}
 
 	/** The chip currently being dragged, or null. Its key rides along as the view's tag. */
@@ -115,6 +136,16 @@ class ShellView(context: Context) : LinearLayout(context) {
 		)
 		outputScroll.isFillViewport = true
 		addView(outputScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+
+		// The terminal, built once and kept dark until an SSH workspace asks for it: same page, same chip row,
+		// same input field — the field just stops editing a line and starts feeding a pty instead.
+		terminalView = TerminalView(context).apply {
+			isVisible = false
+			onResize = { cols, rows -> terminalSession?.resize(cols, rows) }
+			onTap = { raiseKeyboardForTerminal() }
+		}.also { view ->
+			addView(view, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+		}
 
 		specialScrollView.isHorizontalScrollBarEnabled = false
 		// The pager's RecyclerView and this row want the same horizontal gesture, and a fast fling on the row was
@@ -149,15 +180,63 @@ class ShellView(context: Context) : LinearLayout(context) {
 			setImeOptions(EditorInfo.IME_ACTION_DONE)
 			background = null
 			setOnEditorActionListener { _, _, _ ->
-				runCommand(inputField.text.toString())
+				if (terminalMode) sendToTerminal("\r") else runCommand(inputField.text.toString())
 				true
 			}
+			// Terminal mode: the field is a keyboard capture, not an editor. Whatever the IME commits is stdin —
+			// sent, then cleared, so the far side's own echo is the only thing on screen. (A composing IME that
+			// edits text in place — CJK pinyin and the like — fights this; typing does not.)
+			addTextChangedListener(object : TextWatcher {
+				override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+				override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+				override fun afterTextChanged(text: Editable?) {
+					if (!terminalMode || suppressingTextWatcher) return
+					val typed = text?.toString().orEmpty()
+					if (typed.isEmpty()) return
+					suppressingTextWatcher = true
+					inputField.setText("")
+					inputField.setSelection(0)
+					suppressingTextWatcher = false
+					when {
+						ctrlSticky -> {
+							for (ch in typed) sendToTerminalBytes(TerminalKeys.controlBytes(ch))
+							clearModifiers()
+						}
+						altSticky -> {
+							sendToTerminalBytes(TerminalKeys.altBytes(typed))
+							clearModifiers()
+						}
+						else -> sendToTerminal(typed)
+					}
+				}
+			})
 		}
 		// Ctrl/alt combos reach the line through key events. Soft keyboards that commit text instead of sending key
 		// events (most of them, for letters) simply type the character — the sticky modifier waits, and tapping it
 		// again lets go. Hardware keyboards get the full set.
 		inputField.setOnKeyListener(object : View.OnKeyListener {
 			override fun onKey(v: View, keyCode: Int, event: KeyEvent): Boolean {
+				if (terminalMode) {
+					// Terminal mode owns the key: control combos become control bytes, arrows and friends become
+					// their CSI sequences, and anything unmapped falls through to the field — and then to the
+					// TextWatcher, which is where typed characters go.
+					val ctrlHeld = ctrlSticky || event.isCtrlPressed
+					val altHeld = altSticky || event.isAltPressed
+					if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z && (ctrlHeld || altHeld)) {
+						val letter = ('A' + (keyCode - KeyEvent.KEYCODE_A)).lowercaseChar()
+						val bytes = if (ctrlHeld) {
+							TerminalKeys.controlBytes(letter)
+						} else {
+							TerminalKeys.altBytes(letter.toString())
+						}
+						sendToTerminalBytes(bytes)
+						clearModifiers()
+						return true
+					}
+					val sequence = TerminalKeys.keySequence(keyCode, ctrlSticky) ?: return false
+					sendToTerminalBytes(sequence)
+					return true
+				}
 				if (keyCode !in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) return false
 				val letter = ('A' + (keyCode - KeyEvent.KEYCODE_A)).lowercaseChar()
 				if (ctrlSticky) {
@@ -201,12 +280,26 @@ class ShellView(context: Context) : LinearLayout(context) {
 	 * Rebinding abandons any in-flight command's output: the late answer would be noise dressed up as a result.
 	 */
 	fun bind(commands: WorkspaceCommands, target: WorkspaceTarget?, profile: WorkspaceProfile?) {
+		// A rebind owns the screen: any terminal from the previous workspace goes with it, session and all.
+		stopTerminal()
 		commandsRef = commands
 		this.target = target
 		generation++
 		running = false
 		clearModifiers()
 		updateRunningState()
+
+		val connection = (target as? WorkspaceTarget.Connection)?.connection
+		if (target != null && profile != null && connection != null) {
+			startTerminalMode(connection, profile, target)
+			return
+		}
+		// Back to the one-shot line — the same page for the transports that cannot carry a pty.
+		terminalMode = false
+		terminalView?.isVisible = false
+		outputScroll.isVisible = true
+		runButton.contentDescription = "Run"
+		inputField.hint = "command…"
 
 		if (target == null || profile == null) {
 			ledeView.text = "No workspace is connected right now."
@@ -227,6 +320,109 @@ class ShellView(context: Context) : LinearLayout(context) {
 		updateRunningState()
 		ledeView.text = "${profile.name} · ${TargetCommands.label(target)}"
 		setStatus("", ScreenUi.MUTED)
+	}
+
+	// ——— Terminal mode ———
+
+	/**
+	 * Hand the page to a real terminal: a pty-backed shell channel on the workspace's SSH connection, the far side's
+	 * output drawn by [TerminalView], and this page's chips and keyboard turned into the byte sequences a terminal
+	 * hand expects. The one-shot line stays where the other workspaces are — this is what an SSH transport is for.
+	 */
+	private fun startTerminalMode(connection: SshConnection, profile: WorkspaceProfile, target: WorkspaceTarget) {
+		terminalMode = true
+		terminalConnection = connection
+		terminalProfile = profile
+		terminalTarget = target
+		outputScroll.isVisible = false
+		val view = terminalView ?: return
+		view.isVisible = true
+		view.reset()
+		runButton.contentDescription = "Send Enter"
+		inputField.hint = "type…"
+		inputField.isEnabled = true
+		ledeView.text = "${profile.name} · ${TargetCommands.label(target)}"
+		view.emulator.onDeviceReply = { reply -> sendToTerminal(reply) }
+		val session = terminalSessionFor(
+			context = context.applicationContext,
+			connection = connection,
+			onOutput = { bytes, offset, length -> view.feed(bytes, offset, length) },
+			onState = { state -> handleTerminalState(state) },
+		)
+		terminalSession = session
+		session.connect(view.emulator.cols, view.emulator.rows)
+	}
+
+	/** State changes arrive on the session's worker — every word of them goes through [post] onto the UI thread. */
+	private fun handleTerminalState(state: TerminalSession.State) {
+		post {
+			when (state) {
+				is TerminalSession.State.Connecting -> setStatus("connecting…", ScreenUi.LINK)
+				is TerminalSession.State.Ready -> setStatus("", ScreenUi.MUTED)
+				is TerminalSession.State.Ended -> showReconnect(state.reason)
+			}
+		}
+	}
+
+	/** A dead session gets one link and nothing else: the reason in the far side's own words, and the tap that
+	 * starts it over. */
+	private fun showReconnect(reason: String) {
+		val builder = SpannableStringBuilder("$reason — ")
+		val start = builder.length
+		builder.append("reconnect")
+		builder.setSpan(
+			object : ClickableSpan() {
+				override fun onClick(widget: View) = reconnectTerminal()
+				override fun updateDrawState(ds: TextPaint) {
+					ds.color = ScreenUi.LINK
+					ds.isUnderlineText = true
+				}
+			},
+			start, builder.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+		)
+		statusView.text = builder
+		statusView.isVisible = true
+		statusView.movementMethod = LinkMovementMethod.getInstance()
+	}
+
+	private fun reconnectTerminal() {
+		val connection = terminalConnection ?: return
+		val profile = terminalProfile ?: return
+		val target = terminalTarget ?: return
+		stopTerminal()
+		startTerminalMode(connection, profile, target)
+	}
+
+	/** Hang up the current session, if any. Idempotent — bind calls it before everything else. */
+	private fun stopTerminal() {
+		terminalSession?.close()
+		terminalSession = null
+		terminalConnection = null
+		terminalProfile = null
+		terminalTarget = null
+		terminalMode = false
+	}
+
+	private fun raiseKeyboardForTerminal() {
+		inputField.requestFocus()
+		val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+		imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+	}
+
+	private fun sendToTerminal(text: String) {
+		terminalSession?.write(text.toByteArray(Charsets.UTF_8))
+	}
+
+	private fun sendToTerminalBytes(bytes: ByteArray) {
+		terminalSession?.write(bytes)
+	}
+
+	/** Release the session when the host goes away — the channel would otherwise ride the cached SSH connection
+	 * until the server noticed. */
+	fun dispose() {
+		stopTerminal()
+		commandsRef = null
+		target = null
 	}
 
 	private fun setStatus(message: String, color: Int) {
@@ -277,7 +473,36 @@ class ShellView(context: Context) : LinearLayout(context) {
 	}
 
 	/** What one tap on a chip does. Sticky modifiers colour the arrows; everything else acts on the line or the view. */
+	/** What one chip does with a pty on the other end: modifiers stay sticky, everything else is a byte sequence —
+	 * the symbol chips send their own label, which is the character a terminal user meant. */
+	private fun handleTerminalChip(key: ShellKey) {
+		if (!inputField.hasFocus()) {
+			inputField.requestFocus()
+		}
+		when (key.id) {
+			"ctrl" -> {
+				ctrlSticky = !ctrlSticky
+				altSticky = false
+				updateStickyChips()
+				return
+			}
+			"alt" -> {
+				altSticky = !altSticky
+				ctrlSticky = false
+				updateStickyChips()
+				return
+			}
+		}
+		val bytes = TerminalKeys.sequence(key.id, ctrlSticky) ?: key.label.toByteArray(Charsets.UTF_8)
+		sendToTerminalBytes(bytes)
+	}
+
 	private fun onChipClick(key: ShellKey) {
+		if (terminalMode) {
+			handleTerminalChip(key)
+			clearModifiers()
+			return
+		}
 		// The chips act on the input line, so the line should be the thing they act on — including for the
 		// ctrl/alt toggles, whose combos arrive as key events on the focused field.
 		if (!inputField.hasFocus()) {

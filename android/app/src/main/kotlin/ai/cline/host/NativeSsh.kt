@@ -3,6 +3,7 @@ package ai.cline.host
 import android.content.Context
 import android.util.Log
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
@@ -589,6 +590,56 @@ object NativeSsh {
 				channel to null
 			} catch (error: Exception) {
 				Log.w(TAG, "an exec channel to ${describe(connection)} failed: ${messageOf(error)}")
+				null to messageOf(error)
+			}
+		}
+	}
+
+	/**
+	 * Open an interactive shell channel with a real pty — the transport the shell page's terminal mode runs on.
+	 *
+	 * The difference from [openStdioChannel] is the pty: the far side's login shell starts attached to a terminal, so
+	 * it prints a prompt, echoes what is typed back, and programs like `top` get the escape sequences they draw with.
+	 * stderr needs no second sink here — a pty merges both streams the way a physical terminal always did.
+	 *
+	 * The channel is handed back the moment it is open and lives until either side closes it; the session lock is not
+	 * held across that life, for the reason [openStdioChannel] documents. [cols] and [rows] are the starting window
+	 * size — grow or shrink it later with `ChannelShell.setPtySize`, which sends the window-change request the far
+	 * side's SIGWINCH handlers (`top`, `vim`, bash's own redraw) are waiting for.
+	 *
+	 * @return the connected channel, or the reason one could not be opened.
+	 */
+	fun openTerminalChannel(
+		context: Context,
+		connection: SshConnection,
+		cols: Int,
+		rows: Int,
+		onStdout: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
+		timeoutMs: Long = CONNECT_TIMEOUT_MS.toLong(),
+	): Pair<ChannelShell?, String?> {
+		if (!hasKey(context, connection) && ensureKey(context, connection) == null) {
+			return null to "this device could not create a key for ${describe(connection)}"
+		}
+		val slot = slots.getOrPut(connection.id) { Slot() }
+		synchronized(slot.lock) {
+			if (slot.session?.isConnected != true) {
+				val (opened, reason) = openOrReason(context, connection, slot, quick = false)
+				if (opened == null) {
+					return null to (reason ?: "could not reach ${describe(connection)}")
+				}
+			}
+			val session = slot.session ?: return null to "could not reach ${describe(connection)}"
+			return try {
+				val channel = session.openChannel("shell") as ChannelShell
+				channel.setPty(true)
+				// TERM is what makes the far side's ncurses believe it is talking to something it knows: xterm with
+				// the 256-colour palette is the dialect every modern program degrades from.
+				channel.setPtyType("xterm-256color", cols.coerceIn(2, 500), rows.coerceIn(2, 500), 0, 0)
+				channel.setOutputStream(pushSink(onStdout))
+				channel.connect(minOf(CONNECT_TIMEOUT_MS.toLong(), timeoutMs.coerceAtLeast(1_000L)).toInt())
+				channel to null
+			} catch (error: Exception) {
+				Log.w(TAG, "a shell channel to ${describe(connection)} failed: ${messageOf(error)}")
 				null to messageOf(error)
 			}
 		}
