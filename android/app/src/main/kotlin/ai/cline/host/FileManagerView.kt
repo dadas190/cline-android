@@ -80,50 +80,53 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 		}
 		addView(ledeView)
 
-		// The path bar: up, then the path itself. The path ellipsizes at its *start* because the interesting end of
-		// `/home/cline/projects/app/src` is the right of it.
-		val pathBar = LinearLayout(context).apply {
+		// The toolbar — one inline row: up, the path, then the folder's own controls. This was two stacked bars
+		// once, and the split read as unrelated chrome on a phone: the back button stranded above the path it
+		// belongs to, and the hidden-files checkbox floating wherever the leftover width happened to put it. One
+		// row, everything vertically centred, and the path is the only part that gives — it ellipsizes at its
+		// *start* because the interesting end of `/home/cline/projects/app/src` is the right of it.
+		val toolbar = LinearLayout(context).apply {
 			orientation = HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
 			layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
 				topMargin = ScreenUi.dp(context, 16)
 			}
 		}
-		upButton = ScreenUi.iconButton(context, R.drawable.ic_arrow_back, "Up one folder") { goToParent() }
-		pathBar.addView(upButton)
+		upButton = ScreenUi.iconButton(context, R.drawable.ic_arrow_back, "Up one folder", targetDp = 40) {
+			goToParent()
+		}
+		toolbar.addView(upButton)
 		pathView = TextView(context).apply {
 			setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
 			setTextColor(ScreenUi.MUTED)
-			maxLines = 2
+			maxLines = 1
 			ellipsize = android.text.TextUtils.TruncateAt.START
 			layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-				marginStart = ScreenUi.dp(context, 10)
+				marginStart = ScreenUi.dp(context, 8)
+				marginEnd = ScreenUi.dp(context, 4)
 			}
 		}
-		pathBar.addView(pathView)
-		addView(pathBar)
-
-		// The actions: new folder, reload, and the hidden-files switch that stays a switch — a toggle the user sets
-		// once per session reads worse than the checkbox they can see the state of.
-		val actions = LinearLayout(context).apply {
-			orientation = HORIZONTAL
-			gravity = Gravity.CENTER_VERTICAL
-			layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-				topMargin = ScreenUi.dp(context, 6)
-			}
-		}
-		actions.addView(ScreenUi.iconButton(context, R.drawable.ic_add, "New folder") { promptForNewFolder() })
-		actions.addView(
-			ScreenUi.iconButton(context, R.drawable.ic_refresh, "Reload this folder") { load(currentPath) },
+		toolbar.addView(pathView)
+		toolbar.addView(
+			ScreenUi.iconButton(context, R.drawable.ic_add, "New folder", targetDp = 40) { promptForNewFolder() },
 		)
+		toolbar.addView(
+			ScreenUi.iconButton(context, R.drawable.ic_refresh, "Reload this folder", targetDp = 40) {
+				load(currentPath)
+			},
+		)
+
+		// The hidden-files switch stays a checkbox — a toggle the user sets once per session reads worse than the
+		// checkbox they can see the state of — but it wraps to its content now, so it sits hard against the right
+		// edge of the row instead of drifting into the middle of it.
 		hiddenToggle = CheckBox(context).apply {
 			text = "Hidden"
-			textSize = 13f
+			textSize = 12.5f
 			setTextColor(ScreenUi.MUTED)
 			buttonTintList = android.content.res.ColorStateList.valueOf(ScreenUi.LINK)
 			isSingleLine = true
-			layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-			gravity = Gravity.END
+			layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+				marginStart = ScreenUi.dp(context, 2)
 			}
 			setOnCheckedChangeListener { _, checked ->
 				if (checked != showHidden) {
@@ -132,8 +135,8 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 				}
 			}
 		}
-		actions.addView(hiddenToggle)
-		addView(actions)
+		toolbar.addView(hiddenToggle)
+		addView(toolbar)
 
 		statusView = ScreenUi.body(context, "").apply {
 			setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
