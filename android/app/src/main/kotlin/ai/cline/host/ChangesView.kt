@@ -991,6 +991,11 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	 * The diff as one monospace block on the viewer's code surface, each line tinted by what it is: added green,
 	 * removed red, hunk headers link-blue, git's own scaffolding grey. Context lines take the view's soft default —
 	 * the colour that carries no meaning is the one left alone.
+	 *
+	 * The text goes into the builder whole and [diffSpans]' ranges go on after it — the ranges are offsets
+	 * into the text, and they only mean anything once the builder holds the same characters. A range set
+	 * before its characters are appended is a range beyond the builder's current length, which is how the
+	 * first coloured line of a patch once took the app down.
 	 */
 	private fun diffTextView(text: String): TextView {
 		val view =
@@ -1010,41 +1015,21 @@ class ChangesView(context: Context) : LinearLayout(context) {
 						topMargin = ScreenUi.dp(context, 2)
 					}
 			}
-		val span = android.text.SpannableStringBuilder()
-		var offset = 0
-		for (line in text.lines()) {
-			val end = (offset + line.length).coerceAtMost(text.length)
+		val span = android.text.SpannableStringBuilder(text)
+		for (range in diffSpans(text)) {
 			val color =
-				when {
-					line.startsWith("+++") ||
-						line.startsWith("---") ||
-						line.startsWith("diff --git") ||
-						line.startsWith("index ") ||
-						line.startsWith("new file") ||
-						line.startsWith("deleted file") ||
-						line.startsWith("Binary files") ||
-						line.startsWith("similarity ") ||
-						line.startsWith("rename ") ->
-						ScreenUi.MUTED
-					line.startsWith("@@") -> ScreenUi.LINK
-					line.startsWith("+") -> ScreenUi.OK
-					line.startsWith("-") -> ScreenUi.ERROR
-					else -> null
+				when (range.kind) {
+					DiffLineKind.META -> ScreenUi.MUTED
+					DiffLineKind.HUNK -> ScreenUi.LINK
+					DiffLineKind.ADD -> ScreenUi.OK
+					DiffLineKind.DELETE -> ScreenUi.ERROR
 				}
-			if (color != null && end > offset) {
-				span.setSpan(
-					android.text.style.ForegroundColorSpan(color),
-					offset,
-					end,
-					android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-				)
-			}
-			span.append(line)
-			offset = end
-			if (offset < text.length) {
-				span.append("\n")
-				offset++
-			}
+			span.setSpan(
+				android.text.style.ForegroundColorSpan(color),
+				range.start,
+				range.end,
+				android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+			)
 		}
 		view.text = span
 		return view
@@ -1078,4 +1063,68 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		 */
 		private const val CHANGES_TIMEOUT_MS = 60_000L
 	}
+}
+
+/** What a diff's line is — the viewer colours it by this; the colours themselves stay on the Android side. */
+internal enum class DiffLineKind {
+	/** Git's own scaffolding: `diff --git`, `index`, `---`/`+++` file headers, rename and binary notes. */
+	META,
+
+	/** A `@@` hunk header. */
+	HUNK,
+
+	/** An added line. */
+	ADD,
+
+	/** A removed line. */
+	DELETE,
+}
+
+/** A coloured range of a diff's text: [start, end) over the text's own characters, never spanning a newline. */
+internal data class DiffSpan(val start: Int, val end: Int, val kind: DiffLineKind)
+
+/**
+ * The coloured ranges of a diff's text: added lines green, removed red, hunk headers link-blue, git's own
+ * scaffolding grey — context lines carry no colour, because the colour that carries no meaning is the one left
+ * alone. Pure and Android-free so the ranges can be tested without a screen: the commit page's diff block
+ * appends the text whole and sets these ranges on it, and that order is the contract. The ranges are offsets
+ * into `text`; a range set before the builder holds its characters is a range beyond the builder's length,
+ * which is an [IndexOutOfBoundsException] rather than a colour — the way the first coloured line of a patch
+ * (the `diff --git` header) once took a commit page down.
+ *
+ * Ranges cover a line's characters and never its newline. The `when` order matters: `+++` and `---` file
+ * headers must be read as scaffolding before `+` and `-` get their turn, or every new file's header would be
+ * coloured as an addition.
+ */
+internal fun diffSpans(text: String): List<DiffSpan> {
+	val spans = mutableListOf<DiffSpan>()
+	var offset = 0
+	for (line in text.lines()) {
+		val end = (offset + line.length).coerceAtMost(text.length)
+		val kind =
+			when {
+				line.startsWith("+++") ||
+					line.startsWith("---") ||
+					line.startsWith("diff --git") ||
+					line.startsWith("index ") ||
+					line.startsWith("new file") ||
+					line.startsWith("deleted file") ||
+					line.startsWith("Binary files") ||
+					line.startsWith("similarity ") ||
+					line.startsWith("rename ") ->
+					DiffLineKind.META
+				line.startsWith("@@") -> DiffLineKind.HUNK
+				line.startsWith("+") -> DiffLineKind.ADD
+				line.startsWith("-") -> DiffLineKind.DELETE
+				else -> null
+			}
+		if (kind != null && end > offset) {
+			spans += DiffSpan(offset, end, kind)
+		}
+		offset = end
+		if (offset < text.length) {
+			offset++ // step over the newline that separates this line from the next
+		}
+	}
+	return spans
 }
