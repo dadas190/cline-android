@@ -958,6 +958,23 @@ This file is the secret sauce for working effectively in this codebase. It captu
   an `awaiting_approval`/`awaiting_followup` phase with it), and sessions outlive turns, so `startTask` stops the previous
   session (unsubscribed first, because `stop` emits `ended` and its refresh would republish the old transcript).
 - **`core.start()` resolves only when the *first* turn ends**, so any id the caller stores from that promise lags reality
+- **The phone's session listing comes from SQLite, not `sessions.index.json`.** The runtime's store is
+  `CoreSessionService(SqliteSessionStore)` → `<CLINE_DIR>/data/db/sessions.db`; the file-based `FileSessionService`
+  (the one that reads `sessions.index.json`) is a fallback that only engages when SQLite init throws
+  (`host.ts`'s `createLocalBackend`). A remote-session import (`agent/remote-sessions.ts`) therefore writes **files only** —
+  manifest + messages under `<CLINE_DIR>/data/sessions/<id>/` — and no index row: on a SQLite-backed phone the row is an
+  orphan, and on a fallback host it would be a phantom phone task. The copy is a **working copy**: `continueStoredSession`
+  is disk-based (`core.readMessages(id)` + a resume start naming the id), so it works for a session the runtime has never
+  seen, and running a turn in it makes the runtime persist a store row of its own. Two rules follow, both pinned in
+  `history-service.ts`: **target-wins dedup** (`records()` — a session the target still holds renders from the target's
+  record even when the phone has one of its own, which keeps the badge true and every open re-fetching instead of freezing
+  at the phone's copy after the first turn), and **disconnect semantics** (`list()` answers `null` for an unreachable
+  target — distinct from an empty listing — and the history evicts its cached listing on `null`, so the target's rows leave
+  the history instead of surviving the 15 s TTL). A failed mirror-back marks the session (`hasUnmirroredChanges`) and an
+  open serves the local copy — the only holder of that turn — until a later turn's mirror gets through. Verified end to end
+  on emulator-5554: badged row and re-fetch on open; profile repointed at a dead port, the row leaves the history while the
+  phone's own sessions stay; restored, it returns.
+- **`core.start()` resolves only when the *first* turn ends**, so any id the caller stores from that promise lags reality
   by a whole reply. Adopt it from the first session event and expose it (`AgentClient.currentSessionId()`); route
   `askResponse`/`cancelTask`/`clearTask` through that, or every mid-turn approval reply fails with "no active session".
 - **A rejected RPC is invisible.** The webview swallows `askResponse` rejections (unhandled promise rejection in the page,
