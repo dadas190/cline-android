@@ -882,6 +882,16 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			inbound(raw);
 		},
 		resyncState: () => {
+			// The store is a cache of the runtime's session file, and a turn that settled while the page
+			// was hidden can leave the cache behind (the phone logcat of 2026-12-17 00:40: the store's
+			// whole transcript ended at the compaction divider while the session file held the reply).
+			// Reseed first, resync after: when the two differ, the reseed's own publish lands after this
+			// resync and supersedes it, which is what makes the screen converge on resume the way
+			// reopening a task does — without the user reopening anything. Gated inside (live turn, no
+			// open session, or a store that already matches the session file publish nothing).
+			void host.bridge.history
+				.reseedOpenTranscriptIfStale()
+				.catch((error) => log("warn", `[history] the resume reseed failed: ${String(error)}`));
 			// The store re-emits to every live subscriber; the frames leave through the same bridge
 			// path a patch would take, so ordering against in-flight frames is the normal one.
 			host.bridge.store.resyncFullTranscript();

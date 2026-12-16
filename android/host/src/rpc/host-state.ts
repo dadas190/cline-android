@@ -517,13 +517,11 @@ export class HostStateStore {
 	 *
 	 * The repair frame consumes a fresh `stateVersion` on the way out. The page's reducer ignores a
 	 * snapshot at or below the version it has already applied (`applyStateSnapshot`'s gate), and a
-	 * resume replays the queued frames *before* asking for this — leaving the page at the store's
-	 * current version. A resync emitted at that same version is ignored exactly when the repair is
-	 * needed: the turn went quiet while the page was hidden, so no newer patch exists to outvote it,
-	 * and rows whose last change rode an evicted frame stay missing for good (tool-call rows ship
-	 * once and change rarely — the visible casualty). `stateVersion` is a fence token and nothing
-	 * else — the reducer gate and the replica copy are its only consumers — so consuming a number
-	 * here is safe, and the next `patch` continues from it, keeping versions monotonic.
+	 * resume emits this **before** replaying the queued frames — so every replayed frame is older
+	 * than what the repair just applied and the gates short-circuit them to the identical state
+	 * object (zero re-renders) instead of outvoting the repair. Consuming a number here is safe, and
+	 * the next `patch` continues from it, keeping versions monotonic, because `stateVersion` is a
+	 * fence token and nothing else — the reducer gate and the replica copy are its only consumers.
 	 */
 	resyncFullTranscript(): void {
 		if (this.emitters.size === 0) {

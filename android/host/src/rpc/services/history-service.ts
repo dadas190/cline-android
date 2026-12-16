@@ -12,6 +12,7 @@ import { join } from "node:path";
 
 import type { AgentClient } from "../../agent/agent-client";
 import type { AskCoordinator } from "../../agent/approvals";
+import type { HostClineMessage } from "../../agent/display-mapping";
 import {
 	buildExportDocument,
 	defaultClineDir,
@@ -37,6 +38,20 @@ import type { UiEventBus } from "../ui-events";
  * has to be wide enough to filter down afterwards. 500 metadata records is a fraction of a megabyte.
  */
 const HISTORY_WINDOW = 500;
+
+/**
+ * A transcript row's identity as the resume reseed compares it: `ts` plus the say/ask a reader would
+ * recognize, with the display-side completion retag folded onto its underlying `text`. The store holds
+ * the retagged row while a fresh read of the session file promotes the tail at publish time, so
+ * comparing the raw `say` would call a healthy resume stale over a row that never changed.
+ */
+const comparableTail = (row: Record<string, unknown> | undefined): string | undefined => {
+	if (!row) {
+		return undefined;
+	}
+	const say = row.say === "completion_result" || row.say === "plan_completion_result" ? "text" : row.say;
+	return `${String(row.ts)}|${String(say)}|${String(row.ask)}`;
+};
 
 /**
  * How long a remote listing is reused. Listing costs two execs on the execution target and the history
@@ -243,11 +258,17 @@ export class HistoryService {
 		if (record?.metadata?.executionTarget === "remote") {
 			const remoteSessions = this.deps.remoteSessions?.();
 			if (remoteSessions?.hasUnmirroredChanges(id)) {
-				// The local copy holds state the target never received — a mirror that failed while the
-				// target was unreachable, most likely. It is the only holder of that work, so the open
-				// serves it instead of overwriting it with the target's older state. A later settled
-				// turn's mirror clears the mark; the next open then re-fetches as usual.
+				// The local copy holds state the target never confirmed receiving — a mirror that
+				// failed while the target was unreachable, a session that changed mid-mirror, or a
+				// verdict the phone only just derived after an app kill (the mark is on disk, so it
+				// survived). It is the only holder of that work, so the open serves it instead of
+				// overwriting it with the target's older state — and the push that did not get
+				// through is retried here, so the target catches up even if no further turn is ever
+				// settled on this phone. The retry only writes to the target; it never re-fetches.
 				this.deps.log?.(`showTaskWithId: serving the local copy of ${id}; its mirror to the execution target is pending`);
+				void remoteSessions
+					.syncAfterTurn(id)
+					.catch((error) => this.deps.log?.(`retrying the mirror of ${id} failed: ${String(error)}`));
 			} else {
 				// A remote row is fetched every time it is opened: the target's copy is the fresher
 				// one, and the working copy under the phone's store is overwritten without ceremony —
@@ -284,6 +305,54 @@ export class HistoryService {
 		this.deps.onOpenStoredSession?.(id);
 
 		return record ? taskItemFromRecord(record) : { id };
+	}
+
+	/**
+	 * Resume repair: the runtime's session file is the source of truth for the open conversation and the
+	 * store is a cache of it, and a turn that settled while the page was hidden can leave the cache
+	 * behind — the phone logcat of 2026-12-17 00:40 shows the store's whole transcript ending at the
+	 * compaction divider while the session file held the reply, and the page-repair check (which compares
+	 * the page against the store) then called the page current over a stale screen until the user
+	 * reopened the task. Reopening works because it reseeds from the session file
+	 * ([HistoryService.showTaskWithId]); this is the same reseed on resume, so the screen converges
+	 * without the user having to know anything happened.
+	 *
+	 * Gated so it can never fight a live turn or a healthy cache: `streaming` keeps its store (the
+	 * session file is persisted per message and legitimately lags mid-turn), no agent or no open session
+	 * means nothing to reseed from, and a store that already matches the runtime (same length, same tail
+	 * row) is left alone — the common resume then publishes nothing and renders nothing.
+	 */
+	async reseedOpenTranscriptIfStale(): Promise<boolean> {
+		const sessionId = this.deps.currentSessionId?.() ?? null;
+		if (!sessionId) {
+			return false;
+		}
+		if (this.deps.tracker.current() === "streaming") {
+			return false;
+		}
+		const agent = this.deps.getAgent();
+		if (!agent?.readSessionTranscript) {
+			return false;
+		}
+		let rows: readonly HostClineMessage[];
+		try {
+			rows = await agent.readSessionTranscript(sessionId);
+		} catch (error) {
+			this.deps.log?.(`[history] the resume reseed could not read session ${sessionId}: ${String(error)}`);
+			return false;
+		}
+		const storeRows = (this.deps.store.get().clineMessages ?? []) as Array<Record<string, unknown>>;
+		const storeTail = comparableTail(storeRows[storeRows.length - 1]);
+		const runtimeTail = comparableTail(rows[rows.length - 1] as unknown as Record<string, unknown> | undefined);
+		const matches = storeRows.length === rows.length && storeTail !== undefined && storeTail === runtimeTail;
+		if (matches) {
+			return false;
+		}
+		this.deps.store.beginTranscript({ clineMessages: [...rows], queuedPrompts: [] });
+		this.deps.log?.(
+			`[history] reseeded the open transcript from the runtime: the store held ${storeRows.length} rows, the session holds ${rows.length}`,
+		);
+		return true;
 	}
 
 	async deleteTasksWithIds(request: { value?: string[] }): Promise<Record<string, never>> {

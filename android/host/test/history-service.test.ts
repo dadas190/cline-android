@@ -557,6 +557,26 @@ describe("remote sessions in history", () => {
 		expect(rows().map((row) => row.text)).toEqual(["the turn the target never got"]);
 	});
 
+	it("retries the pending mirror when the local copy is served, so the target catches up without another settled turn", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		const { bridge, agent, rows } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [record("remote-1", { prompt: "phone copy" })];
+		agent.transcripts.set(
+			"remote-1",
+			[{ ts: 5, type: "say", say: "task", text: "the turn the target never got", partial: false }],
+		);
+		remote.bridge.hasUnmirroredChanges = () => true;
+
+		await bridge.history.showTaskWithId({ value: "remote-1" });
+
+		// The push that failed at settle time is retried on open, so the target catches up even if no
+		// further turn is ever settled on this phone — while the open itself still serves the phone's
+		// copy (the retry only writes to the target; it never re-fetches).
+		expect(remote.calls.imported).toEqual([]);
+		expect(remote.calls.synced).toEqual(["remote-1"]);
+		expect(rows().map((row) => row.text)).toEqual(["the turn the target never got"]);
+	});
+
 	it("drops the target's rows the moment the target stops answering", async () => {
 		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
 		let reachable = true;
@@ -634,3 +654,60 @@ describe("remote sessions in history", () => {
 	});
 });
 
+describe("the resume reseed of an open transcript", () => {
+	const row = (ts: number, text: string, overrides: Partial<HostClineMessage> = {}): HostClineMessage => ({
+		ts,
+		type: "say",
+		say: "text",
+		text,
+		...overrides,
+	});
+
+	it("reseeds a store the runtime left behind", async () => {
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [
+			row(1, "first"),
+			row(2, "the reply the store never got", { say: "completion_result" }),
+		]);
+		bridge.store.beginTranscript({ clineMessages: [row(1, "first")] });
+		const epochBefore = bridge.store.get().epoch;
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(true);
+
+		expect(rows().map((candidate) => candidate.text)).toEqual(["first", "the reply the store never got"]);
+		expect(Number(bridge.store.get().epoch)).toBeGreaterThan(Number(epochBefore));
+	});
+
+	it("leaves a live turn's store alone", async () => {
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(1, "first"), row(2, "mid-turn reply")]);
+		bridge.store.beginTranscript({ clineMessages: [row(1, "first")] });
+		bridge.tracker.plan("streaming");
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows()).toHaveLength(1);
+	});
+
+	it("publishes nothing when the store already holds the runtime's rows", async () => {
+		const { bridge, agent, rows } = setup();
+		const transcript = [row(1, "first"), row(2, "second")];
+		agent.transcripts.set("sess-current", transcript);
+		bridge.store.beginTranscript({ clineMessages: transcript.map((candidate) => ({ ...candidate })) });
+		const epochBefore = bridge.store.get().epoch;
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows()).toHaveLength(2);
+		expect(Number(bridge.store.get().epoch)).toBe(Number(epochBefore));
+	});
+
+	it("treats the store's completion retag as the runtime's plain tail", async () => {
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(1, "first"), row(2, "the final answer")]);
+		bridge.store.beginTranscript({
+			clineMessages: [row(1, "first"), row(2, "the final answer", { say: "completion_result" })],
+		});
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows()).toHaveLength(2);
+	});
+});
