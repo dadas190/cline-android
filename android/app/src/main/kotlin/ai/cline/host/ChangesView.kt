@@ -68,6 +68,9 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	/** True while one commit's detail is being fetched, so taps and refresh wait their turn. */
 	private var detailLoading = false
 
+	/** True while a commit's own page is on screen, so a refresh-on-arrival leaves the reader alone. */
+	private var showingCommitDetail = false
+
 	/** Whether the branch list is opened under the checked-out branch’s row. */
 	private var branchesExpanded = false
 
@@ -80,6 +83,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	private lateinit var ledeView: TextView
 	private lateinit var summaryView: TextView
 	private lateinit var statusView: TextView
+	private lateinit var branchChipView: TextView
 	private lateinit var refreshButton: ImageView
 	private lateinit var listContainer: LinearLayout
 
@@ -96,26 +100,42 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	}
 
 	private fun buildHeader(context: Context) {
-		addView(ScreenUi.heading(context, "Changes"))
-		ledeView =
-			ScreenUi.lede(context, "The repository's changes, commits, and branches — tap anything to open it.")
-		addView(ledeView)
-
-		val actions = LinearLayout(context).apply {
+		// The heading row carries the page's status line beside its title: the checked-out branch (filled by the
+		// answer, hidden until there is one) and the refresh control. They used to sit apart — the branch down in
+		// the list's own section, the refresh on a row of its own under the lede — which left the header saying
+		// nothing about *which* repository state is on screen and pushed the one action worth a glance into the
+		// middle of the page.
+		val header = LinearLayout(context).apply {
 			orientation = HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
-			layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-				topMargin = ScreenUi.dp(context, 10)
+			layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+		}
+		header.addView(ScreenUi.heading(context, "Changes"))
+		branchChipView = TextView(context).apply {
+			setTextColor(ScreenUi.MUTED)
+			setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+			maxLines = 1
+			ellipsize = android.text.TextUtils.TruncateAt.END
+			visibility = View.GONE
+			// Weighted, so a long branch name gives way to the refresh button instead of pushing it off screen;
+			// the chip's text sits right after the heading it qualifies.
+			layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+				marginStart = ScreenUi.dp(context, 10)
 			}
 		}
+		header.addView(branchChipView)
 		refreshButton =
 			ScreenUi.iconButton(context, R.drawable.ic_refresh, "Check for changes again") {
 				if (!loading && !detailLoading) {
 					load()
 				}
 			}
-		actions.addView(refreshButton)
-		addView(actions)
+		header.addView(refreshButton)
+		addView(header)
+
+		ledeView =
+			ScreenUi.lede(context, "The repository's changes, commits, and branches — tap anything to open it.")
+		addView(ledeView)
 
 		summaryView = ScreenUi.body(context, "").apply {
 			setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -161,6 +181,8 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		branchesExpanded = false
 		branchQuery = ""
 		branchListHost = null
+		branchChipView.visibility = View.GONE
+		showingCommitDetail = false
 		if (target == null || profile == null) {
 			currentPathReset()
 			ledeView.text = "No workspace is connected right now."
@@ -181,6 +203,25 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		load()
 	}
 
+	/**
+	 * The page became visible — a swipe landed on it. The list asks the target again, so what is on screen is the
+	 * repository's truth and not a memory of the last visit: the edit, the commit, and the pull all happen on the
+	 * far side, and this page has no way to hear about them while it is not being looked at.
+	 *
+	 * Two refusals, both about not moving the page under someone: a load already in flight (the answer coming back
+	 * *is* the refresh) and a commit being read — the detail page stays until the user backs out of it, and the
+	 * next arrival refreshes then.
+	 */
+	fun onPageVisible() {
+		if (commands == null || target == null) {
+			return
+		}
+		if (loading || detailLoading || showingCommitDetail) {
+			return
+		}
+		load()
+	}
+
 	private fun currentPathReset() {
 		root = "/"
 		summaryView.visibility = View.GONE
@@ -194,6 +235,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 			return
 		}
 		loading = true
+		showingCommitDetail = false
 		generation++
 		val myGeneration = generation
 		ScreenUi.setEnabled(refreshButton, false)
@@ -285,6 +327,15 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		// the history below, so neither needs the screen’s first third.
 		listContainer.addView(sectionHeader("Branches"))
 		val headBranch = outcome.branch
+		// The heading's branch chip rides the same answer: the checked-out branch is the page's status line now.
+		// A repository with no answer for it (no commits yet, git silent) hides the chip rather than showing an
+		// empty one.
+		if (headBranch.isNullOrEmpty()) {
+			branchChipView.visibility = View.GONE
+		} else {
+			branchChipView.visibility = View.VISIBLE
+			branchChipView.text = if (headBranch == "HEAD") "(detached)" else headBranch
+		}
 		when {
 			outcome.noCommits ->
 				listContainer.addView(noteBody("No commits yet — the first commit will create the branch."))
@@ -355,6 +406,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		repoRoot = null
 		lastRepo = null
 		summaryView.visibility = View.GONE
+		branchChipView.visibility = View.GONE
 		setStatus("This workspace is not a git repository.", ScreenUi.ERROR)
 		note(
 			"The Changes page is git-only now — it needs a repository to have anything to say. Run git init on the " +
@@ -603,7 +655,9 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		)
 		row.addView(
 			TextView(context).apply {
-				text = "${commit.author} · ${relativeTime(commit.atSeconds)} · ${commit.shortSha}"
+				// The tip's hash stays out of the list: a row owes "who, when, what", and the hash is only
+				// readable where it can be acted on — the commit's own page, and the branch rows that name a tip.
+				text = "${commit.author} · ${relativeTime(commit.atSeconds)}"
 				setTextColor(ScreenUi.MUTED)
 				setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
 				maxLines = 1
@@ -835,6 +889,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 
 	/** The commit's whole page: back link, the message and its who/when, the files it touched, then the patch. */
 	private fun showCommitDetail(detail: ChangesCommands.CommitDetail) {
+		showingCommitDetail = true
 		summaryView.visibility = View.GONE
 		listContainer.removeAllViews()
 		listContainer.addView(ScreenUi.headerAction(context, "← Changes") { showMain() })
@@ -900,6 +955,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 
 	/** Back from a commit to the list it came from — the answer is still in hand, so no round trip. */
 	private fun showMain() {
+		showingCommitDetail = false
 		val cached = lastRepo
 		if (cached == null) {
 			load()

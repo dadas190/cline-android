@@ -1166,6 +1166,13 @@ class MainActivity : AppCompatActivity() {
 		pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
 			override fun onPageSelected(position: Int) {
 				updatePageDots(position)
+				// The changes page asks the repository again on arrival: the list on screen may predate the
+				// edit, the commit, or the pull that happened since the last visit, and the page has no other
+				// way to hear about them. What it does about that is ChangesView's call — a commit being read
+				// is left alone, and a load already in flight is not restarted.
+				if (position == PAGE_CHANGES) {
+					changesView?.onPageVisible()
+				}
 				// The shell's keyboard belongs to the shell; carrying it onto another page would cover whatever
 				// the user swiped to. Every other page raises its own input on demand.
 				if (position != PAGE_SHELL) {
