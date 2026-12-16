@@ -13,6 +13,7 @@ import android.view.ViewParent
 import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.TextPaint
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
@@ -149,6 +150,38 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private val tabRow = LinearLayout(context)
 	private val terminalHost = FrameLayout(context)
 
+	/** The page title — one of the two lines the terminal mode retires: the grid is the page, and the
+	 *  toolbar below says everything the title and the lede used to stack. */
+	private val headingView = ScreenUi.heading(context, "Shell")
+
+	/** Where you are, pinned to the toolbar's right end: user@host:port, small and muted, ellipsized only
+	 *  when the host itself is longer than the strip allows. The thing you never want to scroll out of
+	 *  sight does not scroll — the tabs give it room by giving up their own. */
+	private val connLabel = TextView(context).apply {
+		setTextColor(ScreenUi.MUTED)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+		maxLines = 1
+		ellipsize = TextUtils.TruncateAt.END
+		gravity = Gravity.END
+		isFocusable = false
+		maxWidth = ScreenUi.dp(context, 168)
+		setPadding(ScreenUi.dp(context, 10), 0, 0, 0)
+	}
+
+	/** The page's whole top chrome in one row: the scrollable tabs on the left, where-you-are pinned right.
+	 *  Terminal mode shows this and hides the title and the lede; the command mode keeps its title and
+	 *  never shows the toolbar — there are no shells there to tab between. */
+	private val toolbarRow = LinearLayout(context).apply {
+		orientation = HORIZONTAL
+		gravity = Gravity.CENTER_VERTICAL
+		isVisible = false
+		addView(
+			tabScrollView,
+			LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+		)
+		addView(connLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+	}
+
 	/** Guards the TextWatcher against its own clearing: feeding a keystroke to the pty must not re-enter as text. */
 	private var suppressingTextWatcher = false
 
@@ -197,7 +230,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 			ScreenUi.dp(context, 10),
 		)
 
-		addView(ScreenUi.heading(context, "Shell"))
+		addView(headingView)
 		addView(ledeView)
 		addView(statusView)
 		addView(
@@ -237,7 +270,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 			),
 		)
 		addView(
-			tabScrollView,
+			toolbarRow,
 			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
 				topMargin = ScreenUi.dp(context, 8)
 			},
@@ -409,12 +442,15 @@ class ShellView(context: Context) : LinearLayout(context) {
 		val connection = (target as? WorkspaceTarget.Connection)?.connection
 		if (target != null && profile != null && connection != null) {
 			// The SSH workspace arms the terminal page — and waits. The shell opens when the user says so.
-			armTerminalMode(profile, connection, target)
+			armTerminalMode(connection, target)
 			return
 		}
 		// Back to the one-shot line — the same page for the transports that cannot carry a pty.
 		terminalMode = false
 		applyTerminalInputAnchor(false)
+		headingView.isVisible = true
+		ledeView.isVisible = true
+		toolbarRow.isVisible = false
 		terminalHost.isVisible = false
 		connectButton.isVisible = false
 		tabScrollView.isVisible = false
@@ -452,13 +488,19 @@ class ShellView(context: Context) : LinearLayout(context) {
 	 * with every connection churn the agent causes. The Connect button is the difference between a shell the
 	 * user opened and a shell that opened itself.
 	 */
-	private fun armTerminalMode(profile: WorkspaceProfile, connection: SshConnection, target: WorkspaceTarget) {
+	private fun armTerminalMode(connection: SshConnection, target: WorkspaceTarget) {
 		terminalMode = true
 		terminalConnection = connection
 		applyTerminalInputAnchor()
+		// The whole top of the page in one row: the title and the lede that used to stack above the tabs
+		// are retired here — the grid is the page — and where-you-are moves to the toolbar's right end,
+		// pinned so it can never be scrolled away from the tabs it belongs to.
+		headingView.isVisible = false
+		ledeView.isVisible = false
+		toolbarRow.isVisible = true
+		connLabel.text = TargetCommands.label(target)
 		outputScroll.isVisible = false
 		terminalHost.isVisible = false
-		ledeView.text = "${profile.name} · ${TargetCommands.label(target)}"
 		enterConnectState()
 	}
 
