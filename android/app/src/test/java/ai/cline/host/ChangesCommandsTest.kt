@@ -22,8 +22,6 @@ class ChangesCommandsTest {
 
 	private fun status(path: String, letters: String) = "${ChangesCommands.STATUS_PREFIX}\t$letters $path"
 
-	private fun recent(path: String) = "${ChangesCommands.RECENT_PREFIX}\t$path"
-
 	@Test
 	fun theScriptQuotesTheRootOnceAndStaysPosix() {
 		val script = ChangesCommands.changesScript(termux, "/home/cline/project")
@@ -50,13 +48,29 @@ class ChangesCommandsTest {
 	}
 
 	@Test
-	fun theFallbackBranchLooksBackAWeekAndSkipsGitInternals() {
+	fun theNoGitBranchSaysSoAndNothingElse() {
 		val script = ChangesCommands.changesScript(termux, "/srv")
-		val minutes = ChangesCommands.RECENT_WINDOW_DAYS * 24 * 60
-		assertTrue(script.contains("-mmin -$minutes"))
-		assertTrue(script.contains("! -path \"\$p/.git/*\""))
-		// The cap travels in the script, so a huge tree cannot clip the transport's output ceiling.
-		assertTrue(script.contains("head -n ${ChangesCommands.RECENT_LIMIT}"))
+		// Git-only: the fallback walk is gone — a non-repository gets the marker and an early exit, and the script
+		// no longer mentions find at all.
+		assertTrue(script.contains("printf '%s\\n' ${ChangesCommands.NOGIT}"))
+		assertFalse("the find fallback is gone", script.contains("find "))
+		assertFalse(script.contains("-mmin"))
+		// The history half: the checked-out branch, every ref, and a capped log — with tformat, so the far side's
+		// read loop cannot drop the newest commit of the answer.
+		assertTrue(script.contains("git rev-parse --abbrev-ref HEAD"))
+		assertTrue(script.contains("git branch -a --format="))
+		assertTrue(script.contains("git log -n ${ChangesCommands.MAX_COMMITS}"))
+		assertTrue(script.contains("--pretty=tformat:"))
+	}
+
+	@Test
+	fun aBranchRefNarrowsTheLogAndStaysQuoted() {
+		val plain = ChangesCommands.changesScript(termux, "/srv")
+		assertFalse(plain.contains("origin/main"))
+		val filtered = ChangesCommands.changesScript(termux, "/srv", "origin/main")
+		assertTrue(filtered.contains("git log -n ${ChangesCommands.MAX_COMMITS} 'origin/main'"))
+		val nasty = ChangesCommands.changesScript(termux, "/srv", "it's")
+		assertTrue("the ref is escaped, not swallowed: $nasty", nasty.contains("'it'\\''s'"))
 	}
 
 	@Test
@@ -171,15 +185,9 @@ class ChangesCommandsTest {
 	}
 
 	@Test
-	fun aFolderWithoutGitAnswersTheRecentFallback() {
-		val stdout =
-			listOf(
-				ChangesCommands.NOGIT,
-				recent("/srv/notes.md"),
-				recent("/srv/todo.txt"),
-			).joinToString("\n")
-		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.NoRepo
-		assertEquals(listOf("/srv/notes.md", "/srv/todo.txt"), outcome.recent)
+	fun aFolderWithoutGitIsTheWholeNoRepoAnswer() {
+		// Git-only: the warning is the whole answer — no recent-files list rides along any more.
+		assertEquals(ChangesCommands.Outcome.NoRepo, ChangesCommands.parse("${ChangesCommands.NOGIT}\n"))
 	}
 
 	@Test
@@ -365,5 +373,250 @@ class ChangesCommandsTest {
 		assertTrue(script.contains("cd '/srv/project'"))
 		assertTrue("the path is escaped, not swallowed: $script", script.contains("-- 'src/it'\\''s.kt'"))
 		assertTrue(script.contains("diff -U0 HEAD"))
+	}
+
+	@Test
+	fun theHistoryHalfOfARepoAnswerCarriesBranchLogAndCommits() {
+		val stdout =
+			listOf(
+				"${ChangesCommands.TOP_PREFIX}\t/srv/project",
+				"${ChangesCommands.BRANCH_PREFIX}\tmain\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\tmain\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\torigin/main\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\torigin/HEAD\tabc1234",
+				"${ChangesCommands.LOG_PREFIX}\t${"d".repeat(40)}\td123456\t1765890000\tfix: the widget\tDana",
+				"${ChangesCommands.LOG_PREFIX}\t${"e".repeat(40)}\te123456\t1765893600\tfeat: the gadget\tDana",
+			).joinToString("\n")
+		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
+		assertEquals("main", outcome.branch)
+		assertEquals("abc1234", outcome.headShortSha)
+		assertEquals(3, outcome.branches.size)
+		assertEquals("origin/HEAD", outcome.branches[2].name)
+		assertEquals(2, outcome.commits.size)
+		assertEquals("fix: the widget", outcome.commits[0].subject)
+		assertEquals("Dana", outcome.commits[0].author)
+		assertEquals(1765890000L, outcome.commits[0].atSeconds)
+		// The working-tree half still reads the same when a history answer carries no count rows.
+		assertTrue(outcome.files.isEmpty())
+		assertFalse(outcome.noCommits)
+	}
+
+	@Test
+	fun aMisconfiguredAuthorWithTabsComesBackWhole() {
+		val stdout =
+			listOf(
+				"${ChangesCommands.TOP_PREFIX}\t/srv",
+				// A subject can never hold a tab, so everything after it belongs to the author — tabs included.
+				"${ChangesCommands.LOG_PREFIX}\t${"f".repeat(40)}\tf123456\t1765890000\tweird\tDana\tTabbed",
+			).joinToString("\n")
+		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
+		val commit = outcome.commits.single()
+		assertEquals("weird", commit.subject)
+		assertEquals("Dana\tTabbed", commit.author)
+	}
+
+	@Test
+	fun malformedLogRowsAreDropped() {
+		val stdout =
+			listOf(
+				"${ChangesCommands.TOP_PREFIX}\t/srv",
+				"${ChangesCommands.LOG_PREFIX}\tshort-only",
+				"${ChangesCommands.LOG_PREFIX}\t${"a".repeat(40)}\ta\tnotanumber\tsubject",
+				"${ChangesCommands.LOG_PREFIX}\t${"b".repeat(40)}\tb\t1765890000\tgood subject",
+			).joinToString("\n")
+		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
+		assertEquals(1, outcome.commits.size)
+		assertEquals("good subject", outcome.commits.single().subject)
+	}
+
+	@Test
+	fun aRepoWithNoCommitsStillCarriesTheHistoryShape() {
+		val stdout =
+			listOf(
+				"${ChangesCommands.TOP_PREFIX}\t/srv",
+				"${ChangesCommands.BRANCH_PREFIX}\t-\t-",
+				ChangesCommands.NOHEAD,
+			).joinToString("\n")
+		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
+		assertTrue(outcome.noCommits)
+		assertEquals(null, outcome.branch)
+		assertEquals(null, outcome.headShortSha)
+		assertTrue(outcome.branches.isEmpty())
+		assertTrue(outcome.commits.isEmpty())
+	}
+
+	@Test
+	fun aDetachedHeadNamesItselfHead() {
+		val stdout =
+			"${ChangesCommands.TOP_PREFIX}\t/srv\n${ChangesCommands.BRANCH_PREFIX}\tHEAD\tabc1234\n"
+		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
+		assertEquals("HEAD", outcome.branch)
+		assertEquals("abc1234", outcome.headShortSha)
+	}
+
+	@Test
+	fun theCommitScriptValidatesTheShaAndCapsThePatch() {
+		val script = ChangesCommands.commitScript(termux, "/srv/project", "abc1234")
+		assertTrue(script.contains("cd '/srv/project'"))
+		assertTrue(script.contains("git rev-parse --verify -q 'abc1234^{commit}'"))
+		assertTrue(script.contains(ChangesCommands.BADSHA))
+		assertTrue(script.contains("show --numstat --format= 'abc1234'"))
+		assertTrue(script.contains("show --patch --no-color --format= 'abc1234'"))
+		assertTrue(script.contains("head -c ${ChangesCommands.MAX_PATCH_BYTES}"))
+		assertTrue(script.contains(ChangesCommands.PATCH_PREFIX))
+		// Path quoting off so the patch's paths merge with the file list's without an unquoting step, and no
+		// bashisms — the far side may be dash under `proot-distro login`.
+		assertTrue(script.contains("core.quotePath=false"))
+		assertFalse("[[ appears in a POSIX script", script.contains("[["))
+	}
+
+	@Test
+	fun aCommitAnswerCarriesMetaFilesAndTheWholePatch() {
+		val sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+		val stdout =
+			listOf(
+				"${ChangesCommands.META_PREFIX}\t$sha\ta1b2c3d\t1765890000\tfix: the widget\tDana\tdana@example.com",
+				"${ChangesCommands.NUM_PREFIX}\t12\t3\tsrc/main.kt",
+				"${ChangesCommands.NUM_PREFIX}\t-\t-\tlogo.png",
+				ChangesCommands.PATCH_PREFIX,
+				"diff --git a/src/main.kt b/src/main.kt",
+				"index 111..222 100644",
+				"--- a/src/main.kt",
+				"+++ b/src/main.kt",
+				"@@ -10,4 +10,6 @@ class Main {",
+				"+fun added() = 1",
+				"-fun old() = 0",
+				" context line",
+			).joinToString("\n")
+		val detail = (ChangesCommands.parseCommitDetail(stdout) as ChangesCommands.DetailOutcome.Found).detail
+		assertEquals(sha, detail.sha)
+		assertEquals("a1b2c3d", detail.shortSha)
+		assertEquals("fix: the widget", detail.subject)
+		assertEquals("Dana", detail.author)
+		assertEquals("dana@example.com", detail.email)
+		assertEquals(1765890000L, detail.atSeconds)
+		assertEquals(2, detail.files.size)
+		assertEquals("src/main.kt", detail.files[0].path)
+		assertEquals(12L, detail.files[0].added)
+		assertEquals(3L, detail.files[0].removed)
+		assertTrue(detail.files[1].binary)
+		assertEquals(
+			listOf(
+				"diff --git a/src/main.kt b/src/main.kt",
+				"index 111..222 100644",
+				"--- a/src/main.kt",
+				"+++ b/src/main.kt",
+				"@@ -10,4 +10,6 @@ class Main {",
+				"+fun added() = 1",
+				"-fun old() = 0",
+				" context line",
+			),
+			detail.patch.lines(),
+		)
+		assertFalse(detail.patchTruncated)
+	}
+
+	@Test
+	fun aPatchLineThatLooksLikeProtocolStaysPatchText() {
+		// Everything past the marker is diff text: a line an added file happens to contain cannot escape the patch.
+		val stdout =
+			listOf(
+				"${ChangesCommands.META_PREFIX}\t${"a".repeat(40)}\ta1\t1765890000\tmsg\tA\ta@b.c",
+				ChangesCommands.PATCH_PREFIX,
+				"diff --git a/x b/x",
+				"+${ChangesCommands.TOP_PREFIX}\t/srv",
+				"+${ChangesCommands.NUM_PREFIX}\t1\t0\ty",
+				"--- a/x",
+				"+++ b/x",
+			).joinToString("\n")
+		val detail = (ChangesCommands.parseCommitDetail(stdout) as ChangesCommands.DetailOutcome.Found).detail
+		assertTrue(detail.patch.contains("${ChangesCommands.TOP_PREFIX}\t/srv"))
+		assertTrue(detail.patch.contains("+${ChangesCommands.NUM_PREFIX}\t1\t0\ty"))
+		assertEquals("x", ChangesCommands.splitPatch(detail.patch).single().path)
+	}
+
+	@Test
+	fun aCommitAnswerWithoutMetaIsAFailureAndAnOldShaIsItsOwnAnswer() {
+		val outcome = ChangesCommands.parseCommitDetail("${ChangesCommands.NUM_PREFIX}\t1\t0\tx\n")
+		assertTrue(outcome is ChangesCommands.DetailOutcome.Failed)
+		assertEquals(
+			ChangesCommands.DetailOutcome.BadSha,
+			ChangesCommands.parseCommitDetail("${ChangesCommands.BADSHA}\n"),
+		)
+	}
+
+	@Test
+	fun aPatchAtTheCapSaysItWasCut() {
+		val stdout =
+			listOf(
+				"${ChangesCommands.META_PREFIX}\t${"a".repeat(40)}\ta1\t1765890000\tmsg\tA\ta@b.c",
+				ChangesCommands.PATCH_PREFIX,
+				"x".repeat(ChangesCommands.MAX_PATCH_BYTES),
+			).joinToString("\n")
+		val detail = (ChangesCommands.parseCommitDetail(stdout) as ChangesCommands.DetailOutcome.Found).detail
+		assertTrue(detail.patchTruncated)
+	}
+
+	@Test
+	fun aMergeCommitCarriesNoPatchAndSaysNothingBad() {
+		val stdout =
+			listOf(
+				"${ChangesCommands.META_PREFIX}\t${"a".repeat(40)}\ta1\t1765890000\tmerge\tA\ta@b.c",
+				ChangesCommands.PATCH_PREFIX,
+			).joinToString("\n")
+		val detail = (ChangesCommands.parseCommitDetail(stdout) as ChangesCommands.DetailOutcome.Found).detail
+		assertEquals("", detail.patch)
+		assertTrue(ChangesCommands.splitPatch(detail.patch).isEmpty())
+		assertFalse(detail.patchTruncated)
+		assertEquals(0, detail.files.size)
+	}
+
+	@Test
+	fun aPatchSplitsIntoPerFileSectionsNamedByTheirPlusLine() {
+		val patch =
+			listOf(
+				"diff --git a/src/a.kt b/src/a.kt",
+				"index 111..222 100644",
+				"--- a/src/a.kt",
+				"+++ b/src/a.kt",
+				"@@ -1 +1 @@",
+				"-old",
+				"+new",
+				"diff --git a/logo.png b/logo.png",
+				"Binary files a/logo.png and b/logo.png differ",
+				"diff --git a/gone.kt b/gone.kt",
+				"--- a/gone.kt",
+				"+++ /dev/null",
+			).joinToString("\n")
+		val sections = ChangesCommands.splitPatch(patch)
+		assertEquals(3, sections.size)
+		assertEquals("src/a.kt", sections[0].path)
+		assertTrue(sections[0].text.startsWith("diff --git a/src/a.kt"))
+		assertTrue(sections[0].text.contains("+new"))
+		// A binary's path comes from the differ line; a deletion's from the header, since +++ says /dev/null.
+		assertEquals("logo.png", sections[1].path)
+		assertEquals("gone.kt", sections[2].path)
+	}
+
+	@Test
+	fun aPathContainingTheSeparatorSurvivesTheSplit() {
+		val patch =
+			listOf(
+				"diff --git a/b/x b/a b/y",
+				"--- a/b/x",
+				"+++ b/a b/y",
+				"@@ -1 +1 @@",
+			).joinToString("\n")
+		// The diff --git header guesses wrong for a name that contains " b/"; the +++ line is the authority.
+		assertEquals("a b/y", ChangesCommands.splitPatch(patch).single().path)
+	}
+
+	@Test
+	fun textBeforeTheFirstDiffLineHasNoHome() {
+		val patch = "some clipped junk\n" + "diff --git a/x b/x\n+++ b/x\n"
+		val sections = ChangesCommands.splitPatch(patch)
+		assertEquals(1, sections.size)
+		assertEquals("x", sections[0].path)
+		assertFalse(sections[0].text.contains("junk"))
 	}
 }

@@ -12,18 +12,22 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * The workspace's recent changes: what differs from the last commit, how big each difference is, and a tap that
- * opens the file with the changed lines marked.
+ * The workspace's changes, git's way: what differs from the last commit, what has been committed, and which
+ * branches carry them — a small gitk that rides the phone's transport instead of an X11 connection.
  *
  * The page is the git half of the file manager's job — [FileManagerView] answers "what is here", this answers "what
- * did I touch lately" — and it rides the same transport: one [ChangesCommands.changesScript] run through the shared
- * [WorkspaceCommands], parsed by [ChangesCommands.parse]. A workspace that is a git repository lists its changeset
- * with per-file line counts; one that is not gets the honest mtime fallback instead, and says why counts are absent.
+ * changed" — and it rides the same transport: one [ChangesCommands.changesScript] run through the shared
+ * [WorkspaceCommands], parsed by [ChangesCommands.parse]. Since the page went git-only, a workspace that is not a
+ * repository gets the warning and nothing else; there is no fallback list of recently touched files to confuse with
+ * changes.
  *
- * Tapping a row does not open the file here: [onOpenFile] hands the host the path, the entry, and — after one
- * on-demand `git diff -U0` round trip — the line ranges the viewer should tint. New files skip the round trip (every
- * line is new), and deleted files open as themselves, which the viewer already reports honestly when the read fails.
- * Navigation state survives page switches because the view does — it is only rebuilt when the workspace changes.
+ * Three depths, one page. The list: the uncommitted changeset with per-file line counts, the branches, and the
+ * latest commits. A commit, opened by its row: its meta, its files, and its patch in colour — one
+ * [ChangesCommands.commitScript] per visit. A file, opened from either the changeset or a commit's file list:
+ * [onOpenFile] hands the host the path and the entry, and the viewer takes over — from the changeset it also carries
+ * the changed line ranges, fetched on demand; from a commit it carries the file as it is now, because that is what
+ * "open this file" has meant all along. Navigation state survives page switches because the view does — it is only
+ * rebuilt when the workspace changes.
  */
 class ChangesView(context: Context) : LinearLayout(context) {
 
@@ -50,6 +54,15 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	/** True while one row's changed lines are being fetched, so a second tap cannot queue a second fetch. */
 	private var fetching = false
 
+	/** The branch the history is filtered to, when a branch row has narrowed it; null for the whole repository. */
+	private var historyRef: String? = null
+
+	/** The last repository answer still in hand — the back link from a commit redraws it without a round trip. */
+	private var lastRepo: ChangesCommands.Outcome.Repo? = null
+
+	/** True while one commit's detail is being fetched, so taps and refresh wait their turn. */
+	private var detailLoading = false
+
 	private lateinit var ledeView: TextView
 	private lateinit var summaryView: TextView
 	private lateinit var statusView: TextView
@@ -71,7 +84,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	private fun buildHeader(context: Context) {
 		addView(ScreenUi.heading(context, "Changes"))
 		ledeView =
-			ScreenUi.lede(context, "What differs from the last commit — tap a file to open it with the changes marked.")
+			ScreenUi.lede(context, "The repository's changes, commits, and branches — tap anything to open it.")
 		addView(ledeView)
 
 		val actions = LinearLayout(context).apply {
@@ -83,7 +96,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		}
 		refreshButton =
 			ScreenUi.iconButton(context, R.drawable.ic_refresh, "Check for changes again") {
-				if (!loading) {
+				if (!loading && !detailLoading) {
 					load()
 				}
 			}
@@ -129,6 +142,8 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		this.commands = commands
 		this.target = target
 		repoRoot = null
+		lastRepo = null
+		historyRef = null
 		if (target == null || profile == null) {
 			currentPathReset()
 			ledeView.text = "No workspace is connected right now."
@@ -172,7 +187,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 			},
 		)
 		setStatus("", ScreenUi.MUTED)
-		runner.run(workspace, ChangesCommands.changesScript(workspace, root), CHANGES_TIMEOUT_MS) { output ->
+		runner.run(workspace, ChangesCommands.changesScript(workspace, root, historyRef), CHANGES_TIMEOUT_MS) { output ->
 			if (myGeneration != generation) {
 				// A newer load started while this one was in flight; its rows will say the truth.
 				return@run
@@ -186,7 +201,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 			}
 			when (val outcome = ChangesCommands.parse(output.stdout)) {
 				is ChangesCommands.Outcome.Repo -> renderRepo(outcome)
-				is ChangesCommands.Outcome.NoRepo -> renderNoRepo(outcome)
+				ChangesCommands.Outcome.NoRepo -> renderNoGit()
 				ChangesCommands.Outcome.RootMissing -> {
 					setStatus("There is no folder at $root any more.", ScreenUi.ERROR)
 					note("Nothing to list.")
@@ -201,66 +216,114 @@ class ChangesView(context: Context) : LinearLayout(context) {
 
 	private fun renderRepo(outcome: ChangesCommands.Outcome.Repo) {
 		repoRoot = outcome.root
+		lastRepo = outcome
 		val files = outcome.files
+		// The working-tree summary stays where it has always been — the page's first sentence — while the history
+		// half of the answer gets the sections below it.
 		if (files.isEmpty()) {
 			summaryView.visibility = View.GONE
-			setStatus("", ScreenUi.MUTED)
-			note(
-				if (outcome.noCommits) {
-					"This repository has no commits yet and nothing is staged — once there is a first commit, " +
-						"everything that changes after it will show up here."
-				} else {
-					"Nothing has changed since the last commit."
-				},
-			)
-			return
+		} else {
+			val hasCounts = files.any { it.added != null || it.removed != null }
+			summaryView.visibility = View.VISIBLE
+			summaryView.text =
+				buildString {
+					if (outcome.truncated) {
+						append("${outcome.total} files changed · showing the first ${ChangesCommands.MAX_LISTED}")
+					} else {
+						append("${files.size} file${if (files.size == 1) "" else "s"} changed")
+					}
+					if (hasCounts) {
+						val added = files.sumOf { it.added ?: 0L }
+						val removed = files.sumOf { it.removed ?: 0L }
+						append(" · +$added -$removed")
+					}
+					if (outcome.noCommits) {
+						append(" · no commits yet, so there is nothing to count against")
+					}
+				}
 		}
-		val hasCounts = files.any { it.added != null || it.removed != null }
-		summaryView.visibility = View.VISIBLE
-		summaryView.text =
-			buildString {
-				if (outcome.truncated) {
-					append("${outcome.total} files changed · showing the first ${ChangesCommands.MAX_LISTED}")
-				} else {
-					append("${files.size} file${if (files.size == 1) "" else "s"} changed")
-				}
-				if (hasCounts) {
-					val added = files.sumOf { it.added ?: 0L }
-					val removed = files.sumOf { it.removed ?: 0L }
-					append(" · +$added -$removed")
-				}
-				if (outcome.noCommits) {
-					append(" · no commits yet, so there is nothing to count against")
-				}
-			}
 		setStatus("", ScreenUi.MUTED)
 		listContainer.removeAllViews()
-		for (file in files) {
-			listContainer.addView(changeRow(file))
+		// The working tree — the page's original job, unchanged in behaviour.
+		listContainer.addView(sectionHeader("Working tree"))
+		if (files.isEmpty()) {
+			listContainer.addView(
+				noteBody(
+					if (outcome.noCommits) {
+						"This repository has no commits yet and nothing is staged — once there is a first commit, " +
+							"everything that changes after it will show up here."
+					} else {
+						"Nothing has changed since the last commit."
+					},
+				),
+			)
+		} else {
+			for (file in files) {
+				listContainer.addView(changeRow(file))
+			}
+		}
+		// The branches — the refs the commits below hang from.
+		listContainer.addView(sectionHeader("Branches"))
+		listContainer.addView(
+			noteBody(
+				when {
+					outcome.branch == "HEAD" ->
+						"Detached HEAD at ${outcome.headShortSha ?: "?"} — on no branch in particular."
+					outcome.branch == null -> "Git would not say which branch is checked out."
+					else ->
+						"Checked out: ${outcome.branch}" +
+							(outcome.headShortSha?.let { " · $it" } ?: "")
+				},
+			),
+		)
+		if (outcome.branches.isEmpty()) {
+			listContainer.addView(noteBody("No branches listed — the first commit will create one."))
+		} else {
+			for (branch in outcome.branches) {
+				listContainer.addView(branchRow(branch, branch.name == outcome.branch))
+			}
+		}
+		// The commits — newest first, in git's own order, however many the answer carried.
+		listContainer.addView(sectionHeader(if (historyRef == null) "Commits" else "Commits on $historyRef"))
+		if (historyRef != null) {
+			val filterRow =
+				LinearLayout(context).apply {
+					orientation = HORIZONTAL
+					gravity = Gravity.CENTER_VERTICAL
+				}
+			filterRow.addView(noteBody("History is narrowed to one branch — "))
+			filterRow.addView(
+				ScreenUi.headerAction(context, "show everything") {
+					historyRef = null
+					load()
+				},
+			)
+			listContainer.addView(filterRow)
+		}
+		if (outcome.commits.isEmpty()) {
+			listContainer.addView(noteBody(if (historyRef == null) "No commits yet." else "That branch has no commits."))
+		} else {
+			for (commit in outcome.commits) {
+				listContainer.addView(commitRow(commit))
+			}
+			if (outcome.commits.size >= ChangesCommands.MAX_COMMITS) {
+				listContainer.addView(
+					noteBody("The latest ${ChangesCommands.MAX_COMMITS} — this history goes back further."),
+				)
+			}
 		}
 	}
 
-	private fun renderNoRepo(outcome: ChangesCommands.Outcome.NoRepo) {
+	/** The git-only page's whole answer for a folder that is not a repository: the warning, and nothing else. */
+	private fun renderNoGit() {
 		repoRoot = null
+		lastRepo = null
 		summaryView.visibility = View.GONE
-		if (outcome.recent.isEmpty()) {
-			setStatus("", ScreenUi.MUTED)
-			note(
-				"There is no git repository here, and nothing else was touched in the last " +
-					"${ChangesCommands.RECENT_WINDOW_DAYS} days.",
-			)
-			return
-		}
-		// The fallback's whole honesty in one line: what this list is, and what it cannot do.
-		setStatus(
-			"No git repository here — files touched in the last ${ChangesCommands.RECENT_WINDOW_DAYS} days. " +
-				"Line counts and highlights need a git repository.",
-			ScreenUi.MUTED,
+		setStatus("This workspace is not a git repository.", ScreenUi.ERROR)
+		note(
+			"The Changes page is git-only now — it needs a repository to have anything to say. Run git init on the " +
+				"far side and make a first commit, or pick a workspace that already has one.",
 		)
-		listContainer.removeAllViews()
-		for (path in outcome.recent) {
-			listContainer.addView(recentRow(path))
-		}
 	}
 
 	/** The centered one-liner the list shows when there is nothing to list. */
@@ -293,22 +356,6 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		) {
 			if (!loading && !fetching) {
 				openAt(absolute, entry, file)
-			}
-		}
-	}
-
-	/** One fallback row: no git, no counts — the absolute path is the whole answer, and it opens unmarked. */
-	private fun recentRow(path: String): View {
-		val entry = FileCommands.FileEntry(path.substringAfterLast('/'), 'F', 0)
-		return listRow(
-			kind = entry.kind,
-			name = entry.name,
-			path = path,
-			badges = emptyList(),
-			description = "${entry.name}, touched recently, tap to open",
-		) {
-			if (!loading && !fetching) {
-				fire(path, entry, emptyList())
 			}
 		}
 	}
@@ -473,6 +520,404 @@ class ChangesView(context: Context) : LinearLayout(context) {
 			FileCommands.FileKind.TEXT -> ScreenUi.MUTED
 			FileCommands.FileKind.BINARY -> ScreenUi.MUTED
 		}
+
+	/** A section's label — the same bold group label the picker's groups wear, at the same voice. */
+	private fun sectionHeader(text: String): View = ScreenUi.sectionLabel(context, text)
+
+	/** A padded one-liner of explanation inside a section — the [note] that does not clear the list around it. */
+	private fun noteBody(text: String): View =
+		ScreenUi.body(context, text).apply {
+			setPadding(
+				ScreenUi.dp(context, 8),
+				ScreenUi.dp(context, 2),
+				ScreenUi.dp(context, 8),
+				ScreenUi.dp(context, 2),
+			)
+		}
+
+	/** One commit's row: the subject over the who/when/what, which is all a history list owes anyone. */
+	private fun commitRow(commit: ChangesCommands.Commit): View {
+		val row =
+			LinearLayout(context).apply {
+				orientation = VERTICAL
+				isClickable = true
+				isFocusable = true
+				background = ScreenUi.rowRipple(context)
+				setPadding(
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 9),
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 9),
+				)
+				layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+				setOnClickListener {
+					if (!loading && !detailLoading) {
+						openCommit(commit)
+					}
+				}
+			}
+		row.addView(
+			TextView(context).apply {
+				text = commit.subject.ifBlank { "(no subject)" }
+				setTextColor(Color.WHITE)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+				maxLines = 1
+				ellipsize = android.text.TextUtils.TruncateAt.END
+			},
+		)
+		row.addView(
+			TextView(context).apply {
+				text = "${commit.author} · ${relativeTime(commit.atSeconds)} · ${commit.shortSha}"
+				setTextColor(ScreenUi.MUTED)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+				maxLines = 1
+				ellipsize = android.text.TextUtils.TruncateAt.END
+				layoutParams =
+					LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+						topMargin = ScreenUi.dp(context, 2)
+					}
+			},
+		)
+		row.contentDescription =
+			"Commit ${commit.subject}, by ${commit.author}, ${relativeTime(commit.atSeconds)}. Tap to open."
+		return row
+	}
+
+	/** One branch's row: the name, its tip, and — for the checked-out one — the marker that says so. */
+	private fun branchRow(branch: ChangesCommands.Branch, current: Boolean): View {
+		val row =
+			LinearLayout(context).apply {
+				orientation = HORIZONTAL
+				gravity = Gravity.CENTER_VERTICAL
+				isClickable = true
+				isFocusable = true
+				background = ScreenUi.rowRipple(context)
+				setPadding(
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 8),
+				)
+				layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+				setOnClickListener {
+					if (!loading && !detailLoading) {
+						historyRef = branch.name
+						load()
+					}
+				}
+			}
+		row.addView(
+			TextView(context).apply {
+				text = branch.name
+				setTextColor(if (current) ScreenUi.OK else Color.WHITE)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+				maxLines = 1
+				ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+				layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+			},
+		)
+		if (current) {
+			row.addView(
+				TextView(context).apply {
+					text = "HEAD"
+					setTextColor(ScreenUi.OK)
+					setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+					typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+					layoutParams =
+						LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+							marginStart = ScreenUi.dp(context, 8)
+						}
+				},
+			)
+		}
+		row.addView(
+			TextView(context).apply {
+				text = branch.shortSha
+				setTextColor(ScreenUi.MUTED)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+				layoutParams =
+					LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+						marginStart = ScreenUi.dp(context, 8)
+					}
+			},
+		)
+		row.contentDescription =
+			("Branch ${branch.name}" + if (current) ", checked out" else "") + ". Tap to show its history."
+		return row
+	}
+
+	/**
+	 * Swap the page for one commit's story: meta, files, patch. The main screen stays behind in [lastRepo], so the
+	 * back link redraws it instantly instead of asking the target again — and a failed fetch leaves the list the
+	 * user was reading exactly where it was, with the error in the status line above it.
+	 */
+	private fun openCommit(commit: ChangesCommands.Commit) {
+		val runner = commands
+		val workspace = target
+		val repo = repoRoot
+		if (runner == null || workspace == null || repo == null || detailLoading) {
+			return
+		}
+		detailLoading = true
+		ScreenUi.setEnabled(refreshButton, false)
+		setStatus("Reading commit ${commit.shortSha}…", ScreenUi.MUTED)
+		runner.run(
+			workspace,
+			ChangesCommands.commitScript(workspace, repo, commit.sha),
+			CHANGES_TIMEOUT_MS,
+		) { output ->
+			detailLoading = false
+			ScreenUi.setEnabled(refreshButton, true)
+			setStatus("", ScreenUi.MUTED)
+			if (!output.ok) {
+				setStatus(output.detail().ifBlank { "the commit command failed" }, ScreenUi.ERROR)
+				return@run
+			}
+			when (val outcome = ChangesCommands.parseCommitDetail(output.stdout)) {
+				is ChangesCommands.DetailOutcome.Found -> showCommitDetail(outcome.detail)
+				ChangesCommands.DetailOutcome.BadSha ->
+					setStatus("That commit is no longer in this repository — refresh for a newer history.", ScreenUi.ERROR)
+				is ChangesCommands.DetailOutcome.Failed -> setStatus(outcome.message, ScreenUi.ERROR)
+			}
+		}
+	}
+
+	/** The commit's whole page: back link, the message and its who/when, the files it touched, then the patch. */
+	private fun showCommitDetail(detail: ChangesCommands.CommitDetail) {
+		summaryView.visibility = View.GONE
+		listContainer.removeAllViews()
+		listContainer.addView(ScreenUi.headerAction(context, "← Changes") { showMain() })
+		listContainer.addView(
+			TextView(context).apply {
+				text = detail.subject.ifBlank { "(no subject)" }
+				setTextColor(Color.WHITE)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+				typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+				layoutParams =
+					LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+						topMargin = ScreenUi.dp(context, 6)
+					}
+			},
+		)
+		listContainer.addView(
+			TextView(context).apply {
+				val who = if (detail.email.isBlank()) detail.author else "${detail.author} ‹${detail.email}›"
+				text = "$who · ${absoluteTime(detail.atSeconds)} · ${detail.shortSha}"
+				setTextColor(ScreenUi.MUTED)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+				layoutParams =
+					LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+						topMargin = ScreenUi.dp(context, 4)
+					}
+			},
+		)
+		listContainer.addView(
+			ScreenUi.hairline(context).apply {
+				layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, ScreenUi.dp(context, 1)).apply {
+					topMargin = ScreenUi.dp(context, 10)
+				}
+			},
+		)
+		listContainer.addView(sectionHeader("Files in this commit"))
+		if (detail.files.isEmpty()) {
+			listContainer.addView(noteBody("This commit touched no files."))
+		} else {
+			for (file in detail.files) {
+				listContainer.addView(commitFileRow(file))
+			}
+		}
+		listContainer.addView(sectionHeader("Diff"))
+		if (detail.patchTruncated) {
+			listContainer.addView(
+				noteBody(
+					"The patch was cut at ${ChangesCommands.MAX_PATCH_BYTES / 1024} KB — this commit has more " +
+						"diff than one answer can carry.",
+				),
+			)
+		}
+		val sections = ChangesCommands.splitPatch(detail.patch)
+		if (sections.isEmpty()) {
+			listContainer.addView(
+				noteBody("No textual patch — a merge commit, an empty commit, or changes git will not show as text."),
+			)
+		} else {
+			for (section in sections) {
+				listContainer.addView(diffSection(section))
+			}
+		}
+	}
+
+	/** Back from a commit to the list it came from — the answer is still in hand, so no round trip. */
+	private fun showMain() {
+		val cached = lastRepo
+		if (cached == null) {
+			load()
+		} else {
+			renderRepo(cached)
+		}
+	}
+
+	/** One file the commit touched: the same row the working-tree list wears, opening the file as it is now. */
+	private fun commitFileRow(file: ChangesCommands.ChangedFile): View {
+		val repo = repoRoot ?: "/"
+		val absolute = TargetCommands.joinPath(repo, file.path)
+		val entry = FileCommands.FileEntry(file.path.substringAfterLast('/'), 'F', 0)
+		return listRow(
+			kind = entry.kind,
+			name = entry.name,
+			path = file.path,
+			badges = badgesFor(file),
+			description = "${entry.name}, in this commit, tap to open",
+		) {
+			if (!loading && !detailLoading) {
+				// The editor shows the file as it is; the commit's own version of it is a different read, and a
+				// tap on this page has always meant "show me the file".
+				fire(absolute, entry, emptyList())
+			}
+		}
+	}
+
+	/** One file's slice of the patch: a tappable header, then the diff itself, coloured line by line. */
+	private fun diffSection(section: ChangesCommands.PatchSection): View {
+		val column =
+			LinearLayout(context).apply {
+				orientation = VERTICAL
+				layoutParams =
+					LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+						topMargin = ScreenUi.dp(context, 10)
+					}
+			}
+		val header =
+			LinearLayout(context).apply {
+				orientation = HORIZONTAL
+				gravity = Gravity.CENTER_VERTICAL
+				isClickable = true
+				isFocusable = true
+				background = ScreenUi.rowRipple(context)
+				setPadding(
+					ScreenUi.dp(context, 6),
+					ScreenUi.dp(context, 6),
+					ScreenUi.dp(context, 6),
+					ScreenUi.dp(context, 6),
+				)
+				setOnClickListener {
+					val repo = repoRoot
+					if (!loading && !detailLoading && repo != null) {
+						val absolute = TargetCommands.joinPath(repo, section.path)
+						val entry = FileCommands.FileEntry(section.path.substringAfterLast('/'), 'F', 0)
+						fire(absolute, entry, emptyList())
+					}
+				}
+			}
+		header.addView(
+			TextView(context).apply {
+				text = section.path
+				setTextColor(ScreenUi.LINK)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+				typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+				maxLines = 2
+				ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+				layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+			},
+		)
+		header.addView(
+			TextView(context).apply {
+				text = "tap to open"
+				setTextColor(ScreenUi.MUTED)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+				layoutParams =
+					LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+						marginStart = ScreenUi.dp(context, 8)
+					}
+			},
+		)
+		column.addView(header)
+		column.addView(diffTextView(section.text))
+		return column
+	}
+
+	/**
+	 * The diff as one monospace block on the viewer's code surface, each line tinted by what it is: added green,
+	 * removed red, hunk headers link-blue, git's own scaffolding grey. Context lines take the view's soft default —
+	 * the colour that carries no meaning is the one left alone.
+	 */
+	private fun diffTextView(text: String): TextView {
+		val view =
+			TextView(context).apply {
+				setTextColor(0xFFC9C9C9.toInt())
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+				typeface = Typeface.MONOSPACE
+				setPadding(
+					ScreenUi.dp(context, 10),
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 10),
+					ScreenUi.dp(context, 8),
+				)
+				background = ScreenUi.roundedSurface(context, 8, ScreenUi.CODE_SURFACE, 0x00000000)
+				layoutParams =
+					LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+						topMargin = ScreenUi.dp(context, 2)
+					}
+			}
+		val span = android.text.SpannableStringBuilder()
+		var offset = 0
+		for (line in text.lines()) {
+			val end = (offset + line.length).coerceAtMost(text.length)
+			val color =
+				when {
+					line.startsWith("+++") ||
+						line.startsWith("---") ||
+						line.startsWith("diff --git") ||
+						line.startsWith("index ") ||
+						line.startsWith("new file") ||
+						line.startsWith("deleted file") ||
+						line.startsWith("Binary files") ||
+						line.startsWith("similarity ") ||
+						line.startsWith("rename ") ->
+						ScreenUi.MUTED
+					line.startsWith("@@") -> ScreenUi.LINK
+					line.startsWith("+") -> ScreenUi.OK
+					line.startsWith("-") -> ScreenUi.ERROR
+					else -> null
+				}
+			if (color != null && end > offset) {
+				span.setSpan(
+					android.text.style.ForegroundColorSpan(color),
+					offset,
+					end,
+					android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+				)
+			}
+			span.append(line)
+			offset = end
+			if (offset < text.length) {
+				span.append("\n")
+				offset++
+			}
+		}
+		view.text = span
+		return view
+	}
+
+	/** How long ago, in the words a history list uses: minutes and hours at first, days within the week, then dates. */
+	private fun relativeTime(atSeconds: Long): String {
+		val delta = (System.currentTimeMillis() / 1000L - atSeconds).coerceAtLeast(0L)
+		return when {
+			delta < 90 -> "just now"
+			delta < 3600 -> "${delta / 60} min ago"
+			delta < 86_400 -> "${delta / 3600} h ago"
+			delta < 7 * 86_400 -> "${delta / 86_400} d ago"
+			else ->
+				java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+					.format(java.util.Date(atSeconds * 1000L))
+		}
+	}
+
+	/** The commit detail's date: the day the relative form falls back to, with the clock attached. */
+	private fun absoluteTime(atSeconds: Long): String =
+		java.text
+			.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+			.format(java.util.Date(atSeconds * 1000L))
 
 	companion object {
 		/**
