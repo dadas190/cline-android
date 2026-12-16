@@ -318,6 +318,16 @@ export interface HostStartOptions {
 export interface HostEntryPoint {
 	/** Deliver a frame the WebView sent. Call only from the thread that owns the JS runtime. */
 	receive(raw: string | unknown): void;
+	/**
+	 * Re-emit the whole state snapshot — transcript included — to every current subscriber.
+	 *
+	 * The repair half of the transcript-delta protocol (see `SnapshotEmitter` in `host-state.ts`):
+	 * snapshots carry only changed rows after a subscriber's registration-time full emit, so a frame
+	 * that never reached the page is a row change nothing will resend. The app asks for this on
+	 * resume when its hidden-page frame queue had to evict ([EarlyFrameQueue] bounds), where one
+	 * whole snapshot converges the page on what the store holds.
+	 */
+	resyncState(): void;
 	/** True once an SDK-backed agent is attached, i.e. task RPCs will start real sessions. */
 	agentAttached(): boolean;
 	/** The provider the next turn will use, redacted — safe to show in a diagnostics surface. */
@@ -841,6 +851,11 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				return;
 			}
 			inbound(raw);
+		},
+		resyncState: () => {
+			// The store re-emits to every live subscriber; the frames leave through the same bridge
+			// path a patch would take, so ordering against in-flight frames is the normal one.
+			host.bridge.store.resyncFullTranscript();
 		},
 		agentAttached: () => host.bridge.currentAgent() !== null,
 		providerStatus: () => providerStatus(options.provider?.selection()),

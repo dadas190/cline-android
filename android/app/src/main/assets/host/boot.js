@@ -1937,6 +1937,20 @@
 			};
 		},
 
+		/* Re-emit the whole state snapshot to every current subscriber. The app asks for this on
+		 * resume when its hidden-page frame queue had to evict frames (EarlyFrameQueue in
+		 * MainActivity): state snapshots carry transcript deltas now (SnapshotEmitter in
+		 * host-state.ts), so an evicted frame is a row change nothing would resend — the page would
+		 * keep a stale tool row or a missing paragraph — and only a whole snapshot repairs what it
+		 * missed. Keyed to `HostEntryPoint.resyncState` in javet-entry.ts; a host that has not
+		 * started has no subscribers to repair, so it is a no-op rather than an error. */
+		resync: function () {
+			if (!entry) {
+				return;
+			}
+			entry.resyncState();
+		},
+
 		receive: function (json) {
 			if (!entry) {
 				if (disposed) {

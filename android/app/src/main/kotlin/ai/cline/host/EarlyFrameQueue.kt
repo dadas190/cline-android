@@ -32,6 +32,16 @@ class EarlyFrameQueue(
 	var droppedCount: Int = 0
 		private set
 
+	/**
+	 * Clears [droppedCount] once the app has acted on the evictions — a resume that re-synced the page
+	 * with a whole snapshot ([ClineHostEngine.resyncStateToPage]), or a fresh page whose registration
+	 * emit seeded it with the full state. The counter then means "dropped since the last acknowledgement"
+	 * rather than "dropped ever", so the next quiet stretch does not pay for an unnecessary re-sync.
+	 */
+	fun acknowledgeDrops() {
+		droppedCount = 0
+	}
+
 	val isEmpty: Boolean
 		get() = frames.isEmpty()
 

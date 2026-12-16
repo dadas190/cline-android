@@ -151,19 +151,20 @@ function wireRepublishesDroppedHalf(wire: WireItem[]): boolean {
 }
 
 /**
- * True when a snapshot at the fenced epoch empties the transcript — the welcome-screen flash an
+ * True when the snapshot that raises the fence carries no transcript — the welcome-screen flash an
  * edit used to cause. With no rows left the chat renders the base screen (welcome + history)
  * until the rebuild's first publish lands, which reads as a redirect. The fence carries the kept
  * prefix instead, so a fenced snapshot is never empty.
+ *
+ * The filter is the *first* fenced snapshot, not "any snapshot at the fenced epoch": the host now
+ * diffs the transcript per subscriber (see `SnapshotEmitter` in `host-state.ts`), so a later
+ * same-epoch snapshot may legitimately carry an empty delta — the reducer merges that into rows the
+ * page already holds and nothing flashes. The one snapshot that replaces the replica wholesale is
+ * the one raising the fence, so that is the one whose emptiness is the bug.
  */
 function wireFencesToEmpty(wire: WireItem[]): boolean {
-	return wire.some((item) => {
-		if (item.kind !== "snapshot") {
-			return false;
-		}
-		const state = JSON.parse(item.json) as { clineMessages?: HostClineMessage[]; epoch?: number };
-		return (state.epoch ?? 0) >= 2 && (state.clineMessages ?? []).length === 0;
-	});
+	const fenced = firstFencedSnapshot(wire);
+	return fenced !== undefined && (fenced.clineMessages ?? []).length === 0;
 }
 
 /** The first snapshot past the fence: what the screen holds the instant the edit lands. */

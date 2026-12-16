@@ -535,6 +535,23 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/**
+	 * Ask the host to re-emit the whole state snapshot to the page — the repair a resume needs when
+	 * [EarlyFrameQueue] had to evict frames while the page was hidden.
+	 *
+	 * State snapshots carry transcript *deltas* now (`SnapshotEmitter` in `host-state.ts`), so a frame
+	 * that never reached the page is a row change nothing will resend: the transcript would keep a
+	 * stale tool row or a missing paragraph for the rest of the conversation. One whole snapshot,
+	 * arriving after the replayed queue, converges the page on what the store holds. Runs like every
+	 * evaluation — posted to the host thread — and its frames leave through the normal bridge path,
+	 * so ordering against in-flight frames is the usual one.
+	 */
+	fun resyncStateToPage() {
+		postScript(
+			"if (globalThis.__clineHost && typeof globalThis.__clineHost.resync === 'function') { globalThis.__clineHost.resync(); }",
+		)
+	}
+
+	/**
 	 * Perform an HTTP request for JS and stream the response back to it.
 	 *
 	 * Javet's Node runtime exposes `fetch`, but nothing ever completes on it: the libuv event loop that drives

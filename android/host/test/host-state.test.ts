@@ -81,3 +81,142 @@ describe("HostStateStore", () => {
 		expect(store.get().clineMessages).toEqual([]);
 	});
 });
+
+/**
+ * The transcript delta contract (`SnapshotEmitter`): a subscriber is handed the whole conversation
+ * once — on registration, by `subscribeToState` — and only the rows it has not seen since then on
+ * every patch after. The webview's replica merges snapshots by `ts` and never truncates
+ * (`messageReducer.ts`), so omitting unchanged rows changes nothing on screen; shipping all of them
+ * per patch is what turned a long chat into 20-50 MB frames and an `OutOfMemoryError` in
+ * `deliverFrame` on a 256 MB heap. These tests pin each of the emitter's three paths and the two
+ * invariants the webview side relies on: a raised fence ships everything, and a row with no `ts`
+ * has no identity to diff against, so it ships every time.
+ */
+describe("HostStateStore transcript deltas", () => {
+	/** One snapshot as it arrived on the wire, in the fields these tests read. */
+	type WireSnapshot = {
+		epoch?: number;
+		stateVersion?: number;
+		mode?: string;
+		clineMessages?: Array<{ text?: string }>;
+	};
+
+	const row = (ts: number, text: string) => ({ ts, type: "say", say: "text", text });
+	const texts = (snapshot: WireSnapshot | undefined): Array<string | undefined> =>
+		(snapshot?.clineMessages ?? []).map((message) => message.text);
+
+	const subscriber = (store: HostStateStore): WireSnapshot[] => {
+		const seen: WireSnapshot[] = [];
+		store.subscribe((json) => seen.push(JSON.parse(json) as WireSnapshot));
+		return seen;
+	};
+
+	it("sends an empty transcript delta for a patch that does not touch the transcript", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+		store.patch({ mode: "plan" });
+
+		expect(seen).toHaveLength(2);
+		expect(texts(seen[0])).toEqual(["a", "b"]);
+		// The mode flip is the common mid-turn patch — a `turnState` change rides the same path. It
+		// used to re-serialize the whole conversation; it now carries the transcript delta empty and
+		// every other field still complete, because the page applies those with a wholesale setState.
+		expect(texts(seen[1])).toEqual([]);
+		expect(seen[1]?.mode).toBe("plan");
+		expect(seen[1]?.stateVersion).toBe(2);
+	});
+
+	it("sends only the rows a transcript patch changed or added", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b"), row(3, "c")] });
+
+		expect(texts(seen[0])).toEqual(["a", "b"]);
+		expect(texts(seen[1])).toEqual(["c"]);
+	});
+
+	it("resends a row whose content changed under the same ts, and not one that is identical", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+		// A tool row completing, a retag: the replica keys on `ts`, so the changed copy has to go out
+		// for the page to update the row in place — an unchanged row must not ride along.
+		store.patch({ clineMessages: [row(1, "a — edited"), row(2, "b")] });
+
+		expect(texts(seen[1])).toEqual(["a — edited"]);
+	});
+
+	it("sends the whole transcript when the epoch is raised, even rows the subscriber already saw", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+		// Opening a task from history or starting a new one: `beginTranscript` raises the fence and
+		// the page replaces its replica wholesale with the snapshot (`resetTo`) — a delta here would
+		// reset the conversation to only the changed rows. Row 1 is content-identical to one the
+		// subscriber already has and must still ride, because the replica it lands in is new.
+		store.beginTranscript({ clineMessages: [row(1, "a"), row(9, "new task")] });
+
+		const fenced = seen.at(-1);
+		expect(fenced?.epoch).toBe(2);
+		expect(texts(fenced)).toEqual(["a", "new task"]);
+		// The baseline is rebuilt from the wholesale emission, so the next patch diffs against it.
+		store.patch({ clineMessages: [row(1, "a"), row(9, "new task"), row(10, "c")] });
+		expect(texts(seen.at(-1))).toEqual(["c"]);
+	});
+
+	it("keeps a baseline per subscriber, so a late joiner diffs against what its page was seeded with", () => {
+		const store = new HostStateStore();
+		const seenA = subscriber(store);
+
+		store.patch({ clineMessages: [row(1, "a")] });
+		// B joins with the transcript already holding row 1 — its baseline is seeded from the current
+		// state at subscribe, matching the full registration emit `subscribeToState` makes.
+		subscriber(store);
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+
+		expect(texts(seenA[0])).toEqual(["a"]);
+		expect(texts(seenA.at(-1))).toEqual(["b"]);
+	});
+
+	it("sends a row with no ts every time, because it has no identity to diff against", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [{ text: "unstamped" }] });
+		store.patch({ clineMessages: [{ text: "unstamped" }] });
+
+		// The reducer keys rows on `ts`; one without it can never be matched to what the page holds,
+		// so dropping it from a delta risks losing it for good. Shipping it twice is the safe half.
+		expect(texts(seen[1])).toEqual(["unstamped"]);
+	});
+
+	it("re-sends the whole transcript on resync, and diffs against it afterwards", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+		// The repair a resume needs when the hidden-period queue evicted frames: deltas never resend,
+		// so a missed row change would stick — the resync hands over everything, baseline included,
+		// and the page merges by `ts` into what it already holds.
+		store.resyncFullTranscript();
+
+		expect(texts(seen.at(-1))).toEqual(["a", "b"]);
+		// The baseline was rebuilt by the resync, so the next patch is still a delta — a stale row
+		// already on the page must not ride along as if unseen.
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b"), row(3, "c")] });
+		expect(texts(seen.at(-1))).toEqual(["c"]);
+	});
+
+	it("keeps snapshotJson whole, for the registration emit and getLatestState", () => {
+		const store = new HostStateStore();
+		store.patch({ clineMessages: [row(1, "a"), row(2, "b")] });
+
+		expect(JSON.parse(store.snapshotJson()).clineMessages).toHaveLength(2);
+	});
+});

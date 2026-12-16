@@ -380,8 +380,12 @@ export type StateListener = (snapshotJson: string) => void;
  * Holds the host state and notifies subscribers with a serialized snapshot.
  *
  * `subscribeToState` carries JSON (`State.state_json`) rather than a structured proto
- * message, so serializing once per change and sharing the string across subscribers is
- * both cheaper and identical to what the extension does.
+ * message, so the snapshot is serialized per change — but it is no longer serialized *whole*.
+ * The transcript (`clineMessages`) is the one field that grows without bound with the length of
+ * the conversation, and re-serializing all of it on every patch is what killed long chats on
+ * device: see [SnapshotEmitter] for the arithmetic and why a per-subscriber delta is safe to send.
+ * Every other field still ships complete on every snapshot — `ExtensionStateContext` applies those
+ * with a wholesale `setState`, where an omitted field erases what the UI had (see the file header).
  */
 export class HostStateStore {
 	private state: HostExtensionState;
@@ -396,7 +400,12 @@ export class HostStateStore {
 	 * showing its old transcript.
 	 */
 	private transcriptEpoch = 1;
-	private readonly listeners = new Set<StateListener>();
+	/**
+	 * One emitter per subscriber, each holding that page's own transcript baseline. What a
+	 * notification carries is per-subscriber now (the delta), so the set holds the emitters rather
+	 * than delivery closures over one shared string.
+	 */
+	private readonly emitters = new Set<SnapshotEmitter>();
 
 	constructor(seed: HostStateSeed = {}) {
 		this.state = buildSeed(seed);
@@ -407,9 +416,20 @@ export class HostStateStore {
 		return structuredClone(this.state);
 	}
 
-	/** The exact string subscribers receive. */
+	/**
+	 * The entire state as one JSON string — transcript included, every row.
+	 *
+	 * Only the two places that legitimately need all of it go through here: the snapshot a new
+	 * subscriber is seeded with (its page starts empty) and `StateService/getLatestState`.
+	 * Steady-state notifications are [SnapshotEmitter]'s, which diff the transcript per subscriber.
+	 *
+	 * No `structuredClone` first, as this used to do: stringifying reads the state and mutates
+	 * nothing, so the deep copy duplicated the whole conversation on every call for no protection —
+	 * and the transcript is the biggest thing in the state, so in a long chat that copy was a heap
+	 * spike on its own, before a single byte crossed the bridge.
+	 */
 	snapshotJson(): string {
-		return JSON.stringify(this.get());
+		return JSON.stringify(this.state);
 	}
 
 	/** The fence current rows must carry. Producers stamp with this rather than inventing one. */
@@ -426,10 +446,20 @@ export class HostStateStore {
 		// An unstamped row reads as epoch 0 to the webview's reducer and is dropped as stale, so partial
 		// rows and approval prompts (which mint their own rows without a fence) would never render.
 		// Stamping here means a producer cannot forget to.
+		//
+		// The array is rebuilt only when a row actually lacks the fence. Mapping unconditionally handed
+		// out a new array on every patch — including a `turnState`-only one that never touched the
+		// transcript — and reference identity is what [SnapshotEmitter] uses to skip a transcript it has
+		// already sent, so the unconditional rebuild would defeat the delta on the most common patch of
+		// a turn. Rows that already carry an epoch keep their identity either way, so nothing downstream
+		// can tell the difference.
 		if (Array.isArray(next.clineMessages)) {
-			next.clineMessages = (next.clineMessages as Array<Record<string, unknown>>).map((row) =>
-				row && typeof row === "object" && row.epoch === undefined ? { ...row, epoch: next.epoch } : row,
-			);
+			const rows = next.clineMessages as Array<Record<string, unknown>>;
+			if (rows.some((row) => row && typeof row === "object" && row.epoch === undefined)) {
+				next.clineMessages = rows.map((row) =>
+					row && typeof row === "object" && row.epoch === undefined ? { ...row, epoch: next.epoch } : row,
+				);
+			}
 		}
 		this.state = next;
 		this.notify();
@@ -447,20 +477,173 @@ export class HostStateStore {
 		return this.patch({ ...changes, epoch: this.transcriptEpoch });
 	}
 
+	/**
+	 * Register a subscriber. Each one gets its own [SnapshotEmitter]: a snapshot per patch whose
+	 * `clineMessages` carries only the rows *that* subscriber has not seen yet, diffed against what
+	 * its page was seeded with. The baseline is seeded from the current state here, which is what
+	 * makes the registration-time full emit of `subscribeToState` (see `state-service.ts`) and the
+	 * first notification after it agree — the page is handed the whole transcript once, on
+	 * registration, and only deltas from then on.
+	 */
 	subscribe(listener: StateListener): () => void {
-		this.listeners.add(listener);
+		const emitter = new SnapshotEmitter(this.state, this.transcriptEpoch, listener);
+		this.emitters.add(emitter);
 		return () => {
-			this.listeners.delete(listener);
+			this.emitters.delete(emitter);
 		};
 	}
 
 	private notify(): void {
-		if (this.listeners.size === 0) {
+		if (this.emitters.size === 0) {
 			return;
 		}
-		const snapshot = this.snapshotJson();
-		for (const listener of this.listeners) {
-			listener(snapshot);
+		// A copy of the set: a listener may unsubscribe from inside its own delivery (a failed
+		// webview bridge tearing its stream down mid-notify), and mutating a Set while iterating it
+		// is how a snapshot goes to a subscriber that has already left.
+		for (const emitter of [...this.emitters]) {
+			emitter.deliver(this.state);
+		}
+	}
+
+	/**
+	 * Re-emit the whole snapshot — transcript included — to every current subscriber, whatever their
+	 * deltas. The repair half of the delta protocol: `MainActivity` stops delivering frames to a
+	 * hidden page and queues them, and the queue evicts when it fills ([EarlyFrameQueue]'s bounds) —
+	 * with deltas, an evicted frame is a row change nothing would resend, so the page would keep a
+	 * stale tool row or a missing paragraph for the rest of the conversation. On resume, after
+	 * anything at all was dropped, the app asks for this instead: one whole snapshot, arriving after
+	 * the replayed queue, converges the page on what the store holds (the reducer merges by `ts`
+	 * and never truncates, and the store's version keeps climbing, so nothing here is ignored).
+	 */
+	resyncFullTranscript(): void {
+		if (this.emitters.size === 0) {
+			return;
+		}
+		for (const emitter of [...this.emitters]) {
+			emitter.resync(this.state);
+		}
+	}
+}
+
+/** The `ts` a transcript row is identified by, or undefined when it does not carry one. */
+const transcriptRowTs = (row: unknown): number | undefined => {
+	const ts = (row as { ts?: unknown } | null | undefined)?.ts;
+	return typeof ts === "number" && Number.isFinite(ts) ? ts : undefined;
+};
+
+/**
+ * One subscriber's share of the state notifications: a full-state snapshot whose transcript is
+ * the delta *this* subscriber has not seen yet.
+ *
+ * Why the transcript is diffed at all — the crash this answers. A long chat's `clineMessages` runs
+ * to tens of megabytes (every tool row, every pasted file, every screenshot's base64), and every
+ * patch used to re-serialize all of it — a `turnState` flip, a settings toggle, one finished
+ * paragraph — into a single `stateJson` string. That string crosses Javet into a Java `String`
+ * (copy one), gets `JSONObject.quote`d into the `evaluateJavascript` literal (copy two) and is
+ * concatenated into the script (copy three): a 25 MB conversation became a ~75-100 MB spike in the
+ * app heap per notification, several times per turn, against a 256 MB growth limit. The device did
+ * what a heap that full does — GC thrashed, frames were skipped, and the process died of
+ * `OutOfMemoryError` in `MainActivity.deliverFrame` (logcat of 12-16: four crashes in an hour,
+ * 21-47 MB failed allocations each, heap pinned at 236/256 MB with every collection freeing
+ * kilobytes).
+ *
+ * Why a delta is safe — the webview's own contract (`messageReducer.ts`, `ExtensionStateContext`):
+ * within one epoch the replica merges rows by `ts` (higher `seq` wins) and *never truncates*, so a
+ * snapshot missing rows the page already has changes nothing on screen; only a newer epoch replaces
+ * the transcript wholesale (`resetTo`), which is exactly when this emitter sends all of it. The
+ * store bumps `stateVersion` on every patch, so each delta still passes the reducer's version gate.
+ *
+ * The three paths, in the order they fire:
+ *  - a patch that did not touch `clineMessages` (same array reference — `turnState`, `mode`,
+ *    settings): an empty transcript delta. This is the common case mid-turn, and the frame is now
+ *    the size of the rest of the state, not of the conversation.
+ *  - a patch that did (a new row, a tool row completing, a retag): rows are serialized and compared
+ *    against what this subscriber last saw; only changed or new rows ship. A row with no `ts` has
+ *    no identity to diff against, so it ships every time rather than risk being merged away.
+ *  - an epoch raised by `beginTranscript` (new task, history load, clear): the full transcript —
+ *    the page is about to `resetTo` with it, and a delta there would reset the replica to only the
+ *    changed rows. The baseline is rebuilt from those rows.
+ *
+ * The baseline (`shippedByTs`) holds one serialized copy per row — about one transcript's worth of
+ * strings, in the V8 heap. That is native memory and was never the thing dying; the Java heap is.
+ * It is cleared on every wholesale emission, so it cannot grow across conversations.
+ */
+class SnapshotEmitter {
+	private readonly shippedByTs = new Map<number, string>();
+	private shippedRows: unknown[] | null = null;
+	private lastEpoch: number;
+
+	constructor(
+		seed: HostExtensionState,
+		seedEpoch: number,
+		private readonly listener: StateListener,
+	) {
+		// Seeded with what the subscriber is about to be handed in full: `subscribeToState` emits a
+		// `snapshotJson()` the moment a subscriber registers, so the baseline starts at exactly what
+		// that page has, and the first notification after it diffs against it. Before any patch has
+		// run, `state.epoch` is unset and the store's fence is the epoch the page will see stamped.
+		this.lastEpoch = seed.epoch ?? seedEpoch;
+		this.shippedRows = Array.isArray(seed.clineMessages) ? seed.clineMessages : null;
+		if (Array.isArray(seed.clineMessages)) {
+			this.track(seed.clineMessages);
+		}
+	}
+
+	/** One notification: the whole state, with this subscriber's transcript delta in place of the rows it has. */
+	readonly deliver = (state: HostExtensionState): void => {
+		const rows = Array.isArray(state.clineMessages) ? state.clineMessages : [];
+		const epoch = state.epoch ?? this.lastEpoch;
+		this.emit(state, rows, epoch !== this.lastEpoch);
+		this.lastEpoch = epoch;
+	};
+
+	/**
+	 * The repair path ([HostStateStore.resyncFullTranscript]): a whole snapshot regardless of what
+	 * this subscriber's baseline says. The baseline is rebuilt from the rows it carried, so the next
+	 * notification diffs against the state the page was just converged onto.
+	 */
+	readonly resync = (state: HostExtensionState): void => {
+		this.emit(state, Array.isArray(state.clineMessages) ? state.clineMessages : [], true);
+	};
+
+	private emit(state: HostExtensionState, rows: unknown[], wholesale: boolean): void {
+		let messageRows: unknown[];
+		if (wholesale) {
+			// The fence moved, or the page missed frames: it replaces or repairs its replica with
+			// whatever this snapshot carries, so it has to carry all of it. Baseline rebuilt from the
+			// same rows.
+			messageRows = rows;
+			this.shippedByTs.clear();
+			this.track(rows);
+		} else if (this.shippedRows !== rows) {
+			const changed: unknown[] = [];
+			for (const row of rows) {
+				const serialized = JSON.stringify(row);
+				const ts = transcriptRowTs(row);
+				if (ts === undefined || this.shippedByTs.get(ts) !== serialized) {
+					changed.push(row);
+				}
+				if (ts !== undefined) {
+					this.shippedByTs.set(ts, serialized);
+				}
+			}
+			messageRows = changed;
+		} else {
+			// The very array the subscriber last saw: the patch moved something else. An empty delta —
+			// the page keeps every row it has (the reducer never truncates), and the frame costs the
+			// conversation nothing.
+			messageRows = [];
+		}
+		this.shippedRows = rows;
+		this.listener(JSON.stringify({ ...state, clineMessages: messageRows }));
+	}
+
+	private track(rows: unknown[]): void {
+		for (const row of rows) {
+			const ts = transcriptRowTs(row);
+			if (ts !== undefined) {
+				this.shippedByTs.set(ts, JSON.stringify(row));
+			}
 		}
 	}
 }

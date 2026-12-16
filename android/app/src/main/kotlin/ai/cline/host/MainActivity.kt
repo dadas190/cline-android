@@ -176,6 +176,17 @@ class MainActivity : AppCompatActivity() {
 		private const val PROGRESS_FRAME_PREFIX = "{\"type\":\"cline_transfer_progress\""
 
 		/**
+		 * How large (in characters) an outbound frame may get before [deliverFrame] says so in the log. A
+		 * full-transcript snapshot is legitimately this large exactly twice — when the page registers and when a
+		 * long chat is opened from history — and the delta state protocol (`SnapshotEmitter` in
+		 * `host-state.ts`) keeps every other frame small, so one this big is worth a line: `deliverFrame`
+		 * duplicates the string two more times to build the `evaluateJavascript` literal, which on a 256 MB
+		 * heap is the distance between a warning and an `OutOfMemoryError` (logcat of 12-16: 21-47 MB frames
+		 * crashed the app four times in an hour, each with the heap pinned above 90%).
+		 */
+		private const val HUGE_FRAME_CHARS = 8_000_000
+
+		/**
 		 * The phrase `javet-entry.ts` logs when the stored workspace cannot be run (a proot workspace with no distro,
 		 * an SSH one with no host). Matching text across the JS/JVM boundary is fragile, but it is the only channel
 		 * the host has today, and a miss here costs nothing worse than not re-opening the picker.
@@ -552,6 +563,11 @@ class MainActivity : AppCompatActivity() {
 				// The page can answer Back now (see [installBackNavigation]).
 				backCallback?.isEnabled = true
 				flushEarlyFrames()
+				// Whatever the queue shed before this page existed is superseded: the page subscribes as it
+				// mounts, and a new subscriber is seeded with a whole snapshot (`state-service.ts`), deltas
+				// and all the rows it is missing included. Acknowledged so the next resume does not re-sync
+				// over boot-time drops that this registration already repaired.
+				earlyFrames.acknowledgeDrops()
 				// A fresh document has none of our styles in it, so the theme gets pushed in whether or not the last page had
 				// it. `force` is what makes a reload during Sparkle mode come back pink instead of grey.
 				syncSparkle(force = true)
@@ -741,6 +757,16 @@ class MainActivity : AppCompatActivity() {
 		if (pageReady) {
 			runCatching { flushEarlyFrames() }
 				.onFailure { Log.w(TAG, "flushing hidden-period frames threw; the resume probe will sort the page out", it) }
+			// State snapshots carry transcript deltas now (`SnapshotEmitter` in `host-state.ts`), so an
+			// evicted frame is not superseded by a later one the way a whole-snapshot frame was — the row
+			// change it carried would never reach the page again. A whole snapshot, which arrives after
+			// the replay above and converges the page on what the store holds, is the repair; it is asked
+			// for only when the queue actually shed something.
+			if (earlyFrames.droppedCount > 0) {
+				Log.i(TAG, "resyncing the page: ${earlyFrames.droppedCount} hidden-period frames were evicted")
+				engine?.resyncStateToPage()
+			}
+			earlyFrames.acknowledgeDrops()
 		}
 		webView?.setBackgroundColor(baseSurface)
 		syncSparkle()
@@ -1462,6 +1488,18 @@ class MainActivity : AppCompatActivity() {
 			return
 		}
 		Log.d(TAG, "frame -> webview (${json.length} chars): ${json.take(120)}")
+		if (json.length > HUGE_FRAME_CHARS) {
+			// Not dropped — a state frame this large is a real transcript the page needs (registration,
+			// history open) — but it is the frame shape that killed long chats on device: quoting it for
+			// the webview duplicates the string in the app heap two more times over. Said loudly here so
+			// the next logcat of one shows what crossed the bridge, not just that the heap died.
+			Log.w(
+				TAG,
+				"oversized frame (${json.length} chars): a full-transcript snapshot this size is two more " +
+					"copies away from the heap limit once quoted — it should be one-shot (page registration, " +
+					"history open), never per-patch; see SnapshotEmitter in host-state.ts",
+			)
+		}
 		webView?.evaluateJavascript("window.__clineDeliverFrame(${JSONObject.quote(json)});", null)
 	}
 
