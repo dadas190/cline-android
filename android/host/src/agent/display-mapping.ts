@@ -18,6 +18,7 @@
  * `unrenderedToolResults`.
  */
 
+import { isCannedSyntheticPromptText } from "./canned-prompts";
 import { asRecord, buildToolRow, isCommandTool, isUserInteractionTool, stringField } from "./tool-row";
 
 /**
@@ -760,6 +761,21 @@ export function projectDisplayMessages(
 			// that is nothing but machine context gets no row at all.
 			const shown = displayUserText(text);
 			if (!shown) {
+				return;
+			}
+			// A canned synthetic prompt — the Retry/resumption continuation or the plan -> act
+			// auto-continuation — was sent on the user's behalf with no bubble of its own
+			// (`echoRow: false` in `sendFollowUp`), and the desktop never shows one either.
+			// Projecting it as a `user_feedback` row would put a machine-authored bubble on screen
+			// for something the user never typed — a Retry would read as the conversation growing a
+			// duplicate message. An attachment alongside canned text is the one exception: that
+			// bubble is the user's (same rule as `isSyntheticUserMessage`). The new turn the prompt
+			// starts still resets the per-turn flags, exactly as a real user row would — without
+			// that, a successful retry would keep the *previous* turn's error current and lose its
+			// completion box.
+			if (isCannedSyntheticPromptText(shown) && attachments.images.length === 0 && attachments.files.length === 0) {
+				completionInFinalTurn = false;
+				erroredInFinalTurn = false;
 				return;
 			}
 			taskRowEmitted = true;

@@ -15,13 +15,8 @@
  * `normalizeUserInput` + `stripModeNotices`. Keep the two in mind together when either changes.
  */
 
+import { isCannedSyntheticPromptText } from "./canned-prompts";
 import { displayUserText } from "./display-mapping";
-
-/**
- * The canned prompt the desktop's mode coordinator sends to drive plan -> act auto-continuation.
- * Mirrors `ACT_MODE_CONTINUATION_PROMPT` in `sdk-user-message-mapping.ts`.
- */
-export const ACT_MODE_CONTINUATION_PROMPT = "The user approved switching to act mode. Continue with the approved plan now.";
 
 /**
  * The `<mode_notice>` element the desktop prepends to the first user message sent after a
@@ -118,10 +113,7 @@ export function isSyntheticUserMessage(message: CanonicalMessageLike): boolean {
 	// prompts, so a wrapped resumption/continuation is still recognized as synthetic. It strips
 	// `<hook_context>` too, which is why that guard reads the raw text instead.
 	const normalized = displayUserText(raw);
-	const promptIsSynthetic =
-		normalized.startsWith("[TASK RESUMPTION]") ||
-		normalized === ACT_MODE_CONTINUATION_PROMPT ||
-		raw.trimStart().startsWith("<hook_context");
+	const promptIsSynthetic = isCannedSyntheticPromptText(normalized) || raw.trimStart().startsWith("<hook_context");
 	// An attachment alongside the synthetic text means the user spoke too — the message has a
 	// visible bubble, so it counts. Same rule as the desktop's `isSyntheticSdkUserMessage`.
 	return promptIsSynthetic && !hasAttachmentBlocks(message);

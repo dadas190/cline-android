@@ -6,8 +6,8 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { ACT_MODE_CONTINUATION_PROMPT } from "../src/agent/canned-prompts";
 import {
-	ACT_MODE_CONTINUATION_PROMPT,
 	extractUserText,
 	findUserMessageIndexByOrdinal,
 	isSyntheticUserMessage,

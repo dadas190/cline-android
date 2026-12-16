@@ -102,6 +102,77 @@ describe("projectDisplayMessages", () => {
 		expect(messages.map((m) => m.say)).toEqual(["task", "error", "user_feedback", "text"]);
 	});
 
+	it("keeps the canned Retry/resumption prompt out of the transcript rows", () => {
+		// A bare Retry continues the session with a canned prompt the host sends on the user's behalf
+		// (`sendInput` -> `sendFollowUp(..., echoRow: false)`); the runtime persists it like any user
+		// message, wrapped in its `<user_input>` envelope. Projecting it as a `user_feedback` row would
+		// put a machine-authored bubble on screen for something the user never typed — the retry would
+		// read as the conversation growing a duplicate message.
+		const { messages, erroredThisTurn } = projectDisplayMessages(
+			[
+				entry("user", "<user_input mode=\"act\">build a parser</user_input>"),
+				entry("assistant", "SocketException: connection abort", {
+					id: "error_1",
+					metadata: { displayOnly: true, displayRole: "error" },
+				}),
+				entry("user", "<user_input mode=\"act\">[TASK RESUMPTION] Please continue where you left off.</user_input>", {
+					id: "retry_1",
+				}),
+				entry("assistant", "done — it worked this time"),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "error", "text"]);
+		// The synthetic prompt starts a new turn, so the *previous* turn's error no longer governs:
+		// without the reset, a successful retry would keep the failed turn's error current.
+		expect(erroredThisTurn).toBe(false);
+	});
+
+	it("keeps the plan -> act auto-continuation boilerplate out of the transcript rows", () => {
+		// Same rule as the Retry prompt: the mode switch's canned continuation is sent without an
+		// echo, and its `<mode_notice>` rides along in the persisted text. `displayUserText` strips
+		// the notice, leaving the canned text the shared matcher recognizes.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "plan this"),
+				entry(
+					"user",
+					"<mode_notice>The user switched from plan mode to act mode before sending this message.</mode_notice>\nThe user approved switching to act mode. Continue with the approved plan now.",
+					{ id: "cont_1" },
+				),
+				entry("assistant", "proceeding"),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "text"]);
+	});
+
+	it("still renders a canned prompt that carries the user's attachments", () => {
+		// An attachment alongside canned text is the user's bubble (same rule as
+		// `isSyntheticUserMessage`): the auto-continuation with an image echoes it, and the projection
+		// must keep showing it.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "look at this"),
+				entry(
+					"user",
+					[
+						{ type: "text", text: "The user approved switching to act mode. Continue with the approved plan now." },
+						{ type: "image", mediaType: "image/png", data: "abc" },
+					],
+					{ id: "cont_2" },
+				),
+			],
+			opts,
+		);
+
+		const feedback = messages.filter((m) => m.say === "user_feedback");
+		expect(feedback).toHaveLength(1);
+		expect(feedback[0]?.images).toEqual(["data:image/png;base64,abc"]);
+	});
+
 	it("keeps compaction working-context messages out of the transcript rows", () => {
 		// The runtime persists the folded or summarized history as system-inserted messages —
 		// `kind: "compaction"` (basic) / `"compaction_summary"` (agentic), both with

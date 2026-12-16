@@ -28,6 +28,7 @@ import {
 	parseCompactionNoticeMetadata,
 	type HostCompactionInfo,
 } from "./compaction-rows";
+import { ACT_MODE_CONTINUATION_PROMPT, TASK_RESUMPTION_PROMPT } from "./canned-prompts";
 import {
 	displayUserText,
 	projectDisplayMessages,
@@ -43,7 +44,6 @@ import { isPendingAskPhase, type TurnPhase, type TurnTracker } from "./turn-trac
 import type { AgentClient, AgentEvent, EditAndRegenerateInput, StartTaskInput } from "./agent-client";
 import { asRecord } from "./tool-row";
 import {
-	ACT_MODE_CONTINUATION_PROMPT,
 	extractUserText,
 	findUserMessageIndexByOrdinal,
 	formatModeSwitchNotice,
@@ -534,12 +534,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * `completed`/`idle`, and keeps the completion-retag from crowning the error text as a finished answer.
 	 */
 	let erroredThisTurn = false;
-	/**
-	 * The last message the user actually submitted, for the error row's Retry. The core's public API has no
-	 * "continue the failed run" call — `send` requires a non-empty prompt — so a bare Retry re-sends this
-	 * rather than throwing on an empty prompt. Cleared with the conversation it belongs to.
-	 */
-	let lastUserPrompt: { text: string; images?: string[]; files?: string[] } | null = null;
 	/**
 	 * The user pressed Cancel, and nothing has started work since.
 	 *
@@ -1510,12 +1504,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// cancel that preceded it stop governing what the footer says.
 		completionSeenThisTurn = false;
 		erroredThisTurn = false;
-		// Remember what the user typed so a later bare Retry can re-send it (see `sendInput`). Only a real,
-		// echoed submission counts: the auto-continuation's canned prompt is not the user's, and re-sending
-		// it would answer a retry with something they never said.
-		if (echoRow && text.trim().length > 0) {
-			lastUserPrompt = { text, images: attachments?.images, files: attachments?.files };
-		}
 
 		awaitingResume = false;
 		// A fresh turn looks for its own final row; the last one's box stays where it is.
@@ -1599,13 +1587,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			partial.reset();
 			completionSeenThisTurn = false;
 			erroredThisTurn = false;
-			// The opening prompt is what a Retry on this conversation re-sends, so remember it with its
-			// attachments (see `lastUserPrompt` / `sendInput`).
-			lastUserPrompt = {
-				text: input.text,
-				...(input.images?.length ? { images: input.images } : {}),
-				...(input.files?.length ? { files: input.files } : {}),
-			};
 			awaitingResume = false;
 
 			// Put the prompt on screen now, the way the desktop does. Until the transcript's first read there
@@ -2016,19 +1997,15 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			const hasAttachments = (attachments?.images?.length ?? 0) > 0 || (attachments?.files?.length ?? 0) > 0;
 			// A confirmation carrying neither text nor attachments is the error row's Retry button: the
 			// webview sends `yesButtonClicked` with nothing else (`useMessageHandlers.ts`'s `retry` case).
-			// The core's public API has no "continue the failed run" call — `send` rejects an empty prompt —
-			// so the retry re-sends the last message the user actually submitted. Without this the empty
-			// prompt throws and Retry silently does nothing.
+			// Desktop parity (`continueIdleSession` in `sdk-followup-coordinator.ts`): a bare confirmation
+			// continues the live session with the canned resumption prompt, echoed nowhere — the failed
+			// request is still in the canonical history, so the model runs it again. Re-sending the user's
+			// last message (the old behaviour) put a duplicate of their bubble on screen and queued their
+			// words as a new turn however old they were; the projection skips canned prompts, so no
+			// machine-authored bubble appears either.
 			if (!hasText && !hasAttachments) {
-				const retry = lastUserPrompt;
-				if (retry) {
-					await sendFollowUp(id, retry.text, {
-						...(retry.images?.length ? { images: retry.images } : {}),
-						...(retry.files?.length ? { files: retry.files } : {}),
-					});
-					return;
-				}
-				throw new Error("Cannot retry: there is no earlier message to resend");
+				await sendFollowUp(id, TASK_RESUMPTION_PROMPT, undefined, "user_feedback", false);
+				return;
 			}
 			await sendFollowUp(id, text, attachments);
 		},
@@ -2134,7 +2111,6 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			partial.reset();
 			completionSeenThisTurn = false;
 			erroredThisTurn = false;
-			lastUserPrompt = null;
 
 			awaitingResume = false;
 			pendingStartAbort = false;

@@ -17,6 +17,7 @@ import {
 } from "../src/agent/cline-core-adapter";
 import type { AgentEvent } from "../src/agent/agent-client";
 import { AskCoordinator } from "../src/agent/approvals";
+import { TASK_RESUMPTION_PROMPT } from "../src/agent/canned-prompts";
 import type { DisplayMessageLike, HostClineMessage } from "../src/agent/display-mapping";
 import { HostStateStore } from "../src/rpc/host-state";
 import { TurnTracker } from "../src/agent/turn-tracker";
@@ -406,23 +407,35 @@ describe("createClineCoreAgent", () => {
 		expect(messages.some((m) => m.say === "completion_result")).toBe(false);
 	});
 
-	it("re-sends the last prompt when Retry arrives with no text", async () => {
-		const { core, agent } = setup();
+	it("continues the session with the canned resumption prompt when Retry arrives with no text", async () => {
+		const { core, store, agent } = setup();
 		await agent.startTask({ text: "do the thing" });
 		core.sent.length = 0;
 
 		// The error row's Retry button sends a bare confirmation: empty text, no attachments.
 		await agent.sendInput("sess-1", "");
 
-		// `core.send` rejects an empty prompt, so the retry re-sends what the user last submitted instead
-		// of throwing and leaving Retry dead.
-		expect(core.sent).toEqual([{ sessionId: "sess-1", prompt: "do the thing" }]);
+		// Desktop parity (`continueIdleSession`): the retry continues the live session with the canned
+		// resumption prompt — the failed request is still in the canonical history, so the model runs it
+		// again — instead of re-sending the user's message, which would duplicate their bubble on screen
+		// and queue their words as a new turn however old they are.
+		expect(core.sent).toEqual([{ sessionId: "sess-1", prompt: TASK_RESUMPTION_PROMPT }]);
+		// Synthetic on screen: no row of its own, exactly as the desktop sends it.
+		const messages = store.get().clineMessages as Array<{ say: string; text?: string }>;
+		expect(messages.some((m) => m.say === "user_feedback")).toBe(false);
 	});
 
-	it("throws a clear error when Retry has nothing to resend", async () => {
-		const { agent } = setup();
-		// No task was ever started, so there is no remembered prompt to retry.
-		await expect(agent.sendInput("sess-1", "")).rejects.toThrow(/no earlier message/i);
+	it("retries with the canned prompt even when the last user message is turns old", async () => {
+		const { core, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+		await agent.sendInput("sess-1", "a follow-up turns ago");
+		core.sent.length = 0;
+
+		await agent.sendInput("sess-1", "");
+
+		// The old behaviour re-sent the most recent user message ("a follow-up turns ago"); the retry
+		// re-runs the failed request instead, whatever the conversation holds by now.
+		expect(core.sent).toEqual([{ sessionId: "sess-1", prompt: TASK_RESUMPTION_PROMPT }]);
 	});
 
 	it("settles a completion-tool turn whose row landed after the last read", async () => {
