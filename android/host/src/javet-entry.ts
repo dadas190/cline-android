@@ -47,6 +47,7 @@ import {
 	type TargetTransport,
 } from "./exec/target-transport";
 import { TermuxRunCommandBackend } from "./exec/termux";
+import { createRemoteSessionBridge } from "./agent/remote-sessions";
 import { parseFrame } from "./exec/shell";
 import { bulkDestination, bulkFetchScript, transferFailureSentence } from "./exec/transfer";
 import type { TransferBridge, TransferSlot } from "./exec/transfer";
@@ -452,6 +453,15 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	let workspaceRoot: string | null = null;
 	/** The loopback transfer route for the active workspace, or null when this target has none. */
 	let bulkMover: BulkMover | null = null;
+	/**
+	 * The execution target's own Cline install, as a session source — see `agent/remote-sessions.ts`. Built once
+	 * and read lazily like everything below: the workspace backend it runs on does not exist until boot finishes,
+	 * and with no workspace the bridge's thunk answers null and every operation is a silent no-op.
+	 */
+	const remoteSessionBridge = createRemoteSessionBridge({
+		backend: () => backend,
+		log: (message) => log("info", `[remote-sessions] ${message}`),
+	});
 
 	/**
 	 * The workspace as the upload service sees it: `stat` and `writeBytes` through whatever transport this target uses,
@@ -613,6 +623,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// user attached is readable by every tool exactly like one that was already in the project. Big picks go over
 		// loopback rather than chunking — see `uploadTarget`.
 		uploads: { target: () => uploadTarget(), workspaceRoot: () => workspaceRoot ?? "" },
+		// The execution target's own Cline install, as a session source: the history list merges its sessions in,
+		// opening one copies it to this device, and a settled turn mirrors this device's copy back. Always supplied —
+		// with no workspace attached the bridge's backend thunk answers null and every operation is a no-op.
+		remoteSessions: () => remoteSessionBridge,
 		// The provider picker's list. Supplied only when the core bundle carries the SDK registry.
 		...(options.providerListings ? { providerListings: options.providerListings } : {}),
 		// Cline sign-in, same arrangement: only the core bundle has the WorkOS client and the credential file.

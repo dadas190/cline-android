@@ -9,6 +9,7 @@
  */
 
 import { TurnTracker, type TurnPhase } from "../agent/turn-tracker";
+import type { RemoteSessionBridge } from "../agent/remote-sessions";
 import type { HostClineMessage } from "../agent/display-mapping";
 import { AskCoordinator } from "../agent/approvals";
 import { PartialMessageBus } from "../agent/partial-bus";
@@ -215,7 +216,29 @@ export interface BootServiceHooks {
 	 * setting flipped while the agent works has to apply to the transition that follows it.
 	 */
 	onTurnState?: (phase: TurnPhase, notify: boolean) => void;
+	/**
+	 * The execution target's own Cline install, as a session source (see `agent/remote-sessions.ts`). Handed to the
+	 * history service, which merges the target's sessions into the list, copies one over when it is opened, and —
+	 * through the turn-phase hook below — mirrors this device's copy back once a turn settles. Omit it and history
+	 * is this phone's alone.
+	 */
+	remoteSessions?: () => RemoteSessionBridge | null;
 }
+
+/**
+ * The phases a turn passes through on its way out of running, and the moments the runtime has persisted the
+ * session to disk. Mirroring the phone's copy to the execution target is only worth an exec at these points:
+ * mid-turn (streaming, awaiting_approval) the store is half-written and a settled turn re-mirrors anyway.
+ * `awaiting_followup` is included because a question is a real pause — the phone may be closed until the next
+ * one, and a desktop picking the conversation up should have everything asked so far.
+ */
+const MIRRORABLE_PHASES: ReadonlySet<TurnPhase> = new Set<TurnPhase>([
+	"idle",
+	"completed",
+	"error",
+	"resumable",
+	"awaiting_followup",
+]);
 
 export function registerBootServices(
 	router: RpcRouter,
@@ -240,17 +263,11 @@ export function registerBootServices(
 		clineRecommendedModels,
 		storedProviderAuth,
 		onTurnState,
+		remoteSessions,
 	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
 	const tracker = new TurnTracker(store);
-	if (onTurnState) {
-		// The host OS needs every transition, not just the ones the footer renders: Android's foreground service is what
-		// keeps a minimized app's runtime on a CPU at all. Assigned here rather than passed to the constructor so the
-		// tracker stays constructible without an observer (as every test does).
-		tracker.onPhase = (phase) =>
-			onTurnState(phase, store.get().autoApprovalSettings?.enableNotifications !== false);
-	}
 	const interactions = new AskCoordinator({
 		store,
 		tracker,
@@ -305,6 +322,37 @@ export function registerBootServices(
 		log: (message) => logger.warn(`[task] ${message}`),
 		onSessionChange: onScreenSessionChanged,
 	});
+	/**
+	 * Mirrors the on-screen session back to the execution target once a turn settles there. Fire-and-forget: the
+	 * mirror is a courtesy to the other machine, never part of the turn, so a failure is a log line and the turn's
+	 * own result is untouched. The session id is the live one — a conversation opened from history and merely read
+	 * has nothing to mirror, and a bridge with no target attached answers null here anyway.
+	 *
+	 * The observer is attached here, after the task service exists, rather than at the tracker's creation: a phase
+	 * transition during boot would otherwise reach this closure before `tasks` is initialized.
+	 */
+	const mirrorAfterTurn = (phase: TurnPhase): void => {
+		if (!MIRRORABLE_PHASES.has(phase)) {
+			return;
+		}
+		const bridge = remoteSessions?.();
+		const sessionId = tasks.currentSessionId();
+		if (!bridge || !sessionId) {
+			return;
+		}
+		void bridge
+			.syncAfterTurn(sessionId)
+			.catch((error) => logger.warn(`[history] mirroring the session back failed: ${String(error)}`));
+	};
+	// The host OS needs every transition, not just the ones the footer renders: Android's foreground service is what
+	// keeps a minimized app's runtime on a CPU at all. Assigned here rather than passed to the constructor so the
+	// tracker stays constructible without an observer (as every test does).
+	tracker.onPhase = (phase) => {
+		if (onTurnState) {
+			onTurnState(phase, store.get().autoApprovalSettings?.enableNotifications !== false);
+		}
+		mirrorAfterTurn(phase);
+	};
 
 	const history = registerHistoryService(router, {
 		store,
@@ -328,6 +376,7 @@ export function registerBootServices(
 			// names the previous live session (or nothing at all on a cold launch).
 			void history.refresh().catch((error) => logger.warn(`[history] refresh failed: ${String(error)}`));
 		},
+		remoteSessions,
 		log: (message) => logger.warn(`[history] ${message}`),
 	});
 	refreshHistory = () => {

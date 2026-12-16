@@ -76,7 +76,9 @@ export class FakeTarget {
 		const ctx: Ctx = {
 			fs: this.fs,
 			dirs: this.dirs,
-			vars: {},
+			// Seeded from the constructor like `binaries`: a script that expands `$HOME` gets the home
+			// the fake was told to pose as, instead of an empty expansion that reads as "no home".
+			vars: { ...(this.ctx.vars ?? {}) },
 			cwd: posixPath.normalize(cwd || "/"),
 			rgAvailable: this.rgAvailable,
 			binaries: new Set(this.ctx.binaries ?? []),
@@ -717,6 +719,44 @@ function runCommand(text: string, stdin: Uint8Array, ctx: Ctx): RunOutput {
 			const trailingNewline = args[0] !== "-n";
 			const body = args.filter((arg) => arg !== "-n").join(" ");
 			return out(toBytes(trailingNewline ? `${body}\n` : body));
+		}
+		case "ls": {
+			// The subset the remote-sessions probe uses: `ls -1p [dir]` — one entry per line, a trailing
+			// slash on directories, sorted. `-A` is accepted (dotfiles are irrelevant to its caller);
+			// anything else fails loudly like every other gap in this fake.
+			const flags = args.filter((arg) => arg.startsWith("-")).join("");
+			const target = args.find((arg) => !arg.startsWith("-"));
+			if (target === undefined) {
+				fail(`unsupported ls invocation ${text}`);
+			}
+			if (flags.replace(/[-Ap1]/g, "").length > 0) {
+				fail(`unsupported ls flags ${flags} in ${text}`);
+			}
+			const showSlash = flags.includes("p");
+			const dir = resolve(ctx.cwd, target);
+			if (!ctx.dirs.has(dir)) {
+				return { stdout: EMPTY, stderr: `ls: cannot access '${target}': No such file or directory\n`, exitCode: 2 };
+			}
+			const prefix = dir.endsWith("/") ? dir : `${dir}/`;
+			const names = new Set<string>();
+			const consider = (path: string, isDirectory: boolean): void => {
+				if (!path.startsWith(prefix)) {
+					return;
+				}
+				const rest = path.slice(prefix.length);
+				if (!rest || rest.includes("/")) {
+					return;
+				}
+				names.add(isDirectory && showSlash ? `${rest}/` : rest);
+			};
+			for (const key of ctx.fs.keys()) {
+				consider(key, false);
+			}
+			for (const key of ctx.dirs) {
+				consider(key, true);
+			}
+			const sorted = [...names].sort();
+			return out(sorted.length > 0 ? toBytes(`${sorted.join("\n")}\n`) : EMPTY);
 		}
 		case "wc": {
 			const countBytes = args.includes("-c");

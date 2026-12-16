@@ -25,6 +25,7 @@ import {
 	type HostSessionHistoryRecord,
 	type HostTaskItem,
 } from "../../agent/history";
+import type { RemoteSessionBridge } from "../../agent/remote-sessions";
 import type { TurnTracker } from "../../agent/turn-tracker";
 import type { HostStateStore } from "../host-state";
 import type { RpcRouter } from "../router";
@@ -36,6 +37,13 @@ import type { UiEventBus } from "../ui-events";
  * has to be wide enough to filter down afterwards. 500 metadata records is a fraction of a megabyte.
  */
 const HISTORY_WINDOW = 500;
+
+/**
+ * How long a remote listing is reused. Listing costs two execs on the execution target and the history
+ * screen refreshes on every open and every settled turn, so the answer is cached briefly; a failure is
+ * not cached, so a target that was briefly unreachable is retried by the next refresh.
+ */
+const REMOTE_LIST_TTL_MS = 15_000;
 
 export interface HistoryServiceDeps {
 	store: HostStateStore;
@@ -51,6 +59,14 @@ export interface HistoryServiceDeps {
 	 * point it at a fixture directory instead of the process environment.
 	 */
 	clineDir?: () => string | undefined;
+	/**
+	 * The execution target's own Cline install, when this build has one (see `agent/remote-sessions.ts`):
+	 * the list merges its sessions in, opening a remote row copies it to the phone, and deleting one also
+	 * removes the target's copies. Read lazily and nullable like `workspaceListing` — the router is wired
+	 * before a workspace exists — and omitted entirely on hosts with no target, where history is the
+	 * phone's alone.
+	 */
+	remoteSessions?: () => RemoteSessionBridge | null;
 	/**
 	 * Reports that a stored conversation is now what the user is looking at, so the chat input can tell them
 	 * what happens if they type into it (see `TaskService.openedSessionId`).
@@ -91,6 +107,9 @@ interface ExportChatHistoryShape {
 export class HistoryService {
 	constructor(private readonly deps: HistoryServiceDeps) {}
 
+	/** The last remote listing, with when it was read — see `REMOTE_LIST_TTL_MS`. */
+	private remoteCache: { atMs: number; records: HostSessionHistoryRecord[] } | null = null;
+
 	private requireAgent(method: string): AgentClient {
 		const agent = this.deps.getAgent();
 		if (!agent) {
@@ -99,7 +118,7 @@ export class HistoryService {
 		return agent;
 	}
 
-	private async records(): Promise<readonly HostSessionHistoryRecord[]> {
+	private async localRecords(): Promise<readonly HostSessionHistoryRecord[]> {
 		const agent = this.deps.getAgent();
 		if (!agent?.listHistory) {
 			return [];
@@ -109,6 +128,36 @@ export class HistoryService {
 		} catch (error) {
 			// An unreadable store is not a reason to fail the screen outright.
 			this.deps.log?.(`listing sessions failed: ${String(error)}`);
+			return [];
+		}
+	}
+
+	/**
+	 * The phone's sessions plus the execution target's, deduplicated by id: a conversation the phone has
+	 * imported (or ran) is the phone's copy from here on, even though the target still holds its own.
+	 */
+	private async records(): Promise<readonly HostSessionHistoryRecord[]> {
+		const local = await this.localRecords();
+		const localIds = new Set(local.map((candidate) => candidate.sessionId));
+		const remote = await this.remoteRecords(localIds);
+		return remote.length > 0 ? [...local, ...remote] : local;
+	}
+
+	private async remoteRecords(localIds: ReadonlySet<string>): Promise<HostSessionHistoryRecord[]> {
+		const bridge = this.deps.remoteSessions?.();
+		if (!bridge) {
+			return [];
+		}
+		const cached = this.remoteCache;
+		if (cached && Date.now() - cached.atMs < REMOTE_LIST_TTL_MS) {
+			return cached.records.filter((candidate) => !localIds.has(candidate.sessionId));
+		}
+		try {
+			const records = await bridge.list();
+			this.remoteCache = { atMs: Date.now(), records };
+			return records.filter((candidate) => !localIds.has(candidate.sessionId));
+		} catch (error) {
+			this.deps.log?.(`listing the execution target's sessions failed: ${String(error)}`);
 			return [];
 		}
 	}
@@ -163,6 +212,19 @@ export class HistoryService {
 			throw new Error("This host cannot open stored sessions.");
 		}
 
+		let record = (await this.records()).find((candidate) => candidate.sessionId === id);
+		if (record?.metadata?.executionTarget === "remote") {
+			// The history list merges the execution target's own sessions in, so opening one must not
+			// dead-end: copy the conversation to this phone first and the read below finds it. A failed
+			// copy leaves the ordinary unknown-id behavior — the runtime's own error or an empty
+			// transcript — rather than a silently blank chat.
+			const imported = await this.deps.remoteSessions?.()?.importSession(id);
+			if (imported) {
+				// Now this phone's own copy: the row the header shows must not badge a conversation
+				// that is on the device as belonging to another machine.
+				record = (await this.localRecords()).find((candidate) => candidate.sessionId === id) ?? record;
+			}
+		}
 		const rows = await agent.readSessionTranscript(id);
 		// A prompt left open on the conversation being left behind belongs to that conversation: settle it,
 		// rather than let the answer land in the transcript the user just switched to.
@@ -179,7 +241,6 @@ export class HistoryService {
 		this.deps.events.emit("chatButtonClicked");
 		this.deps.onOpenStoredSession?.(id);
 
-		const record = (await this.records()).find((candidate) => candidate.sessionId === id);
 		return record ? taskItemFromRecord(record) : { id };
 	}
 
@@ -210,6 +271,11 @@ export class HistoryService {
 		}
 
 		this.deps.log?.(`deleted ${deleted}/${ids.length} session(s)`);
+		// Deleting removes the conversation wherever it is. These ids may be the execution target's
+		// (listed but never imported) as well as this phone's, and `deleteSession` above has already
+		// ignored what the store never held — the target's copies go the same way, one batched exec.
+		await this.deps.remoteSessions?.()?.deleteRemote(ids);
+		this.remoteCache = null;
 		await this.refresh();
 		return {};
 	}
@@ -232,14 +298,21 @@ export class HistoryService {
 		// whichever entry followed each removal.
 		const records = [...(await this.records())];
 		let deleted = 0;
+		const cleared: string[] = [];
 		for (const record of records) {
 			if (record.metadata?.isFavorited === true) {
 				continue;
 			}
+			cleared.push(record.sessionId);
 			if (await agent.deleteSession(record.sessionId)) {
 				deleted += 1;
 			}
 		}
+		// The cleared ids go everywhere they exist: the execution target's copies of conversations this
+		// phone only listed are the same conversations, and a "delete everything" that left them in the
+		// list would not be one. Favorites are kept on both sides, by the same rule.
+		await this.deps.remoteSessions?.()?.deleteRemote(cleared);
+		this.remoteCache = null;
 
 		this.deps.interactions?.cancelPending("The task history was cleared.");
 		this.deps.store.beginTranscript({ clineMessages: [], queuedPrompts: [] });
@@ -259,10 +332,18 @@ export class HistoryService {
 			throw new Error("This host cannot store favorites.");
 		}
 
-		const record = (await this.records()).find((candidate) => candidate.sessionId === id);
+		let record = (await this.records()).find((candidate) => candidate.sessionId === id);
 		if (!record) {
 			this.deps.log?.(`toggleTaskFavorite: no stored session ${id}`);
 			return {};
+		}
+		if (Boolean(request?.isFavorited) && record.metadata?.executionTarget === "remote") {
+			// A favorite this phone cannot list is not a favorite: the conversation has to be on the
+			// device before its metadata can be written, so the copy comes first.
+			const imported = await this.deps.remoteSessions?.()?.importSession(id);
+			if (imported) {
+				record = (await this.localRecords()).find((candidate) => candidate.sessionId === id) ?? record;
+			}
 		}
 		// Merge over what is there: the runtime records usage, model and origin in the same object.
 		const metadata = { ...(record.metadata ?? {}), isFavorited: Boolean(request?.isFavorited) };

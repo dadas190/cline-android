@@ -3,7 +3,8 @@ import type { AgentClient, AgentEvent, StartTaskInput } from "../src/agent/agent
 import type { HostClineMessage } from "../src/agent/display-mapping";
 import type { HostSessionHistoryRecord } from "../src/agent/history";
 import { queryHistory, recordTitle } from "../src/agent/history";
-import { registerBootServices, type HostBridge } from "../src/rpc/boot-services";
+import type { RemoteSessionBridge } from "../src/agent/remote-sessions";
+import { registerBootServices, type BootServiceHooks, type HostBridge } from "../src/rpc/boot-services";
 import { RpcRouter } from "../src/rpc/router";
 import type { HostOutbound } from "../src/protocol";
 
@@ -73,13 +74,45 @@ const record = (id: string, overrides: Partial<HostSessionHistoryRecord> = {}): 
 	...overrides,
 });
 
-function setup(withAgent = true) {
+/**
+ * A stand-in for the remote-session bridge: records what each call asked of it and answers with canned
+ * data. The history service's contract with the bridge is exactly these four methods — everything else
+ * about it (scripts, execs, the target's filesystem) is covered by `remote-sessions.test.ts`.
+ */
+function remoteBridgeStub(remoteRecords: HostSessionHistoryRecord[] = []) {
+	const calls = {
+		list: 0,
+		imported: [] as string[],
+		synced: [] as string[],
+		deleted: [] as string[],
+	};
+	const bridge: RemoteSessionBridge = {
+		async list() {
+			calls.list += 1;
+			return remoteRecords;
+		},
+		async importSession(sessionId: string) {
+			calls.imported.push(sessionId);
+			return true;
+		},
+		async syncAfterTurn(sessionId: string) {
+			calls.synced.push(sessionId);
+		},
+		async deleteRemote(sessionIds: readonly string[]) {
+			calls.deleted.push(...sessionIds);
+		},
+	};
+	return { bridge, calls };
+}
+
+function setup(withAgent = true, hooks: BootServiceHooks = {}) {
 	const frames: HostOutbound[] = [];
 	const router = new RpcRouter((frame) => frames.push(frame));
 	const bridge: HostBridge = registerBootServices(
 		router,
 		{ platform: "android", workspaceRoot: "/sdcard/p" },
 		{ warn: () => {} },
+		hooks,
 	);
 	const agent = new HistoryAgent();
 	if (withAgent) {
@@ -444,6 +477,98 @@ describe("history RPCs", () => {
 
 		const currentTaskItem = bridge.store.get().currentTaskItem;
 		expect(currentTaskItem).toBeFalsy();
+	});
+});
+
+describe("remote sessions in history", () => {
+	const remoteRecord = (id: string): HostSessionHistoryRecord =>
+		record(id, { metadata: { executionTarget: "remote" } });
+
+	it("merges the target's sessions into the list, and this phone's copy wins a duplicate", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1"), remoteRecord("both")]);
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [record("both"), record("local-1")];
+
+		const page = await bridge.history.getTaskHistory({});
+
+		expect(page.tasks.map((task) => task.id).sort()).toEqual(["both", "local-1", "remote-1"]);
+	});
+
+	it("opens a remote session by copying it to the phone first", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		const { bridge, agent, rows } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [];
+		agent.transcripts.set("remote-1", [{ ts: 5, type: "say", say: "task", text: "remote question", partial: false }]);
+		// What the import does for real: the conversation becomes this phone's own, with no remote tag.
+		remote.bridge.importSession = async (sessionId: string) => {
+			remote.calls.imported.push(sessionId);
+			agent.sessions.push(record(sessionId, { prompt: "remote question" }));
+			return true;
+		};
+
+		const item = await bridge.history.showTaskWithId({ value: "remote-1" });
+
+		expect(remote.calls.imported).toEqual(["remote-1"]);
+		expect(item.id).toBe("remote-1");
+		// The header's row is this phone's copy now, so it must not carry the remote tag.
+		expect(item.executionTarget).toBe("");
+		expect(rows().map((row) => row.text)).toEqual(["remote question"]);
+	});
+
+	it("deletes the target's copies along with the phone's", async () => {
+		const remote = remoteBridgeStub([]);
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [record("local-1")];
+
+		await bridge.history.deleteTasksWithIds({ value: ["local-1", "remote-1"] });
+
+		expect(agent.deleted).toEqual(["local-1"]);
+		expect(remote.calls.deleted).toEqual(["local-1", "remote-1"]);
+	});
+
+	it("clearing history takes the cleared ids with it, and keeps favorites on both sides", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [record("keep", { metadata: { isFavorited: true } }), record("drop")];
+
+		const result = await bridge.history.deleteAllTaskHistory();
+
+		expect(result).toEqual({ tasksDeleted: 1 });
+		// "drop" and the target-only "remote-1" go; the favorite stays on both sides.
+		expect([...remote.calls.deleted].sort()).toEqual(["drop", "remote-1"]);
+	});
+
+	it("copies a remote session over before favoriting it", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [];
+		remote.bridge.importSession = async (sessionId: string) => {
+			remote.calls.imported.push(sessionId);
+			agent.sessions.push(record(sessionId, { metadata: { tokensIn: 5 } }));
+			return true;
+		};
+
+		await bridge.history.toggleTaskFavorite({ id: "remote-1", isFavorited: true });
+
+		expect(remote.calls.imported).toEqual(["remote-1"]);
+		expect(agent.metadataWrites).toEqual([["remote-1", { tokensIn: 5, isFavorited: true }]]);
+	});
+
+	it("mirrors the session back to the target once a turn settles, and not while it runs", async () => {
+		const remote = remoteBridgeStub([]);
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [record("sess-current")];
+		await bridge.tasks.newTask({ text: "hi" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(remote.calls.synced).toEqual([]);
+
+		bridge.tracker.turnStarted();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(remote.calls.synced).toEqual([]);
+
+		bridge.tracker.turnCompleted();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(remote.calls.synced).toEqual(["sess-current"]);
 	});
 });
 

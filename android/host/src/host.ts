@@ -122,6 +122,12 @@ export function createAndroidHost(options: {
 	 * minimized app keeps making progress). Omit it and turns behave exactly as they always did.
 	 */
 	onTurnState?: BootServiceHooks["onTurnState"];
+	/**
+	 * The execution target's own Cline install, as a session source (see `agent/remote-sessions.ts`): the history
+	 * list merges its sessions in, opening one copies it to this device, and a settled turn mirrors this device's
+	 * copy back. Read lazily like `workspaceListing`; omit it and history is this phone's alone.
+	 */
+	remoteSessions?: BootServiceHooks["remoteSessions"];
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
 	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger, {
@@ -143,6 +149,7 @@ export function createAndroidHost(options: {
 		...(options.workspaceListing ? { workspaceListing: options.workspaceListing } : {}),
 		...(options.uploads ? { uploads: options.uploads } : {}),
 		...(options.onTurnState ? { onTurnState: options.onTurnState } : {}),
+		...(options.remoteSessions ? { remoteSessions: options.remoteSessions } : {}),
 	});
 	if (options.agent) {
 		bridge.attachAgent(options.agent);

@@ -49,6 +49,9 @@ const HistoryViewItem = ({
 	)
 	// Cloud sessions are owned by Cline Cloud; favorites are a local-history concept.
 	const isCloud = item.executionTarget === "cloud"
+	// Remote sessions live on the execution target and are copied to this phone when opened; they behave
+	// like local ones afterwards (favorite, export, delete take both copies with them).
+	const isRemote = item.executionTarget === "remote"
 
 	const handleShowTaskWithId = useCallback((id: string) => {
 		TaskServiceClient.showTaskWithId(StringRequest.create({ value: id })).catch((error) =>
@@ -108,6 +111,11 @@ const HistoryViewItem = ({
 					{item.isLegacy && (
 						<span className="text-xs uppercase rounded px-1.5 py-0.5 bg-accent/20 text-description flex-shrink-0">
 							Legacy
+						</span>
+					)}
+					{isRemote && (
+						<span className="text-xs uppercase rounded px-1.5 py-0.5 bg-accent/20 text-description flex-shrink-0">
+							Remote
 						</span>
 					)}
 					{isCloud && <CloudStatusPill status={item.cloudStatus} />}

@@ -26,8 +26,12 @@ export type HistoryItem = {
 	apiProvider?: string
 	isLegacy?: boolean
 
-	/** "cloud" for Cline Cloud sessions; absent/"local" for tasks run in this workspace. */
-	executionTarget?: "local" | "cloud"
+	/**
+	 * "cloud" for Cline Cloud sessions; "remote" for sessions stored on a remote execution target (the
+	 * phone lists those from the target's own Cline install and imports them when opened); absent/"local"
+	 * for tasks run in this workspace.
+	 */
+	executionTarget?: "local" | "cloud" | "remote"
 	cloudStatus?: CloudSessionStatus
 	cloudRepoUrl?: string
 	cloudBranch?: string

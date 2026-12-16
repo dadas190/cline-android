@@ -165,6 +165,7 @@ const HistoryPreview = ({ showHistoryView }: HistoryPreviewProps) => {
 									)}
 									<div className="history-task-description ph-no-capture">{item.task}</div>
 									{item.isLegacy && <span className="history-cost-chip">Legacy</span>}
+									{item.executionTarget === "remote" && <span className="history-cost-chip">Remote</span>}
 									{item.executionTarget === "cloud" && (
 										<CloudStatusPill status={resolvedCloudStatuses.get(item.id) ?? item.cloudStatus} />
 									)}
