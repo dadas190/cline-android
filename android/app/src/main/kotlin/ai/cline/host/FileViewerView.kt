@@ -426,14 +426,26 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 			return
 		}
 		busy = true
+		// The generation the save belongs to. A save that outlives its file — the user swiped to the manager and
+		// opened another one while the bytes were still in flight — must not touch the screen: the read now in
+		// progress owns `busy`, and "Saved." over its "Reading…" (or a close riding `afterSave`) would be a lie
+		// about the file on screen. The write itself still lands; only the callback is stale.
+		val myGeneration = generation
 		val text = editText.text.toString()
 		setStatus("Saving…", ScreenUi.MUTED)
 		operations.write(
 			workspace,
 			path,
 			text.toByteArray(Charsets.UTF_8),
-			onProgress = { done, total -> setStatus("Saving… $done of $total", ScreenUi.MUTED) },
+			onProgress = { done, total ->
+				if (myGeneration == generation) {
+					setStatus("Saving… $done of $total", ScreenUi.MUTED)
+				}
+			},
 			onDone = { outcome ->
+				if (myGeneration != generation) {
+					return@write
+				}
 				busy = false
 				when (outcome) {
 					WorkspaceFileOps.WriteOutcome.Saved -> {
