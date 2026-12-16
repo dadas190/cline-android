@@ -110,6 +110,36 @@ describe("boot services: StateService.subscribeToState", () => {
 
 		expect(frames.filter((frame) => frame.grpc_response.request_id === "sub-1")).toHaveLength(1);
 	});
+
+	it("drops the previous page's emitter when a new page re-subscribes (renderer death never cancels)", async () => {
+		// A WebView rebuild after renderer-process death leaves the dead page unable to send
+		// grpc_request_cancel for its streams. Without the router's replacement, the old
+		// SnapshotEmitter survives: every state patch is serialized twice and one copy is
+		// delivered to a page that no longer exists — the per-patch heap cost the delta
+		// snapshots exist to avoid, multiplied by every rebuild since the leak began.
+		const { router, frames, bridge } = setup();
+
+		// The old page subscribes; its renderer then dies — no cancel ever arrives.
+		const pendingOld = openStream(router, "StateService", "subscribeToState", "page-old");
+		await tick();
+		// The rebuilt page subscribes under a new request id.
+		const pendingNew = openStream(router, "StateService", "subscribeToState", "page-new");
+		await tick();
+
+		bridge.store.patch({ mode: "plan" });
+		await tick();
+
+		// Each page got exactly one registration snapshot; only the live page got the patch —
+		// the dead page's emitter was released when the new registration replaced it.
+		expect(payloads(frames, "page-old")).toHaveLength(1);
+		expect(payloads(frames, "page-new")).toHaveLength(2);
+		const latest = JSON.parse(payloads(frames, "page-new")[1].stateJson);
+		expect(latest.mode).toBe("plan");
+
+		await cancel(router, "page-new");
+		await pendingNew;
+		await pendingOld;
+	});
 });
 
 describe("boot services: StateService unary", () => {

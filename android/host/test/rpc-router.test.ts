@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { RpcRouter } from "../src/rpc/router";
+import { RpcRouter, untilAborted } from "../src/rpc/router";
 import type { HostInbound, HostOutbound } from "../src/protocol";
 
 function collect() {
@@ -167,5 +167,50 @@ describe("RpcRouter streams", () => {
 		}
 		expect(threw).toBe(false);
 		expect(frames).toHaveLength(0);
+	});
+
+	test("a re-registered stream aborts the previous registration of the same key", async () => {
+		// One page at a time: a second registration under the same stream name is a new page
+		// (the old renderer died without cancelling). The old handler must be torn down —
+		// otherwise it keeps its subscription alive forever and every rebuild stacks another
+		// emitter that serializes and delivers to a page that no longer exists.
+		const { frames, router } = collect();
+		let oldSawAbort = false;
+		let oldCleanupRan = false;
+		router.registerStream("TestService", "subscribe", async (_message, emit, context) => {
+			emit({ who: "old" });
+			try {
+				await untilAborted(context.signal);
+			} finally {
+				oldCleanupRan = true;
+				oldSawAbort = context.signal.aborted;
+			}
+		});
+
+		const pendingOld = router.handle({
+			type: "grpc_request",
+			grpc_request: { service: "TestService", method: "subscribe", message: {}, request_id: "req-old", is_streaming: true },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const pendingNew = router.handle({
+			type: "grpc_request",
+			grpc_request: { service: "TestService", method: "subscribe", message: {}, request_id: "req-new", is_streaming: true },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(oldSawAbort).toBe(true);
+		expect(oldCleanupRan).toBe(true);
+
+		// The old stream emitted only its registration payload and got no close frame
+		// (aborted streams end silently); the new one is live under its own request id.
+		const oldFrames = frames.filter((f) => f.grpc_response.request_id === "req-old");
+		expect(oldFrames.map((f) => f.grpc_response.message)).toEqual([{ who: "old" }]);
+		expect(oldFrames.every((f) => f.grpc_response.is_streaming === true)).toBe(true);
+
+		// Clean up: cancelling the new stream ends both pending handlers.
+		await router.handle({ type: "grpc_request_cancel", grpc_request_cancel: { request_id: "req-new" } });
+		await pendingNew;
+		await pendingOld;
 	});
 });

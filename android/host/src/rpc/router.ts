@@ -45,6 +45,14 @@ export class RpcRouter {
 	private readonly unaryHandlers = new Map<string, UnaryHandler>();
 	private readonly streamHandlers = new Map<string, StreamHandler>();
 	private readonly activeStreams = new Map<string, AbortController>();
+	/**
+	 * Stream key (service/method) → request_id of its latest streaming registration. The app holds
+	 * exactly one page at a time (MainActivity keeps a single WebView and swaps it on rebuild), so a
+	 * second registration under the same key can only come from a new page — and the old page's
+	 * renderer died without ever sending `grpc_request_cancel`. Tracking the latest per key is what
+	 * lets the replacement below find and abort it.
+	 */
+	private readonly streamsByKey = new Map<string, string>();
 
 	constructor(private readonly emit: (frame: HostOutbound) => void) {}
 
@@ -86,6 +94,19 @@ export class RpcRouter {
 				return;
 			}
 			this.activeStreams.set(request.request_id, controller);
+			// One page at a time: abort the previous registration of this stream before wiring the
+			// new one. The previous page's renderer is gone (a rebuild never gets to cancel its
+			// streams), and a handler left awaiting `untilAborted` keeps its subscription alive —
+			// for the state stream that means a SnapshotEmitter that serializes the transcript's
+			// delta and delivers frames to a renderer that no longer exists, once per patch, for
+			// every rebuild since. Aborting runs the handler's `finally` (unsubscribing) and drops
+			// its pending promise; the emit guard above already silences anything in flight.
+			const previousId = this.streamsByKey.get(id);
+			if (previousId !== undefined && previousId !== request.request_id) {
+				this.activeStreams.get(previousId)?.abort();
+				this.activeStreams.delete(previousId);
+			}
+			this.streamsByKey.set(id, request.request_id);
 			// Payloads go out immediately with `is_streaming: true`. The client only
 			// detaches its listener on `is_streaming: false`, and logs "message with no
 			// response or error" for a frame carrying neither message nor error — so the
@@ -110,6 +131,11 @@ export class RpcRouter {
 				this.emit(grpcError(describe(error), request.request_id));
 			} finally {
 				this.activeStreams.delete(request.request_id);
+				// Only drop the key mapping if this stream is still the one it names — a
+				// replacement already moved it to the newer request.
+				if (this.streamsByKey.get(id) === request.request_id) {
+					this.streamsByKey.delete(id);
+				}
 			}
 			return;
 		}
@@ -133,6 +159,7 @@ export class RpcRouter {
 			controller.abort();
 		}
 		this.activeStreams.clear();
+		this.streamsByKey.clear();
 	}
 }
 
