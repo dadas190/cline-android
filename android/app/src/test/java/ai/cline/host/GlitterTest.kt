@@ -97,6 +97,44 @@ class GlitterTest {
 	}
 
 	@Test
+	fun `syntax colours read on the editor surface, apart from each other and from plain text`() {
+		fun rgbDistance(a: Int, b: Int): Int {
+			fun channel(color: Int, shift: Int) = (color ushr shift) and 0xFF
+			return Math.abs(channel(a, 16) - channel(b, 16)) +
+				Math.abs(channel(a, 8) - channel(b, 8)) +
+				Math.abs(channel(a, 0) - channel(b, 0))
+		}
+		val white = 0xFFFFFFFF.toInt()
+		for ((name, palette) in listOf("dark" to Palette.DARK, "glam" to Palette.GLAM)) {
+			val kinds = listOf(
+				"keyword" to palette.syntaxKeyword,
+				"string" to palette.syntaxString,
+				"comment" to palette.syntaxComment,
+				"number" to palette.syntaxNumber,
+				"annotation" to palette.syntaxAnnotation,
+			)
+			for ((kind, colour) in kinds) {
+				assertTrue(
+					"$name $kind must read on the editor surface",
+					contrastRatio(colour, palette.codeSurface) >= 4.5,
+				)
+				assertTrue("$name $kind must not read as plain text", rgbDistance(colour, white) >= 100)
+			}
+			// "Read apart from each other" is a design promise the eye makes and a number can break: two roles
+			// within a channel-sum of 100 are one colour wearing two names. Contrast ratio would be the wrong
+			// yardstick here — violet and cyan sit at the same luminance and are plainly different hues.
+			for ((index, first) in kinds.withIndex()) {
+				for (second in kinds.drop(index + 1)) {
+					assertTrue(
+						"$name ${first.first} and ${second.first} must not read as one colour",
+						rgbDistance(first.second, second.second) >= 100,
+					)
+				}
+			}
+		}
+	}
+
+	@Test
 	fun `sparkle mode's edge is stronger than the one it inherits`() {
 		// WCAG asks 3:1 of a non-text indicator. The border Sparkle mode was built on sits at ~2.4 against the dark surface
 		// — that predates this feature and changing it would restyle every screen, so it is asserted rather than fixed here.

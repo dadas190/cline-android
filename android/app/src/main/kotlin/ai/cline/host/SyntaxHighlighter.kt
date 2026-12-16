@@ -29,8 +29,9 @@ package ai.cline.host
  * instead of spot-checking colours.
  */
 
-/** What a span paints. Six kinds, one colour each in [ScreenUi], chosen to read apart from each other and from
- * plain text on both the dark and the Sparkle palettes — `GlitterTest` pins the contrast of every one. */
+/** What a span paints. Six kinds over five colours in [ScreenUi] — headings take [KEYWORD]'s and add bold, which is
+ * why there are five getters and not six — chosen to read apart from each other and from plain text on both the dark
+ * and the Sparkle palettes; `GlitterTest` pins the contrast and the separation of every one. */
 enum class SyntaxKind {
 	/** Language vocabulary: `fun`, `def`, `if`, `true`, SQL clauses, Dockerfile instructions, Make directives. */
 	KEYWORD,

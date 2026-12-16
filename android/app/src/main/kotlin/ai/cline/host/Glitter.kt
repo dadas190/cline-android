@@ -27,6 +27,11 @@ class Palette(
 	val onAccent: Int,
 	val codeSurface: Int,
 	val ripple: Int,
+	val syntaxKeyword: Int,
+	val syntaxString: Int,
+	val syntaxComment: Int,
+	val syntaxNumber: Int,
+	val syntaxAnnotation: Int,
 	/**
 	 * Whether surfaces get a diagonal light-to-shade fill instead of one flat colour.
 	 *
@@ -70,10 +75,18 @@ class Palette(
 			onAccent = 0xFF10243D.toInt(),
 			codeSurface = 0xFF161616.toInt(),
 			ripple = 0x33FFFFFF.toInt(),
+			// The file viewer's editor: five hues chosen to read apart from each other, from plain white text, and
+			// from the editor's near-black surface — violet vocabulary, green literals, a recessive blue-grey for
+			// comments, amber numbers, cyan sigils. GlitterTest pins all three claims.
+			syntaxKeyword = 0xFFC792EA.toInt(),
+			syntaxString = 0xFF98C379.toInt(),
+			syntaxComment = 0xFF7E8894.toInt(),
+			syntaxNumber = 0xFFD19A66.toInt(),
+			syntaxAnnotation = 0xFF56B6C2.toInt(),
 		)
 
 		/**
-		 * Sparkle mode: the same ten roles, turned girly.
+		 * Sparkle mode: the same roles, turned girly.
 		 *
 		 * Deep plum surfaces rather than bubblegum ones, because `Color.WHITE` is written into roughly a dozen call sites
 		 * across these screens (headings, tile titles, the command block). A light-pink background would have made every
@@ -92,6 +105,14 @@ class Palette(
 			onAccent = 0xFF2B0A1E.toInt(),
 			codeSurface = 0xFF240718.toInt(),
 			ripple = 0x4DFF9BD0.toInt(),
+			// The same five roles turned girly — but with their own hues, not borrowings: `link` and `muted` are
+			// nearly the same pale pink in this palette, so a highlighter built from them would render keywords and
+			// comments alike. Orchid vocabulary, mint literals, dusty mauve comments, gold numbers, sky sigils.
+			syntaxKeyword = 0xFFFF6EC7.toInt(),
+			syntaxString = 0xFF63E6A5.toInt(),
+			syntaxComment = 0xFFB08CA0.toInt(),
+			syntaxNumber = 0xFFFFC46C.toInt(),
+			syntaxAnnotation = 0xFF7EDCFF.toInt(),
 			shine = true,
 		)
 

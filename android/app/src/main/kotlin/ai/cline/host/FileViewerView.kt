@@ -9,6 +9,8 @@ import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.TextWatcher
 import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -21,7 +23,8 @@ import android.widget.TextView
 
 /**
  * The third page of the pager: one file, open — text you can fix, a picture you can look at, anything else honestly
- * labelled as such.
+ * labelled as such. Text arrives coloured: [SyntaxHighlighter] scans it by the file's own name (shebang included),
+ * and the colours are the palette's, so Sparkle mode recolours the code too.
  *
  * The host slides here from a [FileManagerView] or [ChangesView] tap, so this view owns no navigation of its own; it
  * owns the file. What it carries over is a path, the row's [FileCommands.FileEntry], and — from the changes page —
@@ -312,7 +315,7 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 		editable = whole
 		val text = String(bytes, Charsets.UTF_8)
 		settingText = true
-		editText.setText(text)
+		editText.setText(colouredText(text))
 		settingText = false
 		dirty = false
 		updateSaveButton()
@@ -327,6 +330,10 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 				"Showing the first ${FileCommands.formatSize(bytes.size.toLong())} — the file is larger, so it stays read-only.",
 				ScreenUi.MUTED,
 			)
+		} else {
+			// The save icon sits at the disabled alpha until there is something to save — invisible, in practice,
+			// to anyone who does not know it is there. Say what it does while the file is fresh.
+			setStatus("Editable — tap the save icon at the top right to write your edits back.", ScreenUi.MUTED)
 		}
 		// Read-only means no caret and no keyboard, but the text still selects and scrolls.
 		editText.isFocusable = whole
@@ -338,6 +345,44 @@ class FileViewerView(context: Context) : LinearLayout(context) {
 		if (whole && pendingHighlights.isNotEmpty()) {
 			applyChangeHighlights(text)
 		}
+	}
+
+	/**
+	 * The file's text with the highlighter's colours applied. The scanning is [SyntaxHighlighter]'s — the pure half,
+	 * tested without a window; what lives here is the handful of lines that cannot be: spans onto an [EditText].
+	 *
+	 * Same span contract [applyChangeHighlights] keeps — sorted, non-overlapping, inside the text — plus one of its
+	 * own: a heading carries a bold [StyleSpan] beside its colour, the one kind whose emphasis is not colour. The
+	 * colours are read from [ScreenUi] at build time, so a Sparkle flip repaints them on the next read — this view
+	 * is built per file, and `recreate()` rebuilds it.
+	 *
+	 * Detection rides the loaded file's own path, so a `.kt` file colours as Kotlin even when its first line says
+	 * nothing; the shebang fallback covers the extension-less scripts. A file whose extension says nothing
+	 * ([SyntaxLanguage.NONE]) stays plain — the honest answer, not a guess.
+	 */
+	private fun colouredText(text: String): SpannableStringBuilder {
+		val builder = SpannableStringBuilder(text)
+		if (text.isEmpty()) {
+			return builder
+		}
+		val path = currentPath.orEmpty()
+		if (path.isEmpty()) {
+			return builder
+		}
+		for (span in SyntaxHighlighter.highlight(text, path)) {
+			val colour = when (span.kind) {
+				SyntaxKind.KEYWORD, SyntaxKind.HEADING -> ScreenUi.SYNTAX_KEYWORD
+				SyntaxKind.STRING -> ScreenUi.SYNTAX_STRING
+				SyntaxKind.COMMENT -> ScreenUi.SYNTAX_COMMENT
+				SyntaxKind.NUMBER -> ScreenUi.SYNTAX_NUMBER
+				SyntaxKind.ANNOTATION -> ScreenUi.SYNTAX_ANNOTATION
+			}
+			builder.setSpan(ForegroundColorSpan(colour), span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+			if (span.kind == SyntaxKind.HEADING) {
+				builder.setSpan(StyleSpan(Typeface.BOLD), span.start, span.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+			}
+		}
+		return builder
 	}
 
 	/**

@@ -77,6 +77,21 @@ object ScreenUi {
 	val CODE_SURFACE: Int get() = Glitter.palette.codeSurface
 
 	/**
+	 * The five colours the file viewer's editor paints tokens with — headings take the keyword's and add bold,
+	 * which is why there are five getters and not six.
+	 *
+	 * Their own roles rather than borrowings from [MUTED], [OK] and [LINK]: in the Sparkle palette `link` and
+	 * `muted` are nearly the same pale pink, so a highlighter built from borrowed roles would render keywords and
+	 * comments in one colour there. [GlitterTest] pins each one's contrast against the editor surface, its
+	 * separation from the other four and from plain white text, in both themes.
+	 */
+	val SYNTAX_KEYWORD: Int get() = Glitter.palette.syntaxKeyword
+	val SYNTAX_STRING: Int get() = Glitter.palette.syntaxString
+	val SYNTAX_COMMENT: Int get() = Glitter.palette.syntaxComment
+	val SYNTAX_NUMBER: Int get() = Glitter.palette.syntaxNumber
+	val SYNTAX_ANNOTATION: Int get() = Glitter.palette.syntaxAnnotation
+
+	/**
 	 * Fill a shape with a palette's stops: flat for one colour, diagonally lit for two.
 	 *
 	 * The single place that decides a shiny theme's gradient runs top-left to bottom-right, so a tile, a boxed control and
