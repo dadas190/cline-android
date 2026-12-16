@@ -98,7 +98,7 @@ describe("HostStateStore transcript deltas", () => {
 		epoch?: number;
 		stateVersion?: number;
 		mode?: string;
-		clineMessages?: Array<{ text?: string }>;
+		clineMessages?: Array<{ text?: string; seq?: number; epoch?: number }>;
 	};
 
 	const row = (ts: number, text: string) => ({ ts, type: "say", say: "text", text });
@@ -149,6 +149,38 @@ describe("HostStateStore transcript deltas", () => {
 		store.patch({ clineMessages: [row(1, "a — edited"), row(2, "b")] });
 
 		expect(texts(seen[1])).toEqual(["a — edited"]);
+	});
+
+	it("ships nothing when a re-projection only re-stamped `seq` on unchanged rows", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		const projected = (seq: number) => [
+			{ ...row(1, "a"), seq },
+			{ ...row(2, "b"), seq: seq + 1 },
+		];
+		store.patch({ clineMessages: projected(1) });
+		// `display-mapping` re-stamps every row's `seq` on every projection pass (the adapter's shared
+		// monotonic counter), so an unchanged transcript still arrives with every row's serialization
+		// different. The 12-16 device log carried 83 of these wholesale-sized ~11 MB "deltas" in seven
+		// minutes on a 5,400-row conversation — one per agent event, and the lag a long chat felt.
+		// `seq` is freshness, not content, so the diff must not count it.
+		store.patch({ clineMessages: projected(50) });
+
+		expect(texts(seen[1])).toEqual([]);
+	});
+
+	it("ships a changed row with its fresh seq even when untouched rows re-stamped theirs too", () => {
+		const store = new HostStateStore();
+		const seen = subscriber(store);
+
+		store.patch({ clineMessages: [{ ...row(1, "a"), seq: 1 }, { ...row(2, "b"), seq: 2 }] });
+		store.patch({ clineMessages: [{ ...row(1, "a"), seq: 3 }, { ...row(2, "b!"), seq: 4 }] });
+
+		// The page picks between copies of a `ts` by seq (higher wins), so the shipped copy has to
+		// carry the fresh value — that is what lets it outrank any partial still on the page. The
+		// `epoch` is the store's row fence, stamped because the test rows arrive unfenced.
+		expect(seen[1]?.clineMessages).toEqual([{ ...row(2, "b!"), seq: 4, epoch: 1 }]);
 	});
 
 	it("sends the whole transcript when the epoch is raised, even rows the subscriber already saw", () => {

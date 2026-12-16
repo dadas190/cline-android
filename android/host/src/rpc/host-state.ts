@@ -532,6 +532,29 @@ const transcriptRowTs = (row: unknown): number | undefined => {
 };
 
 /**
+ * The row's JSON minus `seq` — the diff's notion of "the same row".
+ *
+ * `seq` is a freshness stamp, not content: `display-mapping`'s `emit` re-stamps every row on every
+ * projection pass, from the adapter's shared monotonic counter (the one partials and closers draw
+ * from, so a row that ships always outranks any partial for the same `ts`). Comparing it made every
+ * row look changed on every pass: the 12-16 device log carried 83 wholesale-sized ~11 MB "deltas" in
+ * seven minutes on a 5,400-row conversation — one per agent event, each a Java-heap spike and a full
+ * JSON parse on the page, which is the lag a long chat actually felt after the crash fix.
+ *
+ * Dropping it is safe because the reducer only reads `seq` to choose between copies of the same
+ * `ts` (higher wins, `messageReducer.applyMessage`): a row whose content did not change needs no
+ * fresher copy on the page, and its older `seq` there cannot block one — the next copy that has to
+ * win is a content change, and that row ships carrying the counter's latest value.
+ */
+const rowContentKey = (row: unknown): string => {
+	if (row !== null && typeof row === "object" && (row as { seq?: unknown }).seq !== undefined) {
+		const { seq: _seq, ...content } = row as Record<string, unknown>;
+		return JSON.stringify(content);
+	}
+	return JSON.stringify(row);
+};
+
+/**
  * One subscriber's share of the state notifications: a full-state snapshot whose transcript is
  * the delta *this* subscriber has not seen yet.
  *
@@ -559,14 +582,17 @@ const transcriptRowTs = (row: unknown): number | undefined => {
  *    the size of the rest of the state, not of the conversation.
  *  - a patch that did (a new row, a tool row completing, a retag): rows are serialized and compared
  *    against what this subscriber last saw; only changed or new rows ship. A row with no `ts` has
- *    no identity to diff against, so it ships every time rather than risk being merged away.
+ *    no identity to diff against, so it ships every time rather than risk being merged away. The
+ *    comparison drops `seq` ([rowContentKey]): the projection re-stamps it on every row every pass,
+ *    and counting it as content turned every transcript patch into a whole-transcript frame.
  *  - an epoch raised by `beginTranscript` (new task, history load, clear): the full transcript —
  *    the page is about to `resetTo` with it, and a delta there would reset the replica to only the
  *    changed rows. The baseline is rebuilt from those rows.
  *
- * The baseline (`shippedByTs`) holds one serialized copy per row — about one transcript's worth of
- * strings, in the V8 heap. That is native memory and was never the thing dying; the Java heap is.
- * It is cleared on every wholesale emission, so it cannot grow across conversations.
+ * The baseline (`shippedByTs`) holds one content-keyed copy per row (`seq` excluded) — about one
+ * transcript's worth of strings, in the V8 heap. That is native memory and was never the thing
+ * dying; the Java heap is. It is cleared on every wholesale emission, so it cannot grow across
+ * conversations.
  */
 class SnapshotEmitter {
 	private readonly shippedByTs = new Map<number, string>();
@@ -618,7 +644,9 @@ class SnapshotEmitter {
 		} else if (this.shippedRows !== rows) {
 			const changed: unknown[] = [];
 			for (const row of rows) {
-				const serialized = JSON.stringify(row);
+				// Compared without `seq`: the projection re-stamps it on every pass, and it is
+				// freshness, not content — see [rowContentKey].
+				const serialized = rowContentKey(row);
 				const ts = transcriptRowTs(row);
 				if (ts === undefined || this.shippedByTs.get(ts) !== serialized) {
 					changed.push(row);
@@ -642,7 +670,7 @@ class SnapshotEmitter {
 		for (const row of rows) {
 			const ts = transcriptRowTs(row);
 			if (ts !== undefined) {
-				this.shippedByTs.set(ts, JSON.stringify(row));
+				this.shippedByTs.set(ts, rowContentKey(row));
 			}
 		}
 	}
