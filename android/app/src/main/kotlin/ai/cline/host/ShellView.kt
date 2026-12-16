@@ -11,12 +11,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewParent
 import android.text.Editable
-import android.text.SpannableStringBuilder
-import android.text.TextPaint
 import android.text.TextUtils
 import android.text.TextWatcher
-import android.text.method.LinkMovementMethod
-import android.text.style.ClickableSpan
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
@@ -77,18 +73,6 @@ class ShellView(context: Context) : LinearLayout(context) {
 		 *  fixed, so the line is hidden by default. Flip this when the next mystery needs the evidence back;
 		 *  the counters keep collecting either way, they just are not rendered. */
 		const val SHELL_DIAG = false
-
-		/** How many times a shell that died on its own restarts itself before it offers the manual link. A shell
-		 *  that stayed up [STABLE_SHELL_MS] spends nothing, so only a connection that will not stay up at all
-		 *  ever runs out of attempts. */
-		const val MAX_AUTO_RECONNECTS = 3
-		/** The pauses between self-restarts widen, so a server that is truly gone is not hammered. */
-		val AUTO_RECONNECT_DELAYS = longArrayOf(750L, 2_000L, 5_000L)
-
-		/** How long a shell must stay up for its next death to count as the first one. A shell that dies inside
-		 *  this window is one that will not stay up — its restarts spend the budget; a shell that lived past it
-		 *  was working, and the link merely blipped. */
-		const val STABLE_SHELL_MS = 30_000L
 	}
 
 	private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -122,17 +106,6 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private class ShellTab(val number: Int, val view: TerminalView) {
 		lateinit var session: TerminalSession
 		var state: TerminalSession.State = TerminalSession.State.Connecting
-		/** How many times this tab has restarted itself after a death it did not choose. A shell that stayed up
-		 *  long enough spends nothing — see [scheduleAutoReconnect] — so only a shell that will not stay up at
-		 *  all ever runs out of attempts. */
-		var autoReconnects = 0
-
-		/** When the current shell reached Ready. A death seconds after this means the shell never stood a chance;
-		 *  a death long after it means the shell was working and the link blipped. The budget is spent on the
-		 *  second, reset on the first — decided in [scheduleAutoReconnect], not here. */
-		var lastReadyAt = 0L
-		/** The pending self-restart, if any — cancelled when the tab closes, so it cannot resurrect a gone shell. */
-		var reconnectRunnable: Runnable? = null
 		// ——— Diagnostics: the counters renderDiag reads. Volatile because the recv counter is written from
 		// JSch's reader thread; a stale read would be a wrong number on a diagnostic line, nothing more.
 		@Volatile var diagKeys = 0
@@ -180,6 +153,69 @@ class ShellView(context: Context) : LinearLayout(context) {
 			LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
 		)
 		addView(connLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+	}
+
+	/** The loud face of a dead shell: a scrim over the grid, which shell it is, the reason in the far side's
+	 *  own words, and the one tap that starts it over. The auto-reconnect that used to chase a dying link is
+	 *  gone — a shell the user has to look at is a shell the user owns. */
+	private val overlayWarning = TextView(context).apply {
+		text = "⚠"
+		setTextColor(ScreenUi.ERROR)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
+		gravity = Gravity.CENTER
+	}
+	private val overlayTitle = TextView(context).apply {
+		text = "Connection closed"
+		setTextColor(Color.WHITE)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+		typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+		gravity = Gravity.CENTER
+		setPadding(0, ScreenUi.dp(context, 10), 0, 0)
+	}
+	private val overlayTarget = TextView(context).apply {
+		setTextColor(ScreenUi.MUTED)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+		gravity = Gravity.CENTER
+		setPadding(0, ScreenUi.dp(context, 6), 0, 0)
+	}
+	private val overlayReason = TextView(context).apply {
+		setTextColor(ScreenUi.MUTED)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+		gravity = Gravity.CENTER
+		setPadding(0, ScreenUi.dp(context, 4), 0, 0)
+		maxLines = 5
+		ellipsize = TextUtils.TruncateAt.END
+	}
+	private val overlayReconnect = ScreenUi.primaryButton(context, "Reconnect") {
+		// The overlay only ever shows for the shell on screen — the tap belongs to whichever tab that is now.
+		shells.getOrNull(activeShell)?.let { tab ->
+			if (tab.state is TerminalSession.State.Ended) reconnectShell(tab)
+		}
+	}
+	private val connOverlay = LinearLayout(context).apply {
+		orientation = VERTICAL
+		gravity = Gravity.CENTER
+		// A scrim, not a replacement: the dead grid stays faintly visible underneath — the thing that died is
+		// still the thing being talked about. Clickable, so a tap lands here and not on the grid underneath.
+		setBackgroundColor((ScreenUi.SURFACE and 0x00FFFFFF) or (0xEA shl 24))
+		setPadding(
+			ScreenUi.dp(context, 24),
+			ScreenUi.dp(context, 24),
+			ScreenUi.dp(context, 24),
+			ScreenUi.dp(context, 24),
+		)
+		isClickable = true
+		isVisible = false
+		addView(overlayWarning)
+		addView(overlayTitle)
+		addView(overlayTarget)
+		addView(overlayReason)
+		addView(
+			overlayReconnect,
+			LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 20)
+			},
+		)
 	}
 
 	/** Guards the TextWatcher against its own clearing: feeding a keystroke to the pty must not re-enter as text. */
@@ -513,6 +549,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		inputField.hint = "type…"
 		runButton.contentDescription = "Send Enter"
 		setStatus("", ScreenUi.MUTED)
+		hideConnectionOverlay()
 		stopDiagTicker()
 	}
 
@@ -568,13 +605,13 @@ class ShellView(context: Context) : LinearLayout(context) {
 		inputField.isEnabled = true
 		rebuildTabRow()
 		renderShellStatus()
+		updateConnectionOverlay()
 		startDiagTicker()
 	}
 
 	/** Hang up the shell on screen. The last one closed returns the page to its Connect button. */
 	private fun closeActiveShell() {
 		val tab = shells.getOrNull(activeShell) ?: return
-		cancelPendingReconnect(tab)
 		tab.session.shutdown()
 		terminalHost.removeView(tab.view)
 		shells.removeAt(activeShell)
@@ -591,11 +628,11 @@ class ShellView(context: Context) : LinearLayout(context) {
 	 *  numbering starts fresh, because the tabs that carried the old numbers are gone. */
 	private fun closeAllShells() {
 		for (tab in shells) {
-			cancelPendingReconnect(tab)
 			tab.session.shutdown()
 		}
 		shells.clear()
 		terminalHost.removeAllViews()
+		hideConnectionOverlay()
 		activeShell = -1
 		nextShellNumber = 1
 		tabScrollView.isVisible = false
@@ -662,95 +699,65 @@ class ShellView(context: Context) : LinearLayout(context) {
 			if (!shells.contains(tab)) return@post
 			tab.state = state
 			when (state) {
-				// It stayed up: the last write-fail trace belongs to the shell that just died. The reconnect
-				// budget is deliberately *not* reset here — only a shell that stayed up long enough spends
-				// nothing, and that is decided where the budget is spent, not where it is earned.
-				is TerminalSession.State.Ready -> {
-					tab.lastReadyAt = System.currentTimeMillis()
-					tab.diagWriteErr = null
-				}
-				is TerminalSession.State.Ended -> scheduleAutoReconnect(tab)
+				// It stayed up: the last write-fail trace belongs to the shell that just died.
+				is TerminalSession.State.Ready -> tab.diagWriteErr = null
+				is TerminalSession.State.Ended -> Unit
 				is TerminalSession.State.Connecting -> Unit
 			}
-			if (shells.getOrNull(activeShell) === tab) renderShellStatus()
+			if (shells.getOrNull(activeShell) === tab) {
+				renderShellStatus()
+				updateConnectionOverlay()
+			}
 			renderDiag()
 		}
 	}
 
-	/** The link between phone and server is not a leased line — the server's own log shows connections dying
-	 *  every few minutes — so a shell that dies on its own should not demand a tap. It restarts itself, in the
-	 *  same tab, with widening pauses.
-	 *
-	 *  But a shell that dies seconds after Ready has not earned a fresh budget. Resetting it on every Ready —
-	 *  the first idea — loops forever over a connection the phone kills on sight: each restart reaches Ready,
-	 *  resets the count, dies again, and the tab hammers the very link that is struggling, a new connection per
-	 *  second or two, until the phone's network gives up on all of them. So the budget is spent only on a shell
-	 *  that stayed up [STABLE_SHELL_MS]: one that will not stay up at all runs out of attempts and falls back to
-	 *  the link, which is the user's to tap when the network is worth it again. */
-	private fun scheduleAutoReconnect(tab: ShellTab) {
-		cancelPendingReconnect(tab)
-		if (System.currentTimeMillis() - tab.lastReadyAt >= STABLE_SHELL_MS) tab.autoReconnects = 0
-		if (tab.autoReconnects >= MAX_AUTO_RECONNECTS) return
-		tab.autoReconnects++
-		tab.state = TerminalSession.State.Connecting
-		val delay = AUTO_RECONNECT_DELAYS[(tab.autoReconnects - 1).coerceAtMost(AUTO_RECONNECT_DELAYS.size - 1)]
-		val attempt = Runnable {
-			// The tab may have closed during the pause — then there is nothing to restart.
-			if (!shells.contains(tab)) return@Runnable
-			tab.view.reset()
-			renderShellStatus()
-			tab.session.connect(tab.view.emulator.cols, tab.view.emulator.rows)
-		}
-		tab.reconnectRunnable = attempt
-		postDelayed(attempt, delay)
-	}
-
-	private fun cancelPendingReconnect(tab: ShellTab) {
-		tab.reconnectRunnable?.let { removeCallbacks(it) }
-		tab.reconnectRunnable = null
-	}
-
-	/** The status line is the shell on screen's state: connecting or reconnecting, quiet while it works, or the
-	 *  sentence for why it is gone with the tap that starts it over. */
+	/** The status line is the shell on screen's state: connecting, quiet while it works. A dead shell's words
+	 *  belong to the overlay — the status line does not repeat them. */
 	private fun renderShellStatus() {
 		val tab = shells.getOrNull(activeShell) ?: return setStatus("", ScreenUi.MUTED)
 		when (val state = tab.state) {
-			is TerminalSession.State.Connecting -> setStatus(
-				if (tab.autoReconnects > 0) "reconnecting…" else "connecting…",
-				ScreenUi.LINK,
-			)
+			is TerminalSession.State.Connecting -> setStatus("connecting…", ScreenUi.LINK)
 			is TerminalSession.State.Ready -> setStatus("", ScreenUi.MUTED)
-			is TerminalSession.State.Ended -> showReconnect(tab, state.reason)
+			is TerminalSession.State.Ended -> setStatus("", ScreenUi.MUTED)
 		}
 	}
 
-	/** A dead shell gets one link and nothing else: the reason in the far side's own words, and the tap that
-	 *  starts it over — in the same tab, so the number stays the number. */
-	private fun showReconnect(tab: ShellTab, reason: String) {
-		val builder = SpannableStringBuilder("$reason — ")
-		val start = builder.length
-		builder.append("reconnect")
-		builder.setSpan(
-			object : ClickableSpan() {
-				override fun onClick(widget: View) = reconnectShell(tab)
-				override fun updateDrawState(ds: TextPaint) {
-					ds.color = ScreenUi.LINK
-					ds.isUnderlineText = true
-				}
-			},
-			start, builder.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-		)
-		statusView.text = builder
-		statusView.isVisible = true
-		statusView.movementMethod = LinkMovementMethod.getInstance()
+	/** The loud face of a dead shell: a scrim over the grid, which shell it is, the reason in the far side's
+	 *  own words, and the one tap that starts it over — in the same tab, so the number stays the number.
+	 *  Attaches on demand: closing every shell empties the host, and the overlay rides with it. */
+	private fun showConnectionOverlay(tab: ShellTab, reason: String) {
+		overlayTarget.text = "Shell ${tab.number}"
+		overlayReason.text = reason
+		if (connOverlay.parent == null) {
+			terminalHost.addView(
+				connOverlay,
+				FrameLayout.LayoutParams(
+					FrameLayout.LayoutParams.MATCH_PARENT,
+					FrameLayout.LayoutParams.MATCH_PARENT,
+				),
+			)
+		}
+		connOverlay.bringToFront()
+		connOverlay.isVisible = true
+	}
+
+	private fun hideConnectionOverlay() {
+		connOverlay.isVisible = false
+	}
+
+	/** The overlay follows the shell on screen: a dead one gets its loud face, anything else is quiet. */
+	private fun updateConnectionOverlay() {
+		val tab = shells.getOrNull(activeShell)
+		val ended = tab?.state as? TerminalSession.State.Ended
+		if (tab != null && ended != null) showConnectionOverlay(tab, ended.reason) else hideConnectionOverlay()
 	}
 
 	private fun reconnectShell(tab: ShellTab) {
-		cancelPendingReconnect(tab)
-		tab.autoReconnects = 0
 		tab.state = TerminalSession.State.Connecting
 		tab.view.reset()
 		renderShellStatus()
+		updateConnectionOverlay()
 		tab.session.connect(tab.view.emulator.cols, tab.view.emulator.rows)
 	}
 
