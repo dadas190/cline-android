@@ -11,12 +11,14 @@ import {
 	ChevronsDownUpIcon,
 	ChevronsUpDownIcon,
 	DownloadIcon,
+	LoaderCircleIcon,
 	StarIcon,
 	TrashIcon,
 } from "lucide-react"
 import { memo, useCallback, useMemo, useState } from "react"
 import { CloudStatusPill } from "@/components/cloud/CloudStatusPill"
 import { Button } from "@/components/ui/button"
+import { useOpeningTask } from "@/hooks/useOpeningTask"
 import { useUsageCostVisibility } from "@/hooks/useUsageCostVisibility"
 import { cn } from "@/lib/utils"
 import { TaskServiceClient } from "@/services/grpc-client"
@@ -53,11 +55,9 @@ const HistoryViewItem = ({
 	// like local ones afterwards (favorite, export, delete take both copies with them).
 	const isRemote = item.executionTarget === "remote"
 
-	const handleShowTaskWithId = useCallback((id: string) => {
-		TaskServiceClient.showTaskWithId(StringRequest.create({ value: id })).catch((error) =>
-			console.error("Error showing task:", error),
-		)
-	}, [])
+	// Opening a remote conversation copies it from the execution target before the host can answer,
+	// and a large transcript takes seconds; the hook surfaces that wait on the row itself.
+	const { openingId, openTask } = useOpeningTask()
 
 	const formatDate = useCallback((timestamp: number) => {
 		const date = new Date(timestamp)
@@ -102,12 +102,20 @@ const HistoryViewItem = ({
 				className="flex flex-col gap-2 py-2 pl-2 pr-3 relative flex-grow min-w-0"
 				onClick={(e) => {
 					e.stopPropagation()
-					handleShowTaskWithId(item.id)
+					openTask(item.id)
 				}}>
 				<div className="flex items-center gap-2">
 					<div className="line-clamp-1 overflow-hidden break-words whitespace-pre-wrap flex-1 min-w-0">
 						<span className="ph-no-capture">{item.task}</span>
 					</div>
+					{openingId === item.id && (
+						<LoaderCircleIcon
+							aria-label="Opening task"
+							className="size-3.5 shrink-0 animate-spin text-description"
+							data-testid="opening-task-spinner"
+							role="status"
+						/>
+					)}
 					{item.isLegacy && (
 						<span className="text-xs uppercase rounded px-1.5 py-0.5 bg-accent/20 text-description flex-shrink-0">
 							Legacy

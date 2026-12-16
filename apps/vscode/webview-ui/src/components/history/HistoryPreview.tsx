@@ -1,10 +1,9 @@
-import { StringRequest } from "@shared/proto/cline/common"
 import { memo, useMemo } from "react"
 import { CloudStatusPill } from "@/components/cloud/CloudStatusPill"
 import { useExtensionState } from "@/context/ExtensionStateContext"
+import { useOpeningTask } from "@/hooks/useOpeningTask"
 import { useResolvedCloudStatuses } from "@/hooks/useResolvedCloudStatuses"
 import { useUsageCostVisibility } from "@/hooks/useUsageCostVisibility"
-import { TaskServiceClient } from "@/services/grpc-client"
 
 type HistoryPreviewProps = {
 	showHistoryView: () => void
@@ -15,11 +14,9 @@ const HistoryPreview = ({ showHistoryView }: HistoryPreviewProps) => {
 	const previewItems = useMemo(() => taskHistory.filter((item) => item.ts && item.task).slice(0, 3), [taskHistory])
 	const resolvedCloudStatuses = useResolvedCloudStatuses(previewItems)
 	const isCostVisible = useUsageCostVisibility()
-	const handleHistorySelect = (id: string) => {
-		TaskServiceClient.showTaskWithId(StringRequest.create({ value: id })).catch((error) =>
-			console.error("Error showing task:", error),
-		)
-	}
+	// Same in-flight feedback as the history list: a remote conversation is copied from the
+	// execution target before the open answers, and a large transcript takes seconds.
+	const { openingId, openTask } = useOpeningTask()
 
 	const formatDate = (timestamp: number) => {
 		const date = new Date(timestamp)
@@ -151,7 +148,7 @@ const HistoryPreview = ({ showHistoryView }: HistoryPreviewProps) => {
 				<div className="px-4">
 					{previewItems.length > 0 ? (
 						previewItems.map((item) => (
-							<div className="history-preview-item" key={item.id} onClick={() => handleHistorySelect(item.id)}>
+							<div className="history-preview-item" key={item.id} onClick={() => openTask(item.id)}>
 								<div className="history-task-content">
 									{item.isFavorited && (
 										<span
@@ -164,6 +161,15 @@ const HistoryPreview = ({ showHistoryView }: HistoryPreviewProps) => {
 										/>
 									)}
 									<div className="history-task-description ph-no-capture">{item.task}</div>
+									{openingId === item.id && (
+										<span
+											aria-label="Opening task"
+											className="codicon codicon-loading codicon-modifier-spin"
+											data-testid="opening-task-spinner"
+											role="status"
+											style={{ color: "var(--vscode-descriptionForeground)", flexShrink: 0 }}
+										/>
+									)}
 									{item.isLegacy && <span className="history-cost-chip">Legacy</span>}
 									{item.executionTarget === "remote" && <span className="history-cost-chip">Remote</span>}
 									{item.executionTarget === "cloud" && (
