@@ -149,6 +149,75 @@ describe("projectDisplayMessages", () => {
 		expect(messages.map((m) => m.say)).toEqual(["task", "text"]);
 	});
 
+	it("keeps runtime steering notes out of the transcript rows", () => {
+		// The completion-tool reminder the runtime injects when the model keeps ending turns without
+		// calling it — machinery talking to the model, not the person talking. The desktop never shows
+		// one as a bubble (desktop-app's `isSystemSteeringMessage`, pinned by its "hides runtime
+		// steering notes" test: `userRunSpan: 0` plus the `[SYSTEM]` prefix); the Android transcript
+		// is replayed from the persisted history, so without the skip a nudge reaches the screen as a
+		// gray `user_feedback` row — and a model that never completes produces one per cycle.
+		const reminderText =
+			"[SYSTEM] This run is not complete until you call one of these terminal completion tools: submit_and_exit. Continue working if requirements are not met. If the task is complete, call the appropriate terminal completion tool now.";
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "Create a file hello.txt containing the word hello"),
+				entry("user", reminderText, { id: "nudge_1", metadata: { userRunSpan: 0 } }),
+				entry("assistant", "word0 word1 word2"),
+				entry("user", reminderText, { id: "nudge_2", metadata: { userRunSpan: 0 } }),
+				entry("assistant", "word0 word1 word2"),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "text", "text"]);
+		expect(messages.some((m) => (m.text ?? "").includes("[SYSTEM]"))).toBe(false);
+	});
+
+	it("shows a genuine user prompt that happens to start with [SYSTEM]", () => {
+		// Only injected reminders (userRunSpan 0) are steering; a person's own prompt stays visible
+		// and turn-counted (the desktop-app's second test in the same pair).
+		const { messages } = projectDisplayMessages(
+			[entry("user", "[SYSTEM] is a prefix I typed myself, explain it")],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task"]);
+		expect(messages[0]?.text).toContain("[SYSTEM] is a prefix I typed myself");
+	});
+
+	it("shows a steering message the user typed mid-run", () => {
+		// `consumePendingUserMessage` stamps span 0 on the user's own mid-run text too — the prefix
+		// condition is what keeps it on screen.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "build a parser"),
+				entry("user", "actually use rust instead", { id: "steer_1", metadata: { userRunSpan: 0 } }),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "user_feedback"]);
+	});
+
+	it("keeps displayRole system recovery notes out of the transcript rows", () => {
+		// The runtime's other system-inserted user message: the unexpected-end recovery note carries
+		// `displayRole: "system"`, which the SDK documents as keeping content out of user-facing
+		// transcripts — and `isSyntheticUserMessage` already skips it for the ordinals.
+		const { messages } = projectDisplayMessages(
+			[
+				entry("user", "build a parser"),
+				entry("user", "Previous turn ended unexpectedly. Continue from where you left off.", {
+					id: "recover_1",
+					metadata: { displayRole: "system", userRunSpan: 0 },
+				}),
+				entry("assistant", "continuing"),
+			],
+			opts,
+		);
+
+		expect(messages.map((m) => m.say)).toEqual(["task", "text"]);
+	});
+
 	it("still renders a canned prompt that carries the user's attachments", () => {
 		// An attachment alongside canned text is the user's bubble (same rule as
 		// `isSyntheticUserMessage`): the auto-continuation with an image echoes it, and the projection

@@ -744,6 +744,21 @@ This file is the secret sauce for working effectively in this codebase. It captu
   (hooks inject it as their own user message — `sdk/packages/shared/src/agent.ts`) and must produce *no row at all*: it is not
   the user speaking, and on screen it read as XML attributed to them. Tag-stripping helpers that match the literal `<tag>` miss
   every real one, since these carry attributes — require a delimiter after the name (`findOpenTag`).
+- **Runtime steering notes must never reach the screen as bubbles — and a replayed transcript has to skip them itself.**
+  When the model ends a turn without calling the completion tool the SDK re-prompts: `addUserReminderMessage` in
+  `agent-runtime.ts` injects a **user-role** message ("[SYSTEM] This run is not complete until you call one of these terminal
+  completion tools: …", the team-obligation nudge) stamped `metadata.userRunSpan: 0`, and other machinery notes ("Previous
+  turn ended unexpectedly…") arrive with `displayRole: "system"`. The desktop shows none of them — the desktop-app pins the
+  rule in `isSystemSteeringMessage` (`userRunSpan === 0` **and** the `[SYSTEM]` prefix; both conditions matter: a person's
+  genuine prompt that happens to start with "[SYSTEM]" is turn-counted and stays visible, and so does a mid-run steering
+  message the user typed, also span 0 but without the prefix). Android's transcript is *replayed* from the persisted
+  history, so without its own skip every cycle stacks a gray bubble — a model that never completes (a mock LLM in a test)
+  produced a screen full of them (seen on device in a remote session: ~40 cycles, 262k of context). The fix is
+  `isSteeringNoteText` (`canned-prompts.ts`), applied in `projectDisplayMessages` **and** `isSyntheticUserMessage` — the two
+  must agree or the message editor's ordinals truncate the wrong message. The max-tokens nudge carries neither the prefix
+  nor a displayRole, so it still shows, same as the desktop-app (a subtle steering row there): do not "fix" that by dropping
+  the prefix condition. Webview trap: the replica never truncates within an epoch, so a conversation open across the fix
+  keeps its old bubbles until the task is reopened.
 - **System Back: state for the double-press must live in a ref.** The Activity calls whatever closure was registered at the
   last render, so two key events arriving before React re-renders both saw "no previous press" and only warned. Keep
   `lastBackPress` in a `useRef` (`useSystemBackNavigation.ts`) and drive the hint with separate state. Testing traps: one

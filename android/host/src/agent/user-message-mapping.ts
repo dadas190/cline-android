@@ -15,7 +15,7 @@
  * `normalizeUserInput` + `stripModeNotices`. Keep the two in mind together when either changes.
  */
 
-import { isCannedSyntheticPromptText } from "./canned-prompts";
+import { isCannedSyntheticPromptText, isSteeringNoteText } from "./canned-prompts";
 import { displayUserText } from "./display-mapping";
 
 /**
@@ -113,7 +113,14 @@ export function isSyntheticUserMessage(message: CanonicalMessageLike): boolean {
 	// prompts, so a wrapped resumption/continuation is still recognized as synthetic. It strips
 	// `<hook_context>` too, which is why that guard reads the raw text instead.
 	const normalized = displayUserText(raw);
-	const promptIsSynthetic = isCannedSyntheticPromptText(normalized) || raw.trimStart().startsWith("<hook_context");
+	// Steering notes join the canned prompts and hook-context injections: same machinery rule as
+	// the screen projection applies (`isSteeringNoteText` in canned-prompts.ts), so the ordinals
+	// below and the visible rows stay in step — counting a reminder as a visible user message would
+	// map every later edit one slot too early.
+	const promptIsSynthetic =
+		isSteeringNoteText(message.metadata, raw, normalized) ||
+		isCannedSyntheticPromptText(normalized) ||
+		raw.trimStart().startsWith("<hook_context");
 	// An attachment alongside the synthetic text means the user spoke too — the message has a
 	// visible bubble, so it counts. Same rule as the desktop's `isSyntheticSdkUserMessage`.
 	return promptIsSynthetic && !hasAttachmentBlocks(message);

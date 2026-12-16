@@ -73,6 +73,27 @@ describe("findUserMessageIndexByOrdinal", () => {
 		expect(findUserMessageIndexByOrdinal(messages, 1)).toBe(1);
 	});
 
+	it("skips runtime steering notes — completion-tool reminders and their peers", () => {
+		const reminder = user(
+			"[SYSTEM] This run is not complete until you call one of these terminal completion tools: submit_and_exit. Continue working if requirements are not met. If the task is complete, call the appropriate terminal completion tool now.",
+			{ userRunSpan: 0 },
+		);
+		expect(isSyntheticUserMessage(reminder)).toBe(true);
+
+		// Both conditions matter (the desktop-app's `isSystemSteeringMessage` rule): a person's own
+		// prompt that happens to start with "[SYSTEM]" is turn-counted and stays visible, and so does
+		// a steering message the user typed mid-run (`consumePendingUserMessage` stamps span 0 too,
+		// but the text is theirs and carries no prefix).
+		expect(isSyntheticUserMessage(user("[SYSTEM] is a prefix I typed myself, explain it"))).toBe(false);
+		expect(isSyntheticUserMessage(user("[SYSTEM] is a prefix I typed myself", { userRunSpan: 1 }))).toBe(false);
+		expect(isSyntheticUserMessage(user("actually use rust instead", { userRunSpan: 0 }))).toBe(false);
+
+		// No bubble on screen, so the first visible user message is the second canonical one — the
+		// same convention the projection applies, keeping the editor's ordinals in step.
+		const messages = [reminder, user("the real message")];
+		expect(findUserMessageIndexByOrdinal(messages, 1)).toBe(1);
+	});
+
 	it("skips tool results, even ones carrying attachments", () => {
 		const toolResult = user([{ type: "tool_result", tool_use_id: "t1", content: "command output" }]);
 

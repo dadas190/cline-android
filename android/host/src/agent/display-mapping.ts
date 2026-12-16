@@ -18,7 +18,7 @@
  * `unrenderedToolResults`.
  */
 
-import { isCannedSyntheticPromptText } from "./canned-prompts";
+import { isCannedSyntheticPromptText, isSteeringNoteText } from "./canned-prompts";
 import { asRecord, buildToolRow, isCommandTool, isUserInteractionTool, stringField } from "./tool-row";
 
 /**
@@ -761,6 +761,29 @@ export function projectDisplayMessages(
 			// that is nothing but machine context gets no row at all.
 			const shown = displayUserText(text);
 			if (!shown) {
+				return;
+			}
+			// Runtime steering notes — the completion-tool reminder ("[SYSTEM] This run is not
+			// complete until you call one of these terminal completion tools: …", injected at run start
+			// and after every turn that ends without one) and the team-obligation nudge — are machinery
+			// talking to the model, not the person talking, so they never reach the screen as a bubble.
+			// The desktop-app's rule (`isSystemSteeringMessage`): injected reminders carry `userRunSpan: 0`
+			// and the `[SYSTEM]` prefix; requiring both keeps a person's genuine "[SYSTEM] …" prompt and
+			// their mid-run steering messages (also span 0, no prefix) visible. A steering note is
+			// mid-run machinery rather than a new turn, so the per-turn flags below stay as they are.
+			// `isSyntheticUserMessage` skips the same messages for the message editor's ordinals — the
+			// two must agree or editing the Nth visible message truncates the wrong one.
+			if (isSteeringNoteText(sourceMetadata, text, shown)) {
+				return;
+			}
+			// The same convention for the runtime's other system-inserted user messages: `displayRole`
+			// "system"/"status" keeps content out of user-facing transcripts (the SDK's own comment on
+			// hook-context injection), and `isSyntheticUserMessage` already skips them for the ordinals —
+			// projecting them here would put a machine-authored bubble on screen ("Previous turn ended
+			// unexpectedly. Continue from where you left off.") and desync the ordinals from it.
+			const injectedDisplayRole =
+				typeof sourceMetadata?.displayRole === "string" ? sourceMetadata.displayRole.trim().toLowerCase() : "";
+			if (injectedDisplayRole === "system" || injectedDisplayRole === "status") {
 				return;
 			}
 			// A canned synthetic prompt — the Retry/resumption continuation or the plan -> act

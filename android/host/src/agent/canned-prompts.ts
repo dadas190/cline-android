@@ -37,3 +37,31 @@ export const TASK_RESUMPTION_PROMPT = "[TASK RESUMPTION] Please continue where y
 export function isCannedSyntheticPromptText(normalizedText: string): boolean {
 	return normalizedText.startsWith("[TASK RESUMPTION]") || normalizedText === ACT_MODE_CONTINUATION_PROMPT;
 }
+
+/**
+ * True for runtime steering notes: user-role messages the runtime injects into the conversation to
+ * keep the model working — the completion-tool reminder ("[SYSTEM] This run is not complete until
+ * you call one of these terminal completion tools: …", injected at run start and again after every
+ * turn that ends without one), the team-obligation nudge ("[SYSTEM] You still have team
+ * obligations. …"). They are machinery talking to the model, not the person talking, so they never
+ * reach the screen as a bubble — a model that keeps ending turns without calling the completion
+ * tool produces one of these per cycle, and replaying the transcript would otherwise stack them up
+ * as gray user messages.
+ *
+ * The rule is the desktop-app's `isSystemSteeringMessage` (`group-messages.ts`, pinned by its
+ * "hides runtime steering notes from the transcript" test): an injected reminder carries
+ * `userRunSpan: 0` (it is not a user turn) *and* the `[SYSTEM]` prefix. Requiring both keeps two
+ * genuine cases visible: a person's own prompt that happens to start with "[SYSTEM]" (turn-counted,
+ * span >= 1) and a steering message the user typed mid-run (`consumePendingUserMessage` also stamps
+ * span 0, but the text is theirs and carries no prefix).
+ *
+ * `rawText` is the message's text as persisted; `normalizedText` has been through `displayUserText`
+ * (envelope and mode notices stripped) — either may carry the prefix.
+ */
+export function isSteeringNoteText(metadata: unknown, rawText: string, normalizedText: string): boolean {
+	const userRunSpan = (metadata as { userRunSpan?: unknown } | undefined)?.userRunSpan;
+	if (userRunSpan !== 0) {
+		return false;
+	}
+	return rawText.trimStart().startsWith("[SYSTEM]") || normalizedText.trimStart().startsWith("[SYSTEM]");
+}
