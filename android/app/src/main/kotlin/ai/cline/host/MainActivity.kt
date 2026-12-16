@@ -789,6 +789,9 @@ class MainActivity : AppCompatActivity() {
 		// to have been killed underneath it. Frames stop going to the hidden page from here — see [pageVisible].
 		pageVisible = false
 		webView?.onPause()
+		// The branch sheet, if it was open, is anchored to a window that is about to stop — close it here so
+		// it cannot outlive it (the discipline every DetailSheet caller keeps).
+		changesView?.dismissBranchSheet()
 		backgroundedAtRealtime = SystemClock.elapsedRealtime()
 		super.onPause()
 	}

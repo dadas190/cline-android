@@ -3,6 +3,7 @@ package ai.cline.host
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -11,9 +12,11 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.widget.addTextChangedListener
+import kotlin.math.min
 
 /**
  * The workspace's changes, git's way: what differs from the last commit, what has been committed, and which
@@ -25,8 +28,9 @@ import androidx.core.widget.addTextChangedListener
  * repository gets the warning and nothing else; there is no fallback list of recently touched files to confuse with
  * changes.
  *
- * Three depths, one page. The list: the uncommitted changeset with per-file line counts, the checked-out branch —
- * its row reveals the full list, searchable — and the latest commits. A commit, opened by its row: its meta, its
+ * Three depths, one page. The list: the uncommitted changeset with per-file line counts and the latest
+ * commits. The branches are the header's job now — a chip naming the branch the history belongs to opens the
+ * searchable list as a sheet, and a pick narrows the history below. A commit, opened by its row: its meta, its
  * files, and its patch in colour — one [ChangesCommands.commitScript] per visit. A file, opened from either the
  * changeset or a commit's file list:
  * [onOpenFile] hands the host the path and the entry, and the viewer takes over — from the changeset it also carries
@@ -71,8 +75,8 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	/** True while a commit's own page is on screen, so a refresh-on-arrival leaves the reader alone. */
 	private var showingCommitDetail = false
 
-	/** Whether the branch list is opened under the checked-out branch’s row. */
-	private var branchesExpanded = false
+	/** The branch sheet while it is open — owned here, closed by [load], [bind], detach and the host's `onPause`. */
+	private var branchSheet: PopupWindow? = null
 
 	/** The branch list’s filter text — kept across redraws, so a refresh does not clear what was typed. */
 	private var branchQuery = ""
@@ -83,7 +87,9 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	private lateinit var ledeView: TextView
 	private lateinit var summaryView: TextView
 	private lateinit var statusView: TextView
+	private lateinit var branchPickerView: LinearLayout
 	private lateinit var branchChipView: TextView
+	private lateinit var branchChevronView: ImageView
 	private lateinit var refreshButton: ImageView
 	private lateinit var listContainer: LinearLayout
 
@@ -100,30 +106,65 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	}
 
 	private fun buildHeader(context: Context) {
-		// The heading row carries the page's status line beside its title: the checked-out branch (filled by the
-		// answer, hidden until there is one) and the refresh control. They used to sit apart — the branch down in
-		// the list's own section, the refresh on a row of its own under the lede — which left the header saying
-		// nothing about *which* repository state is on screen and pushed the one action worth a glance into the
-		// middle of the page.
+		// The heading row carries the page's status line beside its title: the branch picker — a chip naming the
+		// branch the history below belongs to, with the chevron that says it opens — and the refresh control.
+		// The branch list used to live down in the list's own section behind a disclosure row; the header is
+		// where "which repository state am I looking at" gets answered, and a chip that opens a sheet is the
+		// house's shape for a control with a list behind it ([ScreenUi.issueChip], [DetailSheet]).
 		val header = LinearLayout(context).apply {
 			orientation = HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
 			layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
 		}
 		header.addView(ScreenUi.heading(context, "Changes"))
-		branchChipView = TextView(context).apply {
-			setTextColor(ScreenUi.MUTED)
-			setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-			maxLines = 1
-			ellipsize = android.text.TextUtils.TruncateAt.END
-			visibility = View.GONE
-			// Weighted, so a long branch name gives way to the refresh button instead of pushing it off screen;
-			// the chip's text sits right after the heading it qualifies.
-			layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-				marginStart = ScreenUi.dp(context, 10)
+		branchPickerView =
+			LinearLayout(context).apply {
+				orientation = HORIZONTAL
+				gravity = Gravity.CENTER_VERTICAL
+				isClickable = true
+				isFocusable = true
+				background = ScreenUi.roundedSurface(context, 999, ScreenUi.CARD, ScreenUi.BORDER)
+				setPadding(
+					ScreenUi.dp(context, 12),
+					ScreenUi.dp(context, 7),
+					ScreenUi.dp(context, 8),
+					ScreenUi.dp(context, 7),
+				)
+				visibility = View.GONE
+				layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+					marginStart = ScreenUi.dp(context, 10)
+				}
+				setOnClickListener { openBranchSheet() }
 			}
-		}
-		header.addView(branchChipView)
+		branchChipView =
+			TextView(context).apply {
+				setTextColor(ScreenUi.LINK)
+				setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+				maxLines = 1
+				ellipsize = android.text.TextUtils.TruncateAt.END
+				// Capped against the screen, not a fixed dp: the cap has to leave the heading, the chevron and
+				// the refresh button their room on a narrow phone, because a branch name is never so important
+				// that it may push the page's one action off screen. The sheet always shows the full name.
+				maxWidth = (context.resources.displayMetrics.widthPixels * 0.33f).toInt()
+			}
+		branchPickerView.addView(branchChipView)
+		// The chevron is the affordance: without it the chip reads as a label wearing a colour. It flips while
+		// the sheet is open, so the glyph always points at where the list is.
+		branchChevronView = ScreenUi.statusIcon(context, R.drawable.ic_chevron_down, ScreenUi.LINK, "", sizeDp = 16)
+		(branchChevronView.layoutParams as LinearLayout.LayoutParams).marginStart = ScreenUi.dp(context, 6)
+		branchPickerView.addView(branchChevronView)
+		header.addView(branchPickerView)
+		// The spacer keeps the refresh at the row's end whatever width the chip takes; without it a short
+		// branch name would pull the button in beside the chip. The height is 0, not WRAP_CONTENT, and that
+		// is load-bearing: a plain View measured under an AT_MOST spec — which is what a wrap-height child
+		// of a wrap-height row gets — reports the spec's whole size (View.getDefaultSize), so a WRAP spacer
+		// measures itself at the page's full height, drags the row along with it, and squeezes everything
+		// below the header to zero. A fixed 0 measures as a fixed 0.
+		header.addView(
+			View(context).apply {
+				layoutParams = LayoutParams(0, 0, 1f)
+			},
+		)
 		refreshButton =
 			ScreenUi.iconButton(context, R.drawable.ic_refresh, "Check for changes again") {
 				if (!loading && !detailLoading) {
@@ -178,10 +219,10 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		repoRoot = null
 		lastRepo = null
 		historyRef = null
-		branchesExpanded = false
 		branchQuery = ""
 		branchListHost = null
-		branchChipView.visibility = View.GONE
+		DetailSheet.dismiss(branchSheet)
+		branchPickerView.visibility = View.GONE
 		showingCommitDetail = false
 		if (target == null || profile == null) {
 			currentPathReset()
@@ -222,6 +263,127 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		load()
 	}
 
+	/**
+	 * Close the branch sheet if one is open. The host calls this from its `onPause`: a popup whose Activity
+	 * window has gone throws rather than vanishes quietly, which is the discipline every [DetailSheet] caller
+	 * keeps — the window is tracked, not fired and forgotten.
+	 */
+	fun dismissBranchSheet() {
+		DetailSheet.dismiss(branchSheet)
+	}
+
+	override fun onDetachedFromWindow() {
+		// The page is going away underneath the sheet (a rotation, a teardown); the popup must not outlive
+		// the window it is anchored to.
+		DetailSheet.dismiss(branchSheet)
+		super.onDetachedFromWindow()
+	}
+
+	/**
+	 * Open the branch sheet under the header's chip: the searchable list the "Branches" section used to hold,
+	 * in a window that floats above the page instead of occupying its first rows.
+	 *
+	 * A pick narrows the history below and closes the sheet — the house rule for sheets whose action redraws
+	 * the screen behind them. The sheet carries its own way back ("Show everything") while the history is
+	 * narrowed, so the escape hatch is where the picking happens, not a scroll away in the list.
+	 */
+	private fun openBranchSheet() {
+		val outcome = lastRepo
+		val anchor = branchPickerView
+		if (outcome == null || !anchor.isAttachedToWindow) {
+			return
+		}
+		val existing = branchSheet
+		if (existing != null && existing.isShowing) {
+			// Tapping the chip again is how a sheet says goodbye; the dismiss listener settles the chevron.
+			existing.dismiss()
+			return
+		}
+		val context = anchor.context
+		val margin = ScreenUi.dp(context, 10)
+		val windowWidth = anchor.rootView.width.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
+		val windowHeight = anchor.rootView.height.takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
+		val width = min(windowWidth - 2 * margin, ScreenUi.dp(context, 380))
+		val maxHeight = (windowHeight * 0.66f).toInt()
+
+		val panel = LinearLayout(context).apply {
+			orientation = VERTICAL
+			background = ScreenUi.roundedSurface(context, 14, ScreenUi.CARD, ScreenUi.BORDER)
+			setPadding(
+				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 12),
+				ScreenUi.dp(context, 14),
+				ScreenUi.dp(context, 8),
+			)
+		}
+		if (historyRef != null) {
+			panel.addView(
+				ScreenUi.headerAction(context, "Show everything") {
+					DetailSheet.dismiss(branchSheet)
+					historyRef = null
+					load()
+				},
+			)
+			panel.addView(ScreenUi.hairline(context))
+		}
+		panel.addView(
+			sectionHeader("Branches").apply {
+				// The section label's 26dp top pad is list spacing; in the sheet the label sits under the
+				// panel's edge (or the action above), so it gets tightened to fit.
+				setPadding(0, ScreenUi.dp(context, 2), 0, ScreenUi.dp(context, 6))
+			},
+		)
+		panel.addView(branchSearchField())
+		val rows = LinearLayout(context).apply { orientation = VERTICAL }
+		branchListHost = rows
+		// The cap reserves what the fixed parts above the scroll take, so the sheet as a whole stays inside
+		// the same two-thirds-of-the-screen budget the detail sheets keep.
+		val scroll =
+			DetailSheet.BoundedScrollView(
+				context,
+				(maxHeight - ScreenUi.dp(context, 160)).coerceAtLeast(ScreenUi.dp(context, 120)),
+			)
+		scroll.addView(rows)
+		panel.addView(scroll)
+		fillBranchRows(outcome)
+
+		// Measured before it is shown so the placement below decides with the real height — showing first and
+		// correcting afterwards visibly jumps the sheet ([DetailSheet.show] measures the same way).
+		panel.measure(
+			View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+			View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+		)
+		val height = min(maxOf(panel.measuredHeight, ScreenUi.dp(context, 120)), maxHeight)
+		val popup = PopupWindow(panel, width, height, true).apply {
+			isOutsideTouchable = true
+			isFocusable = true // Back dismisses it, and the search field needs focus to type into it.
+			// Transparent on purpose: a popup draws its shadow from its background drawable, and handing it our
+			// rounded one produces a rectangular halo around the corners. The stroke is the edge here.
+			setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+			setOnDismissListener { onBranchSheetClosed() }
+		}
+		branchSheet = popup
+		// Below the chip when there is room, above when there is not — the chip lives at the top of the page,
+		// so below is the shape this takes in practice, but the sheet is not pinned to that assumption.
+		val at = IntArray(2)
+		anchor.getLocationInWindow(at)
+		val gap = ScreenUi.dp(context, 6)
+		val x = at[0].coerceAtLeast(margin).coerceAtMost(windowWidth - margin - width)
+		var y = at[1] + anchor.height + gap
+		if (y + height > windowHeight - margin) {
+			y = (at[1] - gap - height).coerceAtLeast(margin)
+		}
+		popup.showAtLocation(anchor, Gravity.TOP or Gravity.START, x, y)
+		branchChevronView.rotation = 180f
+	}
+
+	/** The sheet went away by itself (outside tap, Back, a pick): forget it, and settle the chevron. */
+	private fun onBranchSheetClosed() {
+		branchSheet = null
+		branchListHost = null
+		branchChevronView.rotation = 0f
+	}
+
 	private fun currentPathReset() {
 		root = "/"
 		summaryView.visibility = View.GONE
@@ -234,6 +396,9 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		if (runner == null || workspace == null) {
 			return
 		}
+		// A sheet over a list that is about to be redrawn is a sheet over a memory: close it first, and the
+		// answer coming back refills whatever the user opens next.
+		DetailSheet.dismiss(branchSheet)
 		loading = true
 		showingCommitDetail = false
 		generation++
@@ -322,53 +487,26 @@ class ChangesView(context: Context) : LinearLayout(context) {
 				listContainer.addView(changeRow(file))
 			}
 		}
-		// The branches, squeezed: the checked-out branch is one row, and a tap opens the whole list under it
-		// with a filter field — a repository’s common shape is one branch, and the common action is narrowing
-		// the history below, so neither needs the screen’s first third.
-		listContainer.addView(sectionHeader("Branches"))
-		val headBranch = outcome.branch
-		// The heading's branch chip rides the same answer: the checked-out branch is the page's status line now.
-		// A repository with no answer for it (no commits yet, git silent) hides the chip rather than showing an
-		// empty one.
-		if (headBranch.isNullOrEmpty()) {
-			branchChipView.visibility = View.GONE
-		} else {
-			branchChipView.visibility = View.VISIBLE
-			branchChipView.text = if (headBranch == "HEAD") "(detached)" else headBranch
-		}
-		when {
-			outcome.noCommits ->
-				listContainer.addView(noteBody("No commits yet — the first commit will create the branch."))
-			headBranch == null ->
-				listContainer.addView(noteBody("Git would not say which branch is checked out."))
-			else -> {
-				val detached = headBranch == "HEAD"
-				listContainer.addView(
-					branchRow(
-						name = if (detached) "(detached)" else headBranch,
-						sha = outcome.headShortSha,
-						current = !detached,
-						selected = !detached && historyRef == headBranch,
-						chevron = if (branchesExpanded) "▴" else "▾",
-						tapHint = if (branchesExpanded) "hide the branch list" else "show every branch",
-						onTap = {
-							branchesExpanded = !branchesExpanded
-							renderRepo(outcome)
-						},
-					),
-				)
-				if (branchesExpanded) {
-					if (outcome.branches.isEmpty()) {
-						listContainer.addView(noteBody("No branches listed — the first commit will create one."))
-					} else {
-						listContainer.addView(branchSearchField())
-						val rows = LinearLayout(context).apply { orientation = VERTICAL }
-						branchListHost = rows
-						listContainer.addView(rows)
-						fillBranchRows(outcome)
-					}
-				}
+		// The branches left the list for the header: the chip there names whose history is below — the narrowed
+		// branch when there is one, the checked-out branch otherwise — and tapping it opens the searchable list
+		// as a sheet. A repository git cannot name a branch for (no commits yet, HEAD silent) hides the chip
+		// unless it did list branches, in which case the chip is still the door to them.
+		val shown = historyRef ?: outcome.branch
+		val pickerLabel =
+			when {
+				!shown.isNullOrEmpty() -> if (shown == "HEAD") "(detached)" else shown
+				outcome.branches.isNotEmpty() -> "(branches)"
+				else -> null
 			}
+		if (pickerLabel == null) {
+			branchPickerView.visibility = View.GONE
+		} else {
+			branchPickerView.visibility = View.VISIBLE
+			branchChipView.text = pickerLabel
+			branchPickerView.contentDescription =
+				"Branch $pickerLabel" +
+					(if (historyRef != null) ", the history below is narrowed to it" else ", checked out") +
+					". Double-tap to pick a branch and narrow the history."
 		}
 		// The commits — newest first, in git's own order, however many the answer carried.
 		listContainer.addView(sectionHeader(if (historyRef == null) "Commits" else "Commits on $historyRef"))
@@ -406,7 +544,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		repoRoot = null
 		lastRepo = null
 		summaryView.visibility = View.GONE
-		branchChipView.visibility = View.GONE
+		branchPickerView.visibility = View.GONE
 		setStatus("This workspace is not a git repository.", ScreenUi.ERROR)
 		note(
 			"The Changes page is git-only now — it needs a repository to have anything to say. Run git init on the " +
@@ -674,18 +812,15 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	}
 
 	/**
-	 * One branch's row: the name, its tip, and — for the checked-out one — the marker that says so. The same row
-	 * wears two jobs. As the checked-out branch's own row it carries a disclosure glyph ([chevron]) and opens or
-	 * closes the list; as a row inside that list it narrows the history to this branch. [selected] marks the
-	 * branch the history is narrowed to, and [tapHint] is the sentence the content description ends with, because
-	 * the row's own words cannot say which of those trips it makes.
+	 * One branch's row in the header's sheet: the name, its tip, and — for the checked-out one — the marker that
+	 * says so. Tapping a row narrows the history below to this branch and closes the sheet; [selected] marks the
+	 * branch the history is already narrowed to, and [tapHint] is the sentence the content description ends with.
 	 */
 	private fun branchRow(
 		name: String,
 		sha: String?,
 		current: Boolean,
 		selected: Boolean,
-		chevron: String,
 		tapHint: String,
 		onTap: () -> Unit,
 	): View {
@@ -757,20 +892,6 @@ class ChangesView(context: Context) : LinearLayout(context) {
 				},
 			)
 		}
-		if (chevron.isNotEmpty()) {
-			// The disclosure glyph the row's own tapHint names — a door to something, not a dead end.
-			row.addView(
-				TextView(context).apply {
-					text = chevron
-					setTextColor(ScreenUi.LINK)
-					setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-					layoutParams =
-						LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-							marginStart = ScreenUi.dp(context, 8)
-						}
-				},
-			)
-		}
 		row.contentDescription =
 			("Branch $name" + if (current) ", checked out" else "") + ". Tap to $tapHint."
 		return row
@@ -809,9 +930,10 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		}
 
 	/**
-	 * Fill the list's row host, filtered by [branchQuery] — in memory, so a keystroke never costs a round trip.
-	 * A row that matches narrows the history below to its branch and lets the list stay open: the picked branch
-	 * keeps its [branchRow] highlight, and the query survives, so narrowing again is a tap, not a retype.
+	 * Fill the sheet's row host, filtered by [branchQuery] — in memory, so a keystroke never costs a round trip.
+	 * A row that matches narrows the history below to its branch and closes the sheet: the picked branch keeps its
+	 * [branchRow] highlight the next time the sheet opens, and the query survives, so narrowing again is a tap,
+	 * not a retype.
 	 */
 	private fun fillBranchRows(outcome: ChangesCommands.Outcome.Repo) {
 		val host = branchListHost ?: return
@@ -840,9 +962,11 @@ class ChangesView(context: Context) : LinearLayout(context) {
 					sha = branch.shortSha,
 					current = !detached && branch.name == outcome.branch,
 					selected = historyRef == branch.name,
-					chevron = "",
 					tapHint = "show its history",
 					onTap = {
+						// Close first: the pick redraws the screen behind the sheet, and a sheet left floating
+						// over the list it just changed reads as a second problem.
+						DetailSheet.dismiss(branchSheet)
 						historyRef = branch.name
 						load()
 					},

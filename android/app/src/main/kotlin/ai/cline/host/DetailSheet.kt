@@ -310,8 +310,8 @@ object DetailSheet {
 		else -> null
 	}
 
-	/** A ScrollView that caps itself, so a wrapped-height [PopupWindow] cannot run off the screen. */
-	private class BoundedScrollView(context: Context, private val maxHeight: Int) : ScrollView(context) {
+	/** A ScrollView that caps itself, so a wrapped-height [PopupWindow] cannot run off the screen. Internal so the Changes page's branch sheet rides the same cap. */
+	internal class BoundedScrollView(context: Context, private val maxHeight: Int) : ScrollView(context) {
 
 		override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
 			super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
