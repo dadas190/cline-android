@@ -94,8 +94,12 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private var historyIndex = 0
 	private var draftBeforeHistory = ""
 
-	private var ctrlSticky = false
-	private var altSticky = false
+	/** The sticky ctrl and alt chips: off, armed for the next key, or locked until tapped again. */
+	private var ctrlState = StickyModifier.State.OFF
+	private var altState = StickyModifier.State.OFF
+
+	private val ctrlActive: Boolean get() = StickyModifier.combinesKey(ctrlState)
+	private val altActive: Boolean get() = StickyModifier.combinesKey(altState)
 	private var running = false
 
 	/** Bumped on every run and on every rebind, so an answer from a command nobody is waiting for lands nowhere. */
@@ -303,13 +307,13 @@ class ShellView(context: Context) : LinearLayout(context) {
 					inputField.setSelection(0)
 					suppressingTextWatcher = false
 					when {
-						ctrlSticky -> {
+						ctrlActive -> {
 							for (ch in typed) sendToTerminalBytes(TerminalKeys.controlBytes(ch))
-							clearModifiers()
+							consumeModifiers()
 						}
-						altSticky -> {
+						altActive -> {
 							sendToTerminalBytes(TerminalKeys.altBytes(typed))
-							clearModifiers()
+							consumeModifiers()
 						}
 						else -> sendToTerminal(typed)
 					}
@@ -325,8 +329,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 					// Terminal mode owns the key: control combos become control bytes, arrows and friends become
 					// their CSI sequences, and anything unmapped falls through to the field — and then to the
 					// TextWatcher, which is where typed characters go.
-					val ctrlHeld = ctrlSticky || event.isCtrlPressed
-					val altHeld = altSticky || event.isAltPressed
+					val ctrlHeld = ctrlActive || event.isCtrlPressed
+					val altHeld = altActive || event.isAltPressed
 					if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z && (ctrlHeld || altHeld)) {
 						val letter = ('A' + (keyCode - KeyEvent.KEYCODE_A)).lowercaseChar()
 						val bytes = if (ctrlHeld) {
@@ -335,21 +339,22 @@ class ShellView(context: Context) : LinearLayout(context) {
 							TerminalKeys.altBytes(letter.toString())
 						}
 						sendToTerminalBytes(bytes)
-						clearModifiers()
+						consumeModifiers()
 						return true
 					}
-					val sequence = TerminalKeys.keySequence(keyCode, ctrlSticky) ?: return false
+					val sequence = TerminalKeys.keySequence(keyCode, ctrlActive) ?: return false
 					sendToTerminalBytes(sequence)
+					consumeModifiers()
 					return true
 				}
 				if (keyCode !in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) return false
 				val letter = ('A' + (keyCode - KeyEvent.KEYCODE_A)).lowercaseChar()
-				if (ctrlSticky) {
-					clearModifiers()
+				if (ctrlActive) {
+					consumeModifiers()
 					return handleControlLetter(letter)
 				}
-				if (altSticky) {
-					clearModifiers()
+				if (altActive) {
+					consumeModifiers()
 					ShellReadline.altActionFor(letter)?.let { action ->
 						applyEdit(ShellReadline.apply(currentEdit(), action))
 					}
@@ -814,28 +819,20 @@ class ShellView(context: Context) : LinearLayout(context) {
 		if (!inputField.hasFocus()) {
 			inputField.requestFocus()
 		}
-		when (key.id) {
-			"ctrl" -> {
-				ctrlSticky = !ctrlSticky
-				altSticky = false
-				updateStickyChips()
-				return
-			}
-			"alt" -> {
-				altSticky = !altSticky
-				ctrlSticky = false
-				updateStickyChips()
-				return
-			}
+		if (key.id == "ctrl" || key.id == "alt") {
+			tapModifier(key)
+			return
 		}
-		val bytes = TerminalKeys.sequence(key.id, ctrlSticky) ?: key.label.toByteArray(Charsets.UTF_8)
+		val bytes = TerminalKeys.sequence(key.id, ctrlActive) ?: key.label.toByteArray(Charsets.UTF_8)
 		sendToTerminalBytes(bytes)
+		// The chip is the key the armed modifier was waiting for: an armed one lets go afterwards, a locked
+		// one stays locked for the next.
+		consumeModifiers()
 	}
 
 	private fun onChipClick(key: ShellKey) {
 		if (terminalMode) {
 			handleTerminalChip(key)
-			clearModifiers()
 			return
 		}
 		// The chips act on the input line, so the line should be the thing they act on — including for the
@@ -844,29 +841,21 @@ class ShellView(context: Context) : LinearLayout(context) {
 			inputField.requestFocus()
 		}
 		when (key.id) {
-			"ctrl" -> {
-				ctrlSticky = !ctrlSticky
-				altSticky = false
-				updateStickyChips()
-				return
-			}
-			"alt" -> {
-				altSticky = !altSticky
-				ctrlSticky = false
-				updateStickyChips()
+			"ctrl", "alt" -> {
+				tapModifier(key)
 				return
 			}
 			"esc" -> {
-				clearModifiers()
+				consumeModifiers()
 				inputField.setText("")
 			}
 			"tab" -> insertAtCursor("\t")
 			"left" -> moveCursorWordBoundary(
-				if (ctrlSticky || altSticky) ShellReadline.Action.MOVE_WORD_BACK else null,
+				if (ctrlActive || altActive) ShellReadline.Action.MOVE_WORD_BACK else null,
 				fallback = -1,
 			)
 			"right" -> moveCursorWordBoundary(
-				if (ctrlSticky || altSticky) ShellReadline.Action.MOVE_WORD_FORWARD else null,
+				if (ctrlActive || altActive) ShellReadline.Action.MOVE_WORD_FORWARD else null,
 				fallback = 1,
 			)
 			"up" -> historyUp()
@@ -880,8 +869,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 			else -> insertAtCursor(key.label)
 		}
 		// A chip tap is not part of a ctrl/alt combo unless it is an arrow (which used the modifier above), so
-		// anything else lets the modifier go rather than leaving it armed forever.
-		clearModifiers()
+		// anything else lets an armed modifier go rather than leaving it armed forever; a locked one stays.
+		consumeModifiers()
 	}
 
 	private fun scrollStep(): Int =
@@ -897,7 +886,6 @@ class ShellView(context: Context) : LinearLayout(context) {
 				edit.copy(cursor = (edit.cursor + fallback).coerceIn(0, edit.text.length))
 			},
 		)
-		clearModifiers()
 	}
 
 	/** ctrl+<letter>: the view's two commands (clear the screen, give up on the run) first, then the line edits. */
@@ -919,22 +907,58 @@ class ShellView(context: Context) : LinearLayout(context) {
 			}
 		}
 
+	/** A tap on a modifier chip: off → armed for the next key → locked until tapped again — the way a phone
+	 *  terminal user expects ctrl+C to work without having to land two taps inside one keystroke. The other
+	 *  modifier lets go: two armed modifiers at once would arm nothing. */
+	private fun tapModifier(key: ShellKey) {
+		when (key.id) {
+			"ctrl" -> {
+				ctrlState = StickyModifier.nextTap(ctrlState)
+				altState = StickyModifier.State.OFF
+			}
+			"alt" -> {
+				altState = StickyModifier.nextTap(altState)
+				ctrlState = StickyModifier.State.OFF
+			}
+		}
+		updateStickyChips()
+	}
+
+	/** The armed modifiers were waiting for this key: an armed one is spent, a locked one stays locked. */
+	private fun consumeModifiers() {
+		val nextCtrl = StickyModifier.afterKey(ctrlState)
+		val nextAlt = StickyModifier.afterKey(altState)
+		if (nextCtrl != ctrlState || nextAlt != altState) {
+			ctrlState = nextCtrl
+			altState = nextAlt
+			updateStickyChips()
+		}
+	}
+
 	private fun updateStickyChips() {
 		for (index in 0 until specialRow.childCount) {
 			val chip = specialRow.getChildAt(index) as? TextView ?: continue
 			val key = chip.tag as? ShellKey ?: continue
-			val sticky = (key.id == "ctrl" && ctrlSticky) || (key.id == "alt" && altSticky)
-			chip.setTextColor(if (sticky) ScreenUi.LINK else ScreenUi.MUTED)
-			chip.scaleX = if (sticky) 1.08f else 1f
-			chip.scaleY = if (sticky) 1.08f else 1f
-			chip.alpha = if (sticky) 1f else 0.92f
+			val state = when (key.id) {
+				"ctrl" -> ctrlState
+				"alt" -> altState
+				else -> StickyModifier.State.OFF
+			}
+			val armed = StickyModifier.combinesKey(state)
+			chip.setTextColor(if (armed) ScreenUi.LINK else ScreenUi.MUTED)
+			chip.alpha = if (armed) 1f else 0.92f
+			// A locked chip is scaled as well as coloured; armed is coloured only — one is about to spend
+			// itself on the next key, the other is not going anywhere until tapped again.
+			val locked = state == StickyModifier.State.LOCKED
+			chip.scaleX = if (locked) 1.08f else 1f
+			chip.scaleY = if (locked) 1.08f else 1f
 		}
 	}
 
 	private fun clearModifiers() {
-		if (ctrlSticky || altSticky) {
-			ctrlSticky = false
-			altSticky = false
+		if (ctrlState != StickyModifier.State.OFF || altState != StickyModifier.State.OFF) {
+			ctrlState = StickyModifier.State.OFF
+			altState = StickyModifier.State.OFF
 			updateStickyChips()
 		}
 	}

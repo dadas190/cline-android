@@ -17,8 +17,8 @@ data class ShellKey(
 		// Control keys first: they are what a terminal hand reaches for, and what the row exists for.
 		val ESC = ShellKey("esc", "esc", "Clear the command line")
 		val TAB = ShellKey("tab", "tab", "Insert a tab")
-		val CTRL = ShellKey("ctrl", "ctrl", "Hold for control combos: A/E/U/K/W move or kill, L clears, C cancels")
-		val ALT = ShellKey("alt", "alt", "Hold for alt combos: B/F jump a word, D deletes one")
+		val CTRL = ShellKey("ctrl", "ctrl", "Tap once for the next key, twice to lock: C interrupts, A/E/U/K/W move or kill, L clears")
+		val ALT = ShellKey("alt", "alt", "Tap once for the next key, twice to lock: B/F jump a word, D deletes one")
 		val LEFT = ShellKey("left", "←", "Move the cursor back one character")
 		val RIGHT = ShellKey("right", "→", "Move the cursor forward one character")
 		val UP = ShellKey("up", "↑", "Previous command in history")
