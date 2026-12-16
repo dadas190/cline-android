@@ -402,6 +402,11 @@ class ShellView(context: Context) : LinearLayout(context) {
 		inputField.setOnKeyListener(object : View.OnKeyListener {
 			override fun onKey(v: View, keyCode: Int, event: KeyEvent): Boolean {
 				if (terminalMode) {
+					// One act per press: the listener sees the key's release as well, and every branch
+					// below acts on whatever event arrives — so a single PgUp walked two pages and a
+					// single Enter sent two CRs (measured on device: eleven bytes sent for nine
+					// characters and one Enter). Consuming the release keeps one press equal to one act.
+					if (event.action != KeyEvent.ACTION_DOWN) return true
 					// Terminal mode owns the key: control combos become control bytes, arrows and friends become
 					// their CSI sequences, and anything unmapped falls through to the field — and then to the
 					// TextWatcher, which is where typed characters go.
@@ -417,6 +422,14 @@ class ShellView(context: Context) : LinearLayout(context) {
 						sendToTerminalBytes(bytes)
 						consumeModifiers()
 						return true
+					}
+					// PgUp/PgDn walk the view's history when there is any — the same rule the chip row
+					// follows — and only then become the paging sequences a full-screen program expects.
+					if (keyCode == KeyEvent.KEYCODE_PAGE_UP || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
+						if (scrollTerminalHistory(back = keyCode == KeyEvent.KEYCODE_PAGE_UP)) {
+							consumeModifiers()
+							return true
+						}
 					}
 					val sequence = TerminalKeys.keySequence(keyCode, ctrlActive) ?: return false
 					sendToTerminalBytes(sequence)
@@ -782,7 +795,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		val err = tab.diagWriteErr?.let { " · write-fail: $it" }.orEmpty()
 		diagView.text =
 			"diag · keys ${tab.diagKeys} ($focus) · sent ${formatBytes(tab.diagSent)} · recv ${formatBytes(tab.diagRecv)}" +
-				" · ${tab.diagGrid} · $state$err"
+				" · ${tab.diagGrid} · scroll ${tab.view.scrolledLines}/${tab.view.historyLines} · $state$err"
 		diagView.isVisible = true
 	}
 
@@ -903,15 +916,19 @@ class ShellView(context: Context) : LinearLayout(context) {
 		updateStickyChips()
 	}
 
-	/** What one tap on a chip does. Sticky modifiers colour the arrows; everything else acts on the line or the view. */
-	/** What one chip does with a pty on the other end: modifiers stay sticky, everything else is a byte sequence —
-	 * the symbol chips send their own label, which is the character a terminal user meant. */
+	/** What one tap on a chip does with a pty on the other end: modifiers stay sticky, everything else is a byte sequence —
+	 * the symbol chips send their own label, which is the character a terminal user meant. PgUp/PgDn are the
+	 * exception: they walk the view's scrollback first, and only a screen the view cannot walk sends its key. */
 	private fun handleTerminalChip(key: ShellKey) {
 		if (!inputField.hasFocus()) {
 			inputField.requestFocus()
 		}
 		if (key.id == "ctrl" || key.id == "alt") {
 			tapModifier(key)
+			return
+		}
+		if ((key.id == "pgup" || key.id == "pgdn") && scrollTerminalHistory(back = key.id == "pgup")) {
+			consumeModifiers()
 			return
 		}
 		val bytes = TerminalKeys.sequence(key.id, ctrlActive) ?: key.label.toByteArray(Charsets.UTF_8)
@@ -921,6 +938,22 @@ class ShellView(context: Context) : LinearLayout(context) {
 		consumeModifiers()
 	}
 
+	/**
+	 * What PgUp/PgDn do on the terminal page: walk the view's scrollback when there is any to walk — the
+	 * chips' own promise ("scroll the output back a screen"), and the reason sending the terminal's paging
+	 * sequences down the wire never worked: a shell prompt on the far side swallows `CSI 5~` without a word.
+	 * True means the view spent the key. False hands it back for the caller to send as the real sequence —
+	 * a program on the alternate screen (vim, top, less) still gets its page turns, and a fresh shell with
+	 * nothing above the grid loses nothing by the sequence going out.
+	 */
+	private fun scrollTerminalHistory(back: Boolean): Boolean {
+		val tab = shells.getOrNull(activeShell) ?: return false
+		if (!tab.view.canScrollHistory()) return false
+		val step = tab.view.pageLines()
+		return tab.view.scrollByLines(if (back) step else -step)
+	}
+
+	/** What one tap on a chip does. Sticky modifiers colour the arrows; everything else acts on the line or the view. */
 	private fun onChipClick(key: ShellKey) {
 		if (terminalMode) {
 			handleTerminalChip(key)

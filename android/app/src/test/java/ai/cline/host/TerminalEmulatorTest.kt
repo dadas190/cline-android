@@ -514,7 +514,7 @@ class TerminalEmulatorTest {
 	/* --------------------------------------------------------------- resize */
 
 	@Test
-	fun resizeShrinkingDropsTheTopAndResetsTheRegion() {
+	fun resizeShrinkingParksTheFallingLineAsHistoryAndResetsTheRegion() {
 		val t = term(cols = 10, rows = 4)
 		feed(t, "top\r\nkeep\r\nme\r\nlast")
 		t.resize(8, 3)
@@ -525,9 +525,13 @@ class TerminalEmulatorTest {
 		assertEquals("me", rowText(t, 1))
 		assertEquals("last", rowText(t, 2))
 		assertEquals(2, t.cursorRow) // the caret came down with its line
+		// …and the row that fell off became history instead of vanishing: a keyboard opening must not eat
+		// content that was on screen a moment ago.
+		assertEquals(1, t.scrollbackCount)
+		assertEquals("top", scrollbackText(t, 0))
 		// The region is full screen again: a newline at the bottom scrolls the screen, history and all.
 		feed(t, "\u001B[3;1H\n")
-		assertEquals(1, t.scrollbackCount)
+		assertEquals(2, t.scrollbackCount)
 	}
 
 	@Test
@@ -539,20 +543,98 @@ class TerminalEmulatorTest {
 		assertEquals("root@host:~#", rowText(t, 2)) // the prompt survived — this is what gets typed into
 		assertEquals(2, t.cursorRow)
 		assertEquals(13, t.cursorCol)
+		assertEquals(1, t.scrollbackCount)
+		assertEquals("one", scrollbackText(t, 0)) // the pushed-off row is reachable by scrolling up
 	}
 
 	@Test
 	fun resizeGrowingPadsOnTopAndTheCaretStaysWithItsLine() {
 		val t = term(cols = 10, rows = 4)
 		feed(t, "a\r\nb\r\nc\r\nd")
-		t.resize(10, 3) // keyboard opens: "a" falls off the top, "d" stays at the bottom
+		t.resize(10, 3) // keyboard opens: "a" falls off the top into history, "d" stays at the bottom
 		assertEquals("b", rowText(t, 0))
 		assertEquals("d", rowText(t, 2))
 		assertEquals(2, t.cursorRow)
+		assertEquals(1, t.scrollbackCount)
 		t.resize(10, 4) // keyboard closes: a blank row returns on top, "d" is back at the bottom
 		assertEquals("", rowText(t, 0))
 		assertEquals("b", rowText(t, 1))
 		assertEquals("d", rowText(t, 3))
 		assertEquals(3, t.cursorRow)
+		// Growing adds blanks, never history — the one captured line is still the one captured line.
+		assertEquals(1, t.scrollbackCount)
+	}
+
+	@Test
+	fun resizeShrinkingKeepsEveryFallingLineReachable() {
+		val t = term(cols = 10, rows = 4)
+		// Two lines leave the grid the ordinary way first: history, oldest first.
+		feed(t, "a\r\nb\r\nc\r\nd\r\ne\r\nf")
+		assertEquals(2, t.scrollbackCount) // a, b
+		assertEquals("c", rowText(t, 0))
+		// Now the window shrinks by two rows. The rows falling off the top join the history behind the ones
+		// already there, oldest first — the whole session stays walkable with one scrollback.
+		t.resize(10, 2)
+		assertEquals(4, t.scrollbackCount)
+		assertEquals("a", scrollbackText(t, 0))
+		assertEquals("b", scrollbackText(t, 1))
+		assertEquals("c", scrollbackText(t, 2))
+		assertEquals("d", scrollbackText(t, 3))
+		// The grid keeps its bottom anchor: the newest lines are still there.
+		assertEquals("e", rowText(t, 0))
+		assertEquals("f", rowText(t, 1))
+	}
+
+	@Test
+	fun alternateScreenResizeDoesNotMakeHistory() {
+		val t = term(cols = 10, rows = 3)
+		feed(t, "\u001B[?1049h") // vim, top, less: the alternate screen owns the screen
+		feed(t, "x\r\ny\r\nz")
+		t.resize(10, 2)
+		// The alternate screen's promise holds through a resize too: its churn is not history.
+		assertEquals(0, t.scrollbackCount)
+	}
+	/* ------------------------------------------------------------- the drawn window */
+
+	/** The lines the view draws for [offset]: the concatenated [scrollback, grid] buffer's window at its top. */
+	private fun visibleWindow(term: TerminalEmulator, offset: Int, rows: Int = 5): List<String> {
+		val top = terminalWindowTop(offset, term.scrollbackCount)
+		return (0 until rows).map { v ->
+			val idx = top + v
+			if (idx < term.scrollbackCount) scrollbackText(term, idx) else lineText(term.lineAt(idx - term.scrollbackCount))
+		}
+	}
+
+	@Test
+	fun drawnWindowWalksFromTheLiveScreenToTheOldestHistoryLine() {
+		val t = term() // 20×5
+		// Forty numbered lines through a five-row grid: the last five stay in the grid, thirty-five fall into
+		// the scrollback. The final line carries no trailing newline, so the grid ends on it the way a live
+		// prompt's line does.
+		for (i in 0 until 39) feed(t, "LINE$i\r\n")
+		feed(t, "LINE39")
+		assertEquals(35, t.scrollbackCount)
+		assertEquals("LINE39", rowText(t, 4))
+
+		// Offset 0 is the live screen; every step older walks the window one line up the buffer, and the far
+		// end is the oldest line history holds — the whole scrollback, not one page of it.
+		assertEquals(listOf("LINE35", "LINE36", "LINE37", "LINE38", "LINE39"), visibleWindow(t, 0))
+		assertEquals(listOf("LINE30", "LINE31", "LINE32", "LINE33", "LINE34"), visibleWindow(t, 5))
+		assertEquals(listOf("LINE20", "LINE21", "LINE22", "LINE23", "LINE24"), visibleWindow(t, 15))
+		assertEquals(listOf("LINE0", "LINE1", "LINE2", "LINE3", "LINE4"), visibleWindow(t, 35))
+
+		// Past either end the window clamps: it never walks off the buffer.
+		assertEquals(listOf("LINE0", "LINE1", "LINE2", "LINE3", "LINE4"), visibleWindow(t, 999))
+		assertEquals(listOf("LINE35", "LINE36", "LINE37", "LINE38", "LINE39"), visibleWindow(t, -7))
+
+		// Adjacent offsets move the window by exactly one line — no jumps and no gaps between what one PgUp
+		// shows and the next.
+		for (o in 0 until t.scrollbackCount) {
+			assertEquals(
+				"windows at offset $o and ${o + 1} must overlap by all but one line",
+				visibleWindow(t, o).dropLast(1),
+				visibleWindow(t, o + 1).drop(1),
+			)
+		}
 	}
 }

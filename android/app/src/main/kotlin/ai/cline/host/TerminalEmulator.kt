@@ -86,8 +86,15 @@ class TerminalEmulator(initialCols: Int = 80, initialRows: Int = 24) {
 	private var savedFlags = 0
 
 	/** Lines that scrolled off the top of the primary screen, oldest first. Capped: a terminal left open all day
-	 * should not own the heap. */
+	 * should not own the heap. Two places feed it — [scrollUp] as lines leave the grid the ordinary way, and
+	 * [resize] as lines fall off when the window shrinks: content that was on screen a moment ago is history,
+	 * not something to throw away because a keyboard opened. */
 	private val scrollback = ArrayDeque<Line>()
+
+	/** True while the alternate screen is live — vim, top, htop and less own the screen and their keys.
+	 * The shell page asks this before deciding whether a PgUp/PgDn chip walks history or goes to the pty as
+	 * the real paging key a full-screen program expects. */
+	val onAlternateScreen: Boolean get() = onAlternate
 
 	/** Where a device status report goes — wired to the channel's stdin by the session, because `CSI 6 n` is a
 	 * question, and an app that asked it and got no answer waits forever. */
@@ -550,17 +557,23 @@ class TerminalEmulator(initialCols: Int = 80, initialRows: Int = 24) {
 	}
 
 	/** Shift the region up [count] lines. At the top of the primary screen the outgoing line becomes scrollback —
-	 * the one place history is born; everywhere else it is lost, as a real terminal loses it. */
+	 * one of the two places history is born; everywhere else it is lost, as a real terminal loses it. */
 	private fun scrollUp(count: Int) {
 		val n = count.coerceIn(1, regionBottom - regionTop + 1)
 		repeat(n) {
 			if (regionTop == 0 && !onAlternate) {
-				scrollback.addLast(screen[0])
-				while (scrollback.size > SCROLLBACK_LIMIT) scrollback.removeFirst()
+				captureToScrollback(screen[0])
 			}
 			for (row in regionTop until regionBottom) screen[row] = screen[row + 1]
 			screen[regionBottom] = blankRow(curBg)
 		}
+	}
+
+	/** One line becomes history: appended oldest-last with the cap enforced — the one rule both [scrollUp] and
+	 * [resize] share, so a capped buffer behaves the same whichever way a line left the grid. */
+	private fun captureToScrollback(line: Line) {
+		scrollback.addLast(line)
+		while (scrollback.size > SCROLLBACK_LIMIT) scrollback.removeFirst()
 	}
 
 	private fun scrollDown(count: Int) {
@@ -730,16 +743,24 @@ class TerminalEmulator(initialCols: Int = 80, initialRows: Int = 24) {
 
 	/** Grow or shrink the grid with the content anchored to the bottom edge, the way xterm does it: when the
 	 * window shrinks — the keyboard opening is the common case — the rows that fall off are the oldest ones at
-	 * the top, and the prompt line the caret sits on survives to be typed into. The far side learns about the
-	 * change through the window-change the session sends and redraws its prompt at the new size, so the two grids
-	 * have to agree on where the bottom is; anchoring the top instead would drop the prompt locally while the
-	 * shell redraws it, which reads as the screen scrambling itself. The scroll region resets to the full screen
-	 * — a region sized for the old grid would be meaningless. */
+	 * the top, and the prompt line the caret sits on survives to be typed into. Those falling rows become
+	 * scrollback on the primary screen rather than vanishing: content that was on screen a moment ago is
+	 * history the user can scroll back to, and a keyboard that opens and closes all day must not eat it. The
+	 * alternate screen keeps its promise — its churn is not history, resized or not. The far side learns about
+	 * the change through the window-change the session sends and redraws its prompt at the new size, so the two
+	 * grids have to agree on where the bottom is; anchoring the top instead would drop the prompt locally while
+	 * the shell redraws it, which reads as the screen scrambling itself. The scroll region resets to the full
+	 * screen — a region sized for the old grid would be meaningless. */
 	fun resize(newCols: Int, newRows: Int) {
 		val c = newCols.coerceIn(2, 500)
 		val r = newRows.coerceIn(2, 500)
 		if (c == cols && r == rows) return
 		val rowShift = rows - r // positive when shrinking: that many rows fall off the top
+		if (rowShift > 0 && !onAlternate) {
+			// Oldest first: the rows leaving the grid's top are the oldest lines on it, and scrollback is
+			// ordered oldest-first, so they join the deque in the order they fall.
+			for (row in 0 until minOf(rowShift, primary.size)) captureToScrollback(primary[row])
+		}
 		val newPrimary = resizeGrid(primary, c, r, rowShift)
 		val newAlternate = resizeGrid(alternate, c, r, rowShift)
 		cols = c

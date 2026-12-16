@@ -27,8 +27,13 @@ import kotlin.math.abs
  * draws it once, spanning both.
  *
  * **Scrolling.** The view is pinned to the bottom — where new output lands — unless the finger has pulled it up
- * through [scrollOffset], which counts scrollback lines. While it is pulled up, new output keeps arriving behind the
- * scenes (the grid keeps updating); letting go of the bottom is a tap away.
+ * through [scrollOffset], which counts scrollback lines. While it is pulled up, new output keeps arriving behind
+ * the scenes (the grid keeps updating) but the view holds its place: the offset advances by exactly the lines
+ * that scrolled off the top, so the screen keeps showing what the finger left it on instead of content sliding
+ * under it. Two more ways in, because a drag alone is easy to miss: the chip row's PgUp/PgDn walk the history a
+ * page at a time ([canScrollHistory] / [scrollByLines], which is what the shell page routes those chips to), and
+ * letting go of the bottom is a tap away. A shrink — the keyboard opening — parks the rows that fall off the top
+ * into the emulator's scrollback instead of discarding them, so history survives the keyboard too.
  */
 class TerminalView(context: Context) : View(context) {
 
@@ -79,7 +84,11 @@ class TerminalView(context: Context) : View(context) {
 		val cols = (w / cellWidth).toInt().coerceIn(2, 500)
 		val rows = (h / cellHeight).toInt().coerceIn(2, 500)
 		if (cols == emulator.cols && rows == emulator.rows) return
+		val before = emulator.scrollbackCount
 		emulator.resize(cols, rows)
+		// A shrink parked the rows that fell off the top into scrollback; a reader walking history holds their
+		// place through it, exactly like [feed] does. Pinned to the bottom stays pinned.
+		if (scrollOffset > 0) scrollOffset += emulator.scrollbackCount - before
 		scrollOffset = scrollOffset.coerceIn(0, emulator.scrollbackCount)
 		scrollRemainder = 0f
 		onResize?.invoke(cols, rows)
@@ -100,7 +109,12 @@ class TerminalView(context: Context) : View(context) {
 			// A rebind reset the terminal under this feed's feet: the old session's last bytes must not land on
 			// the new session's clean screen.
 			if (generation != feedGeneration) return@post
+			val before = emulator.scrollbackCount
 			emulator.feedBytes(copy)
+			// Pinned to the bottom stays pinned; a reader walking history holds their place — output that
+			// scrolled off the top pushes the offset down by exactly the lines added, so the screen keeps
+			// showing the lines the finger left it on instead of content sliding under it.
+			if (scrollOffset > 0) scrollOffset += emulator.scrollbackCount - before
 			scrollOffset = scrollOffset.coerceIn(0, emulator.scrollbackCount)
 			invalidate()
 		}
@@ -114,6 +128,36 @@ class TerminalView(context: Context) : View(context) {
 		scrollRemainder = 0f
 		invalidate()
 	}
+
+	/** Whether there is history worth walking: the primary screen — not a program's alternate screen — with
+	 * lines above the grid, or the view already pulled up into them. The shell page asks this before deciding
+	 * whether a PgUp/PgDn chip walks the view's scrollback or goes to the pty as the real paging key. */
+	fun canScrollHistory(): Boolean =
+		!emulator.onAlternateScreen && (emulator.scrollbackCount > 0 || scrollOffset > 0)
+
+	/** One page in lines — what the chip row's PgUp/PgDn walk, the "a screen" their description promises. */
+	fun pageLines(): Int = emulator.rows.coerceAtLeast(1)
+
+	/**
+	 * Walk the view's history [lines] lines — positive toward older content (PgUp), negative back toward the
+	 * live screen (PgDn). Returns true when the view moved, so the caller knows the gesture was spent here
+	 * rather than handed to the pty as a key sequence.
+	 */
+	fun scrollByLines(lines: Int): Boolean {
+		if (lines == 0) return false
+		val next = (scrollOffset + lines).coerceIn(0, emulator.scrollbackCount)
+		if (next == scrollOffset) return false
+		scrollOffset = next
+		scrollRemainder = 0f
+		invalidate()
+		return true
+	}
+
+	/** Where the history walk stands, for the shell page's diagnostic line: how many lines the view is
+	 *  pulled up into the scrollback, and how many lines of history exist to walk. Read-only eyes on the
+	 *  same two numbers [scrollByLines] moves — the counters that make a scroll report on a device. */
+	val scrolledLines: Int get() = scrollOffset
+	val historyLines: Int get() = emulator.scrollbackCount
 
 	override fun onTouchEvent(event: MotionEvent): Boolean {
 		when (event.actionMasked) {
@@ -172,18 +216,17 @@ class TerminalView(context: Context) : View(context) {
 		if (cellWidth <= 0f || cellHeight <= 0f) return
 		val rows = emulator.rows
 		val scrollback = emulator.scrollbackCount
-		// How far up the history the finger has pulled: the last k scrollback lines, then the grid's top rows.
-		val k = scrollOffset.coerceIn(0, minOf(scrollback, rows))
+		// The view is a window sliding over the concatenated [scrollback, grid] buffer: its first line sits
+		// scrollOffset lines above the buffer's end, so the window walks all the way to the oldest line history
+		// holds — not one page — and the grid slides out of sight as the reader goes deeper.
+		val top = terminalWindowTop(scrollOffset, scrollback)
 		for (v in 0 until rows) {
-			val line = if (v < k) {
-				emulator.scrollbackLineAt(scrollback - k + v)
-			} else {
-				emulator.lineAt(v - k)
-			}
+			val idx = top + v
+			val line = if (idx < scrollback) emulator.scrollbackLineAt(idx) else emulator.lineAt(idx - scrollback)
 			drawLine(canvas, line, v * cellHeight)
 		}
-		// The caret lives in the grid, so it only draws when the grid is what is on screen.
-		if (k == 0 && emulator.cursorVisible) drawCursor(canvas)
+		// The caret lives in the grid, so it only draws when the live screen is what is on screen.
+		if (scrollOffset == 0 && emulator.cursorVisible) drawCursor(canvas)
 	}
 
 	/**
@@ -274,3 +317,12 @@ class TerminalView(context: Context) : View(context) {
 		}
 	}
 }
+
+/**
+ * The first drawn line of the terminal view, as an index into the concatenated [scrollback, grid] buffer:
+ * [scrollOffset] lines up from its end, clamped so the window never walks past either end. Pure arithmetic on
+ * purpose — the device is where a wrong window shows, and this is the number that decides it, so the test pins
+ * it directly instead of reaching for a canvas.
+ */
+internal fun terminalWindowTop(scrollOffset: Int, scrollbackCount: Int): Int =
+	scrollbackCount - scrollOffset.coerceIn(0, scrollbackCount)
