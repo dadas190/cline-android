@@ -989,6 +989,17 @@ This file is the secret sauce for working effectively in this codebase. It captu
   open serves the local copy — the only holder of that turn — until a later turn's mirror gets through. Verified end to end
   on emulator-5554: badged row and re-fetch on open; profile repointed at a dead port, the row leaves the history while the
   phone's own sessions stay; restored, it returns.
+- **A red “The app running this task disconnected before it could respond” line in an opened task is the run's own recorded
+  reply, not an open-time failure.** That sentence is the SDK hub's `CAPABILITY_OWNER_GONE_MESSAGE`
+  (`sdk/packages/core/src/hub/server/handlers/capability-handlers.ts`): hooks/client tools run in the client process, so a
+  run whose owner client dies is failed per capability request after a 7 s reconnect grace
+  (`CAPABILITY_OWNER_RECONNECT_GRACE_MS`), and the runtime persists the sentence as an assistant message stamped
+  `metadata.displayRole: "error"` + `displayOnly`. The phone imports and renders it faithfully — before suspecting the
+  import path, read the target's `<session>.messages.json` and the target's `~/.cline/data/logs/hub-daemon.log`
+  (`capability.request.start` then a warn `capability.request.end` ~7 s later; `socket.closed` code **1006** means the owner
+  process was killed, code 1000 a clean exit). Probe: `android/tmp/cdp/open-two-sessions.py <id> <needle…>` opens a task over
+  CDP and reports the rows the page actually published — it reproduced both a failed task's screen (task + error rows) and
+  its sibling's success (reasoning + `completion_result` box) on one build.
 - **`core.start()` resolves only when the *first* turn ends**, so any id the caller stores from that promise lags reality
   by a whole reply. Adopt it from the first session event and expose it (`AgentClient.currentSessionId()`); route
   `askResponse`/`cancelTask`/`clearTask` through that, or every mid-turn approval reply fails with "no active session".
