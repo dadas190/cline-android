@@ -218,11 +218,16 @@ export interface BootServiceHooks {
 	onTurnState?: (phase: TurnPhase, notify: boolean) => void;
 	/**
 	 * The execution target's own Cline install, as a session source (see `agent/remote-sessions.ts`). Handed to the
-	 * history service, which merges the target's sessions into the list, copies one over when it is opened, and —
-	 * through the turn-phase hook below — mirrors this device's copy back once a turn settles. Omit it and history
-	 * is this phone's alone.
+	 * history service, which merges the target's sessions into the list — the target's record winning any
+	 * duplicate, so a remote row stays badged and every open re-fetches — and, through the turn-phase hook below,
+	 * mirrors this device's copy back once a turn settles. Omit it and history is this phone's alone.
 	 */
 	remoteSessions?: () => RemoteSessionBridge | null;
+	/**
+	 * Test seam for the history service's remote-listing TTL: 0 makes every listing a fresh probe, which is
+	 * what a connect/disconnect transition needs to show. Production omits it and keeps the default.
+	 */
+	remoteListTtlMs?: number;
 }
 
 /**
@@ -264,6 +269,7 @@ export function registerBootServices(
 		storedProviderAuth,
 		onTurnState,
 		remoteSessions,
+		remoteListTtlMs,
 	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
@@ -377,6 +383,7 @@ export function registerBootServices(
 			void history.refresh().catch((error) => logger.warn(`[history] refresh failed: ${String(error)}`));
 		},
 		remoteSessions,
+		remoteListTtlMs,
 		log: (message) => logger.warn(`[history] ${message}`),
 	});
 	refreshHistory = () => {

@@ -76,8 +76,8 @@ const record = (id: string, overrides: Partial<HostSessionHistoryRecord> = {}): 
 
 /**
  * A stand-in for the remote-session bridge: records what each call asked of it and answers with canned
- * data. The history service's contract with the bridge is exactly these four methods — everything else
- * about it (scripts, execs, the target's filesystem) is covered by `remote-sessions.test.ts`.
+ * data. The history service's contract with the bridge is exactly these methods — everything else about
+ * it (scripts, execs, the target's filesystem) is covered by `remote-sessions.test.ts`.
  */
 function remoteBridgeStub(remoteRecords: HostSessionHistoryRecord[] = []) {
 	const calls = {
@@ -97,6 +97,9 @@ function remoteBridgeStub(remoteRecords: HostSessionHistoryRecord[] = []) {
 		},
 		async syncAfterTurn(sessionId: string) {
 			calls.synced.push(sessionId);
+		},
+		hasUnmirroredChanges() {
+			return false;
 		},
 		async deleteRemote(sessionIds: readonly string[]) {
 			calls.deleted.push(...sessionIds);
@@ -484,22 +487,32 @@ describe("remote sessions in history", () => {
 	const remoteRecord = (id: string): HostSessionHistoryRecord =>
 		record(id, { metadata: { executionTarget: "remote" } });
 
-	it("merges the target's sessions into the list, and this phone's copy wins a duplicate", async () => {
-		const remote = remoteBridgeStub([remoteRecord("remote-1"), remoteRecord("both")]);
+	it("merges the target's sessions into the list, and the target wins a duplicate", async () => {
+		const remote = remoteBridgeStub([
+			remoteRecord("remote-1"),
+			record("both", { prompt: "target copy", metadata: { executionTarget: "remote" } }),
+		]);
 		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
-		agent.sessions = [record("both"), record("local-1")];
+		// The phone's row for "both" came from running a turn in the imported conversation — the resume
+		// start persists a store row of its own. The target still holds the session, so the target's
+		// record is what the list renders, badge and all.
+		agent.sessions = [record("both", { prompt: "phone copy" }), record("local-1")];
 
 		const page = await bridge.history.getTaskHistory({});
 
 		expect(page.tasks.map((task) => task.id).sort()).toEqual(["both", "local-1", "remote-1"]);
+		const both = page.tasks.find((task) => task.id === "both");
+		expect(both?.task).toBe("target copy");
+		expect(both?.executionTarget).toBe("remote");
 	});
 
-	it("opens a remote session by copying it to the phone first", async () => {
+	it("opens a remote session by fetching it from the target, and keeps the row badged", async () => {
 		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
 		const { bridge, agent, rows } = setup(true, { remoteSessions: () => remote.bridge });
 		agent.sessions = [];
 		agent.transcripts.set("remote-1", [{ ts: 5, type: "say", say: "task", text: "remote question", partial: false }]);
-		// What the import does for real: the conversation becomes this phone's own, with no remote tag.
+		// What the fetch does for real: the working copy lands under the phone's store. The list still
+		// renders the target's record — the row stays badged, so the next open fetches again.
 		remote.bridge.importSession = async (sessionId: string) => {
 			remote.calls.imported.push(sessionId);
 			agent.sessions.push(record(sessionId, { prompt: "remote question" }));
@@ -510,8 +523,7 @@ describe("remote sessions in history", () => {
 
 		expect(remote.calls.imported).toEqual(["remote-1"]);
 		expect(item.id).toBe("remote-1");
-		// The header's row is this phone's copy now, so it must not carry the remote tag.
-		expect(item.executionTarget).toBe("");
+		expect(item.executionTarget).toBe("remote");
 		expect(rows().map((row) => row.text)).toEqual(["remote question"]);
 	});
 
@@ -525,6 +537,44 @@ describe("remote sessions in history", () => {
 		// the webview swallows an RPC rejection without a word, so the tap looks dead with nothing in
 		// Logcat to explain it. The handler names what can actually be wrong instead.
 		await expect(bridge.history.showTaskWithId({ value: "remote-1" })).rejects.toThrow(/Could not copy session remote-1/);
+	});
+
+	it("serves the local copy while a mirror is pending, instead of overwriting it with the target's older state", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		const { bridge, agent, rows } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [record("remote-1", { prompt: "phone copy" })];
+		agent.transcripts.set(
+			"remote-1",
+			[{ ts: 5, type: "say", say: "task", text: "the turn the target never got", partial: false }],
+		);
+		remote.bridge.hasUnmirroredChanges = () => true;
+
+		const item = await bridge.history.showTaskWithId({ value: "remote-1" });
+
+		// No re-fetch: the phone's copy is the only holder of that turn, and the target's state is older.
+		expect(remote.calls.imported).toEqual([]);
+		expect(item.id).toBe("remote-1");
+		expect(rows().map((row) => row.text)).toEqual(["the turn the target never got"]);
+	});
+
+	it("drops the target's rows the moment the target stops answering", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		let reachable = true;
+		remote.bridge.list = async () => {
+			remote.calls.list += 1;
+			return reachable ? [remoteRecord("remote-1")] : null;
+		};
+		// The production TTL only delays a re-probe; zero makes every listing a fresh probe, which is
+		// what the disconnect transition actually has to show.
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge, remoteListTtlMs: 0 });
+		agent.sessions = [record("local-1")];
+
+		expect((await bridge.history.getTaskHistory({})).tasks.map((task) => task.id)).toContain("remote-1");
+
+		reachable = false;
+
+		const after = await bridge.history.getTaskHistory({});
+		expect(after.tasks.map((task) => task.id)).toEqual(["local-1"]);
 	});
 
 	it("deletes the target's copies along with the phone's", async () => {

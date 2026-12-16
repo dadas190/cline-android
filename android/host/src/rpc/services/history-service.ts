@@ -40,8 +40,9 @@ const HISTORY_WINDOW = 500;
 
 /**
  * How long a remote listing is reused. Listing costs two execs on the execution target and the history
- * screen refreshes on every open and every settled turn, so the answer is cached briefly; a failure is
- * not cached, so a target that was briefly unreachable is retried by the next refresh.
+ * screen refreshes on every open and every settled turn, so the answer is cached briefly. A target that
+ * cannot be reached answers `null` and evicts the cache outright — its rows leave the history at once,
+ * not when the TTL happens to expire — so the grace this TTL adds only ever delays a re-probe.
  */
 const REMOTE_LIST_TTL_MS = 15_000;
 
@@ -61,12 +62,18 @@ export interface HistoryServiceDeps {
 	clineDir?: () => string | undefined;
 	/**
 	 * The execution target's own Cline install, when this build has one (see `agent/remote-sessions.ts`):
-	 * the list merges its sessions in, opening a remote row copies it to the phone, and deleting one also
-	 * removes the target's copies. Read lazily and nullable like `workspaceListing` — the router is wired
-	 * before a workspace exists — and omitted entirely on hosts with no target, where history is the
-	 * phone's alone.
+	 * the list merges its sessions in — the target's record winning any duplicate, so a row stays badged
+	 * and every open re-fetches — and deleting one also removes the target's copies. Read lazily and
+	 * nullable like `workspaceListing` — the router is wired before a workspace exists — and omitted
+	 * entirely on hosts with no target, where history is the phone's alone.
 	 */
 	remoteSessions?: () => RemoteSessionBridge | null;
+	/**
+	 * Test seam: how long a remote listing is reused before the next view re-probes (production uses
+	 * `REMOTE_LIST_TTL_MS`). A test that drives the connect/disconnect transition sets it to 0 so every
+	 * listing is a fresh probe.
+	 */
+	remoteListTtlMs?: number;
 	/**
 	 * Reports that a stored conversation is now what the user is looking at, so the chat input can tell them
 	 * what happens if they type into it (see `TaskService.openedSessionId`).
@@ -133,33 +140,53 @@ export class HistoryService {
 	}
 
 	/**
-	 * The phone's sessions plus the execution target's, deduplicated by id: a conversation the phone has
-	 * imported (or ran) is the phone's copy from here on, even though the target still holds its own.
+	 * The phone's sessions plus the execution target's, deduplicated by id — and a session the target
+	 * still holds is rendered as the target's record even when this phone has one of its own. Running a
+	 * turn in an imported conversation gives it a store row here; letting that row win would freeze the
+	 * history entry at the phone's copy while the target kept moving. Target-wins keeps the row badged
+	 * and every open re-fetching the fresher state.
 	 */
 	private async records(): Promise<readonly HostSessionHistoryRecord[]> {
 		const local = await this.localRecords();
-		const localIds = new Set(local.map((candidate) => candidate.sessionId));
-		const remote = await this.remoteRecords(localIds);
-		return remote.length > 0 ? [...local, ...remote] : local;
+		const remote = await this.remoteRecords();
+		if (remote.length === 0) {
+			return local;
+		}
+		const remoteIds = new Set(remote.map((candidate) => candidate.sessionId));
+		return [...local.filter((candidate) => !remoteIds.has(candidate.sessionId)), ...remote];
 	}
 
-	private async remoteRecords(localIds: ReadonlySet<string>): Promise<HostSessionHistoryRecord[]> {
+	/**
+	 * The target's sessions, read through the bridge and cached briefly so the history screen's refresh
+	 * on every open does not cost a round trip each time. An unreachable target answers `null`: the
+	 * cache is dropped and nothing is returned, so its rows leave the history as soon as the connection
+	 * goes away rather than surviving the TTL — and the next view re-probes instead of serving a stale
+	 * listing.
+	 */
+	private async remoteRecords(): Promise<HostSessionHistoryRecord[]> {
 		const bridge = this.deps.remoteSessions?.();
 		if (!bridge) {
 			return [];
 		}
+		const ttl = this.deps.remoteListTtlMs ?? REMOTE_LIST_TTL_MS;
 		const cached = this.remoteCache;
-		if (cached && Date.now() - cached.atMs < REMOTE_LIST_TTL_MS) {
-			return cached.records.filter((candidate) => !localIds.has(candidate.sessionId));
+		if (cached && Date.now() - cached.atMs < ttl) {
+			return cached.records;
 		}
+		let records: HostSessionHistoryRecord[] | null;
 		try {
-			const records = await bridge.list();
-			this.remoteCache = { atMs: Date.now(), records };
-			return records.filter((candidate) => !localIds.has(candidate.sessionId));
+			records = await bridge.list();
 		} catch (error) {
 			this.deps.log?.(`listing the execution target's sessions failed: ${String(error)}`);
+			this.remoteCache = null;
 			return [];
 		}
+		if (records === null) {
+			this.remoteCache = null;
+			return [];
+		}
+		this.remoteCache = { atMs: Date.now(), records };
+		return records;
 	}
 
 	private workspaceRoot(): string | undefined {
@@ -212,22 +239,33 @@ export class HistoryService {
 			throw new Error("This host cannot open stored sessions.");
 		}
 
-		let record = (await this.records()).find((candidate) => candidate.sessionId === id);
+		const record = (await this.records()).find((candidate) => candidate.sessionId === id);
 		if (record?.metadata?.executionTarget === "remote") {
-			// The history list merges the execution target's own sessions in, so opening one must not
-			// dead-end: copy the conversation to this phone first and the read below finds it. A failed
-			// copy used to fall through to that read, which died on a session this phone never held —
-			// and the webview swallows an RPC rejection without a word, so the tap looked dead with
-			// nothing in Logcat to explain it.
-			const imported = await this.deps.remoteSessions?.()?.importSession(id);
-			if (!imported) {
-				throw new Error(
-					`Could not copy session ${id} from the execution target — it may be unreachable, or no longer hold that conversation.`,
-				);
+			const remoteSessions = this.deps.remoteSessions?.();
+			if (remoteSessions?.hasUnmirroredChanges(id)) {
+				// The local copy holds state the target never received — a mirror that failed while the
+				// target was unreachable, most likely. It is the only holder of that work, so the open
+				// serves it instead of overwriting it with the target's older state. A later settled
+				// turn's mirror clears the mark; the next open then re-fetches as usual.
+				this.deps.log?.(`showTaskWithId: serving the local copy of ${id}; its mirror to the execution target is pending`);
+			} else {
+				// A remote row is fetched every time it is opened: the target's copy is the fresher
+				// one, and the working copy under the phone's store is overwritten without ceremony —
+				// which is also what keeps the row's badge truthful, since the list renders the
+				// target's record for any session it still holds. A failed fetch used to fall through
+				// to the transcript read below, which died on a session this phone never held — and
+				// the webview swallows an RPC rejection without a word, so the tap looked dead with
+				// nothing in Logcat to explain it.
+				const imported = await remoteSessions?.importSession(id);
+				if (!imported) {
+					// The target would not answer for this session: drop the cached listing so the next
+					// refresh re-probes instead of serving rows the target may no longer hold.
+					this.remoteCache = null;
+					throw new Error(
+						`Could not copy session ${id} from the execution target — it may be unreachable, or no longer hold that conversation.`,
+					);
+				}
 			}
-			// Now this phone's own copy: the row the header shows must not badge a conversation
-			// that is on the device as belonging to another machine.
-			record = (await this.localRecords()).find((candidate) => candidate.sessionId === id) ?? record;
 		}
 		const rows = await agent.readSessionTranscript(id);
 		// A prompt left open on the conversation being left behind belongs to that conversation: settle it,

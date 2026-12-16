@@ -4,8 +4,11 @@
  * A workspace on another machine (SSH, or a distro beside the phone) can have Cline installed there
  * too — the desktop extension, the CLI — and every conversation it has ever had sits in that machine's
  * `<home>/.cline/data/sessions`. This module reads that store from across the transport so the phone can
- * list those conversations beside its own, copy one over when the user opens it, and write the phone's
- * copy back after a turn settles: work continues on whichever machine is at hand.
+ * list those conversations beside its own, fetch one as a working copy every time the user opens it, and
+ * write the phone's copy back after a turn settles: the target's copy stays the fresher one and the
+ * history row keeps pointing at it. An import writes no store row of its own — a conversation the phone
+ * only ever opened is not a phone task — and a target that cannot be reached answers no listing at all,
+ * so its rows leave the history the moment the connection goes away.
  *
  * Everything the target runs is a plain POSIX script built here, in the subset
  * `test/support/minishell.ts` interprets: `printf`, `echo`, `head -c`, `ls -1p`, `rm -f`, `[ -d ]`,
@@ -20,7 +23,7 @@
  * way local subagent runs are.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { shq } from "../exec/shell";
@@ -78,12 +81,28 @@ export interface RemoteProbe {
 }
 
 export interface RemoteSessionBridge {
-	/** Probe the target and read its sessions as history records, newest first. Never throws. */
-	list(): Promise<HostSessionHistoryRecord[]>;
-	/** Copy one remote session's files into the phone's store, index row included. True when it landed. */
+	/**
+	 * Probe the target and read its sessions as history records, newest first. Never throws — but a
+	 * target that could not be reached answers `null`, answered distinctly from an empty listing, which
+	 * is what lets the history drop the target's rows the moment the connection goes away instead of
+	 * serving a cached listing until its TTL expires.
+	 */
+	list(): Promise<HostSessionHistoryRecord[] | null>;
+	/**
+	 * Fetch one remote session's files into the phone's store as a working copy, overwritten on every
+	 * open. No store row is written: the conversation is listed from the target's own store, so the
+	 * copy never becomes a phone-local task. True when it landed.
+	 */
 	importSession(sessionId: string): Promise<boolean>;
 	/** Mirror the phone's copy of a session back to the target after a turn settles. Never throws. */
 	syncAfterTurn(sessionId: string): Promise<void>;
+	/**
+	 * True when the phone's local copy holds state the target never received — a mirror that failed,
+	 * most likely because the target was unreachable when the turn settled. While true, opening the
+	 * session must serve the local copy: re-fetching would overwrite the only holder of that work
+	 * with the target's older state.
+	 */
+	hasUnmirroredChanges(sessionId: string): boolean;
 	/** Remove the target's files for these ids — `rm -f`, one exec, missing ids are silently fine. */
 	deleteRemote(sessionIds: readonly string[]): Promise<void>;
 }
@@ -260,72 +279,17 @@ function encodeUtf8(text: string): Uint8Array {
 	return new Uint8Array(Buffer.from(text, "utf8"));
 }
 
-/**
- * Adds or replaces the phone's own index row for an imported session.
- *
- * The runtime lists sessions from `sessions.index.json` — `listSessions` reads nothing else — so an
- * import that wrote only the manifest files would copy a conversation the phone's history could never
- * show. The index is a whole-file JSON store the runtime rewrites on every upsert; this reads it,
- * patches one row and renames, the same atomic shape its own writer uses. A row built from a partial
- * manifest still gets written, because a session that appears is worth more than a perfect record.
- */
-function upsertIndexRow(
-	clineDir: string,
-	sessionId: string,
-	manifest: Record<string, unknown>,
-	messagesPath: string | null,
-): void {
-	const sessionsDir = sessionsDirFor(clineDir);
-	const indexPath = join(sessionsDir, "sessions.index.json");
-	let sessions: Record<string, unknown> = {};
-	try {
-		if (existsSync(indexPath)) {
-			const parsed = JSON.parse(readFileSync(indexPath, "utf8")) as { sessions?: unknown };
-			if (parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object") {
-				sessions = parsed.sessions as Record<string, unknown>;
-			}
-		}
-	} catch {
-		// An index that will not parse is rebuilt from nothing: the runtime's own reader falls back to
-		// empty the same way, and its next upsert rewrites the file anyway.
-	}
-	sessions[sessionId] = {
-		sessionId,
-		source: typeof manifest.source === "string" ? manifest.source : "cli",
-		pid: typeof manifest.pid === "number" ? manifest.pid : 0,
-		startedAt: manifest.started_at ?? null,
-		endedAt: manifest.ended_at ?? null,
-		exitCode: manifest.exit_code ?? null,
-		status: typeof manifest.status === "string" ? manifest.status : "completed",
-		statusLock: 0,
-		interactive: manifest.interactive === true,
-		provider: typeof manifest.provider === "string" ? manifest.provider : "",
-		model: typeof manifest.model === "string" ? manifest.model : "",
-		cwd: typeof manifest.cwd === "string" ? manifest.cwd : "",
-		workspaceRoot: typeof manifest.workspace_root === "string" ? manifest.workspace_root : "",
-		teamName: typeof manifest.team_name === "string" ? manifest.team_name : null,
-		enableTools: manifest.enable_tools === true,
-		enableSpawn: manifest.enable_spawn === true,
-		enableTeams: manifest.enable_teams === true,
-		parentSessionId: null,
-		parentAgentId: null,
-		agentId: null,
-		conversationId: null,
-		isSubagent: false,
-		prompt: typeof manifest.prompt === "string" ? manifest.prompt : null,
-		metadata: manifest.metadata ?? null,
-		messagesPath,
-		updatedAt: manifest.ended_at ?? manifest.started_at ?? new Date().toISOString(),
-	};
-	mkdirSync(sessionsDir, { recursive: true });
-	const tmpPath = `${indexPath}.tmp`;
-	writeFileSync(tmpPath, `${JSON.stringify({ version: 1, sessions }, null, 2)}\n`, "utf8");
-	renameSync(tmpPath, indexPath);
-}
-
 export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): RemoteSessionBridge {
 	/** Fingerprints of what was last mirrored per session, so an unchanged turn costs no exec. */
 	const mirrored = new Map<string, string>();
+	/**
+	 * Sessions whose local state the target never received — a mirror that failed while the target was
+	 * unreachable, most often. The history service checks this before re-fetching on open: the local
+	 * copy is then the only holder of turns that exist, and overwriting it with the target's older
+	 * state would lose them. Cleared by the mirror that finally gets through, or by deleting the
+	 * conversation.
+	 */
+	const unmirrored = new Set<string>();
 	/** Said once per workspace: the target has no install, and one does not appear mid-session. */
 	let saidNoRemoteCline = false;
 
@@ -353,10 +317,15 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		}
 	};
 
-	const list = async (): Promise<HostSessionHistoryRecord[]> => {
+	const list = async (): Promise<HostSessionHistoryRecord[] | null> => {
 		const probed = await probe();
-		if (probed.failed || !probed.available) {
-			if (!probed.failed && !saidNoRemoteCline) {
+		if (probed.failed) {
+			// Unreachable — answered distinctly from "no sessions" so the history evicts its cached
+			// listing now instead of serving rows the target may no longer hold until the TTL expires.
+			return null;
+		}
+		if (!probed.available) {
+			if (!saidNoRemoteCline) {
 				saidNoRemoteCline = true;
 				deps.log?.("the execution target has no Cline install; its sessions are not listed");
 			}
@@ -373,7 +342,8 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		}
 		const backend = currentBackend();
 		if (!backend) {
-			return [];
+			// The probe answered a moment ago and the transport is already gone: same as unreachable.
+			return null;
 		}
 		let stdout = "";
 		try {
@@ -388,7 +358,7 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		}
 		catch (error) {
 			deps.log?.(`reading the target's session manifests failed: ${String(error)}`);
-			return [];
+			return null;
 		}
 		const manifests = parseRemoteManifests(stdout);
 		const records: HostSessionHistoryRecord[] = [];
@@ -444,8 +414,8 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			return false;
 		}
 		// The messages file is the conversation; the manifest alone is a record without one. A session
-		// with neither is not worth importing — one with only a manifest still is: the index row makes
-		// it listable and the chat opens empty rather than missing.
+		// with neither is not worth fetching — one with only a manifest still is: the row lists from
+		// the target's own store and the chat opens empty rather than missing.
 		let messages: Uint8Array | null = null;
 		try {
 			messages = await backend.readBytes(`${remoteDir}/${sessionId}.messages.json`, IMPORT_MAX_BYTES);
@@ -492,8 +462,13 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		if (compaction && localCompactionPath) {
 			writeFileSync(localCompactionPath, compaction);
 		}
-		upsertIndexRow(clineDir, sessionId, localManifest, localMessagesPath);
-		deps.log?.(`imported remote session ${sessionId} into this device's history`);
+		// No store row is written: this phone's runtime lists sessions from its own database, and an
+		// import that inserted a row would make the conversation a phone task — listed unbadged, opened
+		// without a re-fetch, frozen at whatever the target's store said when the copy landed. The files
+		// above are a working copy for the transcript read and the resume start, and the next open
+		// overwrites them. (On a file-backend host the row would land in `sessions.index.json`; it is an
+		// orphan on a SQLite-backed one either way, and the history lists this session from the target.)
+		deps.log?.(`imported remote session ${sessionId} as a working copy; its row keeps listing from the target`);
 		return true;
 	};
 
@@ -524,6 +499,8 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			manifestBytes = readFileSync(localManifestPath);
 		}
 		catch {
+			// Exists but unreadable: the mirror cannot be built, and what is here is not the target's.
+			unmirrored.add(sessionId);
 			return;
 		}
 		let messagesBytes: Uint8Array | null = null;
@@ -544,6 +521,11 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		}
 		const probed = await probe();
 		if (!probed.available || probed.home.length === 0) {
+			if (probed.failed) {
+				// The turn settled while the target could not be reached: until a later mirror gets
+				// through, the local copy is the only holder of this turn.
+				unmirrored.add(sessionId);
+			}
 			if (!probed.failed && !saidNoRemoteCline) {
 				saidNoRemoteCline = true;
 				deps.log?.("the execution target has no Cline install; sessions stay on this device");
@@ -558,6 +540,7 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			}
 		}
 		catch {
+			unmirrored.add(sessionId);
 			deps.log?.(`mirroring session ${sessionId} failed: its manifest does not parse`);
 			return;
 		}
@@ -591,9 +574,11 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			}
 			await backend.writeBytes(`${remoteDir}/${sessionId}.json`, encodeUtf8(`${JSON.stringify(manifest, null, 2)}\n`));
 			mirrored.set(sessionId, fingerprint);
+			unmirrored.delete(sessionId);
 			deps.log?.(`mirrored session ${sessionId} to the execution target`);
 		}
 		catch (error) {
+			unmirrored.add(sessionId);
 			deps.log?.(`mirroring session ${sessionId} to the execution target failed: ${String(error)}`);
 		}
 	};
@@ -602,6 +587,12 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		const valid = sessionIds.filter(isValidSessionId);
 		if (valid.length === 0) {
 			return;
+		}
+		// The conversation is off history on both sides by now: a pending mark or a stale fingerprint
+		// for a deleted id would only misdirect a later open or a later mirror.
+		for (const id of valid) {
+			unmirrored.delete(id);
+			mirrored.delete(id);
 		}
 		const backend = currentBackend();
 		if (!backend) {
@@ -624,5 +615,11 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		}
 	};
 
-	return { list, importSession, syncAfterTurn, deleteRemote };
+	return {
+		list,
+		importSession,
+		syncAfterTurn,
+		hasUnmirroredChanges: (sessionId: string) => unmirrored.has(sessionId),
+		deleteRemote,
+	};
 }

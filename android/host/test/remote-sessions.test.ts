@@ -153,31 +153,33 @@ describe("remote session bridge", () => {
 
 		const records = await bridge.list();
 
-		expect(records.map((record) => record.sessionId)).toEqual([
+		expect(records?.map((record) => record.sessionId)).toEqual([
 			"1797431577984_krfbl",
 			"1700000000000_older",
 			"1600000000000_sub",
 		]);
-		expect(records[0]?.metadata?.executionTarget).toBe("remote");
+		expect(records?.[0]?.metadata?.executionTarget).toBe("remote");
 		// Subagent runs come back flagged, for `queryHistory` to drop exactly like local ones.
-		expect(records[2]?.isSubagent).toBe(true);
+		expect(records?.[2]?.isSubagent).toBe(true);
 		// One probe plus one fetch: the channel serialises, so the listing is two execs whatever it carries.
 		expect(target.execCalls).toBe(2);
 	});
 
-	it("answers an empty list when the target has no install, and when there is no target at all", async () => {
+	it("answers an empty list when the target has no install, and null when there is no target at all", async () => {
 		const bare = new FakeTarget({ vars: { HOME } });
 		const noInstall = createRemoteSessionBridge({ backend: () => backendOver(bare) });
 		await expect(noInstall.list()).resolves.toEqual([]);
 
 		const noTarget = createRemoteSessionBridge({ backend: () => null });
-		await expect(noTarget.list()).resolves.toEqual([]);
+		// No transport at all is "unreachable", not "no sessions": the history evicts its cached
+		// listing on a null answer instead of caching an empty one for the TTL's duration.
+		await expect(noTarget.list()).resolves.toBeNull();
 		await expect(noTarget.importSession("1797431577984_krfbl")).resolves.toBe(false);
 		await expect(noTarget.syncAfterTurn("1797431577984_krfbl")).resolves.toBeUndefined();
 		await expect(noTarget.deleteRemote(["1797431577984_krfbl"])).resolves.toBeUndefined();
 	});
 
-	it("copies a remote session into the phone's store, index row included", async () => {
+	it("copies a remote session into the phone's store as a working copy, and writes no store row", async () => {
 		const target = new FakeTarget({ vars: { HOME } });
 		const id = "1797431577984_krfbl";
 		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id));
@@ -185,7 +187,8 @@ describe("remote session bridge", () => {
 		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
 		const sessionsDir = sessionsDirFor(clineDir);
 		mkdirSync(sessionsDir, { recursive: true });
-		writeFileSync(join(sessionsDir, "sessions.index.json"), JSON.stringify({ version: 1, sessions: { local1: { sessionId: "local1" } } }));
+		const indexPath = join(sessionsDir, "sessions.index.json");
+		writeFileSync(indexPath, JSON.stringify({ version: 1, sessions: { local1: { sessionId: "local1" } } }));
 		const bridge = createRemoteSessionBridge({
 			backend: () => backendOver(target, { reads: true }),
 			clineDir: () => clineDir,
@@ -193,17 +196,16 @@ describe("remote session bridge", () => {
 
 		expect(await bridge.importSession(id)).toBe(true);
 
-		// The conversation landed, with the manifest's path fields renamed to this machine.
+		// The conversation landed as files, with the manifest's path fields renamed to this machine.
 		const localManifest = JSON.parse(readFileSync(join(sessionsDir, id, `${id}.json`), "utf8")) as Record<string, unknown>;
 		expect(localManifest.messages_path).toBe(join(sessionsDir, id, `${id}.messages.json`));
 		expect(readFileSync(join(sessionsDir, id, `${id}.messages.json`), "utf8")).toBe("[]\n");
-		// The runtime lists from the index alone, so the row must be there — beside the one already in it.
-		const index = JSON.parse(readFileSync(join(sessionsDir, "sessions.index.json"), "utf8")) as {
-			sessions: Record<string, Record<string, unknown>>;
-		};
-		expect(Object.keys(index.sessions).sort()).toEqual([id, "local1"]);
-		expect(index.sessions[id]?.messagesPath).toBe(join(sessionsDir, id, `${id}.messages.json`));
-		expect(index.sessions[id]?.prompt).toBe(`remote task ${id}`);
+		// And nothing else: the phone's runtime lists from its own session database, so an index row
+		// here would be an orphan — and on a file-backend host, a phantom phone task for a conversation
+		// that belongs to the target. The history row lists from the target's store instead, which is
+		// what keeps it badged and every open re-fetching.
+		const index = JSON.parse(readFileSync(indexPath, "utf8")) as { sessions: Record<string, unknown> };
+		expect(Object.keys(index.sessions)).toEqual(["local1"]);
 	});
 
 	it("mirrors a changed session back to the target, and skips an unchanged one", async () => {
@@ -244,6 +246,55 @@ describe("remote session bridge", () => {
 			Buffer.from(target.read(`${SESSIONS}/${id}/${id}.json`) ?? new Uint8Array()).toString("utf8"),
 		) as Record<string, unknown>;
 		expect(mirroredAgain.status).toBe("completed");
+	});
+
+	it("remembers a mirror that failed, and forgets it once one gets through", async () => {
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id, { ended_at: null }));
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const localDir = join(sessionsDirFor(clineDir), id);
+		mkdirSync(localDir, { recursive: true });
+		writeFileSync(join(localDir, `${id}.json`), manifest(id, { status: "running" }));
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"}]\n");
+		const backend = backendOver(target, { writes: true });
+		let broken = false;
+		const bridge = createRemoteSessionBridge({
+			clineDir: () => clineDir,
+			backend: () =>
+				broken
+					? { ...backend, writeBytes: async () => { throw new Error("the target's disk is full"); } }
+					: backend,
+		});
+
+		expect(bridge.hasUnmirroredChanges(id)).toBe(false);
+
+		// The write fails: the turn exists on the phone and nowhere else, and the bridge must not throw
+		// — the caller mirrors after a settled turn, where an exception would surface as a task error.
+		broken = true;
+		await bridge.syncAfterTurn(id);
+		expect(bridge.hasUnmirroredChanges(id)).toBe(true);
+
+		// The retry gets through: the mark clears and the next open re-fetches as usual.
+		broken = false;
+		await bridge.syncAfterTurn(id);
+		expect(bridge.hasUnmirroredChanges(id)).toBe(false);
+		expect(backend.writes.some((write) => write.path === `${SESSIONS}/${id}/${id}.messages.json`)).toBe(true);
+
+		// The disconnect case marks the same way: the turn settled while the target could not be reached.
+		const dead = createRemoteSessionBridge({
+			clineDir: () => clineDir,
+			backend: () => ({
+				async exec() {
+					throw new Error("connection refused");
+				},
+				async writeBytes() {
+					throw new Error("unreachable");
+				},
+			}),
+		});
+		await dead.syncAfterTurn(id);
+		expect(dead.hasUnmirroredChanges(id)).toBe(true);
 	});
 
 	it("removes the target's copies in one batched exec, and never lets an id reach the script as anything but a word", async () => {
