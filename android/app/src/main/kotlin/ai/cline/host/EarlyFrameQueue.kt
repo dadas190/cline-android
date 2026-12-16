@@ -7,7 +7,9 @@ import java.util.ArrayDeque
  *
  * [MainActivity.deliverFrame] queues here between a WebView being created (or rebuilt after a renderer death) and its
  * first `onPageFinished` — host responses that would otherwise be dropped on a document that has no
- * `__clineDeliverFrame` yet. A page that never finishes loading — a renderer that died, a document stuck on an error —
+ * `__clineDeliverFrame` yet — and while the activity is paused: a hidden page is not compositing, so its frames are
+ * JS work and GC churn in a renderer one memory-pressure kill away from being taken, and they replay on resume
+ * instead. A page that never finishes loading — a renderer that died, a document stuck on an error —
  * must not be able to turn that queue into a memory leak: [maxFrames] and [maxBytes] both bound it, evicting the
  * **oldest** frame first. Oldest-first is the safe direction to evict in: the rebuilt page re-subscribes on boot and
  * the host answers the boot RPCs with current state, so a queued frame only ever describes state that a newer frame —

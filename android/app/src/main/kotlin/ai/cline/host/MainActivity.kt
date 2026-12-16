@@ -299,6 +299,15 @@ class MainActivity : AppCompatActivity() {
 	private var pageReady = false
 
 	/**
+	 * False while the activity is paused. A hidden page does not need incremental frames: compositing is off, so
+	 * every frame that arrives is JS work and GC churn in a renderer that is one memory-pressure kill away from
+	 * being taken — and the grey screen on return is what that kill looks like. Frames queue in [earlyFrames]
+	 * instead and replay on resume; the page's convergent replica (full snapshots included, oldest-first eviction
+	 * tolerated by design) makes the replay safe at any queue length.
+	 */
+	private var pageVisible = true
+
+	/**
 	 * Renderer deaths handled back-to-back, reset by a page that finishes loading — see
 	 * [MAX_RENDERER_REBUILDS] for what the cap protects against, and [RendererCrashOverlay] for what the user gets
 	 * when the cap is reached.
@@ -725,6 +734,14 @@ class MainActivity : AppCompatActivity() {
 		// Resume the renderer's compositing before anything that reads the page — a paused WebView that gets
 		// probed or themed answers from a stale surface, which is its own kind of grey screen.
 		webView?.onResume()
+		pageVisible = true
+		// The frames the hidden page was not reading go back out now, so the transcript is current the moment
+		// the screen is. A renderer that died while hidden can throw here — the resume probe below and the
+		// rebuild around it are what sort that page out, queue and all.
+		if (pageReady) {
+			runCatching { flushEarlyFrames() }
+				.onFailure { Log.w(TAG, "flushing hidden-period frames threw; the resume probe will sort the page out", it) }
+		}
 		webView?.setBackgroundColor(baseSurface)
 		syncSparkle()
 		// The chat is on screen, so a heads-up about this very turn is noise the transcript has already
@@ -743,7 +760,8 @@ class MainActivity : AppCompatActivity() {
 		// process a memory-pressure kill takes — and some WebView builds come back from a backgrounded stretch
 		// with a stale surface: the grey screen this pairing exists to prevent. Both directions are the documented
 		// contract; the timestamp is what tells [maybeProbeRenderer] the app was away long enough for the renderer
-		// to have been killed underneath it.
+		// to have been killed underneath it. Frames stop going to the hidden page from here — see [pageVisible].
+		pageVisible = false
 		webView?.onPause()
 		backgroundedAtRealtime = SystemClock.elapsedRealtime()
 		super.onPause()
@@ -1429,17 +1447,18 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	private fun deliverFrame(json: String) {
-		if (!pageReady) {
+		if (!pageReady || !pageVisible) {
 			// Transfer progress is the one frame kind whose whole value is being current: a page that is not
 			// ready cannot show it, and the transfer's own completion rides on the frames that follow. Dropping
 			// beats queueing — a backlog of stale percentages is worse than none. (`ClineHostEngine` writes
 			// `type` first, so the prefix check is enough and stays O(prefix) on frames of any size.)
+			val why = if (pageReady) "hidden" else "not ready"
 			if (json.startsWith(PROGRESS_FRAME_PREFIX)) {
-				Log.d(TAG, "frame dropped (transfer progress), page not ready")
+				Log.d(TAG, "frame dropped (transfer progress), page $why")
 				return
 			}
 			earlyFrames.add(json)
-			Log.d(TAG, "frame queued (${json.length} chars), page not ready")
+			Log.d(TAG, "frame queued (${json.length} chars), page $why")
 			return
 		}
 		Log.d(TAG, "frame -> webview (${json.length} chars): ${json.take(120)}")
