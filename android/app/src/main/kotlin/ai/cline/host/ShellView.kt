@@ -71,6 +71,12 @@ class ShellView(context: Context) : LinearLayout(context) {
 		 *  will is the escape hatch — not a reason to hold the phone's memory for a forgotten tab. */
 		const val MAX_SHELLS = 8
 
+		/** The diagnostic line's one switch. It earned its place during the typing-does-nothing hunt — the
+		 *  counters were the page's own evidence when every code path checked out on paper — and that bug is
+		 *  fixed, so the line is hidden by default. Flip this when the next mystery needs the evidence back;
+		 *  the counters keep collecting either way, they just are not rendered. */
+		const val SHELL_DIAG = false
+
 		/** How many times a shell that died on its own restarts itself before it offers the manual link. A shell
 		 *  that stayed up [STABLE_SHELL_MS] spends nothing, so only a connection that will not stay up at all
 		 *  ever runs out of attempts. */
@@ -153,7 +159,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 		isVisible = false
 	}
 	/** Live counters for the open shell — what the keyboard committed, what left for the far side, what came
-	 *  back, the grid's shape, and the state — the page's own evidence when a keystroke seems to vanish. */
+	 *  back, the grid's shape, and the state — the page's own evidence when a keystroke seems to vanish.
+	 *  The line they feed is hidden unless [SHELL_DIAG] is on; the counters keep collecting regardless. */
 	private val diagView = TextView(context).apply {
 		setTextColor(ScreenUi.MUTED)
 		setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -407,6 +414,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		}
 		// Back to the one-shot line — the same page for the transports that cannot carry a pty.
 		terminalMode = false
+		applyTerminalInputAnchor(false)
 		terminalHost.isVisible = false
 		connectButton.isVisible = false
 		tabScrollView.isVisible = false
@@ -447,6 +455,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private fun armTerminalMode(profile: WorkspaceProfile, connection: SshConnection, target: WorkspaceTarget) {
 		terminalMode = true
 		terminalConnection = connection
+		applyTerminalInputAnchor()
 		outputScroll.isVisible = false
 		terminalHost.isVisible = false
 		ledeView.text = "${profile.name} · ${TargetCommands.label(target)}"
@@ -703,8 +712,13 @@ class ShellView(context: Context) : LinearLayout(context) {
 		tab.session.connect(tab.view.emulator.cols, tab.view.emulator.rows)
 	}
 
-	/** The diagnostic line: the active shell's counters, refreshed by [diagTicker] while a shell is open. */
+	/** The diagnostic line: the active shell's counters, refreshed by [diagTicker] while a shell is open.
+	 *  Hidden unless [SHELL_DIAG] — the counters still collect, the line just is not rendered. */
 	private fun renderDiag() {
+		if (!SHELL_DIAG) {
+			diagView.isVisible = false
+			return
+		}
 		val tab = shells.getOrNull(activeShell)
 		if (tab == null || !terminalMode) {
 			diagView.isVisible = false
@@ -727,7 +741,8 @@ class ShellView(context: Context) : LinearLayout(context) {
 		if (n < 1000) "$n B" else String.format(java.util.Locale.US, "%.1f KB", n / 1024.0)
 
 	private fun startDiagTicker() {
-		if (diagTicking) return
+		// No line to feed — do not tick for a view nobody sees.
+		if (!SHELL_DIAG || diagTicking) return
 		diagTicking = true
 		postDelayed(diagTicker, 500)
 	}
@@ -743,6 +758,33 @@ class ShellView(context: Context) : LinearLayout(context) {
 		inputField.requestFocus()
 		val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
 		imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+	}
+
+	/**
+	 * The terminal page has no input line of its own: the terminal is the surface — a tap on it raises the
+	 * keyboard ([TerminalView.onTap] → [raiseKeyboardForTerminal]), and Enter rides the keyboard's action key
+	 * down the pty as CR ([setOnEditorActionListener] above, and the hardware key via [TerminalKeys]).
+	 *
+	 * The field stays in the hierarchy as the keyboard's anchor, one pixel tall: focus and `showSoftInput`
+	 * need a visible view to attach to, and a view with no pixels is a view nobody sees — while the TextWatcher
+	 * still gets every commit and the far side's own echo stays the only thing on screen. The send button goes
+	 * with the line it sat beside; command mode ([applyTerminalInputAnchor] with `false`) gets both back at
+	 * full size.
+	 */
+	private fun applyTerminalInputAnchor(terminal: Boolean = terminalMode) {
+		(inputField.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+			// One raw pixel, not zero: a measured, visible view keeps focus and the IME anchor; at this size
+			// there is nothing left to see.
+			params.height = if (terminal) 1 else LayoutParams.WRAP_CONTENT
+			inputField.layoutParams = params
+		}
+		runButton.isVisible = !terminal
+		// The row's breathing room goes with the line — a stray 10dp of nothing above an invisible anchor is
+		// just the terminal sitting slightly high for no reason.
+		(inputRow.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+			params.topMargin = if (terminal) 0 else ScreenUi.dp(context, 10)
+			inputRow.layoutParams = params
+		}
 	}
 
 	private fun sendToTerminal(text: String) = sendToTerminalBytes(text.toByteArray(Charsets.UTF_8))
