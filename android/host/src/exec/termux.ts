@@ -66,7 +66,11 @@ export interface TermuxBackendOptions {
 	maxOutputBytes?: number;
 	maxInputBytes?: number;
 	defaultTimeoutMs?: number;
-	/** Skip the workspace confinement check (used by the target-picker "test" action). */
+	/**
+	 * Skip the workspace confinement check. The session-store backend in `javet-entry.ts` rides it: the
+	 * execution target's Cline install lives at its `$HOME`, inside no workspace root, and the confined
+	 * backend refuses every one of those paths with `outside_workspace`.
+	 */
 	enforceWorkspace?: boolean;
 	/**
 	 * The bulk route for this target, when it has one: loopback slots for Termux and a distro, SFTP for a remote host.

@@ -454,12 +454,20 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	/** The loopback transfer route for the active workspace, or null when this target has none. */
 	let bulkMover: BulkMover | null = null;
 	/**
+	 * The same transport and bulk route as `backend`, with the workspace confinement check off: the
+	 * execution target's Cline session store lives at its `$HOME`, inside no workspace root, so the
+	 * confined backend refuses every path the session bridge needs with `outside_workspace`. The paths
+	 * handed to this instance come from the bridge's own probe's `$HOME` and a validated session id —
+	 * never from a model or a wire — and the bridge is its only consumer.
+	 */
+	let storeBackend: TermuxRunCommandBackend | null = null;
+	/**
 	 * The execution target's own Cline install, as a session source — see `agent/remote-sessions.ts`. Built once
-	 * and read lazily like everything below: the workspace backend it runs on does not exist until boot finishes,
+	 * and read lazily like everything below: the store backend it runs on does not exist until boot finishes,
 	 * and with no workspace the bridge's thunk answers null and every operation is a silent no-op.
 	 */
 	const remoteSessionBridge = createRemoteSessionBridge({
-		backend: () => backend,
+		backend: () => storeBackend,
 		log: (message) => log("info", `[remote-sessions] ${message}`),
 	});
 
@@ -709,6 +717,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		backend = new TermuxRunCommandBackend({
 			profile,
 			channel: targetChannel,
+			...(bulkMover ? { bulk: bulkMover } : {}),
+		});
+		// The session store's door — see the declaration above: same transport and bulk route, confinement off.
+		storeBackend = new TermuxRunCommandBackend({
+			profile,
+			channel: targetChannel,
+			enforceWorkspace: false,
 			...(bulkMover ? { bulk: bulkMover } : {}),
 		});
 		log("info", `[host] workspace "${profile.name}": commands run via ${targetTransport.describe()}`);

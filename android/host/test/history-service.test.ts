@@ -515,6 +515,18 @@ describe("remote sessions in history", () => {
 		expect(rows().map((row) => row.text)).toEqual(["remote question"]);
 	});
 
+	it("says so when the copy fails, instead of opening a conversation the phone never held", async () => {
+		const remote = remoteBridgeStub([remoteRecord("remote-1")]);
+		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });
+		agent.sessions = [];
+		remote.bridge.importSession = async () => false;
+
+		// Falling through to the transcript read would die with the runtime's "session not found" — and
+		// the webview swallows an RPC rejection without a word, so the tap looks dead with nothing in
+		// Logcat to explain it. The handler names what can actually be wrong instead.
+		await expect(bridge.history.showTaskWithId({ value: "remote-1" })).rejects.toThrow(/Could not copy session remote-1/);
+	});
+
 	it("deletes the target's copies along with the phone's", async () => {
 		const remote = remoteBridgeStub([]);
 		const { bridge, agent } = setup(true, { remoteSessions: () => remote.bridge });

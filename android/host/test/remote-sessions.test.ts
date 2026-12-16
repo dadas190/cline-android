@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "bun:test";
 
@@ -11,6 +12,7 @@ import {
 	parseRemoteProbe,
 } from "../src/agent/remote-sessions";
 import { sessionsDirFor } from "../src/agent/chat-history-export";
+import { ExecutionTargetError } from "../src/exec/types";
 import { FakeTarget } from "./support/minishell";
 
 /**
@@ -260,5 +262,38 @@ describe("remote session bridge", () => {
 		expect(backend.commands.join("\n")).not.toContain("escape");
 		// One exec for every valid id — the channel serialises.
 		expect(target.execCalls).toBe(1);
+	});
+});
+
+describe("the backend the bridge runs on", () => {
+	it("is a confinement-free instance in the real wiring, because the store lives outside every workspace root", () => {
+		const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/javet-entry.ts"), "utf8");
+		// The confined backend's assertPath refuses every `$HOME/.cline/...` path with `outside_workspace`,
+		// which made opening a remote session a dead tap on a device: the import failed, the transcript
+		// read that followed died on a session the phone never held, and the webview swallowed the
+		// rejection. The pin is the wiring — the bridge must never be handed the workspace backend.
+		expect(source).toContain("backend: () => storeBackend");
+		const twinAt = source.indexOf("storeBackend = new TermuxRunCommandBackend");
+		expect(twinAt).toBeGreaterThan(-1);
+		expect(source.slice(twinAt, twinAt + 400)).toContain("enforceWorkspace: false");
+	});
+
+	it("degrades to a failed import when the backend confines paths to the workspace", async () => {
+		// What the wiring looked like before the store backend existed. The bridge answers false and says
+		// nothing louder here; `showTaskWithId` turns the false into the error the user can act on.
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id));
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const inner = backendOver(target, { reads: true });
+		const confined = {
+			...inner,
+			async readBytes(path: string) {
+				throw new ExecutionTargetError("outside_workspace", `${path} is outside the workspace root /work/proj`, "ssh-test");
+			},
+		};
+		const bridge = createRemoteSessionBridge({ backend: () => confined, clineDir: () => clineDir });
+
+		await expect(bridge.importSession(id)).resolves.toBe(false);
 	});
 });

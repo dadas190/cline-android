@@ -216,14 +216,18 @@ export class HistoryService {
 		if (record?.metadata?.executionTarget === "remote") {
 			// The history list merges the execution target's own sessions in, so opening one must not
 			// dead-end: copy the conversation to this phone first and the read below finds it. A failed
-			// copy leaves the ordinary unknown-id behavior — the runtime's own error or an empty
-			// transcript — rather than a silently blank chat.
+			// copy used to fall through to that read, which died on a session this phone never held —
+			// and the webview swallows an RPC rejection without a word, so the tap looked dead with
+			// nothing in Logcat to explain it.
 			const imported = await this.deps.remoteSessions?.()?.importSession(id);
-			if (imported) {
-				// Now this phone's own copy: the row the header shows must not badge a conversation
-				// that is on the device as belonging to another machine.
-				record = (await this.localRecords()).find((candidate) => candidate.sessionId === id) ?? record;
+			if (!imported) {
+				throw new Error(
+					`Could not copy session ${id} from the execution target — it may be unreachable, or no longer hold that conversation.`,
+				);
 			}
+			// Now this phone's own copy: the row the header shows must not badge a conversation
+			// that is on the device as belonging to another machine.
+			record = (await this.localRecords()).find((candidate) => candidate.sessionId === id) ?? record;
 		}
 		const rows = await agent.readSessionTranscript(id);
 		// A prompt left open on the conversation being left behind belongs to that conversation: settle it,
