@@ -53,6 +53,8 @@ interface Options {
 	failAfter: number;
 	/** Reply with a tool call for this tool name instead of prose. Empty means prose. */
 	tool: string;
+	/** Pad each prose word with this many "x" bytes: one fat reply row, to exercise oversized frames. */
+	wordBytes: number;
 	/**
 	 * Words of reasoning to stream **before** the answer, as `delta.reasoning_content`. Zero means no thinking at all.
 	 *
@@ -74,6 +76,7 @@ function parseArgs(argv: string[]): Options {
 		delayMs: DEFAULT_DELAY_MS,
 		failAfter: 0,
 		tool: "",
+		wordBytes: 0,
 		reasoning: 0,
 		reasoningField: "reasoning_content",
 	};
@@ -86,6 +89,7 @@ function parseArgs(argv: string[]): Options {
 		else if (flag === "--delay-ms") options.delayMs = Math.max(0, Number(next()) ?? DEFAULT_DELAY_MS);
 		else if (flag === "--fail-after") options.failAfter = Math.max(0, Number(next()) || 0);
 		else if (flag === "--tool") options.tool = next();
+		else if (flag === "--word-bytes") options.wordBytes = Math.max(0, Number(next()) || 0);
 		else if (flag === "--reasoning") options.reasoning = Math.max(0, Number(next()) || 0);
 		else if (flag === "--reasoning-field") options.reasoningField = next() || "reasoning_content";
 	}
@@ -128,7 +132,8 @@ function completionChunk(id: string, created: number, model: string, delta: Reco
 
 /** The reply text: enough distinct words that a truncated stream is obvious on screen. */
 function replyWords(count: number): string[] {
-	return Array.from({ length: count }, (_, i) => `word${i}`);
+	const pad = OPTIONS.wordBytes > 0 ? "x".repeat(OPTIONS.wordBytes) : "";
+	return Array.from({ length: count }, (_, i) => (pad ? `word${i}${pad}` : `word${i}`));
 }
 
 /** The thinking text, spelled so it cannot be mistaken for the answer when both are on screen. */

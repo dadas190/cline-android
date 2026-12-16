@@ -168,6 +168,9 @@ class MainActivity : AppCompatActivity() {
 		/** Patience between the two strikes of a render health check; a second look before rebuilding. */
 		private const val RENDER_HEALTH_RECHECK_DELAY_MS = 5_000L
 
+		/** Patience before asking the page whether a resume resync landed; its render may still be in flight. */
+		private const val RESYNC_VERIFY_DELAY_MS = 2_500L
+
 		/**
 		 * The prefix every [ClineHostEngine] transfer-progress frame carries. [deliverFrame] peeks at it while the
 		 * page is not ready to decide whether to queue or drop; the engine writes `type` first, so a prefix check
@@ -380,6 +383,9 @@ class MainActivity : AppCompatActivity() {
 
 	/** `elapsedRealtime` of the last [onPause], for the resume renderer probe; 0 while the app was never away. */
 	private var backgroundedAtRealtime = 0L
+
+	/** Consecutive resumes where the page stayed behind the store even after a second resync. */
+	private var behindRebuilds = 0
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
@@ -751,24 +757,41 @@ class MainActivity : AppCompatActivity() {
 		// probed or themed answers from a stale surface, which is its own kind of grey screen.
 		webView?.onResume()
 		pageVisible = true
-		// The frames the hidden page was not reading go back out now, so the transcript is current the moment
-		// the screen is. A renderer that died while hidden can throw here — the resume probe below and the
-		// rebuild around it are what sort that page out, queue and all.
+		// The frames the hidden page was not reading go back out on resume — after the resync, see below —
+		// so the transcript is current the moment the screen is. A renderer that died while hidden can throw
+		// in either; the resume probe below and the rebuild around it are what sort that page out, queue and all.
 		if (pageReady) {
+			// Resync BEFORE the flush, not after. The whole-snapshot resync converges the page on
+			// everything the queue holds and then some; what matters is the order the page sees them
+			// in. Flushed first, every queued frame is newer than the page's applied version, so
+			// every one passes the reducer's gates and renders: 300 queued frames means 300
+			// sequential full-tree re-renders of a possibly huge transcript, which on a phone CPU
+			// is minutes of main-thread backlog — a stale-looking transcript while the page is in
+			// fact merely behind, and a resume probe that answers "alive and rendering" between
+			// those renders. Flushed after a successful resync, every queued frame is older than
+			// what the resync just applied, so `applyStateSnapshot`'s version gate and
+			// `applyMessage`'s seq gate return the identical state object and React skips the
+			// render: the replay costs marshalling, not re-renders. The flush still runs, because
+			// the queue also holds unary and native responses the resync cannot carry.
+			Log.i(TAG, "resyncing the page on resume (${earlyFrames.droppedCount} hidden-period frames were evicted)")
+			// The same dead-renderer hazard as the flush: a renderer that died while hidden can throw
+			// out of the resync, and an unwrapped throw here would skip the flush, acknowledgeDrops
+			// and the probe and render-health calls below, and crash the activity mid-resume. The
+			// resync is best effort; a page that cannot take it is the resume probe's to rebuild,
+			// and the flush below is the fallback repair when it cannot.
+			val resynced = runCatching { engine?.resyncStateToPage() }
+			resynced.onFailure {
+				Log.w(TAG, "resyncStateToPage threw on resume; flushing the queue as the repair instead", it)
+			}
+			// The frames the hidden page was not reading go back out after the resync, so the unary
+			// and native responses the page is waiting on land even when the resync could not.
 			runCatching { flushEarlyFrames() }
 				.onFailure { Log.w(TAG, "flushing hidden-period frames threw; the resume probe will sort the page out", it) }
-			// State snapshots carry transcript deltas now (`SnapshotEmitter` in `host-state.ts`), so a frame
-			// that never reached the page is a row change nothing will resend: an evicted frame, or a replay
-			// the page does not end up applying. A whole snapshot arriving after the replay is the delta
-			// protocol's only repair — the reducer merges it by `ts` and never truncates, so the page
-			// converges on what the store holds either way. Ask for it on every resume, not only when the
-			// queue shed something: a replayed-but-unapplied batch leaves the same stale transcript and the
-			// same stale context meter with `droppedCount` at zero, and killing the app is the only recovery
-			// that state has today. One snapshot per resume is a single serialization of a transcript the
-			// subscribe and history-open paths already serialize whole.
-			Log.i(TAG, "resyncing the page on resume (${earlyFrames.droppedCount} hidden-period frames were evicted)")
-			engine?.resyncStateToPage()
 			earlyFrames.acknowledgeDrops()
+			// Ask the page whether it actually absorbed the resync, a couple of seconds later: a page
+			// one step behind the store answers every "is it alive" check there are, and was the stale
+			// transcript every recovery path on resume missed. See [verifyPageCaughtUp].
+			Handler(Looper.getMainLooper()).postDelayed({ verifyPageCaughtUp(0) }, RESYNC_VERIFY_DELAY_MS)
 		}
 		webView?.setBackgroundColor(baseSurface)
 		syncSparkle()
@@ -1527,6 +1550,69 @@ class MainActivity : AppCompatActivity() {
 				"window.__clineDeliverFrame(${JSONObject.quote(earlyFrames.removeFirst())});",
 				null,
 			)
+		}
+	}
+
+	/**
+	 * Ask the page whether it actually absorbed the resume resync, and repair when it did not.
+	 *
+	 * Every check on resume asks whether the page is *alive* — the renderer probe, the render health
+	 * check — and a page one step behind the store answers all of them sweetly: the stale transcript
+	 * after a long minimize was a page that missed the repair, not a page that died. The page reports
+	 * two numbers through [ExtensionStateContext]'s hook: what its replica holds (`__clineReplicaRows`)
+	 * and the store-side row count the last snapshot carried (`__clineLastSnapshotRows`). A replica
+	 * below that count means a snapshot did not land: re-sync once, and if the page is still behind,
+	 * rebuild it around the running host — the refresh-shaped recovery the user's own phone proved
+	 * works, without costing the session. A page without the hook (an older bundle) reports no
+	 * numbers and is left alone; the cap stops a genuinely broken page from rebuilding forever.
+	 */
+	private fun verifyPageCaughtUp(attempt: Int) {
+		val view = webView ?: return
+		if (!pageReady || !pageVisible || isFinishing || isDestroyed) {
+			return
+		}
+		val script =
+			"(function(){try{var r=window.__clineReplicaRows,s=window.__clineLastSnapshotRows;" +
+				"return {replica:r?r():-1,snap:(typeof s===\"number\")?s:-1};}catch(e){return {replica:-2,snap:-2};}})()"
+		view.evaluateJavascript(script) { result ->
+			if (webView !== view || isFinishing || isDestroyed || !pageReady) {
+				return@evaluateJavascript
+			}
+			val replica: Int
+			val snap: Int
+			try {
+				val parsed = JSONObject(result)
+				replica = parsed.optInt("replica", -2)
+				snap = parsed.optInt("snap", -2)
+			} catch (error: Exception) {
+				Log.w(TAG, "resume repair check: the page did not answer the row-count ping", error)
+				return@evaluateJavascript
+			}
+			if (snap < 0 || replica < 0) {
+				// No hook (older bundle) or the replica is unreadable: nothing to verify against.
+				return@evaluateJavascript
+			}
+			if (replica >= snap) {
+				behindRebuilds = 0
+				Log.i(TAG, "resume repair check: the page is current (replica=$replica, snapshot=$snap)")
+				return@evaluateJavascript
+			}
+			Log.w(TAG, "resume repair check: the page is behind the store (replica=$replica, snapshot=$snap)")
+			if (attempt < 1) {
+				Handler(Looper.getMainLooper()).postDelayed({
+					runCatching { engine?.resyncStateToPage() }
+						.onFailure { Log.w(TAG, "the second resync threw; the rebuild below is the fallback", it) }
+					Handler(Looper.getMainLooper()).postDelayed({ verifyPageCaughtUp(attempt + 1) }, RESYNC_VERIFY_DELAY_MS)
+				}, RESYNC_VERIFY_DELAY_MS)
+				return@evaluateJavascript
+			}
+			if (behindRebuilds < 2) {
+				behindRebuilds++
+				Log.e(TAG, "the page stayed behind after a second resync; rebuilding it around the running host")
+				rebuildWebView()
+			} else {
+				Log.e(TAG, "the page stayed behind past the rebuild cap; leaving it as it is")
+			}
 		}
 	}
 

@@ -33,6 +33,15 @@ import {
 } from "../components/settings/settingsTargets"
 import { McpServiceClient, ModelsServiceClient, StateServiceClient, UiServiceClient } from "../services/grpc-client"
 
+declare global {
+	interface Window {
+		/** The replica's transcript row count; the host's resume repair pings it (MainActivity). */
+		__clineReplicaRows?: () => number
+		/** The store-side row count the last state snapshot carried, before the merge. */
+		__clineLastSnapshotRows?: number
+	}
+}
+
 /**
  * Coalescing window for the partial-message stream.
  *
@@ -441,6 +450,20 @@ export const ExtensionStateContextProvider: React.FC<{
 	// arrival order, duplication, or loss. See messageReducer.ts.
 	const replicaRef = useRef<ReplicaState>(createReplicaState())
 
+	// The host's resume repair (MainActivity.onResume) pings these two numbers to verify the replica
+	// actually absorbed the resync snapshot: "alive" was never the question — the stale transcript was
+	// a page one step behind the store while answering every probe. `__clineReplicaRows` is what the
+	// replica holds after merging; `__clineLastSnapshotRows` (set in the subscribe handler) is the
+	// store-side count the last snapshot carried. Replica below that count means a snapshot did not
+	// land, which is the one failure every existing check on resume misses.
+	useEffect(() => {
+		window.__clineReplicaRows = () => replicaRef.current.messages.length
+		return () => {
+			delete window.__clineReplicaRows
+			delete window.__clineLastSnapshotRows
+		}
+	}, [])
+
 	// Subscribe to state updates and UI events using the gRPC streaming API
 	useEffect(() => {
 		// Set up state subscription
@@ -455,6 +478,12 @@ export const ExtensionStateContextProvider: React.FC<{
 				if (response.stateJson) {
 					try {
 						const stateData = JSON.parse(response.stateJson) as ExtensionState
+						// The store-side row count this snapshot carries, captured before the merge
+						// replaces `clineMessages` with the replica's: the resume repair on the host
+						// pings this against __clineReplicaRows to see whether the snapshot landed.
+						window.__clineLastSnapshotRows = Array.isArray(stateData.clineMessages)
+							? stateData.clineMessages.length
+							: -1
 						setState((prevState) => {
 							// Versioning logic for autoApprovalSettings
 							const incomingVersion = stateData.autoApprovalSettings?.version ?? 1
