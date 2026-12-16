@@ -513,12 +513,24 @@ export class HostStateStore {
 	 * stale tool row or a missing paragraph for the rest of the conversation. On resume, after
 	 * anything at all was dropped, the app asks for this instead: one whole snapshot, arriving after
 	 * the replayed queue, converges the page on what the store holds (the reducer merges by `ts`
-	 * and never truncates, and the store's version keeps climbing, so nothing here is ignored).
+	 * and never truncates).
+	 *
+	 * The repair frame consumes a fresh `stateVersion` on the way out. The page's reducer ignores a
+	 * snapshot at or below the version it has already applied (`applyStateSnapshot`'s gate), and a
+	 * resume replays the queued frames *before* asking for this — leaving the page at the store's
+	 * current version. A resync emitted at that same version is ignored exactly when the repair is
+	 * needed: the turn went quiet while the page was hidden, so no newer patch exists to outvote it,
+	 * and rows whose last change rode an evicted frame stay missing for good (tool-call rows ship
+	 * once and change rarely — the visible casualty). `stateVersion` is a fence token and nothing
+	 * else — the reducer gate and the replica copy are its only consumers — so consuming a number
+	 * here is safe, and the next `patch` continues from it, keeping versions monotonic.
 	 */
 	resyncFullTranscript(): void {
 		if (this.emitters.size === 0) {
 			return;
 		}
+		this.version += 1;
+		this.state = { ...this.state, stateVersion: this.version };
 		for (const emitter of [...this.emitters]) {
 			emitter.resync(this.state);
 		}
