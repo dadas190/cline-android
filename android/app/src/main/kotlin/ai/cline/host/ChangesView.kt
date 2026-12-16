@@ -6,10 +6,14 @@ import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.widget.addTextChangedListener
 
 /**
  * The workspace's changes, git's way: what differs from the last commit, what has been committed, and which
@@ -21,9 +25,10 @@ import android.widget.TextView
  * repository gets the warning and nothing else; there is no fallback list of recently touched files to confuse with
  * changes.
  *
- * Three depths, one page. The list: the uncommitted changeset with per-file line counts, the branches, and the
- * latest commits. A commit, opened by its row: its meta, its files, and its patch in colour — one
- * [ChangesCommands.commitScript] per visit. A file, opened from either the changeset or a commit's file list:
+ * Three depths, one page. The list: the uncommitted changeset with per-file line counts, the checked-out branch —
+ * its row reveals the full list, searchable — and the latest commits. A commit, opened by its row: its meta, its
+ * files, and its patch in colour — one [ChangesCommands.commitScript] per visit. A file, opened from either the
+ * changeset or a commit's file list:
  * [onOpenFile] hands the host the path and the entry, and the viewer takes over — from the changeset it also carries
  * the changed line ranges, fetched on demand; from a commit it carries the file as it is now, because that is what
  * "open this file" has meant all along. Navigation state survives page switches because the view does — it is only
@@ -62,6 +67,15 @@ class ChangesView(context: Context) : LinearLayout(context) {
 
 	/** True while one commit's detail is being fetched, so taps and refresh wait their turn. */
 	private var detailLoading = false
+
+	/** Whether the branch list is opened under the checked-out branch’s row. */
+	private var branchesExpanded = false
+
+	/** The branch list’s filter text — kept across redraws, so a refresh does not clear what was typed. */
+	private var branchQuery = ""
+
+	/** The container the branch list’s rows live in, so the search field refills it in place, caret and all. */
+	private var branchListHost: LinearLayout? = null
 
 	private lateinit var ledeView: TextView
 	private lateinit var summaryView: TextView
@@ -144,6 +158,9 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		repoRoot = null
 		lastRepo = null
 		historyRef = null
+		branchesExpanded = false
+		branchQuery = ""
+		branchListHost = null
 		if (target == null || profile == null) {
 			currentPathReset()
 			ledeView.text = "No workspace is connected right now."
@@ -217,6 +234,7 @@ class ChangesView(context: Context) : LinearLayout(context) {
 	private fun renderRepo(outcome: ChangesCommands.Outcome.Repo) {
 		repoRoot = outcome.root
 		lastRepo = outcome
+		branchListHost = null
 		val files = outcome.files
 		// The working-tree summary stays where it has always been — the page's first sentence — while the history
 		// half of the answer gets the sections below it.
@@ -262,25 +280,43 @@ class ChangesView(context: Context) : LinearLayout(context) {
 				listContainer.addView(changeRow(file))
 			}
 		}
-		// The branches — the refs the commits below hang from.
+		// The branches, squeezed: the checked-out branch is one row, and a tap opens the whole list under it
+		// with a filter field — a repository’s common shape is one branch, and the common action is narrowing
+		// the history below, so neither needs the screen’s first third.
 		listContainer.addView(sectionHeader("Branches"))
-		listContainer.addView(
-			noteBody(
-				when {
-					outcome.branch == "HEAD" ->
-						"Detached HEAD at ${outcome.headShortSha ?: "?"} — on no branch in particular."
-					outcome.branch == null -> "Git would not say which branch is checked out."
-					else ->
-						"Checked out: ${outcome.branch}" +
-							(outcome.headShortSha?.let { " · $it" } ?: "")
-				},
-			),
-		)
-		if (outcome.branches.isEmpty()) {
-			listContainer.addView(noteBody("No branches listed — the first commit will create one."))
-		} else {
-			for (branch in outcome.branches) {
-				listContainer.addView(branchRow(branch, branch.name == outcome.branch))
+		val headBranch = outcome.branch
+		when {
+			outcome.noCommits ->
+				listContainer.addView(noteBody("No commits yet — the first commit will create the branch."))
+			headBranch == null ->
+				listContainer.addView(noteBody("Git would not say which branch is checked out."))
+			else -> {
+				val detached = headBranch == "HEAD"
+				listContainer.addView(
+					branchRow(
+						name = if (detached) "(detached)" else headBranch,
+						sha = outcome.headShortSha,
+						current = !detached,
+						selected = !detached && historyRef == headBranch,
+						chevron = if (branchesExpanded) "▴" else "▾",
+						tapHint = if (branchesExpanded) "hide the branch list" else "show every branch",
+						onTap = {
+							branchesExpanded = !branchesExpanded
+							renderRepo(outcome)
+						},
+					),
+				)
+				if (branchesExpanded) {
+					if (outcome.branches.isEmpty()) {
+						listContainer.addView(noteBody("No branches listed — the first commit will create one."))
+					} else {
+						listContainer.addView(branchSearchField())
+						val rows = LinearLayout(context).apply { orientation = VERTICAL }
+						branchListHost = rows
+						listContainer.addView(rows)
+						fillBranchRows(outcome)
+					}
+				}
 			}
 		}
 		// The commits — newest first, in git's own order, however many the answer carried.
@@ -583,15 +619,34 @@ class ChangesView(context: Context) : LinearLayout(context) {
 		return row
 	}
 
-	/** One branch's row: the name, its tip, and — for the checked-out one — the marker that says so. */
-	private fun branchRow(branch: ChangesCommands.Branch, current: Boolean): View {
+	/**
+	 * One branch's row: the name, its tip, and — for the checked-out one — the marker that says so. The same row
+	 * wears two jobs. As the checked-out branch's own row it carries a disclosure glyph ([chevron]) and opens or
+	 * closes the list; as a row inside that list it narrows the history to this branch. [selected] marks the
+	 * branch the history is narrowed to, and [tapHint] is the sentence the content description ends with, because
+	 * the row's own words cannot say which of those trips it makes.
+	 */
+	private fun branchRow(
+		name: String,
+		sha: String?,
+		current: Boolean,
+		selected: Boolean,
+		chevron: String,
+		tapHint: String,
+		onTap: () -> Unit,
+	): View {
 		val row =
 			LinearLayout(context).apply {
 				orientation = HORIZONTAL
 				gravity = Gravity.CENTER_VERTICAL
 				isClickable = true
 				isFocusable = true
-				background = ScreenUi.rowRipple(context)
+				background =
+					if (selected) {
+						ScreenUi.roundedSurface(context, 10, ScreenUi.CARD_SELECTED, 0x00000000)
+					} else {
+						ScreenUi.rowRipple(context)
+					}
 				setPadding(
 					ScreenUi.dp(context, 8),
 					ScreenUi.dp(context, 8),
@@ -601,15 +656,20 @@ class ChangesView(context: Context) : LinearLayout(context) {
 				layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
 				setOnClickListener {
 					if (!loading && !detailLoading) {
-						historyRef = branch.name
-						load()
+						onTap()
 					}
 				}
 			}
 		row.addView(
 			TextView(context).apply {
-				text = branch.name
-				setTextColor(if (current) ScreenUi.OK else Color.WHITE)
+				text = name
+				setTextColor(
+					when {
+						current -> ScreenUi.OK
+						selected -> ScreenUi.LINK
+						else -> Color.WHITE
+					},
+				)
 				setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
 				maxLines = 1
 				ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
@@ -630,20 +690,111 @@ class ChangesView(context: Context) : LinearLayout(context) {
 				},
 			)
 		}
-		row.addView(
-			TextView(context).apply {
-				text = branch.shortSha
-				setTextColor(ScreenUi.MUTED)
-				setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-				layoutParams =
-					LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-						marginStart = ScreenUi.dp(context, 8)
-					}
-			},
-		)
+		if (sha != null) {
+			row.addView(
+				TextView(context).apply {
+					text = sha
+					setTextColor(ScreenUi.MUTED)
+					setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+					layoutParams =
+						LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+							marginStart = ScreenUi.dp(context, 8)
+						}
+				},
+			)
+		}
+		if (chevron.isNotEmpty()) {
+			// The disclosure glyph the row's own tapHint names — a door to something, not a dead end.
+			row.addView(
+				TextView(context).apply {
+					text = chevron
+					setTextColor(ScreenUi.LINK)
+					setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+					layoutParams =
+						LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+							marginStart = ScreenUi.dp(context, 8)
+						}
+				},
+			)
+		}
 		row.contentDescription =
-			("Branch ${branch.name}" + if (current) ", checked out" else "") + ". Tap to show its history."
+			("Branch $name" + if (current) ", checked out" else "") + ". Tap to $tapHint."
 		return row
+	}
+
+	/**
+	 * The search field over the branch list. It never redraws the page — every keystroke refills only the rows
+	 * under it, caret and all — and the text it holds is [branchQuery], kept across redraws so a refresh does not
+	 * clear what was typed. The IME's own action keys dismiss it: filtering is live, so they have nothing to submit.
+	 */
+	private fun branchSearchField(): EditText =
+		ScreenUi.field(context, "Search branches…").apply {
+			layoutParams =
+				LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+					topMargin = ScreenUi.dp(context, 6)
+					bottomMargin = ScreenUi.dp(context, 2)
+				}
+			setText(branchQuery)
+			imeOptions = EditorInfo.IME_ACTION_SEARCH
+			setOnEditorActionListener { _, actionId, _ ->
+				if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+					clearFocus()
+					// The same manager ShellView shows its keyboard with — the field dismisses its own keyboard,
+					// because filtering is live and the action key has nothing to submit.
+					val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+					imm?.hideSoftInputFromWindow(windowToken, 0)
+					true
+				} else {
+					false
+				}
+			}
+			addTextChangedListener { editable ->
+				branchQuery = editable?.toString().orEmpty()
+				lastRepo?.let { fillBranchRows(it) }
+			}
+		}
+
+	/**
+	 * Fill the list's row host, filtered by [branchQuery] — in memory, so a keystroke never costs a round trip.
+	 * A row that matches narrows the history below to its branch and lets the list stay open: the picked branch
+	 * keeps its [branchRow] highlight, and the query survives, so narrowing again is a tap, not a retype.
+	 */
+	private fun fillBranchRows(outcome: ChangesCommands.Outcome.Repo) {
+		val host = branchListHost ?: return
+		host.removeAllViews()
+		val detached = outcome.branch == "HEAD"
+		val needle = branchQuery.trim()
+		val matches =
+			if (needle.isEmpty()) {
+				outcome.branches
+			} else {
+				outcome.branches.filter { it.name.contains(needle, ignoreCase = true) }
+			}
+		if (matches.isEmpty()) {
+			host.addView(
+				noteBody(
+					if (needle.isEmpty()) "No branches listed — the first commit will create one."
+					else "No branch matches \"$needle\".",
+				),
+			)
+			return
+		}
+		for (branch in matches) {
+			host.addView(
+				branchRow(
+					name = branch.name,
+					sha = branch.shortSha,
+					current = !detached && branch.name == outcome.branch,
+					selected = historyRef == branch.name,
+					chevron = "",
+					tapHint = "show its history",
+					onTap = {
+						historyRef = branch.name
+						load()
+					},
+				),
+			)
+		}
 	}
 
 	/**

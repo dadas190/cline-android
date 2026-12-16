@@ -191,6 +191,13 @@ object ChangesCommands {
 	 *
 	 * The log uses `tformat`, not `format`: the latter omits the final newline, and the far side's read loop would
 	 * silently drop the newest commit of the answer.
+	 *
+	 * The tab escapes differ between the two format dialects below on purpose: for-each-ref — the format `git
+	 * branch --format` speaks — reads `%09` as a tab but not `%x09`, while `--pretty=tformat` reads `%x09` but
+	 * prints `%09` literally. A literal `%09` in a log row is exactly how a repository full of commits once
+	 * rendered "No commits yet": every CLINE_LOG row then failed the parser's tab split. The branch line therefore
+	 * carries a literal tab, which neither dialect can misread, and the log lines use `%x09`, the escape
+	 * git-log(1) documents.
 	 */
 	fun changesScript(target: WorkspaceTarget, root: String, ref: String? = null): String {
 		val logRef = if (ref.isNullOrBlank()) "" else " ${shq(ref)}"
@@ -212,9 +219,9 @@ object ChangesCommands {
 				"sh=\$(git rev-parse --short HEAD 2>/dev/null)",
 				"[ -n \"\$sh\" ] || sh='-'",
 				"printf '$BRANCH_PREFIX\\t%s\\t%s\\n' \"\$br\" \"\$sh\"",
-				"git branch -a --format='%(refname:short)%09%(objectname:short)' 2>/dev/null | while IFS= read -r l; do printf '$BRANCHES_PREFIX\\t%s\\n' \"\$l\"; done",
+				"git branch -a --format='%(refname)\t%(objectname:short)' 2>/dev/null | while IFS= read -r l; do printf '$BRANCHES_PREFIX\\t%s\\n' \"\$l\"; done",
 				"if git rev-parse --verify -q HEAD >/dev/null 2>&1; then",
-				"  git log -n $MAX_COMMITS$logRef --pretty=tformat:'%H%09%h%09%at%09%s%09%an' 2>/dev/null | while IFS= read -r l; do printf '$LOG_PREFIX\\t%s\\n' \"\$l\"; done",
+				"  git log -n $MAX_COMMITS$logRef --pretty=tformat:'%H%x09%h%x09%at%x09%s%x09%an' 2>/dev/null | while IFS= read -r l; do printf '$LOG_PREFIX\\t%s\\n' \"\$l\"; done",
 				"else",
 				"  printf '%s\\n' $NOHEAD",
 				"fi",
@@ -246,14 +253,15 @@ object ChangesCommands {
 	 * Renames and path quoting are off for the same reasons as in [changesScript]: a rename reads fine as a delete
 	 * and an add, and raw paths merge with the file list without an unquoting step. The patch is capped far side at
 	 * [MAX_PATCH_BYTES] — the transport would clip at a megabyte and leave a torn line, and a commit whose diff is
-	 * that large is a commit worth saying "and there is more" about, not one to stream whole.
+	 * that large is a commit worth saying "and there is more" about, not one to stream whole. The meta line's tab
+	 * escapes are `%x09` for the reason [changesScript] documents — `tformat` prints `%09` literally.
 	 */
 	fun commitScript(target: WorkspaceTarget, repoRoot: String, sha: String): String {
 		val script =
 			listOf(
 				"cd ${shq(repoRoot)} 2>/dev/null || exit 0",
 				"git rev-parse --verify -q ${shq("$sha^{commit}")} >/dev/null 2>&1 || { printf '%s\\n' $BADSHA; exit 0; }",
-				"git log -1 --pretty=tformat:'%H%09%h%09%at%09%s%09%an%09%ae' ${shq(sha)} 2>/dev/null | while IFS= read -r l; do printf '$META_PREFIX\\t%s\\n' \"\$l\"; done",
+				"git log -1 --pretty=tformat:'%H%x09%h%x09%at%x09%s%x09%an%x09%ae' ${shq(sha)} 2>/dev/null | while IFS= read -r l; do printf '$META_PREFIX\\t%s\\n' \"\$l\"; done",
 				"git -c core.quotePath=false -c diff.renames=false show --numstat --format= ${shq(sha)} 2>/dev/null | while IFS= read -r l; do printf '$NUM_PREFIX\\t%s\\n' \"\$l\"; done",
 				"printf '%s\\n' $PATCH_PREFIX",
 				"git -c core.quotePath=false -c diff.renames=false show --patch --no-color --format= ${shq(sha)} 2>/dev/null | head -c $MAX_PATCH_BYTES",
@@ -299,9 +307,25 @@ object ChangesCommands {
 					headShortSha = parts.getOrNull(1)?.takeIf { it.isNotEmpty() && it != "-" }
 				}
 				line.startsWith("$BRANCHES_PREFIX\t") -> {
+					// `<full refname>\t<short tip>`. The page shows branch names, not refnames: `refs/heads/main`
+					// is `main`, `refs/remotes/origin/main` is `origin/main`. The remote's own HEAD pointer
+					// (`refs/remotes/origin/HEAD`) is not a branch — it once surfaced as a row called "origin" —
+					// and neither is a bare remote or a tag, so anything outside the two ref families is dropped.
 					val parts = line.removePrefix("$BRANCHES_PREFIX\t").split('\t')
-					if (parts.size >= 2 && parts[0].isNotEmpty()) {
-						branches += Branch(parts[0], parts[1])
+					if (parts.size >= 2 && parts[1].isNotEmpty()) {
+						val ref = parts[0]
+						val name =
+							when {
+								ref.startsWith("refs/heads/") -> ref.removePrefix("refs/heads/")
+								ref.startsWith("refs/remotes/") -> {
+									val rest = ref.removePrefix("refs/remotes/")
+									if (rest.endsWith("/HEAD") || "/" !in rest) null else rest
+								}
+								else -> null
+							}
+						if (!name.isNullOrBlank()) {
+							branches += Branch(name, parts[1])
+						}
 					}
 				}
 				line.startsWith("$LOG_PREFIX\t") -> {

@@ -74,6 +74,48 @@ class ChangesCommandsTest {
 	}
 
 	@Test
+	fun theHistoryLinesEscapeTabsTheWayEachGitDialectReadsThem() {
+		val script = ChangesCommands.changesScript(termux, "/srv")
+		// `--pretty=tformat` reads `%x<hex>`, not `%09` — a literal `%09` arrives in the answer as text, every
+		// CLINE_LOG row then fails the parser's four-field tab split, and a repository full of commits renders
+		// "No commits yet." (the bug this pins). for-each-ref — what `git branch --format` speaks — is the mirror
+		// image: it reads `%09` but not `%x09`, so the branch line carries a literal tab instead, which no dialect
+		// can misread. The `\t` below is a real tab at runtime, exactly as the composed script carries it.
+		assertTrue(script.contains("--pretty=tformat:'%H%x09%h%x09%at%x09%s%x09%an'"))
+		assertFalse("tformat must not use %09", script.contains("tformat:'%H%09"))
+		assertTrue(script.contains("--format='%(refname)\t%(objectname:short)'"))
+		// The commit detail's meta line rides the same pretty dialect and the same fix.
+		val commit = ChangesCommands.commitScript(termux, "/srv", "abc1234")
+		assertTrue(commit.contains("--pretty=tformat:'%H%x09%h%x09%at%x09%s%x09%an%x09%ae'"))
+		assertFalse("tformat must not use %09", commit.contains("tformat:'%H%09"))
+	}
+
+	@Test
+	fun branchRowsBecomeNamesAndForeignRefsAreDropped() {
+		// The script sends full refnames — unambiguous where `--format='%(refname:short)'` was not, having once
+		// surfaced the remote's HEAD pointer as a row called "origin" — and the parser turns them into the names
+		// the page shows, dropping everything outside the two branch families and rows with no tip.
+		val stdout =
+			listOf(
+				"${ChangesCommands.TOP_PREFIX}\t/srv",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/heads/main\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/heads/feature/x\tdef5678",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/remotes/origin/main\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/remotes/origin/feature/deep\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/remotes/origin/HEAD\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/remotes/upstream\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/tags/v1\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/heads/broken\t",
+			).joinToString("\n")
+		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
+		assertEquals(
+			listOf("main", "feature/x", "origin/main", "origin/feature/deep"),
+			outcome.branches.map { it.name },
+		)
+		assertEquals(listOf("abc1234", "def5678", "abc1234", "abc1234"), outcome.branches.map { it.shortSha })
+	}
+
+	@Test
 	fun theDistroWrappingIsTheUsualOne() {
 		val script = ChangesCommands.changesScript(distro, "/srv")
 		assertTrue(script.startsWith("proot-distro login 'ubuntu' -- sh -c '"))
@@ -381,17 +423,19 @@ class ChangesCommandsTest {
 			listOf(
 				"${ChangesCommands.TOP_PREFIX}\t/srv/project",
 				"${ChangesCommands.BRANCH_PREFIX}\tmain\tabc1234",
-				"${ChangesCommands.BRANCHES_PREFIX}\tmain\tabc1234",
-				"${ChangesCommands.BRANCHES_PREFIX}\torigin/main\tabc1234",
-				"${ChangesCommands.BRANCHES_PREFIX}\torigin/HEAD\tabc1234",
+				// Full refnames, the shape the script now sends; the parser turns them into names. The remote's
+				// HEAD pointer rides along in a real answer and must not become a row of its own — the full pin
+				// for the dropping is [branchRowsBecomeNamesAndForeignRefsAreDropped].
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/heads/main\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/remotes/origin/main\tabc1234",
+				"${ChangesCommands.BRANCHES_PREFIX}\trefs/remotes/origin/HEAD\tabc1234",
 				"${ChangesCommands.LOG_PREFIX}\t${"d".repeat(40)}\td123456\t1765890000\tfix: the widget\tDana",
 				"${ChangesCommands.LOG_PREFIX}\t${"e".repeat(40)}\te123456\t1765893600\tfeat: the gadget\tDana",
 			).joinToString("\n")
 		val outcome = ChangesCommands.parse(stdout) as ChangesCommands.Outcome.Repo
 		assertEquals("main", outcome.branch)
 		assertEquals("abc1234", outcome.headShortSha)
-		assertEquals(3, outcome.branches.size)
-		assertEquals("origin/HEAD", outcome.branches[2].name)
+		assertEquals(listOf("main", "origin/main"), outcome.branches.map { it.name })
 		assertEquals(2, outcome.commits.size)
 		assertEquals("fix: the widget", outcome.commits[0].subject)
 		assertEquals("Dana", outcome.commits[0].author)
