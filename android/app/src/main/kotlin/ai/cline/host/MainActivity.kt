@@ -757,15 +757,17 @@ class MainActivity : AppCompatActivity() {
 		if (pageReady) {
 			runCatching { flushEarlyFrames() }
 				.onFailure { Log.w(TAG, "flushing hidden-period frames threw; the resume probe will sort the page out", it) }
-			// State snapshots carry transcript deltas now (`SnapshotEmitter` in `host-state.ts`), so an
-			// evicted frame is not superseded by a later one the way a whole-snapshot frame was — the row
-			// change it carried would never reach the page again. A whole snapshot, which arrives after
-			// the replay above and converges the page on what the store holds, is the repair; it is asked
-			// for only when the queue actually shed something.
-			if (earlyFrames.droppedCount > 0) {
-				Log.i(TAG, "resyncing the page: ${earlyFrames.droppedCount} hidden-period frames were evicted")
-				engine?.resyncStateToPage()
-			}
+			// State snapshots carry transcript deltas now (`SnapshotEmitter` in `host-state.ts`), so a frame
+			// that never reached the page is a row change nothing will resend: an evicted frame, or a replay
+			// the page does not end up applying. A whole snapshot arriving after the replay is the delta
+			// protocol's only repair — the reducer merges it by `ts` and never truncates, so the page
+			// converges on what the store holds either way. Ask for it on every resume, not only when the
+			// queue shed something: a replayed-but-unapplied batch leaves the same stale transcript and the
+			// same stale context meter with `droppedCount` at zero, and killing the app is the only recovery
+			// that state has today. One snapshot per resume is a single serialization of a transcript the
+			// subscribe and history-open paths already serialize whole.
+			Log.i(TAG, "resyncing the page on resume (${earlyFrames.droppedCount} hidden-period frames were evicted)")
+			engine?.resyncStateToPage()
 			earlyFrames.acknowledgeDrops()
 		}
 		webView?.setBackgroundColor(baseSurface)
