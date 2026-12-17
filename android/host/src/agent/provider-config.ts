@@ -56,7 +56,8 @@ export interface HostSystemPromptContext {
 	mode: "plan" | "act";
 	providerId?: string;
 	/**
-	 * Where commands actually run, named for the prompt's `IDE:` line — see `environmentLabel`. The SDK composes the
+	 * Where commands actually run, for the prompt's `Environment:` line — the target's name plus what it
+	 * reported about itself (kernel, distribution). See `exec/environment-probe.ts`. The SDK composes the
 	 * rest of this context and knows nothing about workspaces, so the caller that holds the profile supplies it.
 	 */
 	environment?: string;

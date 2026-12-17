@@ -147,6 +147,16 @@ export interface ClineSystemPromptOptions
 	 * calling a tool that is not in its toolset.
 	 */
 	planModeSwitchTool?: boolean;
+	/**
+	 * Where the agent's commands actually run, when that is not the machine the
+	 * host itself lives on — an SSH workspace, a container guest, a device shell.
+	 * Rendered as an extra numbered line in the `<env>` block, after the working
+	 * directory; omitted entirely when absent, so a host that knows nothing beyond
+	 * its own machine keeps the four-line block unchanged. Android fills it from
+	 * the workspace profile plus a probe of the execution target (see
+	 * `android/host/src/exec/environment-probe.ts`).
+	 */
+	environment?: string;
 }
 
 export function buildClineSystemPrompt(
@@ -165,6 +175,11 @@ export function buildClineSystemPrompt(
 	} = options;
 	const workspaceRoot = options.workspaceRoot ?? options.rootPath ?? "";
 	const isCline = isClineProvider(providerId || "");
+	// Host-supplied and therefore untrusted shape: collapse whitespace so a multi-line
+	// answer cannot break the numbered list. The replacement goes through a function so a
+	// `$` in the value is never read as a replacement pattern (`$&`, `$'`, …).
+	const environment = options.environment?.trim().replace(/\s+/g, " ") ?? "";
+	const environmentLine = environment ? `5. Environment: ${environment}\n` : "";
 
 	if (overridePrompt?.trim()) {
 		const trimmed = overridePrompt.trim();
@@ -202,6 +217,7 @@ export function buildClineSystemPrompt(
 		.replace("{{CWD}}", workspaceRoot)
 		.replace("{{CURRENT_DATE}}", new Date().toLocaleDateString())
 		.replace("{{IDE_NAME}}", ide)
+		.replace("{{ENVIRONMENT_LINE}}", () => environmentLine)
 		.replace(
 			"{{CLINE_METADATA}}",
 			isCline

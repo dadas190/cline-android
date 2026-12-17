@@ -140,3 +140,65 @@ describe("buildClineSystemPrompt mode instructions", () => {
 		expect(prompt).toBe("You are a custom agent.");
 	});
 });
+
+describe("buildClineSystemPrompt environment line", () => {
+	it("adds the environment as the last line of the <env> block when supplied", () => {
+		const prompt = buildClineSystemPrompt({
+			...BASE_OPTIONS,
+			mode: "act",
+			environment: "SSH root@endma.life:2229 — Linux endma 6.6.87 x86_64 — Ubuntu 24.04.2 LTS",
+		});
+
+		expect(prompt).toContain(
+			"4. Working Directory: /workspace/project\n5. Environment: SSH root@endma.life:2229 — Linux endma 6.6.87 x86_64 — Ubuntu 24.04.2 LTS\n</env>",
+		);
+	});
+
+	it("keeps the four-line <env> block untouched when no environment is given", () => {
+		// Every other host (VS Code, CLI, desktop, cron, subagents) knows nothing beyond its own
+		// machine, so omitting the option must leave their prompt byte-identical to before.
+		const prompt = buildClineSystemPrompt({ ...BASE_OPTIONS, mode: "act" });
+
+		expect(prompt).not.toContain("Environment:");
+		expect(prompt).toContain("4. Working Directory: /workspace/project\n</env>");
+	});
+
+	it("treats a blank environment as absent", () => {
+		const prompt = buildClineSystemPrompt({ ...BASE_OPTIONS, mode: "act", environment: "   \n  " });
+
+		expect(prompt).not.toContain("Environment:");
+		expect(prompt).toContain("4. Working Directory: /workspace/project\n</env>");
+	});
+
+	it("collapses whitespace so a host-supplied answer cannot break the numbered list", () => {
+		const prompt = buildClineSystemPrompt({
+			...BASE_OPTIONS,
+			mode: "act",
+			environment: "Termux\n  —  Linux u0 aarch64",
+		});
+
+		expect(prompt).toContain("5. Environment: Termux — Linux u0 aarch64\n</env>");
+	});
+
+	it("substitutes the value literally, never as a replacement pattern", () => {
+		const prompt = buildClineSystemPrompt({
+			...BASE_OPTIONS,
+			mode: "act",
+			environment: "Termux — $& $' $`",
+		});
+
+		// A string replacement would have expanded `$&` to the matched placeholder and `$'`/backtick
+		// forms to the text around it. The callback form keeps the value exactly as composed.
+		expect(prompt).toContain("5. Environment: Termux — $& $' $`\n</env>");
+	});
+
+	it("carries the line into the YOLO prompt too", () => {
+		const prompt = buildClineSystemPrompt({
+			...BASE_OPTIONS,
+			mode: "yolo",
+			environment: "proot distro alpine — Alpine Linux v3.20",
+		});
+
+		expect(prompt).toContain("5. Environment: proot distro alpine — Alpine Linux v3.20\n</env>");
+	});
+});

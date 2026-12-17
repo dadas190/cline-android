@@ -65,18 +65,21 @@ export { createMcpRuntime, type McpRuntime, type McpRuntimeOptions } from "./mcp
 
 /**
  * Cline's own system prompt for a turn, so the model gets the real tool-use contract instead of
- * nothing. `ide` is how the prompt describes the environment, and it names where commands actually run: the
- * caller supplies it from the workspace profile, because this bundle knows nothing about targets.
+ * nothing. The `IDE:` line is the app; where commands actually run — and what that machine is, down
+ * to its kernel and distribution — is the `Environment:` line, which boot.js's side fills from the
+ * workspace profile plus a live probe of the target (`exec/environment-probe.ts`), because this
+ * bundle knows nothing about targets.
  *
  * Exported from this bundle rather than composed in boot.js because the prompt lives in
  * `@cline/shared`, which the host package deliberately does not depend on.
  */
 export function buildSystemPrompt(context: HostSystemPromptContext): string {
 	return getClineDefaultSystemPrompt({
-		ide: context.environment ?? "Android app",
+		ide: "Cline Android",
 		platform: "android",
 		mode: context.mode,
 		workspaceRoot: context.workspaceRoot,
+		...(context.environment ? { environment: context.environment } : {}),
 		...(context.providerId ? { providerId: context.providerId } : {}),
 		// No switch_to_act_mode tool is registered here, so plan mode must ask rather than call it.
 		planModeSwitchTool: false,

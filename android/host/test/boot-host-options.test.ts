@@ -225,11 +225,22 @@ describe("boot.js -> ClineNative sftp calls", () => {
 	});
 
 	it("names the workspace's own environment in the prompt, not the app carrying it", () => {
-		// The `IDE:` line is the model's only description of where commands run, so hardcoding it told an Alpine guest
-		// and a machine across the network that they were a Termux shell. The label comes from the workspace profile
-		// and crosses this seam as `environment`; nothing on either side may name a transport again.
-		expect(entrySource).toMatch(/environment: environmentLabel\(profile\)/);
-		expect(coreSource).toMatch(/ide: context\.environment \?\?/);
+		// The `IDE:` line used to carry the *target's* label, so an SSH workspace rendered `IDE: root@endma.life:2229`
+		// — the model read that as an IDE name and the real environment went unspoken. The seam now splits the two:
+		// the app names itself in the prompt builder, and the target's own description (profile label plus whatever
+		// a live probe of the machine reported) rides as `environment`, which renders as the `Environment:` line.
+		expect(coreSource).toMatch(/ide: "Cline Android"/);
+		expect(coreSource, "core-entry.ts feeds the target description back into the IDE line again").not.toMatch(
+			/ide: context\.environment/,
+		);
+		expect(coreSource).toMatch(/environment: context\.environment/);
+		// The host side: one probe per workspace, and the prompt builder reads the probe — not the profile — so the
+		// facts a probe lands become the line without anything re-composing them.
+		expect(entrySource).toMatch(/createEnvironmentProbe\(\{/);
+		expect(entrySource).toMatch(/environment: probe\.line\(\)/);
+		expect(entrySource, "javet-entry.ts names a transport in the prompt again").not.toMatch(
+			/environment: environmentLabel\(/,
+		);
 		expect(coreSource, "core-entry.ts hardcodes an environment again").not.toContain("Termux shell over a bridge");
 	});
 });

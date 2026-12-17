@@ -42,10 +42,10 @@ import { createTermuxChannel, type TermuxRunCommandBridge } from "./exec/channel
 import {
 	createTargetChannel,
 	createTargetTransport,
-	environmentLabel,
 	type TargetDescriptor,
 	type TargetTransport,
 } from "./exec/target-transport";
+import { createEnvironmentProbe, type EnvironmentProbe } from "./exec/environment-probe";
 import { TermuxRunCommandBackend } from "./exec/termux";
 import { createRemoteSessionBridge } from "./agent/remote-sessions";
 import { parseFrame } from "./exec/shell";
@@ -398,13 +398,15 @@ function defaultProfile(target: TargetDescriptor & { id?: string; name?: string 
  *
  * The SDK composes the context it passes and knows nothing about workspaces, so the one field describing where commands
  * run is added here, where the profile is. Without it the prompt would describe every workspace — a distro's guest, a
- * machine on the local network — as though it were the phone's own shell.
+ * machine on the local network — as though it were the phone's own shell. The line itself comes from the environment
+ * probe (`exec/environment-probe.ts`): the target's own uname and distribution name once it has reported them, the
+ * profile's label until then.
  */
 function systemPromptFor(
 	systemPrompt: (context: HostSystemPromptContext) => string,
-	profile: ExecutionTargetProfile,
+	probe: EnvironmentProbe,
 ): (context: HostSystemPromptContext) => string {
-	return (context) => systemPrompt({ ...context, environment: environmentLabel(profile) });
+	return (context) => systemPrompt({ ...context, environment: probe.line() });
 }
 
 /**
@@ -730,6 +732,16 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// Said once per workspace, because "why did that 3 MB attachment take forty seconds?" is otherwise unanswerable
 		// from Logcat: the route decides the cost, and only this line says which one was in force.
 		log("info", `[transfer] large files move by ${describeBulkRoute(profile, bulkMover)}`);
+		// One read-only probe per workspace, feeding the prompt's Environment line: the profile names the
+		// target, but only the target itself can say its kernel and distribution. Fire-and-forget — the
+		// system prompt is composed synchronously at session start, so a probe that has not landed leaves
+		// the line label-only and the next session picks the facts up.
+		const environmentProbe = createEnvironmentProbe({
+			backend,
+			profile,
+			log: (message) => log("info", message),
+		});
+		environmentProbe.start();
 		const executors = {
 			...createRemoteToolExecutors(backend, {
 				// `fetch_web_content` needs the app's HTTP bridge; without it the tool is disabled by policy
@@ -775,7 +787,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 							selection: options.provider.selection,
 							workspaceRoot: profile.workspaceRoot,
 							...(options.provider.systemPrompt
-								? { systemPrompt: systemPromptFor(options.provider.systemPrompt, profile) }
+								? { systemPrompt: systemPromptFor(options.provider.systemPrompt, environmentProbe) }
 								: {}),
 							...(options.provider.fetch ? { fetch: options.provider.fetch } : {}),
 							// The composer's Plan/Act toggle (and the settings panel's Mode row) write host state;

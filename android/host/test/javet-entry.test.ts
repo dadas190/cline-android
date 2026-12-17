@@ -361,6 +361,14 @@ describe("tapped attachments stream by workspace kind", () => {
 		},
 	});
 
+	/**
+	 * The commands the tap itself issued. Every workspace boots with one read-only environment probe
+	 * (`exec/environment-probe.ts` asks the target for `uname -a` and its os-release name), which is not
+	 * part of what any of these tests is about, so it is filtered out rather than counted.
+	 */
+	const tapCommands = (commands: string[]): string[] =>
+		commands.filter((command) => !command.includes("PRETTY_NAME"));
+
 	test("a tapped file on Termux streams through a sink slot and closes into the viewer", async () => {
 		const { calls, streams } = makeStreams();
 		const commands: string[] = [];
@@ -376,10 +384,10 @@ describe("tapped attachments stream by workspace kind", () => {
 
 		expect(calls[0]).toBe("begin:big.bin:application/octet-stream");
 		expect(calls[1]).toBe("sink:/data/data/ai.cline.host/files/cline-attachments/tapped.bin");
-		expect(commands).toHaveLength(1);
-		expect(commands[0]).toContain("curl");
-		expect(commands[0]).toContain("big.bin");
-		expect(commands[0]).toContain("http://127.0.0.1:9/tok");
+		expect(tapCommands(commands)).toHaveLength(1);
+		expect(tapCommands(commands)[0]).toContain("curl");
+		expect(tapCommands(commands)[0]).toContain("big.bin");
+		expect(tapCommands(commands)[0]).toContain("http://127.0.0.1:9/tok");
 		expect(calls.at(-1)).toBe("end");
 
 		await host.dispose();
@@ -399,8 +407,8 @@ describe("tapped attachments stream by workspace kind", () => {
 		await waitFor(() => calls.includes("end") || calls.includes("abort"));
 
 		expect(calls.at(-1)).toBe("end");
-		expect(commands[0]).toContain("containers/alpine/rootfs");
-		expect(commands[0]).toContain("big.bin");
+		expect(tapCommands(commands)[0]).toContain("containers/alpine/rootfs");
+		expect(tapCommands(commands)[0]).toContain("big.bin");
 
 		await host.dispose();
 	});
@@ -428,8 +436,9 @@ describe("tapped attachments stream by workspace kind", () => {
 		await waitFor(() => calls.includes("end") || calls.includes("abort"));
 
 		expect(fetched).toEqual([["/home/u/work/big.bin", "/data/data/ai.cline.host/files/cline-attachments/tapped.bin"]]);
-		// Loopback is never consulted for a remote machine: it cannot dial the phone.
-		expect(commands).toEqual([]);
+		// Loopback is never consulted for a remote machine: it cannot dial the phone. The one command a
+		// remote workspace does boot with is the environment probe, and that is not the tap's either.
+		expect(tapCommands(commands)).toEqual([]);
 		expect(calls.at(-1)).toBe("end");
 
 		await host.dispose();

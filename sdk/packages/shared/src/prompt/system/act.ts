@@ -10,7 +10,7 @@ Environment you are running in:
 2. Date: {{CURRENT_DATE}}
 3. IDE: {{IDE_NAME}}
 4. Working Directory: {{CWD}}
-</env>
+{{ENVIRONMENT_LINE}}</env>
 
 Remember:
 - Always adhere to existing code conventions and patterns.
