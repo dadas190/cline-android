@@ -9,6 +9,11 @@
  *
  * It supports exactly the constructs the backend emits and throws on anything
  * else — an unsupported construct must fail loudly rather than pass silently.
+ * That now includes the detached launcher's whole vocabulary: `{ … }` groups with
+ * a trailing redirect, a standalone `&` (the job runs to completion here and is
+ * remembered for `wait` / `$!`), `$?`, `exit <expr>`, and the `sh -c`, `date`
+ * and `wait` commands — so the launcher a device runs is the launcher these
+ * tests run.
  */
 
 import { posixPath } from "../../src/exec/shell";
@@ -28,6 +33,10 @@ interface Ctx {
 	binaries: Set<string>;
 	/** Octal modes as `chmod` set them. Absent means the fake's default of 644, which is what a fresh file gets here. */
 	modes: Map<string, string>;
+	/** Backgrounded jobs by synthetic pid — what `wait` reads and `$!` names. Values are exit statuses. */
+	jobs: Map<number, number>;
+	/** Next synthetic pid to hand out. */
+	nextPid: number;
 }
 
 export class FakeTarget {
@@ -78,11 +87,15 @@ export class FakeTarget {
 			dirs: this.dirs,
 			// Seeded from the constructor like `binaries`: a script that expands `$HOME` gets the home
 			// the fake was told to pose as, instead of an empty expansion that reads as "no home".
-			vars: { ...(this.ctx.vars ?? {}) },
+			// `?` starts at 0 like a fresh shell's `$?` before any command has run.
+			vars: { "?": "0", ...(this.ctx.vars ?? {}) },
 			cwd: posixPath.normalize(cwd || "/"),
 			rgAvailable: this.rgAvailable,
 			binaries: new Set(this.ctx.binaries ?? []),
 			modes: this.modes,
+			// Per run: a job backgrounded in one script is not a child of the next script's shell.
+			jobs: new Map(),
+			nextPid: 4242,
 		};
 		try {
 			const result = runScript(command, ctx);
@@ -166,6 +179,13 @@ function tokenize(input: string, ctx?: Ctx): string[] {
 		}
 		// Bare word: expand inline so `$var` boundaries are respected.
 		if (ch === "$" && ctx) {
+			// `$!` / `$?` are not `[A-Za-z_]` names; the launcher's unquoted uses would otherwise pass through.
+			if (input[i + 1] === "!" || input[i + 1] === "?") {
+				current += ctx.vars[input[i + 1] as string] ?? (input[i + 1] === "?" ? "0" : "");
+				i += 1;
+				has = true;
+				continue;
+			}
 			const match = /^\$[A-Za-z_][A-Za-z0-9_]*/.exec(input.slice(i));
 			if (match) {
 				current += ctx.vars[(match[0] as string).slice(1)] ?? "";
@@ -208,6 +228,12 @@ function expand(value: string, ctx: Ctx): string {
 			// Command substitution yields text with trailing newlines stripped.
 			out += fromBytes(runScript(inner, ctx, true).stdout).replace(/\n+$/, "");
 			i = end;
+			continue;
+		}
+		// `$!` (last backgrounded pid) and `$?` (last status) — the detached launcher's vocabulary.
+		if (next === "!" || next === "?") {
+			out += ctx.vars[next] ?? (next === "?" ? "0" : "");
+			i += 1;
 			continue;
 		}
 		const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(value.slice(i + 1));
@@ -296,6 +322,47 @@ function matchDoubleQuote(input: string, open: number, lenient = false): number 
 		return input.length;
 	}
 	return fail(`unbalanced double quote in ${input}`);
+}
+
+/**
+ * Index of the `}` that closes a `{ … }` group whose `{` sits at `open`, skipping quotes, `$( … )` and backslash
+ * escapes — the same awareness `protectedSpans` has, so a group holding a quoted brace or a substitution is found
+ * whole instead of ending at the first `}` inside it.
+ */
+function matchGroupBrace(value: string, open: number): number {
+	let depth = 0;
+	for (let i = open; i < value.length; i += 1) {
+		const ch = value[i] as string;
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") {
+			const quoted = value.indexOf("'", i + 1);
+			if (quoted === -1) {
+				return fail(`unbalanced quote in ${value}`);
+			}
+			i = quoted;
+			continue;
+		}
+		if (ch === '"') {
+			i = matchDoubleQuote(value, i);
+			continue;
+		}
+		if (ch === "$" && value[i + 1] === "(") {
+			i = matchParen(value, i + 1);
+			continue;
+		}
+		if (ch === "{") {
+			depth += 1;
+		} else if (ch === "}") {
+			depth -= 1;
+			if (depth === 0) {
+				return i;
+			}
+		}
+	}
+	return fail(`unbalanced brace group in ${value}`);
 }
 
 /** Arithmetic expansion: `$((expr))` uses bare variable names, not `$name`. */
@@ -399,6 +466,15 @@ function splitOperators(line: string): { parts: string[]; joins: string[] } {
 				joins.push(two);
 				current = "";
 				i += 1;
+				continue;
+			}
+			// A standalone `&` backgrounds the statement before it — the detached launcher's
+			// `sh -c '…' & jobpid=$!`. `&&` is taken above, and a `&` right after `>` or `<` is an fd
+			// duplication (`2>&1`, `<&3`) belonging to a redirect, not a job.
+			if (line[i] === "&" && line[i + 1] !== "&" && !["&", ">", "<"].includes(line[i - 1] ?? "")) {
+				parts.push(current);
+				joins.push("&");
+				current = "";
 				continue;
 			}
 			if (line[i] === ";") {
@@ -522,16 +598,33 @@ function runStatementList(line: string, ctx: Ctx): RunOutput {
 		if (join === "||" && last.exitCode === 0) {
 			continue;
 		}
-		const exitMatch = /^exit(?:\s+(\d+))?$/.exec(statement);
+		// `exit [expr]` — the argument goes through the same expansion an assignment's right-hand side gets,
+		// so the detached launcher's `exit "$rc"` carries the job's status out of the group and the script.
+		const exitMatch = /^exit(?:\s+(.*))?$/.exec(statement);
 		if (exitMatch) {
+			const parsed = Number(expand(unquoteValue(exitMatch[1] ?? ""), ctx));
 			return {
 				stdout: concat(collected),
 				stderr,
-				exitCode: Number(exitMatch[1] ?? "0"),
+				exitCode: Number.isFinite(parsed) ? parsed : 1,
 				exiting: true,
 			};
 		}
+		// `cmd & next` — the join *after* a statement is what backgrounds it. The fake has no concurrency:
+		// the job runs to completion here, its status is remembered under a synthetic pid for `wait`/`$!`,
+		// and the backgrounding itself counts as a successful statement (as in a real shell, `$?` reads 0).
+		const backgrounded = joins[index] === "&";
 		last = runOne(statement, ctx);
+		if (backgrounded) {
+			const pid = ctx.nextPid;
+			ctx.nextPid += 1;
+			ctx.jobs.set(pid, last.exitCode);
+			ctx.vars["!"] = String(pid);
+			ctx.vars["?"] = "0";
+			last = { stdout: last.stdout, stderr: last.stderr, exitCode: 0 };
+		} else {
+			ctx.vars["?"] = String(last.exitCode);
+		}
 		if (last.stdout.byteLength > 0) {
 			collected.push(last.stdout);
 		}
@@ -548,8 +641,40 @@ function runStatementList(line: string, ctx: Ctx): RunOutput {
 function runOne(statement: string, ctx: Ctx): RunOutput {
 	const noOp: RunOutput = { stdout: EMPTY, stderr: "", exitCode: 0 };
 
-	if (statement.startsWith("{") && statement.endsWith("}")) {
-		return runStatementList(statement.slice(1, -1).trim(), ctx);
+	if (statement.startsWith("{")) {
+		const close = matchGroupBrace(statement, 0);
+		const body = statement.slice(1, close).trim();
+		const tail = statement.slice(close + 1).trim();
+		if (!tail) {
+			return runStatementList(body, ctx);
+		}
+		// A group's own redirections (`{ … } >>log 2>&1 < /dev/null`) apply to everything inside: run the
+		// body, then move what it printed to the file. `2>&1` carries no data the fake needs, and `< …` is
+		// the launcher's fd hygiene — both are dropped here.
+		const cleaned = tail.replace(/\s\d+>\s*(?:&\d+|\S+)/g, "").replace(/<\s*\S+/g, "").trim();
+		if (!cleaned) {
+			return runStatementList(body, ctx);
+		}
+		const match = /(>>|>)\s*(?:'([^']*)'|"([^"]*)"|(\S+))/.exec(cleaned);
+		if (!match) {
+			// Something followed the group that is not a redirect this fake understands — fail loudly rather
+			// than run the group and silently drop the tail.
+			return fail(`unsupported syntax after group: ${cleaned}`);
+		}
+		const result = runStatementList(body, ctx);
+		const target = resolve(ctx.cwd, expand(match[2] ?? match[3] ?? match[4] ?? "", ctx));
+		ensureParents(ctx, target);
+		if (match[1] === ">>") {
+			ctx.fs.set(target, concat([readOrEmpty(ctx, target), result.stdout]));
+		} else {
+			ctx.fs.set(target, result.stdout);
+		}
+		return {
+			stdout: EMPTY,
+			stderr: result.stderr,
+			exitCode: result.exitCode,
+			...(result.exiting ? { exiting: true } : {}),
+		};
 	}
 
 	// `if … then … fi` arrives here intact because nested separators are masked
@@ -1015,6 +1140,31 @@ function runCommand(text: string, stdin: Uint8Array, ctx: Ctx): RunOutput {
 				// `%a` is the octal mode — what a writer reads so that renaming a temp over a file keeps its +x.
 				.replace("%a", ctx.modes.get(path) ?? (ctx.dirs.has(path) ? "755" : "644"));
 			return out(toBytes(`${rendered}\n`));
+		}
+		case "sh": {
+			// `sh -c '<script>'` runs the script through this same fake — the detached launcher hands the job
+			// body to one shell exactly as it does on the device. Anything else about the invocation fails loudly.
+			if (args[0] !== "-c") {
+				fail(`unsupported sh invocation ${text}`);
+			}
+			// The inner script's `exit` ends *it*, not this shell — exactly as on a device.
+			const inner = runScript(args[1] ?? "", ctx);
+			return { stdout: inner.stdout, stderr: inner.stderr, exitCode: inner.exitCode };
+		}
+		case "date": {
+			// Only the epoch format the launcher's EXITED line uses; like `stat`, the fake has no clock.
+			if (args.join(" ").trim() !== "+%s") {
+				fail(`unsupported date invocation ${text}`);
+			}
+			return out(toBytes("1700000000\n"));
+		}
+		case "wait": {
+			// The status of a backgrounded job, which the fake already ran to completion when it was started.
+			const status = ctx.jobs.get(Number(args[0]));
+			if (status === undefined) {
+				return { stdout: EMPTY, stderr: `wait: ${args[0] ?? ""}: not a child\n`, exitCode: 127 };
+			}
+			return { stdout: EMPTY, stderr: "", exitCode: status };
 		}
 		default:
 			return fail(`unsupported command: ${name}`);

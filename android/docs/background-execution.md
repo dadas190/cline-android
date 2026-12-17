@@ -1,12 +1,12 @@
 # Background execution on Android
 
-**Status (2026-11-22): the primitive shipped; the features around it are still design.** `run_commands` now honours a
+**Status (2026-12-17): the primitive shipped; the features around it are still design.** `run_commands` now honours a
 trailing `&`, or a leading `nohup` / `setsid`, by launching the job the way stdio MCP dial-ins are — its own native-level
-`RUN_COMMAND` task, pid file written before `exec`, all three fds redirected, never waited on
-(`host/src/exec/detach.ts`, `launchDetachedOn` in `exec/channel.ts`, wired from `exec/target-transport.ts` and
-`exec/termux.ts`). What remains unbuilt is everything above that: the job registry, `JobBackend.status/output/cancel`,
-the RPCs, and any UI — so today a detached job's output is read with `tail` and stopped with `kill`, and its exit code is
-not captured. **One correction to this document from that work:** for a distro workspace the reaper is not Android's
+`RUN_COMMAND` task, all three fds redirected, and — since 2026-12-17 — a waiter that records the job's pid, waits it out
+and appends `EXITED=<code> at <epoch>` to the log (`host/src/exec/detach.ts`, `launchDetachedOn` in `exec/channel.ts`,
+wired from `exec/target-transport.ts` and `exec/termux.ts`). What remains unbuilt is everything above that: the job
+registry, `JobBackend.status/output/cancel`, the RPCs, and any UI — so today a detached job's output is read with
+`tail`, its exit code read from the log's last line, and it is stopped with `kill`. **One correction to this document from that work:** for a distro workspace the reaper is not Android's
 cached-app freeze but `proot --kill-on-exit`, which kills every traced descendant the moment the command that started the
 job returns (see "(d)" under [Why backgrounding failed last time](#why-backgrounding-failed-last-time)). Everything below
 keeps its original 2026-11-20 framing, where unverified it says so; the failure mode of this design is "worked on my
@@ -144,7 +144,8 @@ echo "$JOBDIR/$ID.log"
 1. **Redirect all three fds.** This alone fixes (a). The parent shell then exits cleanly, the gobblers see EOF, and Termux
    answers immediately with whatever the launcher printed.
 2. **Omit the PendingIntent for fire-and-forget**, or keep it and make `onResult` tolerate a late answer instead of dropping
-   it (`:311-314`). Keeping it is better — we learn the exit code — but only once late results are accepted.
+   it (`:311-314`). Keeping it is better — we learn the exit code — but only once late results are accepted. (Since
+   2026-12-17 the exit code no longer depends on this: the waiter writes it to the log — see the addendum below.)
 3. **Hold a wake lock while any job lives**: `termux-wake-lock` (verified present in a stock Termux `$PREFIX/bin`) keeps
    `mWakeLock != null`, so `updateNotification()` does not stop the service and the cgroup stays unfrozen. Release when the
    job set empties, and bound it — reuse the four lessons from
@@ -172,6 +173,34 @@ everything else rides the channel as before. The flag must survive both field-by
 a launch's promise settles when the job ends, and chaining it would park the probe and everything after it for the job's
 whole duration. The probe is unaffected: it polls the pid file for five seconds, and pid/log paths carry a random suffix,
 so concurrent launches cannot collide.
+
+### The waiter: exit codes without a registry (2026-12-17)
+
+The original recipe `exec`'d into the job — which made the recorded pid *be* the job (a later `kill` reaches what the
+user meant rather than a wrapper), but also meant the task could never report anything: a process cannot write down its
+own exit status, so "the process exits and nothing records the code" was a permanent state.
+
+The waiter shape fixes that without a registry. The launcher backgrounds the job (`sh -c '<body>' & jobpid=$!`), writes
+**the job's** pid to the pid file — the child execs its way through `proot-distro login` to proot, so `$!` lands on the
+same process the exec chain used to record, and one `kill` on the recorded pid still reaches what the user meant — then
+`wait`s and appends `EXITED=<code> at <epoch>` to the log before exiting with the job's status. What it adds is a single
+shell alive for the job's duration, which is what the old exec chain's task was too: something foreground for Termux
+while the job runs.
+
+Semantics that follow, all now stated in the tool's messages:
+
+- Signal deaths record as `128+N` (the shell's own convention, inherited unchanged).
+- A task killed outright (Termux teardown) takes the waiter before the line is written — the absence of an `EXITED=` line
+  is a fact to report, not a gap to paper over.
+- The probe's "exited" answer tails the log, so the code reaches the model through the path that already exists; nothing
+  new crosses the bridge.
+- `minishell.ts` runs the launcher end to end (`&` job table, `$!`, `$?`, `wait`, `date +%s`, `sh -c`, `exit <expr>`,
+  `{ … }` groups with a trailing redirect), so the script a device gets is the script the tests get. Device re-verification
+  still owed: the `EXITED=` line on a real job, `kill <pid>` still reaching proot, and the launch task staying foreground.
+
+What the waiter still does **not** give is everything a registry would: listing jobs (the `~/.cline/jobs` directory and
+its `<id>.pid`/`<id>.log` pairs *are* the listing — the launch message now points at it), stopping through an API, and
+being told when one ends.
 
 ## One execution model, two targets
 

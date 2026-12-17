@@ -27,6 +27,7 @@ import {
 import { createTargetChannel, createTargetTransport } from "../src/exec/target-transport";
 import { TermuxRunCommandBackend } from "../src/exec/termux";
 import { ExecutionTargetError, type ExecutionTargetProfile, type ExecutionTargetKind } from "../src/exec/types";
+import { FakeTarget } from "./support/minishell";
 
 function profile(kind: ExecutionTargetKind = "termux"): ExecutionTargetProfile {
 	return {
@@ -50,7 +51,8 @@ interface Sent {
 
 /** Is this the launcher task, as opposed to the probe that reads its pid file? */
 function isLauncher(command: string): boolean {
-	return command.includes("printf %s $$ >");
+	// The launcher captures the job's pid off `$!` — the `printf %s $$` marker it used to carry is gone.
+	return command.includes("jobpid=$!");
 }
 
 /**
@@ -165,11 +167,15 @@ describe("unsupportedBackgroundingNote", () => {
 describe("detachedLauncherScript", () => {
 	const paths = detachedJobPaths("/tmp/jobs");
 
-	test("records the pid, then becomes the job, with all three fds out of the pipe", () => {
+	test("records the job's pid, waits it out, and writes its exit code to the log", () => {
 		const script = detachedLauncherScript("sleep 600", paths);
 		expect(script).toContain("mkdir -p '/tmp/jobs' || exit 1");
-		// The pid file has to be written by the launcher: after `exec` there is nothing left of it to write anything.
-		expect(script.indexOf("printf %s $$ >")).toBeLessThan(script.indexOf("exec sh -c"));
+		// Backgrounded, not exec'd: `$!` is the job's own pid (the child execs through `proot-distro login` to
+		// proot), so the pid file names the job rather than the waiter — a later `kill` reaches the job either way.
+		expect(script.indexOf("sh -c 'sleep 600' & jobpid=$!")).toBeLessThan(script.indexOf(`printf %s "$jobpid" >`));
+		// The code comes out of `wait` — a process cannot write down its own exit status, its parent can read it.
+		expect(script.indexOf(`wait "$jobpid"; rc=$?;`)).toBeLessThan(script.indexOf("EXITED=%s at %s"));
+		expect(script).toContain(`exit "$rc";`);
 		expect(script).toMatch(/>>'\/tmp\/jobs\/[a-z0-9]+\.log' 2>&1 < \/dev\/null$/u);
 	});
 
@@ -183,7 +189,36 @@ describe("detachedLauncherScript", () => {
 
 	test("hands a multi-line or semicolon-bearing body to one shell, not to the launcher's own", () => {
 		const script = detachedLauncherScript("cd server; node index.js", paths);
-		expect(script).toContain(`exec sh -c 'cd server; node index.js';`);
+		expect(script).toContain(`sh -c 'cd server; node index.js' &`);
+	});
+
+	test("the launcher really runs: the job's pid in the pid file, its output and the EXITED line in the log", () => {
+		// String assertions cannot show that `wait` hands the job's status to `rc`, that `$!` names the job rather
+		// than the waiter, or that the group's redirect lands the job's output *and* the EXITED line in the log —
+		// so run the exact script a device gets through the fake shell.
+		const target = new FakeTarget();
+		const result = target.run(detachedLauncherScript("echo job-output", paths));
+
+		expect(result.exitCode).toBe(0);
+		// Everything the job and the waiter print went to the log, not to the task's own stdout.
+		expect(result.stdout).toBe("");
+		expect(new TextDecoder().decode(target.read(paths.logPath) ?? new Uint8Array())).toBe(
+			"job-output\nEXITED=0 at 1700000000\n",
+		);
+		// The pid file holds the job's pid — the fake hands out 4242 to the first backgrounded job.
+		expect(new TextDecoder().decode(target.read(paths.pidPath) ?? new Uint8Array())).toBe("4242");
+	});
+
+	test("a failing job's exit code reaches the log and the task's own status", () => {
+		// The report that started this: "the process exits and nothing records the code." On a device a signal
+		// death reads as 128+N; here a plain `exit 3` stands in for any non-zero ending.
+		const target = new FakeTarget();
+		const result = target.run(detachedLauncherScript("exit 3", paths));
+
+		expect(result.exitCode).toBe(3);
+		expect(new TextDecoder().decode(target.read(paths.logPath) ?? new Uint8Array())).toBe(
+			"EXITED=3 at 1700000000\n",
+		);
 	});
 });
 
@@ -202,6 +237,16 @@ describe("parseDetachedProbe", () => {
 		expect(parseDetachedProbe("", paths).state).toBe("unknown");
 		expect(parseDetachedProbe("bash: syntax error near `['", paths).state).toBe("unknown");
 	});
+
+	test("an ended job's tail carries the exit code the waiter recorded", () => {
+		// The probe's "exited" answer tails the log, and the waiter has appended the code to it — the whole
+		// completion signal this platform has without a registry.
+		expect(parseDetachedProbe("CLINE_DETACH exited 7\nboom\nEXITED=3 at 1700000000\n", paths)).toMatchObject({
+			state: "exited",
+			pid: 7,
+			output: "boom\nEXITED=3 at 1700000000",
+		});
+	});
 });
 
 describe("a backgrounded run_commands call", () => {
@@ -218,6 +263,10 @@ describe("a backgrounded run_commands call", () => {
 		// whole interface, and a model left guessing spends turns discovering that proot keeps the job alive behind it.
 		expect(result.stdout).toContain("kill -0 4242");
 		expect(result.stdout).toContain("and its children");
+		// The completion signal and orphan discovery are part of that interface too: where the exit code will
+		// appear, and the directory that lists every job this app has launched.
+		expect(result.stdout).toContain("EXITED=");
+		expect(result.stdout).toContain("~/.cline/jobs");
 		// The launcher's answer was withheld and the call still returned: that is the whole point of the shape.
 		expect(sent.filter((request) => isLauncher(request.command))).toHaveLength(1);
 		expect(sent.filter((request) => !isLauncher(request.command))).toHaveLength(1);
@@ -241,6 +290,27 @@ describe("a backgrounded run_commands call", () => {
 
 		expect(result.stdout).toContain("exited");
 		expect(result.stdout).toContain("sh: npm: not found");
+	});
+
+	test("reports the exit code the waiter recorded, when the log's tail has one", async () => {
+		const { channel } = scriptedBridge("CLINE_DETACH exited 12\nsh: npm: not found\nEXITED=127 at 1700000000\n");
+		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+
+		const result = await backend.exec({ command: "nohup npm run dev" });
+
+		expect(result.stdout).toContain("exit code 127");
+		expect(result.stdout).toContain("sh: npm: not found");
+	});
+
+	test("says the code was not recorded when the log has no EXITED line", async () => {
+		// A task killed outright (Termux teardown) takes the waiter with it before the line is written — absence is
+		// a fact to report, not a gap to paper over.
+		const { channel } = scriptedBridge("CLINE_DETACH exited 12\n");
+		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+
+		const result = await backend.exec({ command: "nohup npm run dev" });
+
+		expect(result.stdout).toContain("was not recorded");
 	});
 
 	test("turns a refusal into channel_unavailable rather than a job that never was", async () => {

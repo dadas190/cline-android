@@ -18,13 +18,16 @@
  * `RUN_COMMAND` task, dispatched at native level rather than inside the dying proot, and it stays alive as long as the
  * job does. While that task runs Termux has something foreground, so nothing freezes; and there is no parent shell
  * above the job for a reaper to sweep with. The one cost of that shape is that the task answers only when the job ends
- * — far too late for a tool call — so the answer comes instead from a second, quick command that reads the pid file the
- * launcher writes before it becomes the job.
+ * — far too late for a tool call — so the answer comes instead from a second, quick command that reads the pid file
+ * the launcher writes the moment it holds the job's pid.
  *
  * What this deliberately leaves out: a job registry, output polling, RPCs, UI. A detached job's output is an ordinary
- * file and `kill -0` / `tail` are ordinary commands, so the feature is usable the moment this lands. The honest gap is
- * the exit code — `exec` is what makes the recorded pid *be* the job (so a later `kill` reaches the thing the user
- * meant rather than a wrapper), and a process cannot write down its own status.
+ * file and `kill -0` / `tail` are ordinary commands, so the feature is usable the moment this lands. The exit code
+ * turned out to have a cheap answer after all: the task does not `exec` into the job — it backgrounds the job, records
+ * *the job's* pid, waits it out, and appends `EXITED=<code> at <epoch>` to the log. A process cannot write down its
+ * own status, but its parent can read it out of `wait`, and the recorded pid is still the job rather than the waiter
+ * (the child execs its way through `proot-distro login` to proot). What remains honestly missing is everything a
+ * registry would add: listing jobs, stopping them through an API, and telling anyone when one ends.
  */
 
 import { randomBytes } from "node:crypto";
@@ -224,11 +227,18 @@ function isPidGrab(tail: string): boolean {
 }
 
 /**
- * The task that carries a detached job: write the pid, then **become** the job.
+ * The task that carries a detached job: record the job's pid, wait it out, write down its exit code.
  *
- * `exec` is load-bearing twice. It makes the recorded pid the job rather than a wrapper left holding it, and it keeps
- * the chain intact through `proot-distro login`, which execs its way to proot as well — so one `kill` reaches what the
- * user meant (verified on device: the launcher's pid is still the proot's pid minutes later).
+ * The job is backgrounded and `$!` recorded rather than `exec`'d into, because a process cannot write down its own
+ * exit status but its parent can read it out of `wait`. The recorded pid is still the job rather than the waiter:
+ * the child execs its way through `proot-distro login` to proot (verified on device — under the old exec shape the
+ * task's pid was still the proot's pid minutes later), so one `kill` on the recorded pid reaches what the user meant.
+ * What the waiter adds is a single shell alive for the job's duration — which is also what the old exec chain's task
+ * was: Termux has something foreground while the job runs, either way.
+ *
+ * When the job ends the waiter appends `EXITED=<code> at <epoch>` to the log: the whole of the completion signal this
+ * platform has without a registry. Signal deaths read as 128+N; a task killed outright (Termux teardown) leaves no
+ * line, and the tool's messages say so rather than pretend.
  *
  * All three fds leave the pipe. Inheriting stdout or stderr is what keeps AppShell's gobblers from ever reaching EOF,
  * and a stdin inherited from a Binder pipe would hand the job SIGPIPE the moment it read.
@@ -243,11 +253,15 @@ export function detachedLauncherScript(jobBody: string, paths: DetachedPaths): s
 	return [
 		`mkdir -p ${shq(paths.dir)} || exit 1;`,
 		"{",
-		// The pid file has to be written here: after `exec` there is no launcher left to write it.
-		`printf %s $$ > ${shq(paths.pidPath)} || exit 1;`,
-		// `sh -c` rather than splicing the body in: it can be multi-line or hold `;`, and `exec a; b` would exec `a`
-		// and then run `b` in a shell that has already been replaced.
-		`exec sh -c ${shq(jobBody)};`,
+		// `sh -c` rather than splicing the body in: it can be multi-line or hold `;`. Backgrounded, not exec'd:
+		// `$!` is the job's own pid — the child execs through `proot-distro login` to proot — and the waiter below
+		// reads its exit status out of `wait`, which only a parent can do.
+		`sh -c ${shq(jobBody)} & jobpid=$!;`,
+		// The pid file is written the moment the pid is known, before anything can end the job.
+		`printf %s "$jobpid" > ${shq(paths.pidPath)} || exit 1;`,
+		`wait "$jobpid"; rc=$?;`,
+		`printf 'EXITED=%s at %s\\n' "$rc" "$(date +%s)";`,
+		`exit "$rc";`,
 		"}",
 		`>>${shq(paths.logPath)} 2>&1 < /dev/null`,
 	].join(" ");
@@ -257,8 +271,9 @@ export function detachedLauncherScript(jobBody: string, paths: DetachedPaths): s
  * What to ask the target a moment later: did that launcher start, and is it still going?
  *
  * The pid file is the launcher's first act, so waiting for it separates "Termux has not started the task yet" from
- * "the task ran and nothing came of it". Once the pid is gone there is nothing further to ask: a detached process never
- * reports its own exit code, so the log tail is the whole story.
+ * "the task ran and nothing came of it". Once the pid is gone there is nothing further to ask: the log tail is the
+ * whole story — and the waiter has appended `EXITED=<code> at <epoch>` to it, so a job that ended on its own carries
+ * its exit code in that tail.
  */
 export function detachedProbeScript(
 	paths: DetachedPaths,

@@ -191,23 +191,33 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 				stdout: [
 					`Started in the background as pid ${pid}; it keeps running after this call returns.`,
 					`Output is being appended to ${outcome.logPath}.`,
+					// The waiter writes the code when the job ends; say where it will be, because with no registry or
+					// RPCs this text is the whole interface for finding out how a job finished.
+					`When the job ends, the log's last line reads EXITED=<code> at <epoch> — that is its exit code (absent only if the task itself was killed).`,
 					`To check on it later: kill -0 ${pid} && echo running || echo exited; tail -n 100 ${shq(outcome.logPath)}`,
 					// Measured on device: killing the recorded pid on a distro workspace kills the proot and leaves the
 					// job inside it running, reparented to init — so say that rather than let a "stopped" server keep
 					// holding the port. (`pkill -f` reaches it, but matches the killer's own command line too.)
 					`To stop it, kill ${pid} **and its children**: on a distro workspace the job runs inside proot under that pid, so killing the pid alone can leave the job running.`,
+					// Orphan discovery: every job leaves its pair here, and `$HOME/.cline/jobs` is the same directory
+					// from inside a distro guest (the launcher runs at native level; the guest's $HOME is a bind mount
+					// of Termux's home), so this one spelling finds a job whose pid was lost.
+					`All detached jobs keep an <id>.pid and <id>.log pair in ~/.cline/jobs — ls it and kill -0 $(cat <id>.pid) to find one whose pid was lost.`,
 				].join("\n"),
 			};
 		}
 		if (outcome.state === "exited") {
+			// The waiter appends the code to the log, so an ended job's tail usually carries it. A task killed
+			// outright (Termux teardown) leaves no line — report that as such rather than paper over it.
+			const recorded = /^EXITED=(\d+) at \d+$/mu.exec(outcome.output ?? "")?.[1];
 			return {
 				...base,
 				exitCode: 0,
 				stdout: [
 					`Started in the background as pid ${pid}, then exited before this call finished checking (~5 s).`,
-					// A detached process cannot report its own status. `exec` is what makes the recorded pid the job —
-					// worth the lost exit code, because a later `kill` reaches what the user actually meant.
-					"A detached command's exit code is not captured; read its output.",
+					recorded !== undefined
+						? `It ended with exit code ${recorded}.`
+						: "Its exit code was not recorded — the task itself may have been killed; read the output below.",
 					`Output: ${outcome.logPath}`,
 					"",
 					outcome.output?.trim() ? outcome.output.trim() : "(it wrote nothing to that log)",

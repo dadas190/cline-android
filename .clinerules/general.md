@@ -76,6 +76,21 @@ This file is the secret sauce for working effectively in this codebase. It captu
   lane-skip with a hanging launcher) and `CommandClientTest` (`isFireAndForgetRequest`). On-device re-verification was
   still pending when this shipped.
 
+- **The detached launcher now waits its job out, and the exit code is a log line — `EXITED=<code> at <epoch>`.** The
+  `exec`-shaped launcher (record the pid, become the job) could never report how a job ended: a process cannot write down
+  its own exit status, so "the process exits and nothing records the code" was permanent. The 2026-12-17 shape
+  backgrounds the job instead — `sh -c '<body>' & jobpid=$!` — writes *the job's* pid to the pid file (the child execs
+  through `proot-distro login` to proot, so `$!` lands on the same process the exec chain used to record, and one `kill`
+  on the recorded pid still reaches what the user meant), then `wait`s and appends `EXITED=<code> at <epoch>` to the log
+  before exiting with the job's status. Signal deaths read 128+N; a task killed outright (Termux teardown) leaves no
+  line, and the tool's messages report the absence rather than paper over it. The waiter is also what keeps Termux
+  foreground during the job, exactly as the exec'd task did. `android/host/test/support/minishell.ts` now runs the
+  launcher end to end — `&` job table, `$!`, `$?`, `wait`, `date +%s`, `sh -c`, `exit <expr>`, `{ … }` groups with a
+  trailing redirect; its `&` splitter skips `&&` and the `&` of `2>&1`/`<&3`, so the dial-in and transfer scripts are
+  untouched — meaning the script a device gets is the script the tests get (`exec-detach.test.ts` runs the real launcher
+  through `FakeTarget`). Device re-verification still owed: the `EXITED=` line on a real job, `kill <pid>` still reaching
+  proot, and the launch task staying foreground.
+
 - **`RUN_COMMAND` has no timeout extra, cannot stream, and `background=true` does not detach** — it only selects the headless
   `AppShell` runner (`RunCommandService.java:107-109`). The 45 s ceiling is entirely ours (`DEFAULT_TIMEOUT_MS` 30 s +
   `WATCHDOG_SLACK_MS` 15 s in `TermuxRunCommandClient.kt`), and when it fires we kill nothing and discard the real answer on
