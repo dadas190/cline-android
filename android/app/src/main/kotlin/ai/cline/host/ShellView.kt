@@ -9,6 +9,7 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewParent
 import android.text.Editable
 import android.text.TextUtils
@@ -21,6 +22,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.TextView
 import androidx.core.view.isVisible
+import kotlin.math.abs
 
 /**
  * The shell page: a command line for the workspace this profile points at — Termux on the phone, a proot distro, or
@@ -256,6 +258,18 @@ class ShellView(context: Context) : LinearLayout(context) {
 	/** The chip currently being dragged, or null. Its key rides along as the view's tag. */
 	private var draggingChip: TextView? = null
 
+	/**
+	 * The row-scroll proxy's state: a horizontal drag that starts on a chip pans the chip row itself,
+	 * because a chip is clickable and would otherwise swallow the gesture whole. [chipScrollDownX/Y] is
+	 * where the finger landed, [chipScrollLastX] the previous move (the pan is a delta), and
+	 * [chipScrollActive] says the gesture has crossed the slop bar horizontally and is a row scroll now.
+	 */
+	private var chipScrollDownX = 0f
+	private var chipScrollDownY = 0f
+	private var chipScrollLastX = 0f
+	private var chipScrollActive = false
+	private val chipScrollSlop = ViewConfiguration.get(context).scaledTouchSlop
+
 	init {
 		orientation = VERTICAL
 		setBackgroundColor(ScreenUi.SURFACE)
@@ -291,7 +305,11 @@ class ShellView(context: Context) : LinearLayout(context) {
 		tabScrollView.isVisible = false
 		tabScrollView.setOnTouchListener { _, event ->
 			when (event.actionMasked) {
-				MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+				MotionEvent.ACTION_DOWN -> {
+					gestureGateAbove()?.claimForPage()
+					tabScrollView.parent?.requestDisallowInterceptTouchEvent(true)
+				}
+				MotionEvent.ACTION_MOVE ->
 					tabScrollView.parent?.requestDisallowInterceptTouchEvent(true)
 				MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
 					tabScrollView.parent?.requestDisallowInterceptTouchEvent(false)
@@ -328,16 +346,21 @@ class ShellView(context: Context) : LinearLayout(context) {
 		addView(terminalHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
 		specialScrollView.isHorizontalScrollBarEnabled = false
-		// The pager's RecyclerView and this row want the same horizontal gesture, and a fast fling on the row was
-		// being stolen by the pager — which then snapped back at the last page, leaving the row looking broken.
-		// Claiming the touch from the moment it lands makes the row deterministic: horizontal gestures inside it
-		// scroll the row, full stop. Vertical gestures elsewhere on the page still page-swipe as before.
-		// The claim is re-asserted on every move because the pager's gesture gate lifts its own lock on a fast
-		// sideways flick — without the re-assertion a flick starting on the row would take the row's gesture with
-		// it, and "full stop" would stop being full stop.
+		// The pager's RecyclerView and this row want the same horizontal gesture, and a fast fling on the row
+		// was being stolen by the pager — which then snapped back at the last page, leaving the row looking
+		// broken. Two locks, because one is not enough: the row's own disallow-intercept (re-asserted on
+		// every move), and the gate's page claim from the moment the finger lands. The claim is the one that
+		// holds — a fling on the row is a fast sideways gesture, exactly what the gate lifts, and the gate
+		// decides to lift above the pager's RecyclerView, before the event ever reaches this listener, so the
+		// row's own re-assertion always arrives one event too late. A claimed gesture is never lifted,
+		// whatever the finger's speed: horizontal gestures inside the row scroll the row, full stop.
 		specialScrollView.setOnTouchListener { _, event ->
 			when (event.actionMasked) {
-				MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+				MotionEvent.ACTION_DOWN -> {
+					gestureGateAbove()?.claimForPage()
+					specialScrollView.parent?.requestDisallowInterceptTouchEvent(true)
+				}
+				MotionEvent.ACTION_MOVE ->
 					specialScrollView.parent?.requestDisallowInterceptTouchEvent(true)
 				MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
 					specialScrollView.parent?.requestDisallowInterceptTouchEvent(false)
@@ -907,8 +930,10 @@ class ShellView(context: Context) : LinearLayout(context) {
 					true
 				}
 				setOnTouchListener { view, event ->
-					// Only while a drag is live: consumed touches otherwise would eat the chip's clicks.
-					if (draggingChip === view) dragTouch(view, event) else false
+					// A held chip is a reorder drag; every other touch is a possible tap — or the start of
+					// a horizontal drag that should pan the row (see [proxyChipScroll]). Without the proxy
+					// the row only ever scrolls from the slivers of background between chips.
+					if (draggingChip === view) dragTouch(view, event) else proxyChipScroll(event)
 				}
 			}
 			specialRow.addView(chip)
@@ -1156,6 +1181,62 @@ class ShellView(context: Context) : LinearLayout(context) {
 			ancestor.requestDisallowInterceptTouchEvent(disallow)
 			ancestor = ancestor.parent
 		}
+	}
+
+	/**
+	 * The pager's gesture gate, somewhere above this page in the view tree — the same gate the chat page's
+	 * horizontally scrollable cards claim through the native bridge, reached by walking up instead of through
+	 * a bridge because this page is native. A claimed gesture is never lifted by the gate, whatever the
+	 * finger's speed, which is what keeps a fling on one of the two chip rows scrolling the row instead of
+	 * switching pages.
+	 */
+	private fun gestureGateAbove(): PagerGestureGate? =
+		generateSequence<View>(this) { it.parent as? View }
+			.firstOrNull { it is PagerGestureGate } as? PagerGestureGate
+
+	/**
+	 * A horizontal drag that starts on a chip pans the chip row. The chips are clickable — a tap is a key
+	 * press and a long press starts a reorder — so a plain touch on one never reaches the row's own scroll
+	 * handling, and the row is mostly chips: without this proxy the bar only pans from the slivers of
+	 * background between chips, which reads as "the bar will not move", and a fast drag starting on a chip
+	 * used to be lifted by the pager's gate into a page switch instead.
+	 *
+	 * The gesture is claimed for the page on the way down — before the gate can weigh its first move — so
+	 * a claimed gesture is never lifted, however fast the flick. Panning starts once travel is clearly
+	 * horizontal and past slop; a tap (no slop crossing) falls through to the chip's click untouched, and
+	 * a long press wins outright because a live reorder drag is checked before this proxy ever runs.
+	 */
+	private fun proxyChipScroll(event: MotionEvent): Boolean {
+		when (event.actionMasked) {
+			MotionEvent.ACTION_DOWN -> {
+				chipScrollDownX = event.x
+				chipScrollDownY = event.y
+				chipScrollLastX = event.x
+				chipScrollActive = false
+				gestureGateAbove()?.claimForPage()
+			}
+			MotionEvent.ACTION_MOVE -> {
+				val dx = event.x - chipScrollDownX
+				val dy = event.y - chipScrollDownY
+				if (!chipScrollActive) {
+					// Still a possible tap or vertical drag: leave it to the chip until travel is
+					// clearly horizontal and past slop.
+					if (abs(dx) < chipScrollSlop || abs(dx) <= abs(dy)) return false
+					chipScrollActive = true
+				}
+				// Finger left = content moves left = scrollX grows; 1:1 with the finger.
+				specialScrollView.scrollBy((chipScrollLastX - event.x).toInt(), 0)
+				chipScrollLastX = event.x
+				return true
+			}
+			MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+				val wasScrolling = chipScrollActive
+				chipScrollActive = false
+				// Consumed when it panned: the end of a scroll must not read as a tap on the chip.
+				return wasScrolling
+			}
+		}
+		return false
 	}
 
 	/** Save whatever order the row is in now, as ids — the only part of it that survives a rebuild. */

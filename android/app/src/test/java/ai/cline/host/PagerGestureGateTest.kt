@@ -1,5 +1,6 @@
 package ai.cline.host
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -80,5 +81,34 @@ class PagerGestureGateTest {
 		assertFalse(PagerGestureGate.shouldHandOff(2f, 10f))
 		assertFalse(PagerGestureGate.shouldHandOff(0f, 5f))
 		assertFalse(PagerGestureGate.shouldHandOff(5f, 5f))
+	}
+
+	@Test
+	fun speedReadsMillisecondsAsMilliseconds() {
+		// The unit bridge between MotionEvent.getEventTime — uptime in milliseconds — and a px/s bar.
+		// The gate's first cut scaled the numerator for nanoseconds and divided by the millisecond span
+		// anyway, inflating every speed by 10^6: an 857px/s reading drag measured 857,153,792px/s, the
+		// flick bar became meaningless, and every horizontal drag past the slop was lifted into a page
+		// switch. These are the exact numbers the device reported before the fix.
+		assertEquals(857f, PagerGestureGate.speedPxPerSecond(857f, 1000L), 0.5f)
+		assertEquals(5000f, PagerGestureGate.speedPxPerSecond(650f, 130L), 1f)
+		// Direction does not matter, only travel; a zero or negative span is not a speed.
+		assertEquals(857f, PagerGestureGate.speedPxPerSecond(-857f, 1000L), 0.5f)
+		assertEquals(0f, PagerGestureGate.speedPxPerSecond(650f, 0L), 0f)
+		assertEquals(0f, PagerGestureGate.speedPxPerSecond(650f, -5L), 0f)
+	}
+
+	@Test
+	fun aReadingDragStaysBelowTheFlickBar() {
+		// The shape of the bug in the gate's own terms: a drag that sustains 600px/s across a wide diff
+		// is a reading drag, and with correct units it stays below any bar set at 800dp/s. With the old
+		// units the same motion read as 600,000,000px/s and cleared every bar ever set.
+		val readingSpeed = PagerGestureGate.speedPxPerSecond(600f, 1000L)
+		assertTrue(readingSpeed < 800f)
+		assertFalse(PagerGestureGate.shouldLift(600f, 10f, readingSpeed, pageSlop, liftVelocity))
+		// A deliberate throw is a different order of magnitude and still lifts.
+		val flickSpeed = PagerGestureGate.speedPxPerSecond(900f, 120L)
+		assertTrue(flickSpeed > 800f)
+		assertTrue(PagerGestureGate.shouldLift(900f, 10f, flickSpeed, pageSlop, liftVelocity))
 	}
 }

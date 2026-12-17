@@ -62,7 +62,6 @@ class TerminalView(context: Context) : View(context) {
 	/** Sub-cell drag remainder, so a slow drag moves the buffer line by line instead of by finger-jitter. */
 	private var scrollRemainder = 0f
 
-	private var touchStartX = 0f
 	private var touchStartY = 0f
 	private var touchLastY = 0f
 	private var dragging = false
@@ -162,17 +161,21 @@ class TerminalView(context: Context) : View(context) {
 	override fun onTouchEvent(event: MotionEvent): Boolean {
 		when (event.actionMasked) {
 			MotionEvent.ACTION_DOWN -> {
-				touchStartX = event.x
-				touchStartY = event.y
+					touchStartY = event.y
 				touchLastY = event.y
 				dragging = false
 				return true
 			}
 			MotionEvent.ACTION_MOVE -> {
 				val dyTotal = event.y - touchStartY
-				// Vertical intent only: the pager keeps horizontal swipes, which is what keeps page-swiping alive
-				// from inside the terminal. Once the drag is clearly vertical, the gesture is locked in.
-				if (!dragging && abs(dyTotal) > touchSlop && abs(dyTotal) > abs(event.x - touchStartX)) {
+				// Latch on vertical travel alone. The first cut also demanded the gesture be *more*
+				// vertical than horizontal at the slop crossing, and that killed it on real hands: a
+				// thumb's first pixels always drift sideways, the latch never fired, and the whole
+				// gesture died — the pager's gate keeps the pager from claiming a slow or vertical
+				// drag, so nothing at all happened. The gate owns the horizontal question by speed and
+				// direction: a fast sideways flick is lifted out of this view with an ACTION_CANCEL,
+				// and everything else that gets here is the page's to scroll.
+				if (!dragging && abs(dyTotal) > touchSlop) {
 					dragging = true
 					parent?.requestDisallowInterceptTouchEvent(true)
 				}

@@ -93,12 +93,10 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	private var lastMoveX = 0f
 	private var lastMoveY = 0f
 
-	/** Whether this gesture has already reported its suppressed lift, so the log stays one line per gesture. */
-	private var claimLogged = false
-
-	/** The finger's recent moves — x and timestamp, oldest first — the flick's evidence. */
+	/** The finger's recent moves — x and event time in **milliseconds** (what [MotionEvent.getEventTime]
+	 *  reports), oldest first — the flick's evidence. */
 	private val sampleX = FloatArray(SAMPLES)
-	private val sampleTimeNs = LongArray(SAMPLES)
+	private val sampleTimeMs = LongArray(SAMPLES)
 	private var sampleCount = 0
 
 	override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -109,7 +107,6 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 				lifted = false
 				pageClaimed = false
 				pageReleased = false
-				claimLogged = false
 				lastMoveX = ev.x
 				lastMoveY = ev.y
 				sampleCount = 0
@@ -123,8 +120,6 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 					// Loud, because this is the shape of a silently dead gate: every gesture reverts to
 					// the pager's raw behaviour and nothing in the UI says why.
 					Log.w(TAG, "down: the pager's RecyclerView was not found — this gesture is unguarded")
-				} else {
-					Log.i(TAG, "down: guarding against ${rv.javaClass.simpleName}")
 				}
 				rv?.requestDisallowInterceptTouchEvent(true)
 				return handled
@@ -148,7 +143,6 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 						// follow the finger from this point, at the finger's own speed. Vertical moves are
 						// left to the page: the chat behind the card still scrolls.
 						lifted = true
-						Log.i(TAG, "lift: edge handoff — moveDx=$moveDx moveDy=$moveDy")
 						// The flag is off before the pager sees this very move, and the pager claims the
 						// gesture — which has by now travelled far past its own slop — from the finger's
 						// current position, so the page starts with it instead of jumping to it.
@@ -156,23 +150,15 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 					} else if (pageClaimed) {
 						// The page owns this gesture for its whole length — a reading drag on a scrollable
 						// card is the page's by the page's own word, whatever the finger's speed says.
-						if (!claimLogged) {
-							claimLogged = true
-							Log.i(TAG, "move: lift suppressed — the page claimed the gesture")
-						}
 					} else {
 						val dx = ev.x - downX
 						val dy = ev.y - downY
 						val speed = flickSpeed()
 						if (shouldLift(dx, dy, speed, pageSlop, liftVelocity)) {
 							lifted = true
-							Log.i(
-								TAG,
-								"lift: dx=$dx dy=$dy speed=${speed.toInt()}px/s bar=${liftVelocity.toInt()}px/s pageSlop=$pageSlop",
-							)
-							// The flick: let the interceptor listen again. The flag is off before the pager sees
-							// this very move, and the pager claims the gesture — which has by now travelled far
-							// past its own slop — and the page follows the finger.
+							// The flick: let the interceptor listen again. The flag is off before the pager
+							// sees this very move, and the pager claims the gesture — which has by now
+							// travelled far past its own slop — and the page follows the finger.
 							pagerRecyclerView()?.requestDisallowInterceptTouchEvent(false)
 						}
 					}
@@ -193,7 +179,6 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	 */
 	fun claimForPage() {
 		pageClaimed = true
-		Log.i(TAG, "claim: the page owns the gesture")
 	}
 
 	/**
@@ -206,7 +191,6 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 	 */
 	fun releaseForPage() {
 		pageReleased = true
-		Log.i(TAG, "release: the page gave the gesture back at its edge")
 	}
 
 	/**
@@ -224,12 +208,12 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 		if (sampleCount == SAMPLES) {
 			for (index in 1 until SAMPLES) {
 				sampleX[index - 1] = sampleX[index]
-				sampleTimeNs[index - 1] = sampleTimeNs[index]
+				sampleTimeMs[index - 1] = sampleTimeMs[index]
 			}
 			sampleCount = SAMPLES - 1
 		}
 		sampleX[sampleCount] = ev.x
-		sampleTimeNs[sampleCount] = ev.eventTime
+		sampleTimeMs[sampleCount] = ev.eventTime
 		sampleCount++
 	}
 
@@ -238,10 +222,9 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 		if (sampleCount < 2) return 0f
 		val newest = sampleCount - 1
 		var oldest = newest
-		while (oldest > 0 && sampleTimeNs[newest] - sampleTimeNs[oldest - 1] <= SPEED_WINDOW_NS) oldest--
-		val spanNs = sampleTimeNs[newest] - sampleTimeNs[oldest]
-		if (spanNs <= 0) return 0f
-		return abs(sampleX[newest] - sampleX[oldest]) * 1_000_000_000f / spanNs
+		while (oldest > 0 && sampleTimeMs[newest] - sampleTimeMs[oldest - 1] <= SPEED_WINDOW_MS) oldest--
+		val spanMs = sampleTimeMs[newest] - sampleTimeMs[oldest]
+		return speedPxPerSecond(sampleX[newest] - sampleX[oldest], spanMs)
 	}
 
 	companion object {
@@ -269,11 +252,22 @@ class PagerGestureGate(context: Context) : FrameLayout(context) {
 		 */
 		const val LIFT_VELOCITY_DP_PER_SECOND = 800f
 
-		/** The speed window's length: a flick is judged on its last moments, not its whole life. */
-		private const val SPEED_WINDOW_NS = 120_000_000L
+		/** The speed window's length, in milliseconds: a flick is judged on its last moments, not its whole life. */
+		private const val SPEED_WINDOW_MS = 120L
 
 		/** How many recent moves the speed window sees. */
 		private const val SAMPLES = 8
+
+		/**
+		 * Horizontal speed in px/s from [dxPx] of travel across [spanMs] milliseconds — the unit bridge
+		 * between [MotionEvent.getEventTime] (uptime in **milliseconds**) and a px/s bar. The gate's first
+		 * cut scaled the numerator for nanoseconds and divided by the millisecond span anyway, inflating
+		 * every speed by 10^6: an 857px/s reading drag measured 857,153,792px/s, the flick bar became
+		 * meaningless, and every horizontal drag past the slop was lifted into a page switch. [PagerGestureGateTest]
+		 * pins the arithmetic so the units can never drift again.
+		 */
+		internal fun speedPxPerSecond(dxPx: Float, spanMs: Long): Float =
+			if (spanMs <= 0L) 0f else abs(dxPx) * 1000f / spanMs
 
 		/**
 		 * Whether a gesture at this travel and this speed is a page swipe the gate takes back from the page
