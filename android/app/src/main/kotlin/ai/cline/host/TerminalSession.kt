@@ -8,8 +8,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * One interactive terminal session over SSH: a pty-backed shell channel, its stdin, and a watcher that reports when
- * the far side hangs up.
+ * One interactive terminal session: a shell channel over a pty — an SSH one ([NativeSsh.openStandaloneTerminal])
+ * or a loopback socket one ([SocketShell]) — its stdin, and a watcher that reports when the far side hangs up.
  *
  * **Why this is not [McpSshPipeServer].** That class carries MCP traffic — JSON-RPC frames, base64 over a JS bridge,
  * a refusal when a write lands before the channel is up. A terminal wants the opposite of all of that: raw bytes in
@@ -17,9 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * sentence a person can read. The shape is the same — open on a worker, push output as it lands, poll for the hangup
  * — because that shape is what JSch's channel actually supports; the plumbing around it is not worth sharing.
  *
- * **The far end is a [TerminalHandle], not a bare channel.** The terminal rides a session of its own
- * ([NativeSsh.openStandaloneTerminal]), so closing it means closing the socket underneath the channel too —
- * the handle carries that hangup, and this class never touches a JSch type directly.
+ * **The far end is a [TerminalHandle], not a bare channel.** The terminal rides a session of its own — an
+ * SSH one ([NativeSsh.openStandaloneTerminal]), whose hangup closes the socket underneath the channel too —
+ * while the loopback socket shell rides one connection of its own ([SocketShell]). Either way the handle
+ * carries that hangup, and this class never touches a transport type directly.
  */
 
 /**

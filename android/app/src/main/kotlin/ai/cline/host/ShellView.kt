@@ -98,11 +98,14 @@ class ShellView(context: Context) : LinearLayout(context) {
 	/** Bumped on every run and on every rebind, so an answer from a command nobody is waiting for lands nowhere. */
 	private var generation = 0
 
-	// ——— Terminal mode: an SSH workspace's pty, the one transport that can carry a real terminal ———
+	// ——— Terminal mode: the grid page every workspace with a profile gets ———
 	// Opened by hand, never on arrival: a shell that connects itself eats a session before anyone asked for
-	// one, and the shells that result are the user's to number, switch between, and close.
+	// one, and the shells that result are the user's to number, switch between, and close. An SSH workspace
+	// carries a pty; a Termux-backed workspace carries the loopback socket shell (SocketShell) — a live
+	// shell without a pty, which is the honest most the far side can be given without installing anything
+	// there.
 	private var terminalMode = false
-	private var terminalConnection: SshConnection? = null
+	private var terminalTarget: WorkspaceTarget? = null
 
 	/** One open shell: its screen, its session, and the state the status line reads. */
 	private class ShellTab(val number: Int, val view: TerminalView) {
@@ -571,13 +574,14 @@ class ShellView(context: Context) : LinearLayout(context) {
 		clearModifiers()
 		updateRunningState()
 
-		val connection = (target as? WorkspaceTarget.Connection)?.connection
-		if (target != null && profile != null && connection != null) {
-			// The SSH workspace arms the terminal page — and waits. The shell opens when the user says so.
-			armTerminalMode(connection, target)
+		if (target != null && profile != null) {
+			// A workspace with a profile arms the terminal page — and waits. The shell opens when the user
+			// says so: SSH's pty over jsch for a remote machine, and the loopback socket shell for a
+			// Termux-backed workspace, where the shell lives on this phone.
+			armTerminalMode(target)
 			return
 		}
-		// Back to the one-shot line — the same page for the transports that cannot carry a pty.
+		// Back to the one-shot line — the page a workspace whose profile is gone falls back to.
 		terminalMode = false
 		applyTerminalInputAnchor(false)
 		headingView.isVisible = true
@@ -616,22 +620,30 @@ class ShellView(context: Context) : LinearLayout(context) {
 	// ——— Terminal mode ———
 
 	/**
-	 * Point the page at an SSH workspace without opening anything: the shell is the user's to start. The old
+	 * Point the page at a workspace without opening anything: the shell is the user's to start. The old
 	 * behaviour — a channel the moment the page bound — ate a session before anyone asked for one, and died
 	 * with every connection churn the agent causes. The Connect button is the difference between a shell the
 	 * user opened and a shell that opened itself.
 	 */
-	private fun armTerminalMode(connection: SshConnection, target: WorkspaceTarget) {
+	private fun armTerminalMode(target: WorkspaceTarget) {
 		terminalMode = true
-		terminalConnection = connection
+		terminalTarget = target
 		applyTerminalInputAnchor()
 		// The title and the lede that used to stack above the page are retired here — the grid is the page.
 		// Until the first shell opens, the intro above the Connect button carries the address; once one is
 		// open, the toolbar's pinned label takes over and the intro hides.
 		headingView.isVisible = false
 		ledeView.isVisible = false
-		sshIntroTitle.text = "SSH · ${connection.name}"
-		sshIntroDest.text = connection.destination()
+		val connection = (target as? WorkspaceTarget.Connection)?.connection
+		sshIntroTitle.text = if (connection != null) "SSH · ${connection.name}" else "Shell · ${TargetCommands.label(target)}"
+		sshIntroDest.text = when (target) {
+			is WorkspaceTarget.Termux -> "a live bash on this phone"
+			is WorkspaceTarget.Distro -> "a live shell inside the ${target.name} guest"
+			is WorkspaceTarget.Connection -> target.connection.destination()
+		}
+		sshIntroHint.text =
+			if (connection != null) "Connect opens a shell on that machine."
+			else "Connect opens a live shell — commands, cd and history stick between them."
 		connLabel.text = TargetCommands.label(target)
 		outputScroll.isVisible = false
 		terminalHost.isVisible = false
@@ -657,7 +669,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 
 	/** Open one more shell on the workspace's connection: a screen, a session of its own, and a tab to call it. */
 	private fun openShell() {
-		val connection = terminalConnection ?: return
+		val target = terminalTarget ?: return
 		if (shells.size >= MAX_SHELLS) {
 			setStatus("$MAX_SHELLS shells is the cap — close one first.", ScreenUi.MUTED)
 			return
@@ -665,15 +677,29 @@ class ShellView(context: Context) : LinearLayout(context) {
 		val view = TerminalView(context)
 		val tab = ShellTab(nextShellNumber++, view)
 		tab.diagGrid = "${view.emulator.cols}×${view.emulator.rows}"
-		tab.session = terminalSessionFor(
-			context = context.applicationContext,
-			connection = connection,
-			onOutput = { bytes, offset, length ->
-				tab.diagRecv += length
-				tab.view.feed(bytes, offset, length)
-			},
-			onState = { state -> handleShellState(tab, state) },
-		)
+		val onOutput: (ByteArray, Int, Int) -> Unit = { bytes, offset, length ->
+			tab.diagRecv += length
+			tab.view.feed(bytes, offset, length)
+		}
+		val onState: (TerminalSession.State) -> Unit = { state -> handleShellState(tab, state) }
+		val connection = (target as? WorkspaceTarget.Connection)?.connection
+		tab.session = if (connection != null) {
+			terminalSessionFor(
+				context = context.applicationContext,
+				connection = connection,
+				onOutput = onOutput,
+				onState = onState,
+			)
+		} else {
+			// A Termux-backed workspace: the shell is a process on this phone that dials a loopback socket
+			// back, launched through the workspace's own Termux command channel (SocketShell).
+			socketShellSessionFor(
+				target = target,
+				launch = { commandsRef?.launchOnTermux(it) ?: false },
+				onOutput = onOutput,
+				onState = onState,
+			)
+		}
 		view.onResize = { cols, rows ->
 			tab.diagGrid = "${cols}×${rows}"
 			tab.session.resize(cols, rows)

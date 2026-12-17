@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 
 /**
@@ -38,6 +39,7 @@ class TermuxUiRunner(context: Context) {
 	private val appContext = context.applicationContext
 	private val mainHandler = Handler(Looper.getMainLooper())
 	private val busy = AtomicBoolean(false)
+	private val launchSeq = AtomicInteger(1)
 
 	/**
 	 * Created eagerly and registered so [TermuxResultReceiver] can find it — Termux answers one receiver for the whole
@@ -98,6 +100,21 @@ class TermuxUiRunner(context: Context) {
 		}, "cline-ui-termux").start()
 	}
 
+	/**
+	 * Start [script] in Termux and never wait for its answer: an interactive shell that dials a loopback
+	 * socket back ([SocketShell]) runs until the tab closes it — the opposite of everything [run] is for.
+	 * The one-at-a-time gate stays out of it, because nothing here is waiting on an answer, and Termux's
+	 * own gates (installed, permission, external apps) answer on the result PendingIntent where nobody
+	 * listens: a refusal surfaces the way it should — as the dial-in never arriving. Returns false only
+	 * when Termux cannot be asked at all.
+	 */
+	fun launch(script: String): Boolean {
+		if (!ready()) return false
+		val id = "shell-launch-" + launchSeq.getAndIncrement()
+		val request = JSONObject().put("command", script).put("timeoutMs", LAUNCH_TIMEOUT_MS).toString()
+		return runCatching { client.beginCommand(id, request) }.isSuccess
+	}
+
 	private fun parse(resultJson: String): Output = try {
 		val json = JSONObject(resultJson)
 		Output(
@@ -112,6 +129,10 @@ class TermuxUiRunner(context: Context) {
 
 	companion object {
 		const val DEFAULT_TIMEOUT_MS = 30_000L
+
+		/** A launch's answer never arrives — the shell outlives every watchdog — so this only bounds how
+		 *  long the pending id lingers before it is settled, invisibly, and forgotten. */
+		private const val LAUNCH_TIMEOUT_MS = 60_000L
 
 		/** Enough of a command's tail to diagnose a failure without filling the screen with a download log. */
 		private const val MAX_DETAIL_LINES = 12

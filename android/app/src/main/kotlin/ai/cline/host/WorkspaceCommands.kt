@@ -38,6 +38,7 @@ class WorkspaceCommands(private val context: Context) {
 	 */
 	private var termuxBusy = false
 	private val termuxQueue = ArrayDeque<() -> Unit>()
+	private val runnerLock = Any()
 
 	private companion object {
 		const val TAG = "ClineWorkspaceCmds"
@@ -50,8 +51,10 @@ class WorkspaceCommands(private val context: Context) {
 		}
 		termuxQueue.clear()
 		termuxBusy = false
-		termux?.dispose()
-		termux = null
+		synchronized(runnerLock) {
+			termux?.dispose()
+			termux = null
+		}
 		sshPool.shutdownNow()
 	}
 
@@ -98,6 +101,17 @@ class WorkspaceCommands(private val context: Context) {
 				"cmd=\"${script.take(160)}\"")
 			post { onDone(TermuxUiRunner.Output(result.stdout, text, result.exitCode, null)) }
 		}
+	}
+
+	/**
+	 * Start [script] on Termux without waiting for an answer — the interactive shell [SocketShell] dials
+	 * back runs until its tab closes, which is nothing like the commands [run] exists for, so it skips the
+	 * one-at-a-time queue entirely: nothing here blocks a later command, and nothing is listening for its
+	 * result. False only when Termux cannot be asked (disposed, not installed, no permission).
+	 */
+	fun launchOnTermux(script: String): Boolean {
+		if (disposed.get()) return false
+		return termuxRunner().launch(script)
 	}
 
 	/** Run [script] on the Termux-backed runner when it is free, or behind whatever is already in flight. */
@@ -160,8 +174,11 @@ class WorkspaceCommands(private val context: Context) {
 		}
 	}
 
-	private fun termuxRunner(): TermuxUiRunner =
+	// The runner is created lazily and now reached from workers too — the socket shell's opener launches
+	// through it off the main thread — so the lazy creation needs a lock, not just main-thread confinement.
+	private fun termuxRunner(): TermuxUiRunner = synchronized(runnerLock) {
 		termux ?: TermuxUiRunner(context).also { termux = it }
+	}
 
 	private fun submit(work: () -> Unit) {
 		try {
