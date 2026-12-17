@@ -55,6 +55,12 @@ class SocketShellTest {
 		// bash writes its prompt, and off a tty readline's echo, to stderr.
 		assertTrue(script, script.contains("exec bash -i <&3 >&3 2>&3 3>&-"))
 		assertTrue("the raw shell must keep its stderr", !script.contains("bash -i 2>"))
+		// The tip prints only on the fallback: after the probe's `fi`, before the raw shell, and it
+		// names the package and the install command.
+		assertTrue(script, script.contains("fi; printf '%s\\n' '[cline] no \"script\" on the phone"))
+		assertTrue(script, script.contains("pkg install util-linux"))
+		assertTrue(script.indexOf("fi;") < script.indexOf("[cline]"))
+		assertTrue(script.indexOf("[cline]") < script.indexOf("exec bash -i <&3"))
 		// The order is the contract: the connection exists before the token rides it, and both before the shell.
 		assertTrue(script.indexOf("/dev/tcp") < script.indexOf("printf"))
 		assertTrue(script.indexOf("printf") < script.indexOf("exec bash -i"))
@@ -68,9 +74,15 @@ class SocketShellTest {
 		assertTrue(script, script.contains("printf '%s\\n' '$token' >&3"))
 		assertTrue(script, script.contains("proot-distro login 'debian' -- sh -c 'if command -v script"))
 		// The guest's script: the pty upgrade — sized from the grid, sh fallback for a bash-less image —
-		// and behind it the raw interactive shell.
+		// then the tip, then the raw interactive shell behind it. The guest is quoted twice (the tip
+		// inside it, then the whole script for `sh -c`), so the tip's own quotes arrive as the
+		// `'\''` dance — assert the stable parts, not the nesting.
 		assertTrue(script, script.contains("stty rows 24 cols 45 2>/dev/null; exec bash -i; exec sh -i"))
-		assertTrue(script, script.contains("fi; exec bash -i; exec sh -i'"))
+		assertTrue(script, script.contains("[cline] no usable \"script\" in this image"))
+		assertTrue(script, script.contains("apk add util-linux"))
+		assertTrue(script, script.contains("fi; printf"))
+		assertTrue(script, script.contains("; exec bash -i; exec sh -i'"))
+		assertTrue(script.indexOf("fi; printf") < script.lastIndexOf("exec bash -i; exec sh -i"))
 		// The socket is under the standard streams before proot-distro is exec'd, and fd 3 closes behind it.
 		assertTrue(script.indexOf("exec 0<&3 1>&3 2>&3 3>&-") < script.indexOf("proot-distro login"))
 	}

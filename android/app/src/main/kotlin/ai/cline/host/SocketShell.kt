@@ -33,11 +33,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * execs the shell inside `script -qfc`. On a pty the kernel's line discipline echoes, readline gets
  * a terminal to build its key map from, and the prompt — which bash writes to *stderr*, the POSIX
  * habit that is invisible where both streams meet a tty — comes back through the pty like everything
- * else. Where there is no `script` (Termux's base install), the raw line-based shell follows in the
- * same script: prompts, history, `cd`, exports, pipelines all live, and the ONLCR the missing tty
- * would have provided is restored locally on the read path, so a bare `\n` still lands at column
- * zero instead of staircasing every line that follows it. Full-screen programs remain the SSH
- * page's on a far side without `script`. [TerminalHandle]'s resize probe stays a no-op: in pty mode
+ * else. Where there is no `script` (Termux's base install, or an image whose copy is busybox's),
+ * the raw line-based shell follows in the same script — preceded by a one-line tip naming the
+ * install command, because the failed probe is the only place that knows the tip is owed: prompts,
+ * history, `cd`, exports, pipelines all live, and the ONLCR the missing tty would have provided is
+ * restored locally on the read path, so a bare `\n` still lands at column zero instead of
+ * staircasing every line that follows it. Full-screen programs remain the SSH page's on a far side
+ * without `script`. [TerminalHandle]'s resize probe stays a no-op: in pty mode
  * the far side keeps the size baked at launch — no channel carries a later window change, and the
  * keyboard's height changes do not touch the width output wraps on — and in raw mode there is no
  * window to change at all.
@@ -62,6 +64,19 @@ object SocketShell {
 	private const val TOKEN_BYTES = 16
 	private const val HANDSHAKE_MAX_BYTES = 256
 	private const val READ_CHUNK_BYTES = 16 * 1024
+
+	/**
+	 * The one-line tip the raw fallback prints before it starts when the pty probe failed: the probe
+	 * is the only place that knows `script` is missing, and the tip is the only way the user hears
+	 * about it. Naming the install command is the whole job — the probe re-runs on every open, so
+	 * the far side upgrades itself to a real pty the next time the tab is opened.
+	 */
+	private const val TERMUX_NO_SCRIPT_TIP =
+		"[cline] no \"script\" on the phone - this shell is line-only (no top/vim). " +
+			"Install util-linux (pkg install util-linux) and reopen this tab."
+	private const val DISTRO_NO_SCRIPT_TIP =
+		"[cline] no usable \"script\" in this image - this shell is line-only (no top/vim). " +
+			"Install util-linux (alpine: apk add util-linux) and reopen this tab."
 
 	/**
 	 * Bind a listener, launch the shell that dials it back, and answer with the handle the session drives —
@@ -160,6 +175,11 @@ object SocketShell {
 	 * without a tty, readline's echo of typed characters — to stderr, the POSIX habit that is invisible
 	 * on a real terminal where both streams meet. Suppressing it there hides exactly the feedback a
 	 * line-based shell lives on.
+	 *
+	 * A far side that fails the probe also prints one line before the raw shell starts: the tip
+	 * naming the package that carries `script` and its install command. That failure is the only
+	 * place that knows the tip is owed, and the probe re-runs on every open — the install is the
+	 * user's only step.
 	 */
 	internal fun dialScript(target: WorkspaceTarget, port: Int, token: String, cols: Int, rows: Int): String {
 		val connectBack =
@@ -171,20 +191,24 @@ object SocketShell {
 		return when (target) {
 			is WorkspaceTarget.Termux ->
 				// The command channel's own stdio is not the connection, so the redirections ride the
-				// exec'd script — the upgrade and the raw shell alike.
+				// exec'd script — the upgrade and the raw shell alike. The tip rides fd 3 like the
+				// token does: the connection is open, and fd 3 has not been handed over yet.
 				connectBack +
 					ptyUpgrade("exec bash -i", width, height, " <&3 >&3 2>&3 3>&-") +
+					"printf '%s\\n' ${TermuxRunCommandClient.shq(TERMUX_NO_SCRIPT_TIP)} >&3; " +
 					"exec bash -i <&3 >&3 2>&3 3>&-"
 			is WorkspaceTarget.Distro -> {
 				// The guest's shell is forced interactive and falls back to the image's sh when it has
 				// no bash; `;` rather than `||` because a successful exec is already gone and a failed
 				// one leaves this shell here to try the next. `-- sh -c` is the same invocation shape
-				// the one-shot commands already use.
+				// the one-shot commands already use. Inside the guest the socket is already under
+				// stdout, so the tip prints plainly — there is no fd 3 to ride.
 				val guestShell = "exec bash -i; exec sh -i"
+				val tip = "printf '%s\\n' ${TermuxRunCommandClient.shq(DISTRO_NO_SCRIPT_TIP)}; "
 				connectBack +
 					"exec 0<&3 1>&3 2>&3 3>&-; " +
 					"exec proot-distro login ${TermuxRunCommandClient.shq(target.name)} -- sh -c " +
-					TermuxRunCommandClient.shq(ptyUpgrade(guestShell, width, height, "") + guestShell)
+					TermuxRunCommandClient.shq(ptyUpgrade(guestShell, width, height, "") + tip + guestShell)
 			}
 			is WorkspaceTarget.Connection ->
 				error("an SSH workspace carries its own pty — it never dials a socket shell")
