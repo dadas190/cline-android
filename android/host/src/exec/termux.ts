@@ -193,7 +193,7 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 					`Output is being appended to ${outcome.logPath}.`,
 					// The waiter writes the code when the job ends; say where it will be, because with no registry or
 					// RPCs this text is the whole interface for finding out how a job finished.
-					`When the job ends, the log's last line reads EXITED=<code> at <epoch> — that is its exit code (absent only if the task itself was killed).`,
+					`When the job ends, the log's last line reads EXITED=<code> at <epoch> — that is its exit code. If the task itself is killed the log reads KILLED=<signal> instead, and only a kill the shell cannot trap leaves neither.`,
 					`To check on it later: kill -0 ${pid} && echo running || echo exited; tail -n 100 ${shq(outcome.logPath)}`,
 					// Measured on device: killing the recorded pid on a distro workspace kills the proot and leaves the
 					// job inside it running, reparented to init — so say that rather than let a "stopped" server keep
@@ -208,8 +208,13 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 		}
 		if (outcome.state === "exited") {
 			// The waiter appends the code to the log, so an ended job's tail usually carries it. A task killed
-			// outright (Termux teardown) leaves no line — report that as such rather than paper over it.
-			const recorded = /^EXITED=(\d+) at \d+$/mu.exec(outcome.output ?? "")?.[1];
+			// by a signal the shell can trap writes KILLED=<signal> first; a kill that cannot be trapped (or a
+			// waiter that never ran) leaves no line — report that as such rather than paper over it.
+			const log = outcome.output ?? "";
+			const recorded = /^EXITED=(\d+) at \d+$/mu.exec(log)?.[1];
+			// `exited` means the probe found the job's pid dead, so a KILLED line here says both died — the job
+			// did not outlive the task that carried it; it just has no recorded code.
+			const killed = /^KILLED=(\w+) at \d+$/mu.exec(log)?.[1];
 			return {
 				...base,
 				exitCode: 0,
@@ -217,7 +222,9 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 					`Started in the background as pid ${pid}, then exited before this call finished checking (~5 s).`,
 					recorded !== undefined
 						? `It ended with exit code ${recorded}.`
-						: "Its exit code was not recorded — the task itself may have been killed; read the output below.",
+						: killed !== undefined
+							? `The task itself was killed (${killed}) before it could record an exit code — the job did not outlive it.`
+							: "Its exit code was not recorded — the task itself was killed in a way the shell could not trap; read the output below.",
 					`Output: ${outcome.logPath}`,
 					"",
 					outcome.output?.trim() ? outcome.output.trim() : "(it wrote nothing to that log)",

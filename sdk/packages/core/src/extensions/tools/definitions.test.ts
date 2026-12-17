@@ -1439,6 +1439,52 @@ describe("default run_commands tool", () => {
 		}
 	});
 
+	it("keeps the output a timeout error carries, instead of an empty result", async () => {
+		const executor = vi.fn(async () => {
+			throw new TimeoutError(
+				"Command timed out after 5000ms",
+				5000,
+				"PRE_TIMEOUT_LINE",
+			);
+		});
+
+		const result = await createShellTool(executor, {
+			bashTimeoutMs: 5000,
+		}).execute({ commands: ["echo hi"] } as never, {
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			iteration: 1,
+		});
+
+		expect(result[0]).toMatchObject({
+			success: false,
+			result: "PRE_TIMEOUT_LINE",
+			error: "Command timed out after 5000ms",
+		});
+	});
+
+	it("lets an executor that reports its own timeout just past the budget win the race", async () => {
+		// The host path enforces the budget itself and answers a killed command with what it captured
+		// (Android's channel client waits READ_GRACE_MS over the command's timeout); the race here must not
+		// settle milliseconds before that answer can arrive and throw the output away.
+		const executor = vi.fn(
+			() =>
+				new Promise<string>((resolve) =>
+					setTimeout(() => resolve("LATE ANSWER"), 120),
+				),
+		);
+
+		const result = await createShellTool(executor, {
+			bashTimeoutMs: 30,
+		}).execute({ commands: ["sleep 1"] } as never, {
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			iteration: 1,
+		});
+
+		expect(result[0]).toMatchObject({ success: true, result: "LATE ANSWER" });
+	});
+
 	it("emits timeout telemetry for executor TimeoutError only", async () => {
 		const telemetry = createTelemetryStub();
 		const executorTimeout = vi.fn(async () => {

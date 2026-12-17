@@ -190,13 +190,17 @@ while the job runs.
 Semantics that follow, all now stated in the tool's messages:
 
 - Signal deaths record as `128+N` (the shell's own convention, inherited unchanged).
-- A task killed outright (Termux teardown) takes the waiter before the line is written — the absence of an `EXITED=` line
-  is a fact to report, not a gap to paper over.
+- A task killed by a signal the shell can trap (TERM/INT/HUP — what a forced stop usually delivers) writes
+  `KILLED=<signal> at <epoch>` through a trap before it goes, because the waiter's death does not kill the backgrounded
+  job and a bare absence cannot say whether the job is still running; only a kill that cannot be trapped (SIGKILL)
+  leaves no line at all — a fact to report, not a gap to paper over.
 - The probe's "exited" answer tails the log, so the code reaches the model through the path that already exists; nothing
   new crosses the bridge.
 - `minishell.ts` runs the launcher end to end (`&` job table, `$!`, `$?`, `wait`, `date +%s`, `sh -c`, `exit <expr>`,
-  `{ … }` groups with a trailing redirect), so the script a device gets is the script the tests get. Device re-verification
-  still owed: the `EXITED=` line on a real job, `kill <pid>` still reaching proot, and the launch task staying foreground.
+  `{ … }` groups with a trailing redirect, a recorded no-op for `trap`), so the script a device gets is the script the
+  tests get. Verified on device with build 17-dec-26-88 (report v3): a job exiting 42 logged `EXITED=42 at <epoch>`
+  after its own markers, and a job backgrounded inside a compound command outlived the call boundary. Still owed:
+  `kill <pid>` reaching the job inside a distro, and the launch task staying foreground for jobs longer than a minute.
 
 What the waiter still does **not** give is everything a registry would: listing jobs (the `~/.cline/jobs` directory and
 its `<id>.pid`/`<id>.log` pairs *are* the listing — the launch message now points at it), stopping through an API, and

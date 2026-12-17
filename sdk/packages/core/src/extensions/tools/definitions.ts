@@ -33,6 +33,7 @@ import {
 	normalizeRunCommandsInput,
 	TimeoutError,
 	withTimeout,
+	withTimeoutGrace,
 } from "./helpers";
 import {
 	type ApplyPatchInput,
@@ -177,6 +178,21 @@ function coalesceAdjacentStringHeredocs(
 	return coalesced;
 }
 
+/**
+ * Extra window a host executor gets to report its own timeout outcome before this layer invents one.
+ *
+ * The host execution path enforces the command's budget itself and answers a killed command with what it
+ * captured — on Android the channel daemon's `timeout` wrapper, whose answer arrives moments after the
+ * budget (the channel client's own 15 s `READ_GRACE_MS` is for a *dead* daemon, where there is nothing to
+ * salvage and this layer firing first costs nothing). A race settled at exactly the budget loses that
+ * answer by milliseconds and reports a timeout with no output, which is how a command that echoed progress
+ * for 30 s came back empty. The desktop spawn executor rejects at the budget with its snapshot, but its
+ * tree kill can take up to 5 s on Windows (the `taskkill` watchdog), so the grace must clear that too —
+ * otherwise this layer wins the race there and throws the snapshot away. Ten seconds covers both with
+ * room to spare; an executor that never answers at all is still cut off 10 s past its budget.
+ */
+const RUN_COMMAND_TIMEOUT_GRACE_MS = 10_000;
+
 async function executeShellCommands(
 	commands: Array<string | StructuredCommandInput>,
 	options: {
@@ -213,9 +229,10 @@ async function executeShellCommands(
 						}
 					: context;
 				try {
-					const output = await withTimeout(
+					const output = await withTimeoutGrace(
 						executor(command, cwd, commandContext),
 						timeoutMs,
+						RUN_COMMAND_TIMEOUT_GRACE_MS,
 						`Command timed out after ${timeoutMs}ms`,
 					);
 					return {
@@ -231,6 +248,17 @@ async function executeShellCommands(
 							commandCount: commands.length,
 							durationMs: Date.now() - startedAt,
 						});
+						// A timeout the executor reported itself carries what the command produced before the
+						// budget ran out. Keep it: the error message alone left the model no way to tell how
+						// far a killed command got.
+						if (typeof error.output === "string") {
+							return {
+								query,
+								result: error.output,
+								error: error.message,
+								success: false,
+							};
+						}
 					}
 					if (
 						error instanceof CommandExitError ||

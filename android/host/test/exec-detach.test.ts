@@ -117,7 +117,7 @@ describe("detachedJobBody", () => {
 		expect(detachedJobBody("nohup npm install")).toBe("npm install");
 	});
 
-	test("removes a trailing pid grab too — the launcher writes its own pid file", () => {
+	test("removes a trailing pid grab too — the launcher records the job's pid and waits it out", () => {
 		// The shape people reach for when they want the pid, and the one that died silently on device: with the `&`
 		// left in, the job backgrounds the work, echoes a pid and exits at once — the job's log is never even created.
 		expect(detachedJobBody("nohup apt-get install -y build-essential > /tmp/apt.log 2>&1 & echo $!")).toBe(
@@ -176,6 +176,14 @@ describe("detachedLauncherScript", () => {
 		// The code comes out of `wait` — a process cannot write down its own exit status, its parent can read it.
 		expect(script.indexOf(`wait "$jobpid"; rc=$?;`)).toBeLessThan(script.indexOf("EXITED=%s at %s"));
 		expect(script).toContain(`exit "$rc";`);
+		// The trapped-signal handlers sit between the pid write and the wait: a task killed by TERM/INT/HUP
+		// writes KILLED=<signal> before it goes, so "no EXITED line" never has to mean "unknown what happened".
+		expect(script).toContain(`KILLED=TERM at %s`);
+		expect(script).toContain(`KILLED=INT at %s`);
+		expect(script).toContain(`KILLED=HUP at %s`);
+		const trapIndex = script.indexOf("KILLED=TERM");
+		expect(script.indexOf(`printf %s "$jobpid" >`)).toBeLessThan(trapIndex);
+		expect(trapIndex).toBeLessThan(script.indexOf(`wait "$jobpid"`));
 		expect(script).toMatch(/>>'\/tmp\/jobs\/[a-z0-9]+\.log' 2>&1 < \/dev\/null$/u);
 	});
 
@@ -264,8 +272,9 @@ describe("a backgrounded run_commands call", () => {
 		expect(result.stdout).toContain("kill -0 4242");
 		expect(result.stdout).toContain("and its children");
 		// The completion signal and orphan discovery are part of that interface too: where the exit code will
-		// appear, and the directory that lists every job this app has launched.
+		// appear, what a killed task leaves instead, and the directory that lists every job this app has launched.
 		expect(result.stdout).toContain("EXITED=");
+		expect(result.stdout).toContain("KILLED=");
 		expect(result.stdout).toContain("~/.cline/jobs");
 		// The launcher's answer was withheld and the call still returned: that is the whole point of the shape.
 		expect(sent.filter((request) => isLauncher(request.command))).toHaveLength(1);
@@ -302,8 +311,20 @@ describe("a backgrounded run_commands call", () => {
 		expect(result.stdout).toContain("sh: npm: not found");
 	});
 
+	test("says what a KILLED line means: the task died by signal, the job with it, no code recorded", async () => {
+		// A trapped TERM/INT/HUP writes KILLED before the waiter goes. `exited` means the probe found the job's
+		// pid dead too — both died, and the difference from a bare absence is that the signal is known.
+		const { channel } = scriptedBridge("CLINE_DETACH exited 12\nKILLED=TERM at 1700000000\n");
+		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+
+		const result = await backend.exec({ command: "nohup npm run dev" });
+
+		expect(result.stdout).toContain("killed (TERM)");
+		expect(result.stdout).not.toContain("was not recorded");
+	});
+
 	test("says the code was not recorded when the log has no EXITED line", async () => {
-		// A task killed outright (Termux teardown) takes the waiter with it before the line is written — absence is
+		// A kill the shell cannot trap (SIGKILL) — or a waiter that never ran — leaves no line at all; absence is
 		// a fact to report, not a gap to paper over.
 		const { channel } = scriptedBridge("CLINE_DETACH exited 12\n");
 		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });

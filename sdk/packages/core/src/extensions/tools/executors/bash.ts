@@ -834,13 +834,24 @@ function spawnAndCollect(
 			void killProcessTree().finally(() => settle(() => reject(error)));
 		};
 
-		timeout = setTimeout(
-			() =>
-				killAndReject(
-					new TimeoutError(`Command timed out after ${timeoutMs}ms`, timeoutMs),
+		timeout = setTimeout(() => {
+			// Snapshot before the kill: what the command produced within its budget is the whole diagnostic
+			// value of a timeout, and these collectors are the only copy of it. The tool result keeps this
+			// output (see the run_commands wrapper), so a command that ran out of budget after echoing
+			// progress no longer comes back empty.
+			const out = stdout.current();
+			const err = stderr.current();
+			const partial = combineOutput
+				? out.text + (err.text ? `\n[stderr]\n${err.text}` : "")
+				: out.text;
+			killAndReject(
+				new TimeoutError(
+					`Command timed out after ${timeoutMs}ms`,
+					timeoutMs,
+					partial || undefined,
 				),
-			timeoutMs,
-		);
+			);
+		}, timeoutMs);
 
 		if (context.signal) {
 			context.signal.addEventListener("abort", abortHandler, { once: true });

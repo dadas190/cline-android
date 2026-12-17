@@ -38,11 +38,18 @@ export function getEditorSizeError(input: EditFileInput): string | null {
  */
 export class TimeoutError extends Error {
 	readonly timeoutMs: number;
+	/**
+	 * What the command produced before the budget ran out, when the executor captured any. A timeout that
+	 * carries output is reported *with* that output (the run_commands tool keeps it); one without it — a
+	 * host that enforces the budget elsewhere and has nothing buffered — stays empty, as before.
+	 */
+	readonly output?: string;
 
-	constructor(message: string, timeoutMs: number) {
+	constructor(message: string, timeoutMs: number, output?: string) {
 		super(message);
 		this.name = "TimeoutError";
 		this.timeoutMs = timeoutMs;
+		this.output = output;
 	}
 }
 
@@ -55,6 +62,31 @@ export function withTimeout<T>(
 		promise,
 		new Promise<never>((_, reject) => {
 			setTimeout(() => reject(new TimeoutError(message, ms)), ms);
+		}),
+	]);
+}
+
+/**
+ * `withTimeout` for a promise that enforces its own budget and reports the timeout itself — the host
+ * executors answer a killed command with what it captured, and that answer can land moments after the
+ * budget (Android's channel daemon is killed by its `timeout` wrapper and responds immediately after).
+ * The race waits `graceMs` past the budget before rejecting, and the TimeoutError it invents carries the
+ * **budget**, not the window: telemetry reads that field as the configured timeout, which is what the
+ * caller set — the grace is this layer's patience, not part of the command's budget.
+ */
+export function withTimeoutGrace<T>(
+	promise: Promise<T>,
+	budgetMs: number,
+	graceMs: number,
+	message: string,
+): Promise<T> {
+	return Promise.race([
+		promise,
+		new Promise<never>((_, reject) => {
+			setTimeout(
+				() => reject(new TimeoutError(message, budgetMs)),
+				budgetMs + graceMs,
+			);
 		}),
 	]);
 }

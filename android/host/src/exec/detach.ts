@@ -195,9 +195,9 @@ export function unsupportedBackgroundingNote(command: string): string | null {
  * redirections stay exactly where they wrote them — someone who typed `>/dev/null 2>&1` meant it.
  *
  * A trailing pid grab goes too: `nohup apt-get install -y build-essential > log 2>&1 & echo $!` is the shape people
- * reach for when they want the pid, but under this recipe the launcher writes its own pid file before it becomes the
- * job — and a body that still backgrounds the work and echoes a pid exits at once, which is the death this whole path
- * exists to prevent (measured: the job's log was never even created). Anything else after the `&` is real work, so it
+ * reach for when they want the pid, but under this recipe the launcher records the job's pid in the pid file and waits
+ * it out — and a body that still backgrounds the work and echoes a pid exits at once, which is the death this whole
+ * path exists to prevent (measured: the job's log was never even created). Anything else after the `&` is real work, so it
  * stays and the job's own answer speaks to what happened.
  */
 export function detachedJobBody(command: string): string {
@@ -237,8 +237,10 @@ function isPidGrab(tail: string): boolean {
  * was: Termux has something foreground while the job runs, either way.
  *
  * When the job ends the waiter appends `EXITED=<code> at <epoch>` to the log: the whole of the completion signal this
- * platform has without a registry. Signal deaths read as 128+N; a task killed outright (Termux teardown) leaves no
- * line, and the tool's messages say so rather than pretend.
+ * platform has without a registry. Signal deaths read as 128+N. A task killed by a signal the shell can trap — what a
+ * forced stop usually delivers — writes `KILLED=<signal> at <epoch>` first and exits 128+N, because the waiter's death
+ * does not kill the backgrounded job and the log must not read as if it did; only a kill that cannot be trapped
+ * (SIGKILL) leaves no line at all, and the tool's messages say so rather than pretend.
  *
  * All three fds leave the pipe. Inheriting stdout or stderr is what keeps AppShell's gobblers from ever reaching EOF,
  * and a stdin inherited from a Binder pipe would hand the job SIGPIPE the moment it read.
@@ -259,6 +261,13 @@ export function detachedLauncherScript(jobBody: string, paths: DetachedPaths): s
 		`sh -c ${shq(jobBody)} & jobpid=$!;`,
 		// The pid file is written the moment the pid is known, before anything can end the job.
 		`printf %s "$jobpid" > ${shq(paths.pidPath)} || exit 1;`,
+		// A task killed by a signal the shell can trap says so before it goes. The waiter's death does not
+		// kill the job — it was backgrounded — so a bare absence of the EXITED line cannot tell the model
+		// whether the job is still running or died with its waiter; KILLED=<signal> says which happened.
+		// Only a kill that cannot be trapped (SIGKILL) leaves the log without an answer.
+		`trap 'printf "KILLED=TERM at %s\\n" "$(date +%s)"; exit 143' TERM;`,
+		`trap 'printf "KILLED=INT at %s\\n" "$(date +%s)"; exit 130' INT;`,
+		`trap 'printf "KILLED=HUP at %s\\n" "$(date +%s)"; exit 129' HUP;`,
 		`wait "$jobpid"; rc=$?;`,
 		`printf 'EXITED=%s at %s\\n' "$rc" "$(date +%s)";`,
 		`exit "$rc";`,

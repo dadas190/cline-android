@@ -82,14 +82,33 @@ This file is the secret sauce for working effectively in this codebase. It captu
   backgrounds the job instead — `sh -c '<body>' & jobpid=$!` — writes *the job's* pid to the pid file (the child execs
   through `proot-distro login` to proot, so `$!` lands on the same process the exec chain used to record, and one `kill`
   on the recorded pid still reaches what the user meant), then `wait`s and appends `EXITED=<code> at <epoch>` to the log
-  before exiting with the job's status. Signal deaths read 128+N; a task killed outright (Termux teardown) leaves no
-  line, and the tool's messages report the absence rather than paper over it. The waiter is also what keeps Termux
+  before exiting with the job's status. Signal deaths read 128+N; a task killed by TERM/INT/HUP writes
+  `KILLED=<signal> at <epoch>` first through a trap — the waiter's death does not kill the backgrounded job, and a bare
+  absence cannot say whether the job is still running — so only an untrappable kill (SIGKILL) leaves no line, and the
+  tool's messages report the absence rather than paper over it. The waiter is also what keeps Termux
   foreground during the job, exactly as the exec'd task did. `android/host/test/support/minishell.ts` now runs the
   launcher end to end — `&` job table, `$!`, `$?`, `wait`, `date +%s`, `sh -c`, `exit <expr>`, `{ … }` groups with a
   trailing redirect; its `&` splitter skips `&&` and the `&` of `2>&1`/`<&3`, so the dial-in and transfer scripts are
   untouched — meaning the script a device gets is the script the tests get (`exec-detach.test.ts` runs the real launcher
-  through `FakeTarget`). Device re-verification still owed: the `EXITED=` line on a real job, `kill <pid>` still reaching
-  proot, and the launch task staying foreground.
+  through `FakeTarget`). Verified on device with build 17-dec-26-88 (report v3): a job exiting 42 logged
+  `EXITED=42 at <epoch>` after its markers, and embedded background launches outlived the call boundary. Still owed:
+  `kill <pid>` reaching the job inside a distro, and the launch task staying foreground for long jobs.
+
+- **A timed-out `run_commands` used to discard its own captured output — three timeout layers, one bad race.** The
+  command budget is enforced in three places at once: the SDK spawn executor's own timer (desktop), the channel
+  daemon's `timeout <sec>` wrapper per request (Android), and a `withTimeout` race in `definitions.ts` wrapped around
+  whatever executor the host supplies. The race was settled at exactly the budget, so on Android it lost the daemon's
+  kill-answer — which carries the captured stdout/stderr and arrives milliseconds later, within the channel client's
+  15 s `READ_GRACE_MS` — by milliseconds, and `TimeoutError` had nowhere to put output, so the tool returned
+  "Command timed out after 30000ms" with an empty result even when the command had echoed progress for 30 s. Desktop
+  lost its collectors the same way (the race beat the executor's own rejection by the kill's duration). Fixed by giving
+  the race a 10 s grace (`RUN_COMMAND_TIMEOUT_GRACE_MS` — it must clear both the daemon's kill-answer, which arrives at
+  budget+ms, and the desktop's Windows tree-kill watchdog at 5 s, so the executor's own rejection — the one carrying
+  output — always wins), adding `TimeoutError.output`, and keeping that output in the tool result. When an agent claims the 30 s cap is
+  "stated nowhere in the description": `c7c03bedb` (in builds ≤88) made
+  `buildRunCommandsDescription` name the configured timeout and the detached-launch escape hatch — but description text
+  is fixed in the agent's context at session start, so a session opened against an older build reports the old text;
+  verify against the bundle, not from inside a session.
 
 - **`RUN_COMMAND` has no timeout extra, cannot stream, and `background=true` does not detach** — it only selects the headless
   `AppShell` runner (`RunCommandService.java:107-109`). The 45 s ceiling is entirely ours (`DEFAULT_TIMEOUT_MS` 30 s +

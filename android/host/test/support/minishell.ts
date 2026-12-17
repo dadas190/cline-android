@@ -37,6 +37,8 @@ interface Ctx {
 	jobs: Map<number, number>;
 	/** Next synthetic pid to hand out. */
 	nextPid: number;
+	/** Signal → handler text from a `trap` the launcher registered. The fake never delivers signals; recording is the point. */
+	traps: Map<string, string>;
 }
 
 export class FakeTarget {
@@ -96,6 +98,7 @@ export class FakeTarget {
 			// Per run: a job backgrounded in one script is not a child of the next script's shell.
 			jobs: new Map(),
 			nextPid: 4242,
+			traps: new Map(),
 		};
 		try {
 			const result = runScript(command, ctx);
@@ -1157,6 +1160,18 @@ function runCommand(text: string, stdin: Uint8Array, ctx: Ctx): RunOutput {
 				fail(`unsupported date invocation ${text}`);
 			}
 			return out(toBytes("1700000000\n"));
+		}
+		case "trap": {
+			// The launcher registers KILLED handlers so a task killed by a signal the shell can trap writes one
+			// to the log before it goes. The fake never delivers signals, so recording is as far as this goes:
+			// what matters is that the statement parses and runs before `wait` without disturbing completion.
+			if (args.length < 2) {
+				fail(`unsupported trap invocation ${text}`);
+			}
+			for (const signal of args.slice(1)) {
+				ctx.traps.set(signal, args[0] ?? "");
+			}
+			return { stdout: EMPTY, stderr: "", exitCode: 0 };
 		}
 		case "wait": {
 			// The status of a backgrounded job, which the fake already ran to completion when it was started.

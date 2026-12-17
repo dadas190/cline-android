@@ -770,6 +770,24 @@ describe("createShellExecutor", () => {
 		);
 	});
 
+	it("carries the output collected before the timeout on the error", async () => {
+		// The collectors are the only copy of what a killed command produced; the tool result keeps this
+		// output, so an agent can see how far the command got instead of an empty failure.
+		const shell = createShellExecutor({ timeoutMs: 400 });
+		const command = {
+			command: process.execPath,
+			args: [
+				"-e",
+				"process.stdout.write('PRE_TIMEOUT_LINE'); setInterval(() => {}, 1_000)",
+			],
+		};
+		await expect(shell(command, process.cwd(), ctx)).rejects.toMatchObject({
+			name: "TimeoutError",
+			timeoutMs: 400,
+			output: expect.stringContaining("PRE_TIMEOUT_LINE"),
+		});
+	});
+
 	it("middle-truncates output exceeding maxOutputBytes, keeping head and tail", async () => {
 		const shell = createShellExecutor({ maxOutputBytes: 20 });
 		const output = await shell(
