@@ -680,6 +680,31 @@ describe("run_commands tool description", () => {
 		const definition = { ...tool };
 		expect(definition.description).toContain("Commands run through cmd.exe");
 	});
+
+	it("names the per-command timeout and how to outlive it", () => {
+		const description = buildRunCommandsDescription("/bin/bash", false);
+		expect(description).toContain("Each command times out after 30 seconds");
+		expect(description).toContain("launch them in the background or detached");
+		expect(description).toContain("a trailing &, or a leading nohup / setsid");
+		expect(description).toContain("tmp file you can read from later");
+	});
+
+	it("names the timeout the host configured, not the default", () => {
+		expect(buildRunCommandsDescription("/bin/bash", false, 5000)).toContain(
+			"times out after 5 seconds",
+		);
+		expect(buildRunCommandsDescription("/bin/bash", false, 90000)).toContain(
+			"times out after 90 seconds",
+		);
+		expect(buildRunCommandsDescription("/bin/bash", false, 3600000)).toContain(
+			"times out after 60 minutes",
+		);
+		const tool = createShellTool(async () => "ok", {
+			shell: "/bin/bash",
+			bashTimeoutMs: 5000,
+		});
+		expect(tool.description).toContain("times out after 5 seconds");
+	});
 });
 
 describe("default run_commands tool", () => {

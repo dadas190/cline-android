@@ -434,15 +434,35 @@ const POWERSHELL_QUOTING_INSTRUCTIONS =
 	"Use cmdlets such as Remove-Item -LiteralPath instead of cmd /c; cmd re-parses the quotes, and a mis-quoted path can become extra targets such as the drive root. " +
 	"Before a recursive or forced delete, confirm the exact target, for example with -WhatIf. ";
 
+/** Per-command timeout when the host configures none (`bashTimeoutMs`). */
+const DEFAULT_BASH_TIMEOUT_MS = 30000;
+
+/**
+ * The per-command timeout as a phrase for the tool description: "30 seconds",
+ * "90 seconds", "60 minutes". Whole minutes at or above a minute read better
+ * than "3600 seconds".
+ */
+function formatCommandTimeout(timeoutMs: number): string {
+	const totalSeconds = Math.max(1, Math.round(timeoutMs / 1000));
+	if (totalSeconds >= 60 && totalSeconds % 60 === 0) {
+		const minutes = totalSeconds / 60;
+		return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+	}
+	return `${totalSeconds} second${totalSeconds === 1 ? "" : "s"}`;
+}
+
 /**
  * Build the run_commands tool description for the shell that will actually
  * execute the commands. Derive the edition and wrapper guidance from the
  * same executable, without probing a version or adding volatile prompt text.
- * isWindows describes the host, not the shell's edition.
+ * isWindows describes the host, not the shell's edition. timeoutMs is the
+ * per-command budget commands run under, named in the description so an agent
+ * detaches a job it expects to outlive the budget instead of hitting the wall.
  */
 export function buildRunCommandsDescription(
 	shell: string,
 	isWindows: boolean,
+	timeoutMs = DEFAULT_BASH_TIMEOUT_MS,
 ): string {
 	const shellKind = getShellKind(shell);
 	if (shellKind === "powershell" || shellKind === "cmd") {
@@ -487,7 +507,7 @@ export function buildRunCommandsDescription(
 		environmentNote +
 		"Commands should be properly shell-escaped and targeted to avoid error or timeout. Include multiple commands in the same call when they are independent complete shell commands and safe to run concurrently; multiline scripts and heredocs must be a single command string. When independent reads, searches, or edits are also needed, call those tools in the same response. " +
 		`Output beyond ~${Math.round(MAX_COMMAND_OUTPUT_CHARS / 1000)}k characters is middle-truncated (start and end preserved); pipe through grep/head/tail when you need specific sections of large output. ` +
-		"For long-running commands, run them in background and redirect output to a tmp file that you can read from later."
+		`Each command times out after ${formatCommandTimeout(timeoutMs)}. For commands you expect to take longer, launch them in the background or detached (e.g. a trailing &, or a leading nohup / setsid) and redirect output to a tmp file you can read from later.`
 	);
 }
 
@@ -512,7 +532,7 @@ export function createShellTool(
 		shell?: string | (() => string);
 	} = {},
 ): AgentTool<unknown, ToolOperationResult[]> {
-	const timeoutMs = config.bashTimeoutMs ?? 30000;
+	const timeoutMs = config.bashTimeoutMs ?? DEFAULT_BASH_TIMEOUT_MS;
 	const timeoutSource =
 		config.bashTimeoutMs === undefined
 			? "default_setting"
@@ -524,7 +544,8 @@ export function createShellTool(
 		typeof configShell === "function"
 			? configShell
 			: () => configShell ?? getDefaultShell(process.platform);
-	const describe = () => buildRunCommandsDescription(resolveShell(), isWindows);
+	const describe = () =>
+		buildRunCommandsDescription(resolveShell(), isWindows, timeoutMs);
 
 	const tool = createTool<unknown, ToolOperationResult[]>({
 		name: "run_commands",
