@@ -25,13 +25,22 @@ import java.util.concurrent.atomic.AtomicBoolean
  * byte of shell is honored. The token travels in the command line, which Termux can see — the same trust
  * boundary a desktop stdio server already lives inside.
  *
- * **What it is not: a pty.** A real tty needs a program on the far side to allocate one — `script`,
- * python, sshd — and none of them is guaranteed installed, so this transport adds no dependencies of its
- * own and carries no pty. What that buys and costs, honestly: a line-based shell (Termux's bash, a
- * distro's default shell) is fully live — prompts, history, `cd`, exports, pipelines — while full-screen
- * programs that need a terminal device (`top`, `vim`, `htop`) do not run here; the SSH page is the one
- * that carries a pty. [TerminalHandle]'s resize probe is a no-op for the same reason: there is no window
- * on the far side to change, the grid resizes locally, and line-based output adapts to it.
+ * **A pty when the far side has the tool for one.** What the raw transport cannot give — a prompt, an
+ * echo of typed characters, `top`, `vim` — a terminal device gives for free, and the distros mostly
+ * ship one allocator: util-linux's `script`. So the dial-back script probes for it — a throwaway
+ * `script -qfc true` that exits 0 only when the flags and the stdio handling are real, because
+ * busybox's copy on alpine speaks a different option language — and, when the far side has one,
+ * execs the shell inside `script -qfc`. On a pty the kernel's line discipline echoes, readline gets
+ * a terminal to build its key map from, and the prompt — which bash writes to *stderr*, the POSIX
+ * habit that is invisible where both streams meet a tty — comes back through the pty like everything
+ * else. Where there is no `script` (Termux's base install), the raw line-based shell follows in the
+ * same script: prompts, history, `cd`, exports, pipelines all live, and the ONLCR the missing tty
+ * would have provided is restored locally on the read path, so a bare `\n` still lands at column
+ * zero instead of staircasing every line that follows it. Full-screen programs remain the SSH
+ * page's on a far side without `script`. [TerminalHandle]'s resize probe stays a no-op: in pty mode
+ * the far side keeps the size baked at launch — no channel carries a later window change, and the
+ * keyboard's height changes do not touch the width output wraps on — and in raw mode there is no
+ * window to change at all.
  *
  * **Closing the socket is the kill.** EOF is how a stdio shell is normally asked to stop, as [McpPipeServer]
  * documents: [TerminalHandle.disconnect] closes the connection, the far side's shell sees EOF on its
@@ -66,6 +75,8 @@ object SocketShell {
 	internal fun openSocketShell(
 		target: WorkspaceTarget,
 		launch: (String) -> Boolean,
+		cols: Int,
+		rows: Int,
 		timeoutMs: Long,
 		onOutput: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
 	): Pair<TerminalHandle?, String?> {
@@ -75,7 +86,7 @@ object SocketShell {
 			return null to "could not bind a loopback socket for the shell: ${error.message}"
 		}
 		val token = LoopbackSockets.token(TOKEN_BYTES)
-		if (!launch(dialScript(target, listening.localPort, token))) {
+		if (!launch(dialScript(target, listening.localPort, token, cols, rows))) {
 			runCatching { listening.close() }
 			return null to
 				"Termux could not be asked to start the shell — is it installed, is the RUN_COMMAND permission " +
@@ -116,9 +127,9 @@ object SocketShell {
 		val dead = AtomicBoolean(false)
 		val handle = TerminalHandle(
 			isClosedProbe = { connection.isClosed || dead.get() },
-			// No pty rides this transport, so a window change has nowhere to go: the grid resizes locally and
-			// the far side's line-based output adapts to it. The programs that read the window size are the
-			// ones that need the pty this transport does not carry.
+			// The far side's window size, if it upgraded to a pty, is the one baked at launch: no
+			// channel carries a later change, and in the raw mode there is no window to change. The
+			// grid still resizes locally, and line-based output adapts to it.
 			resizeProbe = { _, _ -> },
 			streamProvider = { connection.getOutputStream() },
 			release = {
@@ -135,7 +146,8 @@ object SocketShell {
 	}
 	/**
 	 * The script Termux's command channel runs to dial the listener back: open fd 3 on the loopback
-	 * socket, prove the token on it, then exec the workspace's shell with its stdio on that connection.
+	 * socket, prove the token on it, then exec the workspace's shell with its stdio on that connection
+	 * — upgraded to a real pty when the far side has the tool for one ([ptyUpgrade]).
 	 *
 	 * A distro's shell is reached by handing the socket over first — `exec 0<&3 1>&3 2>&3` puts the
 	 * connection under the shell's standard streams, `3>&-` closes the descriptor behind it, and
@@ -143,28 +155,60 @@ object SocketShell {
 	 * `/dev/tcp` the MCP pipe server already proves), and the guest's shell simply inherits the far end.
 	 * `TERM` is set for the same reason everywhere: the far side's readline builds its key map from it,
 	 * and a background command channel does not promise one.
+	 *
+	 * The raw shell's stderr is deliberately *not* redirected anywhere: bash writes its prompt — and,
+	 * without a tty, readline's echo of typed characters — to stderr, the POSIX habit that is invisible
+	 * on a real terminal where both streams meet. Suppressing it there hides exactly the feedback a
+	 * line-based shell lives on.
 	 */
-	internal fun dialScript(target: WorkspaceTarget, port: Int, token: String): String {
+	internal fun dialScript(target: WorkspaceTarget, port: Int, token: String, cols: Int, rows: Int): String {
 		val connectBack =
 			"exec 3<>/dev/tcp/${LoopbackSockets.LOOPBACK}/$port; " +
 				"printf '%s\\n' ${TermuxRunCommandClient.shq(token)} >&3; " +
 				"export TERM=xterm-256color; "
+		val width = cols.coerceIn(2, 500)
+		val height = rows.coerceIn(2, 500)
 		return when (target) {
-			is WorkspaceTarget.Termux -> connectBack + "exec bash -i <&3 >&3 2>&3 3>&-"
+			is WorkspaceTarget.Termux ->
+				// The command channel's own stdio is not the connection, so the redirections ride the
+				// exec'd script — the upgrade and the raw shell alike.
+				connectBack +
+					ptyUpgrade("exec bash -i", width, height, " <&3 >&3 2>&3 3>&-") +
+					"exec bash -i <&3 >&3 2>&3 3>&-"
 			is WorkspaceTarget.Distro -> {
-				// The guest's shell is forced interactive and gets the socket as its stdio: bash brings
-				// readline (prompt, echo, history); a distro without bash — alpine's busybox — falls back
-				// to its sh, which reads and runs lines but cannot echo them without a terminal device.
-				// That is the honest most a pty-less transport can give a guest, and `-- sh -c` is the
-				// same invocation shape the one-shot commands already use.
-				val guestShell = "exec bash -i 2>/dev/null || exec sh -i"
+				// The guest's shell is forced interactive and falls back to the image's sh when it has
+				// no bash; `;` rather than `||` because a successful exec is already gone and a failed
+				// one leaves this shell here to try the next. `-- sh -c` is the same invocation shape
+				// the one-shot commands already use.
+				val guestShell = "exec bash -i; exec sh -i"
 				connectBack +
 					"exec 0<&3 1>&3 2>&3 3>&-; " +
-					"exec proot-distro login ${TermuxRunCommandClient.shq(target.name)} -- sh -c ${TermuxRunCommandClient.shq(guestShell)}"
+					"exec proot-distro login ${TermuxRunCommandClient.shq(target.name)} -- sh -c " +
+					TermuxRunCommandClient.shq(ptyUpgrade(guestShell, width, height, "") + guestShell)
 			}
 			is WorkspaceTarget.Connection ->
 				error("an SSH workspace carries its own pty — it never dials a socket shell")
 		}
+	}
+
+	/**
+	 * The far side's upgrade to a real pty, and the reason it is a probe rather than a promise: `script`
+	 * ships with util-linux on the distros and with busybox on some images, but busybox's copy speaks a
+	 * different option language and Termux's base install has none — so the guest asks its own system
+	 * first, with a throwaway `script -qfc true` that exits 0 only when the flags and the stdio handling
+	 * are real. The upgrade then execs the shell inside `script -qfc`:
+	 *
+	 * - `stty rows/cols` sizes the new pty from the grid that is open. The far side never learns a later
+	 *   window change — there is no channel to carry one — so this is the size the session keeps.
+	 * - The shell then runs on a real terminal device: the kernel's line discipline echoes, the prompt
+	 *   comes back through the pty whatever stream bash writes it to, readline gets a terminal, and the
+	 *   programs that read the window size run.
+	 * - A failing probe costs nothing: the raw line-based shell follows in the same script.
+	 */
+	private fun ptyUpgrade(shellCommand: String, cols: Int, rows: Int, stdio: String): String {
+		val ptyCommand = "stty rows $rows cols $cols 2>/dev/null; $shellCommand"
+		return "if command -v script >/dev/null 2>&1 && script -qfc true /dev/null >/dev/null 2>&1; " +
+			"then exec script -qfc ${TermuxRunCommandClient.shq(ptyCommand)} /dev/null$stdio; fi; "
 	}
 
 	/**
@@ -190,6 +234,9 @@ object SocketShell {
 	private fun readLoop(connection: Socket, dead: AtomicBoolean, onOutput: (ByteArray, Int, Int) -> Unit) {
 		val input = connection.getInputStream()
 		val chunk = ByteArray(READ_CHUNK_BYTES)
+		// A chunk of lone newlines doubles at worst — one inserted return per byte read.
+		val expanded = ByteArray(READ_CHUNK_BYTES * 2 + 1)
+		var lastWasCr = false
 		while (!connection.isClosed) {
 			val read = try {
 				input.read(chunk)
@@ -197,10 +244,38 @@ object SocketShell {
 				break // the tab closed the socket, or the far side died mid-read
 			}
 			if (read < 0) break // EOF: the shell exited, and the session ends on it
-			if (read > 0) onOutput(chunk, 0, read)
+			if (read == 0) continue
+			val (written, cr) = restoreOnlc(chunk, read, expanded, lastWasCr)
+			lastWasCr = cr
+			if (written > 0) onOutput(expanded, 0, written)
 		}
 		dead.set(true)
 		runCatching { connection.close() }
+	}
+
+	/**
+	 * The line discipline the missing pty would have provided, restored locally. A tty's output side
+	 * turns every `\n` into `\r\n` (ONLCR) so the cursor returns to column zero; a raw socket carries
+	 * the bare `\n`, which a terminal emulator reads as "down one row, column unchanged" — every line
+	 * that follows staircases across the screen. A far side that upgraded to a pty already sends
+	 * `\r\n` (its pty converts on the way out), so the pass is idempotent: a `\n` preceded by a `\r`
+	 * rides unchanged, and a lone one gains the return. The `\r` that ends a chunk carries its state
+	 * into the next, because a `\r\n` pair may straddle two reads.
+	 *
+	 * Returns the number of bytes written to [out] and whether the chunk ended on a `\r`.
+	 */
+	internal fun restoreOnlc(chunk: ByteArray, length: Int, out: ByteArray, lastWasCr: Boolean): Pair<Int, Boolean> {
+		var written = 0
+		var cr = lastWasCr
+		for (index in 0 until length) {
+			val byte = chunk[index]
+			if (byte == '\n'.code.toByte() && !cr) {
+				out[written++] = '\r'.code.toByte()
+			}
+			out[written++] = byte
+			cr = byte == '\r'.code.toByte()
+		}
+		return written to cr
 	}
 
 	/**
@@ -240,7 +315,9 @@ fun socketShellSessionFor(
 	onState: (TerminalSession.State) -> Unit,
 ): TerminalSession = TerminalSession(
 	destination = TargetCommands.label(target),
-	channelOpener = { _, _, sink -> SocketShell.openSocketShell(target, launch, SocketShell.DIAL_TIMEOUT_MS, sink) },
+	channelOpener = { cols, rows, sink ->
+		SocketShell.openSocketShell(target, launch, cols, rows, SocketShell.DIAL_TIMEOUT_MS, sink)
+	},
 	onOutput = onOutput,
 	onState = onState,
 )

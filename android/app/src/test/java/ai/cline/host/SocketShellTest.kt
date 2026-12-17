@@ -41,10 +41,20 @@ class SocketShellTest {
 	@Test
 	fun termuxScriptDialsLoopbackPresentsTheTokenAndExecsAnInteractiveBash() {
 		val token = testToken
-		val script = SocketShell.dialScript(WorkspaceTarget.Termux, 41234, token)
+		val script = SocketShell.dialScript(WorkspaceTarget.Termux, 41234, token, 45, 24)
 		assertTrue(script, script.contains("exec 3<>/dev/tcp/127.0.0.1/41234"))
 		assertTrue(script, script.contains("printf '%s\\n' '$token' >&3"))
+		// The upgrade: a probe only a real `script` passes, then the shell exec'd inside one — sized
+		// from the grid that is open, with the connection under its stdio.
+		assertTrue(script, script.contains("command -v script >/dev/null 2>&1 && script -qfc true /dev/null"))
+		assertTrue(
+			script,
+			script.contains("script -qfc 'stty rows 24 cols 45 2>/dev/null; exec bash -i' /dev/null <&3 >&3 2>&3 3>&-"),
+		)
+		// The raw shell follows for a far side without `script` — and its stderr is not swallowed:
+		// bash writes its prompt, and off a tty readline's echo, to stderr.
 		assertTrue(script, script.contains("exec bash -i <&3 >&3 2>&3 3>&-"))
+		assertTrue("the raw shell must keep its stderr", !script.contains("bash -i 2>"))
 		// The order is the contract: the connection exists before the token rides it, and both before the shell.
 		assertTrue(script.indexOf("/dev/tcp") < script.indexOf("printf"))
 		assertTrue(script.indexOf("printf") < script.indexOf("exec bash -i"))
@@ -53,24 +63,28 @@ class SocketShellTest {
 	@Test
 	fun distroScriptHandsTheDialledSocketToProotDistroLogin() {
 		val token = testToken
-		val script = SocketShell.dialScript(WorkspaceTarget.Distro("debian"), 41234, token)
+		val script = SocketShell.dialScript(WorkspaceTarget.Distro("debian"), 41234, token, 45, 24)
 		assertTrue(script, script.contains("exec 3<>/dev/tcp/127.0.0.1/41234"))
 		assertTrue(script, script.contains("printf '%s\\n' '$token' >&3"))
-		assertTrue(script, script.contains("proot-distro login 'debian' -- sh -c 'exec bash -i 2>/dev/null || exec sh -i'"))
+		assertTrue(script, script.contains("proot-distro login 'debian' -- sh -c 'if command -v script"))
+		// The guest's script: the pty upgrade — sized from the grid, sh fallback for a bash-less image —
+		// and behind it the raw interactive shell.
+		assertTrue(script, script.contains("stty rows 24 cols 45 2>/dev/null; exec bash -i; exec sh -i"))
+		assertTrue(script, script.contains("fi; exec bash -i; exec sh -i'"))
 		// The socket is under the standard streams before proot-distro is exec'd, and fd 3 closes behind it.
 		assertTrue(script.indexOf("exec 0<&3 1>&3 2>&3 3>&-") < script.indexOf("proot-distro login"))
 	}
 
 	@Test
 	fun aDistroNameIsQuotedNotHopedFor() {
-		val script = SocketShell.dialScript(WorkspaceTarget.Distro("de'by"), 41234, "t")
+		val script = SocketShell.dialScript(WorkspaceTarget.Distro("de'by"), 41234, "t", 45, 24)
 		assertTrue(script, script.contains("proot-distro login 'de'\\''by'"))
 	}
 
 	@Test
 	fun anSshTargetNeverDialsASocketShell() {
 		val connection = SshConnection("id", "box", "10.0.0.1", 22, "u")
-		val failure = runCatching { SocketShell.dialScript(WorkspaceTarget.Connection(connection), 41234, "t") }
+		val failure = runCatching { SocketShell.dialScript(WorkspaceTarget.Connection(connection), 41234, "t", 45, 24) }
 		assertTrue("an SSH target must not produce a dial-back script", failure.isFailure)
 	}
 	// ——— the handshake over real loopback sockets ———
@@ -96,7 +110,7 @@ class SocketShellTest {
 	}
 
 	private fun open(launch: (String) -> Boolean, timeoutMs: Long = 5_000): Pair<TerminalHandle?, String?> =
-		SocketShell.openSocketShell(WorkspaceTarget.Termux, launch, timeoutMs) { bytes, offset, length ->
+		SocketShell.openSocketShell(WorkspaceTarget.Termux, launch, 45, 24, timeoutMs) { bytes, offset, length ->
 			inbound.offer(String(bytes, offset, length, Charsets.UTF_8))
 		}
 
@@ -121,6 +135,12 @@ class SocketShellTest {
 			peer.getOutputStream().flush()
 			await("the prompt reaching the app") { inbound.isNotEmpty() }
 			assertEquals("root@phone:~# ", inbound.poll())
+			// The line discipline the missing pty would have provided: a bare newline from the far side
+			// arrives at column zero, not staircased down the grid.
+			peer.getOutputStream().write("next\n".toByteArray(Charsets.UTF_8))
+			peer.getOutputStream().flush()
+			await("the newline arriving with its return") { inbound.isNotEmpty() }
+			assertEquals("next\r\n", inbound.poll())
 			// A window change has nowhere to go without a pty — and must not break the stream doing it.
 			shell.resize(80, 24)
 			// Closing the handle is the kill: the peer sees EOF, exactly like a shell asked to stop.
@@ -152,6 +172,30 @@ class SocketShellTest {
 		val shell = checkNotNull(handle) { "open must hand back a handle" }
 		peerRef.get()!!.close()
 		await("the handle noticing the far side is gone") { shell.isClosed() }
+	}
+
+	// ——— the line discipline the raw transport restores ———
+
+	@Test
+	fun aBareNewlineGainsItsCarriageReturnAndAnExistingOneRidesUnchanged() {
+		fun convert(input: String, lastWasCr: Boolean = false): Pair<String, Boolean> {
+			val source = input.toByteArray(Charsets.UTF_8)
+			val out = ByteArray(source.size * 2 + 1)
+			val (written, cr) = SocketShell.restoreOnlc(source, source.size, out, lastWasCr)
+			return String(out, 0, written, Charsets.UTF_8) to cr
+		}
+		assertEquals("a\r\nb", convert("a\nb").first)
+		assertEquals("\r\n", convert("\r\n").first)
+		assertEquals("\r", convert("\r").first)
+		assertEquals("\r\n", convert("\n").first)
+		// A chunk ending on the \r of a \r\n pair carries the state into the next read, and the \n that
+		// opens it rides unchanged — the pair may straddle two reads of a live stream.
+		assertEquals("x\r", convert("x\r").first)
+		assertEquals("\ny", convert("\ny", lastWasCr = true).first)
+		// A chunk of nothing but lone newlines doubles; the read loop's buffer is sized for exactly that.
+		val many = ByteArray(1000) { '\n'.code.toByte() }
+		val wide = ByteArray(many.size * 2 + 1)
+		assertEquals(2000, SocketShell.restoreOnlc(many, many.size, wide, false).first)
 	}
 
 	@Test
