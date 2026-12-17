@@ -120,6 +120,57 @@ class ShellView(context: Context) : LinearLayout(context) {
 	private var activeShell = -1
 	private var nextShellNumber = 1
 
+	/**
+	 * The connect state's one job is to answer what the bare [connectButton] leaves open: *connect where,
+	 * and open what?* The picker's own server glyph and the connection's name, the address underneath, and
+	 * one sentence that makes the button unambiguous. It exists only before the first shell — once a shell
+	 * is on screen the grid is the page and the toolbar's pinned label carries the address — so it never
+	 * costs the terminal a row.
+	 */
+	private val sshIntroTitle = TextView(context).apply {
+		setTextColor(Color.WHITE)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+		typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+		maxLines = 1
+		ellipsize = TextUtils.TruncateAt.END
+	}
+	private val sshIntroDest = TextView(context).apply {
+		setTextColor(ScreenUi.MUTED)
+		setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+		typeface = Typeface.MONOSPACE
+		maxLines = 2
+		ellipsize = TextUtils.TruncateAt.END
+	}
+	private val sshIntroHint = ScreenUi.body(context, "Connect opens a shell on that machine.")
+	private val sshIntro = LinearLayout(context).apply {
+		orientation = VERTICAL
+		isVisible = false
+		val headerRow = LinearLayout(context).apply {
+			orientation = HORIZONTAL
+			gravity = Gravity.CENTER_VERTICAL
+			addView(ScreenUi.statusIcon(context, R.drawable.ic_server, ScreenUi.LINK, "", sizeDp = 22))
+			addView(
+				sshIntroTitle,
+				LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+					marginStart = ScreenUi.dp(context, 10)
+				},
+			)
+		}
+		addView(headerRow)
+		addView(
+			sshIntroDest,
+			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 4)
+			},
+		)
+		addView(
+			sshIntroHint,
+			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 8)
+			},
+		)
+	}
+
 	private val connectButton = ScreenUi.primaryButton(context, "Connect") { openShell() }
 	private val tabScrollView = HorizontalScrollView(context)
 	private val tabRow = LinearLayout(context)
@@ -285,6 +336,15 @@ class ShellView(context: Context) : LinearLayout(context) {
 		addView(statusView)
 		addView(
 			diagView,
+			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+				topMargin = ScreenUi.dp(context, 4)
+			},
+		)
+
+		// The connect state's context block: shown by [enterConnectState], hidden the moment a shell is on
+		// screen ([activateShell]) or the page leaves terminal mode ([bind]).
+		addView(
+			sshIntro,
 			LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
 				topMargin = ScreenUi.dp(context, 4)
 			},
@@ -526,6 +586,7 @@ class ShellView(context: Context) : LinearLayout(context) {
 		terminalHost.isVisible = false
 		connectButton.isVisible = false
 		tabScrollView.isVisible = false
+		sshIntro.isVisible = false
 		setPageControls(true)
 		outputScroll.isVisible = true
 		runButton.contentDescription = "Run"
@@ -564,21 +625,26 @@ class ShellView(context: Context) : LinearLayout(context) {
 		terminalMode = true
 		terminalConnection = connection
 		applyTerminalInputAnchor()
-		// The whole top of the page in one row: the title and the lede that used to stack above the tabs
-		// are retired here — the grid is the page — and where-you-are moves to the toolbar's right end,
-		// pinned so it can never be scrolled away from the tabs it belongs to.
+		// The title and the lede that used to stack above the page are retired here — the grid is the page.
+		// Until the first shell opens, the intro above the Connect button carries the address; once one is
+		// open, the toolbar's pinned label takes over and the intro hides.
 		headingView.isVisible = false
 		ledeView.isVisible = false
-		toolbarRow.isVisible = true
+		sshIntroTitle.text = "SSH · ${connection.name}"
+		sshIntroDest.text = connection.destination()
 		connLabel.text = TargetCommands.label(target)
 		outputScroll.isVisible = false
 		terminalHost.isVisible = false
 		enterConnectState()
 	}
 
-	/** The nothing-open state: one button, and nothing that looks like a shell until there is one. */
+	/** The nothing-open state: the intro that says what the button opens and to where, and nothing that
+	 *  looks like a shell until there is one. The toolbar goes with the tabs — no shells to tab between,
+	 *  and the intro already carries the address. */
 	private fun enterConnectState() {
 		connectButton.isVisible = true
+		sshIntro.isVisible = true
+		toolbarRow.isVisible = false
 		tabScrollView.isVisible = false
 		setPageControls(false)
 		inputField.isEnabled = false
@@ -637,6 +703,9 @@ class ShellView(context: Context) : LinearLayout(context) {
 		}
 		terminalHost.isVisible = true
 		connectButton.isVisible = false
+		// The grid is the page now: the intro gives way to the toolbar, whose pinned label carries the address.
+		sshIntro.isVisible = false
+		toolbarRow.isVisible = true
 		setPageControls(true)
 		inputField.isEnabled = true
 		rebuildTabRow()
