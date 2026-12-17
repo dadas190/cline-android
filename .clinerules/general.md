@@ -178,6 +178,18 @@ This file is the secret sauce for working effectively in this codebase. It captu
   `` `filesDir/host/*.json` `` closes the comment early: `compileDebugKotlin` reports `Syntax error: Unclosed comment` at
   EOF plus bogus downstream failures in *other* files (`Unresolved reference 'WorkspaceStore'`, "Cannot infer type for
   this parameter" on an unrelated `by lazy`). Fix the comment first and ignore the rest of the list.
+- **A drag's line accumulator must be written on every move, not only when the view moved.** `TerminalView`'s
+  scrollback drag turns finger travel into lines with a sub-cell remainder (`delta = dy / cellHeight +
+  scrollRemainder`, walk when `delta.toInt() != 0`). With the remainder write inside the `whole != 0` branch, every move
+  shorter than one cell — any reading-speed drag, and every `input swipe` (~27px against a ~40px cell) — discarded its
+  fraction, the remainder never reached a full line, and the view stayed parked at offset 0 while the finger travelled
+  a screenful: "the terminal will not scroll with a finger" while the PgUp/PgDn chips (direct `scrollByLines`) worked.
+  The latch fix in `2745bed4d` was real but not sufficient — two causes, one symptom. **Proving a terminal gesture on a
+  device without OCR:** fill the scrollback (`seq 1 300` typed into the pty), `screencap` around an `input swipe`, PIL
+  band-diff (a scroll changes every text band and removes the caret row; a dead drag changes ~0 px), and read the offset
+  off the soft keyboard — a tap with `scrollOffset > 0` silently returns to the bottom, a tap at offset 0 raises the
+  keyboard, so "the keyboard stayed down after the tap" is a binary yes-the-drag-scrolled. TMP `Log.i` lines in
+  `onTouchEvent`/the gate are the fallback when black-box probes stay ambiguous; strip them before committing.
 - **Workspace selection (Termux / proot-distro / remote SSH) lives in three places at once.** `host/src/exec/target-
   transport.ts` wraps the composed script (`proot-distro login … -- sh -c`, `ssh -o BatchMode=yes -T … 'sh -c …'`) and is
   the only place that knows how; `boot.js` needs the same transport for the fs shim (rules/skills live where the project
