@@ -9,8 +9,8 @@
  *   the frame shape;
  * - inbound frames arrive through `receive(raw)`, which accepts the WebView's JSON text or an
  *   already-parsed object;
- * - tool execution is injected as a `TermuxRunCommandBridge` implemented in Kotlin over the
- *   `com.termux.RUN_COMMAND` intent, so no shell code lives in JS;
+ * - tool execution is injected as a `TermuxRunCommandBridge` implemented in Kotlin — a persistent per-workspace
+ *   command channel for phone targets, the app's SSH client for remote ones — so no shell code lives in JS;
  * - the SDK core is injected as a factory rather than imported, so this package builds and tests without
  *   the SDK's dependency tree. Until a core bundle is staged on the device the app runs with UI and tools
  *   wired but no agent, and task RPCs answer with a clear "no agent client attached". This is not blocked on
@@ -179,7 +179,7 @@ export interface HostStartOptions {
 	bridge: NativeBridge;
 	/** Version, platform id and workspace root shown to / used by the reused webview. */
 	seed?: HostStateSeed;
-	/** Kotlin's Termux RUN_COMMAND bridge; omit for a host with no shell access. */
+	/** Kotlin's command bridge — the persistent Termux channel for phone workspaces, the SSH client for remote ones; omit for a host with no shell access. */
 	shell?: TermuxRunCommandBridge;
 	/**
 	 * Where commands run: the workspace the user picked, and what kind of place it is. Only meaningful together with

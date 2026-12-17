@@ -12,10 +12,12 @@ import org.json.JSONObject
  * Delivers one command the host runtime composed, and settles it as JSON.
  *
  * The JS side does not know or care where its script runs: it hands `{ command, cwd?, env?, timeoutMs }` across the
- * bridge and later reads back `{ stdout, stderr, exitCode, truncated? }`. Two things satisfy that — Termux's
- * `RUN_COMMAND` service ([TermuxRunCommandClient]) and this app's own SSH client ([NativeSshCommandClient]) — and the
- * engine picks one at boot from the workspace target, so an agent working on a remote project never asks Termux for
- * anything.
+ * bridge and later reads back `{ stdout, stderr, exitCode, truncated? }`. Three things satisfy that — the persistent
+ * Termux command channel for a phone workspace ([TermuxChannelClient], whose daemon is launched by a single
+ * `RUN_COMMAND` task and stays open for the session), this app's own SSH client ([NativeSshCommandClient]), and the
+ * one-shot [TermuxRunCommandClient] the screens still use for the probes that run before any engine exists — and the
+ * engine picks its client at boot from the workspace target, so an agent working on a remote project never asks
+ * Termux for anything.
  */
 interface CommandClient {
 	/** Start [command] and answer through the settle callback when it finishes or its budget runs out. */
@@ -32,9 +34,9 @@ interface CommandClient {
 	/**
 	 * Move bytes to or from the workspace over SFTP and settle [id] with the answer.
 	 *
-	 * Only a client that holds an ssh session can do this — which is exactly one of the two implementations. The other
-	 * answers `{"error":{"code":"unsupported", …}}` rather than staying silent: the host's caller awaits a promise, and a
-	 * request that never settles hangs the turn that asked for it.
+	 * Only a client that holds an ssh session can do this — which is exactly one of the engine's choices. The others
+	 * answer `{"error":{"code":"unsupported", …}}` rather than staying silent: the host's caller awaits a promise, and
+	 * a request that never settles hangs the turn that asked for it.
 	 *
 	 * Request shape (`boot.js` → [NativeSshCommandClient]): `{op: "read"|"write", path, maxBytes?, dataBase64?}`. A read
 	 * settles `{sizeBytes, dataBase64}`, a write `{bytesWritten}`.
@@ -327,8 +329,9 @@ class NativeSshCommandClient(
  * Quote a string for POSIX shells: `it's` becomes `'it'\''s'`.
  *
  * Shared by every [CommandClient] that folds caller-supplied values into a script line, and by
- * the screens that compose probe commands. It lived on Termux's client until the Termux path was
- * removed; [NativeSshCommandClient.prepare] and [LocalProotCommandClient] go through it now.
+ * the screens that compose probe commands. [NativeSshCommandClient.prepare] — the composition the
+ * Termux command channel reuses, not just the SSH client — and [LocalProotCommandClient] go through
+ * it.
  */
 internal fun shq(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 

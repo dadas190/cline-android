@@ -1,16 +1,18 @@
 /**
  * Termux execution backend — the primary Android target.
  *
- * Everything here is built on one primitive: the `com.termux.RUN_COMMAND`
- * broadcast, which runs a single command inside Termux and returns stdout /
- * stderr / exit code through a broadcast result. Nothing of ours is installed in
- * Termux, so file reads, writes and searches are composed from POSIX shell plus
- * GNU coreutils that ship with Termux by default.
+ * Everything here is built on one primitive: a command request `{ command, cwd?, env?, timeoutMs }` handed to the
+ * Kotlin bridge and settled with stdout / stderr / exit code. For a phone workspace that bridge is the persistent
+ * command channel (`TermuxChannelClient.kt`): one `com.termux.RUN_COMMAND` task launches a daemon that dials back to
+ * the app, and each command is a line on that socket instead of a fresh Termux task. For a remote workspace it is the
+ * app's own SSH client. Nothing of ours is installed in Termux, so file reads, writes and searches are composed from
+ * POSIX shell plus GNU coreutils that ship with Termux by default.
  *
  * Three constraints shape this file:
- *  1. One-shot: no session survives a call, so cwd and env are passed every time.
- *  2. Binder-sized results: stdout is capped (`capabilities.maxOutputBytes`), so
- *     reads page and outputs truncate rather than fail.
+ *  1. Per-command composition: cwd and env are folded into the script every time, so the exact same composed script
+ *     runs on every transport — the persistent channel, the one-shot probe path the screens use, and SSH alike.
+ *  2. Output ceilings: the channel cuts each stream at 1 MB (`MAX_OUTPUT_BYTES` in Kotlin) and this file pages reads
+ *     well below that (`capabilities.maxOutputBytes`), so reads page and outputs truncate rather than fail.
  *  3. `MAX_ARG_STRLEN`: the script we send is one argv string to `bash -c`, which
  *     Linux caps at 128 KiB, so writes are chunked well below that.
  */

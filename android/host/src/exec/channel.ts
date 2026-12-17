@@ -66,9 +66,10 @@ export interface ShellChannel {
 }
 
 /**
- * The object the Android host injects into the Javet runtime for Termux
- * execution. Implemented in Kotlin over the `com.termux.RUN_COMMAND` intent;
- * tests substitute a scripted fake.
+ * The object the Android host injects into the Javet runtime for command execution. Implemented in Kotlin —
+ * `TermuxChannelClient` for a phone workspace (one `com.termux.RUN_COMMAND` task launches the daemon, and every command
+ * after that is a line on its persistent loopback socket), `NativeSshCommandClient` for an SSH workspace; tests
+ * substitute a scripted fake.
  */
 export interface TermuxRunCommandBridge {
 	runCommand(request: {

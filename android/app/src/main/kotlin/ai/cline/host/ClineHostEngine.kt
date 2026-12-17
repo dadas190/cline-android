@@ -126,15 +126,23 @@ class ClineHostEngine(private val context: Context) {
 	private val mainHandler = Handler(Looper.getMainLooper())
 
 	private var runtime: V8Runtime? = null
-	private var termux: TermuxRunCommandClient? = null
 
 	/**
-	 * What commands actually go through: Termux, or this app's own SSH client for the workspace that was picked.
+	 * The persistent command channel for a phone workspace: one `RUN_COMMAND` task launches a daemon that dials back
+	 * to a loopback socket this app holds open for the session, and every command rides that socket instead of paying
+	 * for a new Termux task (see [TermuxChannelClient]). Null unless this boot resolved a phone workspace — an SSH
+	 * workspace has no daemon here and the field stays null.
+	 */
+	private var termuxChannel: TermuxChannelClient? = null
+
+	/**
+	 * What commands actually go through: the Termux channel above, or this app's own SSH client for the workspace that
+	 * was picked.
 	 *
 	 * Decided once, in [start], from the target the Activity was launched with — a workspace either runs on the phone or
-	 * on one saved connection, and nothing changes mid-session. Kept separate from [termux] because Termux's client is
-	 * also the thing the result receiver routes replies to; with an SSH workspace there is no such reply and that field
-	 * stays null.
+	 * on one saved connection, and nothing changes mid-session. Kept separate from [termuxChannel] because that client
+	 * is also the thing the result receiver routes daemon-task replies to; with an SSH workspace there is no such reply
+	 * and the field stays null.
 	 */
 	private var commands: CommandClient? = null
 
@@ -251,18 +259,27 @@ class ClineHostEngine(private val context: Context) {
 		// The loopback route's upload direction: the target's curl pulls staged bytes, and the socket's write
 		// side is the only place that sees how much landed. Same frame channel as the SFTP route's below.
 		transfers.progressListener = { sent, total, fileName -> emitTransferProgress(sent, total, fileName) }
+		// A restart for a different workspace must not leave the previous workspace's channel holding a bound port and
+		// a daemon that outlives the engine: closing the socket is the whole teardown — the daemon's read loop ends on
+		// the EOF, and its trap takes the work dir with it.
+		termuxChannel?.dispose()
+		termuxChannel = null
 		val connection = nativeSshTarget(targetJson)
 		if (connection == null) {
 			// Cleared, not left over: this engine can be started again for a different workspace, and a stale channel
 			// server would keep routing an SSH workspace's stdio pipes to a session that no longer exists.
 			mcpSshPipes = null
-			termux = TermuxRunCommandClient(
+			val channel = TermuxChannelClient(
 				context = context,
-				postToHostThread = { task -> hostHandler.post(task) },
 				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
 				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
 			)
-			commands = termux
+			termuxChannel = channel
+			commands = channel
+			// Bind and launch the daemon now so the first command of the session finds a warm channel. A failure here
+			// is not fatal: every command reports why the daemon never arrived, and the channel relaunches on demand.
+			channel.open()
+			Log.i(TAG, "commands run on this phone through the persistent Termux command channel")
 		} else {
 			sshConnectionId = connection.id
 			// A server on this workspace cannot dial a loopback port on the phone, so the pipe is reversed: the app opens an
@@ -820,7 +837,12 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	private fun routeResult(requestId: String, bundle: Bundle?) {
-		termux?.onResult(requestId, bundle) ?: Log.w(TAG, "result for $requestId had no client")
+		// Only the daemon task of the persistent channel reports here; the screens' one-shot tasks fan out to
+		// TermuxRunCommandClient.routeToScreenClients next door. An id nobody owns is somebody's task finishing late,
+		// which is not this engine's business — hence a quiet log rather than a warning.
+		if (termuxChannel?.onDaemonResult(requestId, bundle) != true) {
+			Log.d(TAG, "result for $requestId was not this engine's command daemon")
+		}
 	}
 
 	/** Stop the host and release the runtime. Safe to call more than once. */
@@ -834,6 +856,9 @@ class ClineHostEngine(private val context: Context) {
 		// machine the user just walked away from.
 		commands?.dispose()
 		commands = null
+		// For a phone workspace the command client *is* the channel client, so the line above already closed the
+		// listener and ended the daemon; the field goes with it so a disposed channel cannot be mistaken for a live one.
+		termuxChannel = null
 		// Nobody is left to fetch what is staged, and a listener outliving its engine would hold a port and whatever
 		// bytes a slot still carried. The target's curl is long gone: its command ended when the runtime did.
 		transfers.stop()
