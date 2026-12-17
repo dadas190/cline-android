@@ -6,9 +6,12 @@
  * `<home>/.cline/data/sessions`. This module reads that store from across the transport so the phone can
  * list those conversations beside its own, fetch one as a working copy every time the user opens it, and
  * write the phone's copy back after a turn settles: the target's copy stays the fresher one and the
- * history row keeps pointing at it. An import writes no store row of its own — a conversation the phone
- * only ever opened is not a phone task — and a target that cannot be reached answers no listing at all,
- * so its rows leave the history the moment the connection goes away.
+ * history row keeps pointing at it. Whether a mirror actually landed is recorded on disk beside the
+ * session (`<id>.sync.json`), so the verdict survives the app's process: an open after a crash — or
+ * after a mirror that failed while the target was unreachable — serves the phone's copy instead of
+ * overwriting the only holder of the turn. An import writes no store row of its own — a conversation
+ * the phone only ever opened is not a phone task — and a target that cannot be reached answers no
+ * listing at all, so its rows leave the history the moment the connection goes away.
  *
  * Everything the target runs is a plain POSIX script built here, in the subset
  * `test/support/minishell.ts` interprets: `printf`, `echo`, `head -c`, `ls -1p`, `rm -f`, `[ -d ]`,
@@ -23,8 +26,8 @@
  * way local subagent runs are.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import { shq } from "../exec/shell";
 import { defaultClineDir, sessionsDirFor } from "./chat-history-export";
@@ -91,16 +94,23 @@ export interface RemoteSessionBridge {
 	/**
 	 * Fetch one remote session's files into the phone's store as a working copy, overwritten on every
 	 * open. No store row is written: the conversation is listed from the target's own store, so the
-	 * copy never becomes a phone-local task. True when it landed.
+	 * copy never becomes a phone-local task. True when it landed — false when the target would not
+	 * answer, or when the phone's own copy holds state the target never confirmed receiving, which
+	 * this refuses to overwrite (see `hasUnmirroredChanges`).
 	 */
 	importSession(sessionId: string): Promise<boolean>;
-	/** Mirror the phone's copy of a session back to the target after a turn settles. Never throws. */
+	/**
+	 * Mirror the phone's copy of a session back to the target after a turn settles. Serialized per
+	 * session, and never throws: the caller mirrors after a settled turn, where an exception would
+	 * surface as a task error. Every failure path leaves a pending marker on disk.
+	 */
 	syncAfterTurn(sessionId: string): Promise<void>;
 	/**
-	 * True when the phone's local copy holds state the target never received — a mirror that failed,
-	 * most likely because the target was unreachable when the turn settled. While true, opening the
-	 * session must serve the local copy: re-fetching would overwrite the only holder of that work
-	 * with the target's older state.
+	 * True when the phone's local copy holds state the target never confirmed receiving — a mirror
+	 * that failed, a session that changed mid-mirror, or a marker that cannot be read. While true,
+	 * opening the session serves the local copy: re-fetching would overwrite the only holder of
+	 * that work with the target's older state. The verdict is derived from the marker on disk and
+	 * the files' fingerprints, so it survives the app's process.
 	 */
 	hasUnmirroredChanges(sessionId: string): boolean;
 	/** Remove the target's files for these ids — `rm -f`, one exec, missing ids are silently fine. */
@@ -279,19 +289,172 @@ function encodeUtf8(text: string): Uint8Array {
 	return new Uint8Array(Buffer.from(text, "utf8"));
 }
 
+/** The fingerprint of one local state: manifest size:hash, then messages size:hash (`-` when absent). */
+function fingerprintOf(manifestBytes: Uint8Array, messagesBytes: Uint8Array | null): string {
+	return `${manifestBytes.byteLength}:${hashBytes(manifestBytes)}#${
+		messagesBytes ? `${messagesBytes.byteLength}:${hashBytes(messagesBytes)}` : "-"
+	}`;
+}
+
+/**
+ * The fingerprint of whatever is on disk now, or `null` when the local copy cannot be read — a
+ * fingerprint is a claim about the bytes, and unreadable bytes support no claim.
+ */
+function fingerprintFiles(localDir: string, sessionId: string): string | null {
+	let manifestBytes: Uint8Array;
+	try {
+		manifestBytes = readFileSync(join(localDir, `${sessionId}.json`));
+	}
+	catch {
+		return null;
+	}
+	const messagesPath = join(localDir, `${sessionId}.messages.json`);
+	if (!existsSync(messagesPath)) {
+		return fingerprintOf(manifestBytes, null);
+	}
+	try {
+		return fingerprintOf(manifestBytes, readFileSync(messagesPath));
+	}
+	catch {
+		// The messages file is the conversation: it exists but cannot be read, so what is on disk is
+		// not a state the target could be said to hold.
+		return null;
+	}
+}
+
+/**
+ * What the target last confirmed holding, for one session — the mirror's memory, on disk.
+ *
+ * This used to live in the bridge closure, and a closure dies with the process: an app killed
+ * between a failed mirror and the next open lost the only evidence that the phone's copy was ahead
+ * of the target's, and the re-fetch on open then overwrote the sole holder of the turn. The marker
+ * lives inside the session's own directory (`<id>.sync.json`), so it survives the app's process,
+ * travels with the session's files, and is removed with them when the session is deleted. Nothing
+ * that reads the session store looks at it: manifests and messages are addressed by name, and
+ * session discovery lists directories.
+ */
+interface SyncMarker {
+	/** Fingerprint of the local state the target is confirmed to hold; `null` when nothing ever got through. */
+	fingerprint: string | null;
+	/** True when the local copy holds state the target never received: a mirror was tried and failed. */
+	pending: boolean;
+	/** When the marker was last written — for debugging a mark that never cleared. */
+	updatedAt: number;
+}
+
+/** `null`: no marker. `"corrupt"`: one that cannot be parsed — assume the worst, never silently clean. */
+type MarkerRead = SyncMarker | "corrupt" | null;
+
+function syncMarkerPath(sessionsDir: string, sessionId: string): string {
+	return join(sessionsDir, sessionId, `${sessionId}.sync.json`);
+}
+
+function readSyncMarker(path: string): MarkerRead {
+	let raw: string;
+	try {
+		raw = readFileSync(path, "utf8");
+	}
+	catch {
+		// Absent, or a directory where a file should be: "never written" either way.
+		return null;
+	}
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			return "corrupt";
+		}
+		const pending = parsed.pending;
+		if (pending !== true && pending !== false) {
+			return "corrupt";
+		}
+		return {
+			fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : null,
+			pending,
+			updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+		};
+	}
+	catch {
+		return "corrupt";
+	}
+}
+
+function writeSyncMarker(
+	path: string,
+	marker: { fingerprint: string | null; pending: boolean },
+	log?: (message: string) => void,
+): void {
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, JSON.stringify({ version: 1, ...marker, updatedAt: Date.now() }, null, 2), "utf8");
+	}
+	catch (error) {
+		// A mark that cannot be written is the safety net failing to attach, not the session failing:
+		// say so loudly. The fingerprint comparison still needs no marker to tell a changed local copy
+		// from the confirmed one, so the next open keeps its guard either way.
+		log?.(`writing the sync marker for ${path} failed: ${String(error)}`);
+	}
+}
+
+/**
+ * What the phone's local copy of a session is, judged against the marker — the verdict the history
+ * service acts on before it decides whether the target's copy may overwrite this one.
+ *
+ * - `absent` — no local copy; there is nothing to protect and nothing to mirror.
+ * - `confirmed` — the files still hash to what the target last confirmed receiving, or no marker was
+ *   ever written (a pure working copy of the target, or imported before the marker existed): the
+ *   target's copy is the fresher one, and the open re-fetches as usual.
+ * - `pending` — a mirror was tried and failed: the local copy holds a turn the target never got.
+ * - `diverged` — the files changed since the last confirmed state with no mirror confirmed after:
+ *   the process died mid-mirror, or the runtime persisted while one was in flight. The in-memory
+ *   marks this replaced could not see that case — the verdict died with them.
+ * - `corrupt-marker` — the marker cannot be parsed: assume the worst rather than trust a stale
+ *   target copy over an unverifiable local one.
+ */
+type LocalSyncState =
+	| { kind: "absent" }
+	| { kind: "confirmed" }
+	| { kind: "pending" }
+	| { kind: "diverged" }
+	| { kind: "corrupt-marker" };
+
+function localSyncState(clineDir: string, sessionId: string): LocalSyncState {
+	const sessionsDir = sessionsDirFor(clineDir);
+	const localDir = join(sessionsDir, sessionId);
+	if (!existsSync(join(localDir, `${sessionId}.json`))) {
+		return { kind: "absent" };
+	}
+	const marker = readSyncMarker(syncMarkerPath(sessionsDir, sessionId));
+	if (marker === "corrupt") {
+		return { kind: "corrupt-marker" };
+	}
+	if (marker?.pending === true) {
+		return { kind: "pending" };
+	}
+	if (!marker) {
+		return { kind: "confirmed" };
+	}
+	const fingerprint = fingerprintFiles(localDir, sessionId);
+	if (fingerprint === null) {
+		// A marked session whose files cannot be read: unconfirmable, so untrusted.
+		return { kind: "diverged" };
+	}
+	return fingerprint === marker.fingerprint ? { kind: "confirmed" } : { kind: "diverged" };
+}
+
+function isUnconfirmed(state: LocalSyncState): boolean {
+	return state.kind === "pending" || state.kind === "diverged" || state.kind === "corrupt-marker";
+}
+
 export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): RemoteSessionBridge {
-	/** Fingerprints of what was last mirrored per session, so an unchanged turn costs no exec. */
-	const mirrored = new Map<string, string>();
-	/**
-	 * Sessions whose local state the target never received — a mirror that failed while the target was
-	 * unreachable, most often. The history service checks this before re-fetching on open: the local
-	 * copy is then the only holder of turns that exist, and overwriting it with the target's older
-	 * state would lose them. Cleared by the mirror that finally gets through, or by deleting the
-	 * conversation.
-	 */
-	const unmirrored = new Set<string>();
 	/** Said once per workspace: the target has no install, and one does not appear mid-session. */
 	let saidNoRemoteCline = false;
+	/**
+	 * One mirror at a time per session. Two settled turns can ask for a mirror while the first is
+	 * still writing over SSH; interleaved writes would let the target end up holding an older state
+	 * than the marker claims — the exact class of loss this module exists to prevent. The chain is
+	 * dropped when it settles, so the map never accumulates ids this phone has mirrored in the past.
+	 */
+	const mirrorQueues = new Map<string, Promise<void>>();
 
 	const currentBackend = (): RemoteSessionsBackend | null => {
 		try {
@@ -315,6 +478,22 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			deps.log?.(`probing the execution target for a Cline install failed: ${String(error)}`);
 			return { home: "", available: false, sessionIds: [], failed: true };
 		}
+	};
+
+	/**
+	 * Record that the local copy holds state the target never received. The last confirmed fingerprint
+	 * is kept — it is what the target *does* hold — and the pending flag is what the next open acts
+	 * on: serve the local copy instead of overwriting it, and retry the push that did not get through.
+	 */
+	const markPending = (clineDir: string, sessionId: string, reason: string): void => {
+		const markerPath = syncMarkerPath(sessionsDirFor(clineDir), sessionId);
+		const existing = readSyncMarker(markerPath);
+		writeSyncMarker(
+			markerPath,
+			{ fingerprint: existing !== null && existing !== "corrupt" ? existing.fingerprint : null, pending: true },
+			deps.log,
+		);
+		deps.log?.(`session ${sessionId} has unmirrored changes (${reason}); opening it serves the local copy`);
 	};
 
 	const list = async (): Promise<HostSessionHistoryRecord[] | null> => {
@@ -382,6 +561,21 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		const clineDir = (deps.clineDir?.() ?? defaultClineDir())?.trim();
 		if (!clineDir) {
 			deps.log?.("cannot import a remote session: this host has no CLINE_DIR to write into");
+			return false;
+		}
+		// Before anything touches the phone's copy: if the local files hold state the target never
+		// confirmed receiving, the re-fetch would overwrite the only holder of it — the turn the user
+		// loses when a mirror fails and the app is killed before the next one lands. The history
+		// service checks `hasUnmirroredChanges` before it calls; this is the same verdict at the
+		// door, for callers that import without asking (favoriting a session, for instance).
+		const state = localSyncState(clineDir, sessionId);
+		if (isUnconfirmed(state)) {
+			if (state.kind === "corrupt-marker") {
+				// Rewrite the unreadable marker as a pending one: the retry on open then pushes the
+				// local copy and records a fresh fingerprint, and the session is whole again.
+				markPending(clineDir, sessionId, "its sync marker could not be read");
+			}
+			deps.log?.(`refusing to overwrite the phone's unconfirmed copy of session ${sessionId} with the target's older state`);
 			return false;
 		}
 		const probed = await probe();
@@ -455,13 +649,21 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		else if (typeof localManifest.compaction_path === "string") {
 			localManifest.compaction_path = "";
 		}
-		writeFileSync(join(localDir, `${sessionId}.json`), `${JSON.stringify(localManifest, null, 2)}\n`, "utf8");
+		const manifestText = `${JSON.stringify(localManifest, null, 2)}\n`;
+		writeFileSync(join(localDir, `${sessionId}.json`), manifestText, "utf8");
 		if (messages) {
 			writeFileSync(join(localDir, `${sessionId}.messages.json`), messages);
 		}
 		if (compaction && localCompactionPath) {
 			writeFileSync(localCompactionPath, compaction);
 		}
+		// The target just sent exactly these bytes, so the copy is a confirmed state: record the
+		// fingerprint, and the next open re-fetches instead of treating the copy as diverged.
+		writeSyncMarker(
+			syncMarkerPath(sessionsDirFor(clineDir), sessionId),
+			{ fingerprint: fingerprintOf(encodeUtf8(manifestText), messages), pending: false },
+			deps.log,
+		);
 		// No store row is written: this phone's runtime lists sessions from its own database, and an
 		// import that inserted a row would make the conversation a phone task — listed unbadged, opened
 		// without a re-fetch, frozen at whatever the target's store said when the copy landed. The files
@@ -472,7 +674,27 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		return true;
 	};
 
+	/**
+	 * Mirror the phone's copy of a session back to the target after a turn settles. Serialized per
+	 * session (see `mirrorQueues`), and never throws: the caller mirrors after a settled turn, where
+	 * an exception would surface as a task error. Every failure path leaves a pending marker on
+	 * disk — that mark, not a memory of it, is what keeps the next open from overwriting the only
+	 * holder of the turn.
+	 */
 	const syncAfterTurn = async (sessionId: string): Promise<void> => {
+		const previous = mirrorQueues.get(sessionId) ?? Promise.resolve();
+		const queued = previous.catch(() => undefined).then(() => syncAfterTurnInner(sessionId));
+		let tracked: Promise<void> = queued.catch(() => undefined);
+		tracked = tracked.then(() => {
+			if (mirrorQueues.get(sessionId) === tracked) {
+				mirrorQueues.delete(sessionId);
+			}
+		});
+		mirrorQueues.set(sessionId, tracked);
+		return queued;
+	};
+
+	const syncAfterTurnInner = async (sessionId: string): Promise<void> => {
 		if (!isValidSessionId(sessionId)) {
 			return;
 		}
@@ -489,7 +711,8 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		if (!backend?.writeBytes) {
 			return;
 		}
-		const localDir = join(sessionsDirFor(clineDir), sessionId);
+		const sessionsDir = sessionsDirFor(clineDir);
+		const localDir = join(sessionsDir, sessionId);
 		const localManifestPath = join(localDir, `${sessionId}.json`);
 		if (!existsSync(localManifestPath)) {
 			return; // Nothing on the phone to mirror — the conversation never ran here.
@@ -500,7 +723,7 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		}
 		catch {
 			// Exists but unreadable: the mirror cannot be built, and what is here is not the target's.
-			unmirrored.add(sessionId);
+			markPending(clineDir, sessionId, "its manifest cannot be read");
 			return;
 		}
 		let messagesBytes: Uint8Array | null = null;
@@ -510,13 +733,17 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 				messagesBytes = readFileSync(localMessagesPath);
 			}
 			catch {
-				messagesBytes = null;
+				// The messages file is the conversation. Mirroring without it would write a manifest
+				// claiming the session has none — a read failure here is a mirror failure, not a
+				// reason to tell the target the conversation is empty.
+				markPending(clineDir, sessionId, "its messages file cannot be read");
+				return;
 			}
 		}
-		const fingerprint = `${manifestBytes.byteLength}:${hashBytes(manifestBytes)}#${
-			messagesBytes ? `${messagesBytes.byteLength}:${hashBytes(messagesBytes)}` : "-"
-		}`;
-		if (mirrored.get(sessionId) === fingerprint) {
+		const fingerprint = fingerprintOf(manifestBytes, messagesBytes);
+		const markerPath = syncMarkerPath(sessionsDir, sessionId);
+		const marker = readSyncMarker(markerPath);
+		if (marker !== null && marker !== "corrupt" && marker.pending !== true && marker.fingerprint === fingerprint) {
 			return; // This turn changed nothing the target would care about.
 		}
 		const probed = await probe();
@@ -524,7 +751,7 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			if (probed.failed) {
 				// The turn settled while the target could not be reached: until a later mirror gets
 				// through, the local copy is the only holder of this turn.
-				unmirrored.add(sessionId);
+				markPending(clineDir, sessionId, "the execution target could not be reached");
 			}
 			if (!probed.failed && !saidNoRemoteCline) {
 				saidNoRemoteCline = true;
@@ -540,7 +767,7 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 			}
 		}
 		catch {
-			unmirrored.add(sessionId);
+			markPending(clineDir, sessionId, "its manifest does not parse");
 			deps.log?.(`mirroring session ${sessionId} failed: its manifest does not parse`);
 			return;
 		}
@@ -573,14 +800,23 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 				await backend.writeBytes(`${remoteDir}/${basename(compactionRemote)}`, new Uint8Array(compaction));
 			}
 			await backend.writeBytes(`${remoteDir}/${sessionId}.json`, encodeUtf8(`${JSON.stringify(manifest, null, 2)}\n`));
-			mirrored.set(sessionId, fingerprint);
-			unmirrored.delete(sessionId);
-			deps.log?.(`mirrored session ${sessionId} to the execution target`);
 		}
 		catch (error) {
-			unmirrored.add(sessionId);
-			deps.log?.(`mirroring session ${sessionId} to the execution target failed: ${String(error)}`);
+			markPending(clineDir, sessionId, `the write failed: ${String(error)}`);
+			return;
 		}
+		// The runtime can persist while the write is in flight — the manifest's own status flip, or a
+		// follow-up turn's messages landing between the read above and this re-read. If the files
+		// moved during the mirror, the target holds an older state than this phone does, and
+		// recording the pushed fingerprint as confirmed would hide that: mark the difference pending
+		// instead, and the next open serves the local copy and retries the push.
+		const afterWrite = fingerprintFiles(localDir, sessionId);
+		if (afterWrite !== null && afterWrite !== fingerprint) {
+			markPending(clineDir, sessionId, "the session changed while it was being mirrored");
+			return;
+		}
+		writeSyncMarker(markerPath, { fingerprint, pending: false }, deps.log);
+		deps.log?.(`mirrored session ${sessionId} to the execution target`);
 	};
 
 	const deleteRemote = async (sessionIds: readonly string[]): Promise<void> => {
@@ -588,11 +824,21 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		if (valid.length === 0) {
 			return;
 		}
-		// The conversation is off history on both sides by now: a pending mark or a stale fingerprint
-		// for a deleted id would only misdirect a later open or a later mirror.
-		for (const id of valid) {
-			unmirrored.delete(id);
-			mirrored.delete(id);
+		// The conversation is off history on both sides by now: a marker for a deleted id would only
+		// misdirect a later mirror. Deleting the session normally removed its directory — the marker
+		// included — but that delete is best-effort and the target-only case never had a copy to
+		// delete; unlink whatever is left, silently.
+		const clineDir = (deps.clineDir?.() ?? defaultClineDir())?.trim();
+		if (clineDir) {
+			const sessionsDir = sessionsDirFor(clineDir);
+			for (const id of valid) {
+				try {
+					rmSync(syncMarkerPath(sessionsDir, id), { force: true });
+				}
+				catch {
+					// Best effort: the marker dies with the session directory in the normal case.
+				}
+			}
 		}
 		const backend = currentBackend();
 		if (!backend) {
@@ -619,7 +865,16 @@ export function createRemoteSessionBridge(deps: RemoteSessionBridgeDeps): Remote
 		list,
 		importSession,
 		syncAfterTurn,
-		hasUnmirroredChanges: (sessionId: string) => unmirrored.has(sessionId),
+		hasUnmirroredChanges: (sessionId: string): boolean => {
+			if (!isValidSessionId(sessionId)) {
+				return false;
+			}
+			const clineDir = (deps.clineDir?.() ?? defaultClineDir())?.trim();
+			if (!clineDir) {
+				return false; // No store to check: same as no local copy to protect.
+			}
+			return isUnconfirmed(localSyncState(clineDir, sessionId));
+		},
 		deleteRemote,
 	};
 }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -282,6 +282,10 @@ describe("remote session bridge", () => {
 		expect(backend.writes.some((write) => write.path === `${SESSIONS}/${id}/${id}.messages.json`)).toBe(true);
 
 		// The disconnect case marks the same way: the turn settled while the target could not be reached.
+		// The mark is on disk now, so this is a genuinely new turn the dead target cannot receive —
+		// an unchanged local copy matches the marker the retry above left behind, and the bridge
+		// (rightly) spends no exec re-sending what the target already holds.
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"},{\"turn\":\"two\"}]\n");
 		const dead = createRemoteSessionBridge({
 			clineDir: () => clineDir,
 			backend: () => ({
@@ -295,6 +299,162 @@ describe("remote session bridge", () => {
 		});
 		await dead.syncAfterTurn(id);
 		expect(dead.hasUnmirroredChanges(id)).toBe(true);
+	});
+
+	it("keeps a failed mirror across an app restart, and refuses to overwrite the phone's newer copy with the target's older state", async () => {
+		// The reported bug: the marks used to live in the bridge closure, so a process death between
+		// the failed mirror and the next open lost the only evidence that the phone's copy was ahead.
+		// The reopen then re-fetched and overwrote the sole holder of the last turn.
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id, { ended_at: null }));
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const localDir = join(sessionsDirFor(clineDir), id);
+		mkdirSync(localDir, { recursive: true });
+		writeFileSync(join(localDir, `${id}.json`), manifest(id, { status: "running" }));
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"}]\n");
+		const backend = backendOver(target, { reads: true, writes: true });
+		let broken = false;
+		// A fresh bridge per "app start": the verdict must come from the store, not from memory.
+		const bridgeOf = () =>
+			createRemoteSessionBridge({
+				clineDir: () => clineDir,
+				backend: () =>
+					broken
+						? { ...backend, writeBytes: async () => { throw new Error("the target's disk is full"); } }
+						: backend,
+			});
+
+		// A mirror gets through once, so the marker records a confirmed state...
+		const first = bridgeOf();
+		await first.syncAfterTurn(id);
+		expect(first.hasUnmirroredChanges(id)).toBe(false);
+
+		// ...then a new turn lands and its mirror fails while the target is unreachable.
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"},{\"turn\":\"two\"}]\n");
+		broken = true;
+		await first.syncAfterTurn(id);
+		expect(first.hasUnmirroredChanges(id)).toBe(true);
+
+		// The app is killed and reopened: a fresh bridge, the same store. The mark survived — and the
+		// open refuses to re-fetch over the phone's copy, which is the only holder of turn two.
+		const restarted = bridgeOf();
+		expect(restarted.hasUnmirroredChanges(id)).toBe(true);
+		expect(await restarted.importSession(id)).toBe(false);
+		expect(readFileSync(join(localDir, `${id}.messages.json`), "utf8")).toContain("\"turn\":\"two\"");
+
+		// The retry gets through: the phone's copy is what the target holds now, and the next open
+		// re-fetches as usual.
+		broken = false;
+		await restarted.syncAfterTurn(id);
+		expect(restarted.hasUnmirroredChanges(id)).toBe(false);
+		expect(Buffer.from(target.read(`${SESSIONS}/${id}/${id}.messages.json`) ?? new Uint8Array()).toString("utf8")).toContain(
+			"\"turn\":\"two\"",
+		);
+		expect(await restarted.importSession(id)).toBe(true);
+	});
+
+	it("treats a local copy that changed after the last confirmed mirror as unconfirmed, even with no failed mirror to remember", async () => {
+		// The window the in-memory marks could not see: the process died after the runtime persisted
+		// a turn but before — or during — its mirror. Nothing failed; the fingerprint simply moved.
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id, { ended_at: null }));
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const localDir = join(sessionsDirFor(clineDir), id);
+		mkdirSync(localDir, { recursive: true });
+		writeFileSync(join(localDir, `${id}.json`), manifest(id, { status: "running" }));
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"}]\n");
+		const bridgeOf = () =>
+			createRemoteSessionBridge({ backend: () => backendOver(target, { reads: true, writes: true }), clineDir: () => clineDir });
+
+		const first = bridgeOf();
+		await first.syncAfterTurn(id);
+		expect(first.hasUnmirroredChanges(id)).toBe(false);
+
+		// The runtime persists the next turn — and the process dies before mirroring it.
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"},{\"turn\":\"two\"}]\n");
+
+		const reopened = bridgeOf();
+		expect(reopened.hasUnmirroredChanges(id)).toBe(true);
+		expect(await reopened.importSession(id)).toBe(false);
+		expect(readFileSync(join(localDir, `${id}.messages.json`), "utf8")).toContain("\"turn\":\"two\"");
+	});
+
+	it("notices when the session changes while the mirror is in flight, instead of recording a confirmation the files no longer back", async () => {
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id, { ended_at: null }));
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const localDir = join(sessionsDirFor(clineDir), id);
+		mkdirSync(localDir, { recursive: true });
+		writeFileSync(join(localDir, `${id}.json`), manifest(id, { status: "running" }));
+		writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"}]\n");
+		const inner = backendOver(target, { writes: true });
+		const backend = {
+			...inner,
+			async writeBytes(path: string, data: Uint8Array) {
+				const outcome = inner.writeBytes ? await inner.writeBytes(path, data) : { bytesWritten: 0 };
+				if (path.endsWith(`${id}.json`)) {
+					// The runtime persists the next turn while the mirror's write is in flight.
+					writeFileSync(join(localDir, `${id}.messages.json`), "[{\"turn\":\"one\"},{\"turn\":\"two\"}]\n");
+				}
+				return outcome;
+			},
+		};
+		const bridge = createRemoteSessionBridge({ backend: () => backend, clineDir: () => clineDir });
+
+		await bridge.syncAfterTurn(id);
+
+		// The target holds turn one; the phone moved on to turn two. Recording the pushed fingerprint
+		// as confirmed would hide that, and the next open would overwrite the phone's copy with the
+		// target's older state — the turn is lost.
+		expect(bridge.hasUnmirroredChanges(id)).toBe(true);
+	});
+
+	it("refuses to mirror a session whose messages file exists but cannot be read, instead of telling the target the conversation is empty", async () => {
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id, { ended_at: null }));
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const localDir = join(sessionsDirFor(clineDir), id);
+		// A directory where the messages file should be: `readFileSync` throws EISDIR.
+		mkdirSync(join(localDir, `${id}.messages.json`), { recursive: true });
+		writeFileSync(join(localDir, `${id}.json`), manifest(id, { status: "running" }));
+		const backend = backendOver(target, { writes: true });
+		const bridge = createRemoteSessionBridge({ backend: () => backend, clineDir: () => clineDir });
+
+		await bridge.syncAfterTurn(id);
+
+		// Nothing went to the target — not even a manifest whose messages_path says "" — and the
+		// session is marked unconfirmed, so the next open serves the phone's copy.
+		expect(backend.writes).toEqual([]);
+		expect(bridge.hasUnmirroredChanges(id)).toBe(true);
+	});
+
+	it("records a confirmed marker on import, and removes it with the session on delete", async () => {
+		const target = new FakeTarget({ vars: { HOME } });
+		const id = "1797431577984_krfbl";
+		target.write(`${SESSIONS}/${id}/${id}.json`, manifest(id));
+		target.write(`${SESSIONS}/${id}/${id}.messages.json`, "[]\n");
+		const clineDir = mkdtempSync(join(tmpdir(), "cline-remote-"));
+		const localDir = join(sessionsDirFor(clineDir), id);
+		const markerPath = join(localDir, `${id}.sync.json`);
+		const bridge = createRemoteSessionBridge({
+			backend: () => backendOver(target, { reads: true, writes: true }),
+			clineDir: () => clineDir,
+		});
+
+		expect(await bridge.importSession(id)).toBe(true);
+
+		// The target just sent exactly these bytes: the copy is a confirmed state, and the next open
+		// re-fetches instead of treating the copy as diverged.
+		const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { fingerprint: string | null; pending: boolean };
+		expect(marker.pending).toBe(false);
+		expect(typeof marker.fingerprint).toBe("string");
+
+		await bridge.deleteRemote([id]);
+		expect(existsSync(markerPath)).toBe(false);
 	});
 
 	it("removes the target's copies in one batched exec, and never lets an id reach the script as anything but a word", async () => {
