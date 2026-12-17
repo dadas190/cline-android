@@ -104,6 +104,11 @@ export interface ExtensionState {
 	userInfo?: UserInfo
 	version: string
 	/**
+	 * The Android release tag (e.g. `17-dec-26-85`) shown under the version on the About page. Only
+	 * the Android host seeds it; undefined on every other host.
+	 */
+	androidBuildTag?: string
+	/**
 	 * Which rollout bundle this build is ("legacy" or "next"). Only present for
 	 * bundles built by the combined rollout workflow; undefined for ordinary builds.
 	 */

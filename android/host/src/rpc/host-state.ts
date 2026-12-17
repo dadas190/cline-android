@@ -42,6 +42,12 @@ export interface HostBrowserSettings {
 export interface HostExtensionState {
 	version: string;
 	/**
+	 * The Android release tag at HEAD (e.g. `17-dec-26-85`), shown under the version on the About
+	 * page. Always present — empty when the build carried no tag — because the webview seeds the key
+	 * and a snapshot missing it would read as `undefined` on first paint.
+	 */
+	androidBuildTag: string;
+	/**
 	 * Provider settings as the webview's settings screens read them: the flat `ApiHandlerOptions` keys
 	 * (`apiProvider`, `apiKey`, `openAiBaseUrl`, `actModeApiProvider`, `actModeApiModelId`, …). Absent when the
 	 * device has no usable `provider.json`; the host fills it at boot and after every settings save so the panel
@@ -215,8 +221,17 @@ const DEFAULT_BROWSER_SETTINGS: HostBrowserSettings = {
 };
 
 export interface HostStateSeed {
-	/** Version string shown in settings; the app passes BuildConfig versionName. */
+	/**
+	 * Version string shown in settings. The app passes the extension version — the same number VS
+	 * Code's About page shows, baked from `apps/vscode/package.json` at build time — falling back to
+	 * the APK's versionName.
+	 */
 	version?: string;
+	/**
+	 * The Android release tag at HEAD (e.g. `17-dec-26-85`), baked by gradle at build time and shown
+	 * under the version on the About page. Empty when the build carried no tag.
+	 */
+	androidBuildTag?: string;
 	/** `process.platform`-style id; the app passes "android". */
 	platform?: string;
 	hostName?: string;
@@ -282,6 +297,7 @@ function buildSeed(seed: HostStateSeed): HostExtensionState {
 	const restored = sanitizeUserSettings(seed.settings);
 	return {
 		version: seed.version ?? "",
+		androidBuildTag: seed.androidBuildTag ?? "",
 		clineMessages: [],
 		queuedPrompts: [],
 		taskHistory: [],

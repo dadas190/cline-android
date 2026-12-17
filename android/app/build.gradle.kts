@@ -97,8 +97,46 @@ val stageWebview by tasks.registering(Sync::class) {
 	}
 }
 
+/**
+ * The version metadata the About page shows, baked at build time: the extension version — the same
+ * number VS Code's About page shows, because both read `apps/vscode/package.json` (the extension
+ * imports it in `src/registry.ts`) — and the Android release tag at HEAD (`git describe --tags
+ * --abbrev=0`). Written as an asset beside the staged bundles rather than a BuildConfig field: the
+ * app has deliberately avoided generated classes for build metadata so far (see
+ * `MainActivity.versionName`), and `generatedAssets` is already the assets root for build output.
+ */
+val buildInfoFile = generatedAssets.map { it.file("build-info.json") }
+val extensionPackageJson = rootProject.file("../apps/vscode/package.json")
+val repoRootDir = rootProject.projectDir.parentFile
+
+val writeBuildInfo by tasks.registering {
+	description = "Writes build-info.json (extension version + Android release tag) into the staged assets."
+	// The tag comes from git, which no declared input can represent, so this always runs: the file
+	// is tiny, and an up-to-date shortcut would freeze the tag of whichever build first wrote it.
+	outputs.upToDateWhen { false }
+	outputs.file(buildInfoFile)
+	doLast {
+		val packageText = if (extensionPackageJson.isFile) extensionPackageJson.readText() else ""
+		// Exactly one `"version"` key exists in a package.json's own fields; a dependency entry's
+		// key is the dependency's name, never `version`.
+		val extensionVersion = Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(packageText)?.groupValues?.get(1) ?: ""
+		val releaseTag = runCatching {
+			val git = ProcessBuilder("git", "describe", "--tags", "--abbrev=0")
+				.directory(repoRootDir)
+				.redirectErrorStream(true)
+				.start()
+			val output = git.inputStream.bufferedReader().readText().trim()
+			if (git.waitFor() == 0) output else ""
+		}.getOrDefault("")
+		fun jsonEscape(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+		val target = buildInfoFile.get().asFile
+		target.parentFile?.mkdirs()
+		target.writeText("""{"extensionVersion":"${jsonEscape(extensionVersion)}","androidReleaseTag":"${jsonEscape(releaseTag)}"}""")
+	}
+}
+
 tasks.named("preBuild") {
-	dependsOn(stageHostBundle, stageWebview)
+	dependsOn(stageHostBundle, stageWebview, writeBuildInfo)
 }
 
 android {

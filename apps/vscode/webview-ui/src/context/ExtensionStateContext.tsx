@@ -292,6 +292,7 @@ export const ExtensionStateContextProvider: React.FC<{
 
 	const [state, setState] = useState<ExtensionState>({
 		version: "",
+		androidBuildTag: "",
 		clineMessages: [],
 		queuedPrompts: [],
 		taskHistory: [],

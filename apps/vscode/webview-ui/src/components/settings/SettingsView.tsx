@@ -147,7 +147,7 @@ const SettingsView = ({ navigationRequest, onDone }: SettingsViewProps) => {
 		[],
 	) // Empty deps - these imports never change
 
-	const { version, extensionVariant, environment, settingsInitialModelTab } = useExtensionState()
+	const { version, androidBuildTag, extensionVariant, environment, settingsInitialModelTab } = useExtensionState()
 	const { activeOrganization, clineUser } = useClineAuth()
 
 	const [activeTab, setActiveTab] = useState<string>(initialTarget?.tabId || SETTINGS_TABS[0].id)
@@ -247,13 +247,14 @@ const SettingsView = ({ navigationRequest, onDone }: SettingsViewProps) => {
 			props.onResetState = handleResetState
 		} else if (activeTab === "about") {
 			props.version = version
+			props.androidBuildTag = androidBuildTag
 			props.extensionVariant = extensionVariant
 		} else if (activeTab === "api-config") {
 			props.initialModelTab = settingsInitialModelTab
 		}
 
 		return <Component {...props} />
-	}, [activeTab, handleResetState, settingsInitialModelTab, version, extensionVariant, TAB_CONTENT_MAP])
+	}, [activeTab, handleResetState, settingsInitialModelTab, version, androidBuildTag, extensionVariant, TAB_CONTENT_MAP])
 
 	return (
 		<Tab>

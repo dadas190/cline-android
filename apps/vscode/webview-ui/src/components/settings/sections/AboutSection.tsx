@@ -1,8 +1,11 @@
 import { VSCodeLink } from "@vscode/webview-ui-toolkit/react"
+import { isAndroidHost } from "../../../config/platform.config"
 import Section from "../Section"
 
 interface AboutSectionProps {
 	version: string
+	/** The Android release tag (e.g. `17-dec-26-85`); only the Android host seeds it. */
+	androidBuildTag?: string
 	extensionVariant?: "legacy" | "next"
 	renderSectionHeader: (tabId: string) => JSX.Element | null
 }
@@ -12,7 +15,9 @@ const VARIANT_LABELS: Record<"legacy" | "next", string> = {
 	next: "Next",
 }
 
-const AboutSection = ({ version, extensionVariant, renderSectionHeader }: AboutSectionProps) => {
+const ANDROID_REPOSITORY_URL = "https://github.com/dadas190/cline-android"
+
+const AboutSection = ({ version, androidBuildTag, extensionVariant, renderSectionHeader }: AboutSectionProps) => {
 	return (
 		<div>
 			{renderSectionHeader("about")}
@@ -26,6 +31,7 @@ const AboutSection = ({ version, extensionVariant, renderSectionHeader }: AboutS
 							</span>
 						)}
 					</h2>
+					{androidBuildTag && <p className="text-xs text-description">Android release {androidBuildTag}</p>}
 					<p>
 						An AI assistant that can use your CLI and Editor. Cline can handle complex software development tasks
 						step-by-step with tools that let him create & edit files, explore large projects, use the browser, and
@@ -52,6 +58,11 @@ const AboutSection = ({ version, extensionVariant, renderSectionHeader }: AboutS
 							Feature Requests
 						</VSCodeLink>
 					</p>
+					{isAndroidHost() && (
+						<p>
+							<VSCodeLink href={ANDROID_REPOSITORY_URL}>Android on GitHub</VSCodeLink>
+						</p>
+					)}
 
 					<h3 className="text-md font-semibold">Resources</h3>
 					<p>

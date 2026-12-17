@@ -1449,7 +1449,14 @@ class MainActivity : AppCompatActivity() {
 
 	/** `HostStateSeed` in android/host: what the reused webview paints its first screen from. */
 	private fun seedJson(workspace: WorkspaceProfile): String = JSONObject().apply {
-		put("version", versionName())
+		// The About page's version is the extension's — the number VS Code shows too, baked from
+		// apps/vscode/package.json at build time — because the webview is the reused extension UI
+		// and its "Cline v…" line describes that codebase. versionName stays as the fallback for a
+		// build without the staged metadata.
+		put("version", buildInfo.optString("extensionVersion").ifBlank { versionName() })
+		// The Android release tag at HEAD (writeBuildInfo in build.gradle.kts); empty hides the
+		// line on the About page.
+		put("androidBuildTag", buildInfo.optString("androidReleaseTag"))
 		put("platform", "android")
 		put("hostName", android.os.Build.MODEL)
 		// The root the chat shows is the one *the target* sees, which for a distro or a remote host is not a path on
@@ -1500,7 +1507,22 @@ class MainActivity : AppCompatActivity() {
 		return json.toString()
 	}
 
-	/** Version from the package manager rather than BuildConfig, so no generated class is needed. */
+	/**
+	 * Build metadata for the About page, baked by `writeBuildInfo` in app/build.gradle.kts: the
+	 * extension version (`apps/vscode/package.json` — what VS Code's About page shows) and the
+	 * Android release tag at HEAD. Missing or unreadable yields empty strings, which is what makes
+	 * [seedJson] fall back to versionName and the About page hide the tag line.
+	 */
+	private val buildInfo: JSONObject by lazy {
+		try {
+			JSONObject(assets.open("build-info.json").bufferedReader().use { it.readText() })
+		} catch (error: Exception) {
+			Log.w(TAG, "build-info.json is missing; the About page falls back to versionName", error)
+			JSONObject()
+		}
+	}
+
+	/** The APK's own versionName — the About page's fallback when build-info.json is missing. */
 	private fun versionName(): String = try {
 		packageManager.getPackageInfo(packageName, 0).versionName ?: ""
 	} catch (error: PackageManager.NameNotFoundException) {
