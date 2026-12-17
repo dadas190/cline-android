@@ -904,14 +904,30 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 			return
 		}
 		selection = choice
-		// A folder browsed on another target means nothing here — a Termux path is not a distro path, and neither is a
-		// remote one — so drop it and let the new target suggest its own.
-		if (lastPrefill == null) {
-			selectedRoot = null
+		// Per-workspace memory: a workspace used before reopens on the folder it last used — the same thing this screen
+		// does for the workspace in use when it opens — so switching away and back never costs the pick. The recents
+		// keep every workspace's own root under its deterministic id, which is also what makes this cheap: no home
+		// probe, and no generic suggestion drawn over a folder the user already chose.
+		val remembered = store.lastRootFor(WorkspaceStore.profileIdFor(choice))
+		if (remembered != null) {
+			// A choice, not a suggestion: `lastPrefill` stays null, so a resume's home probe cannot replace it with a
+			// generic path, and the next row switch drops it like any browsed folder — a Termux path is not a distro
+			// path, and neither is a remote one.
+			selectedRoot = remembered
+			lastPrefill = null
 			updateRootRow()
+		} else {
+			// A folder browsed on another target means nothing here — a Termux path is not a distro path, and neither is a
+			// remote one — so drop it and let the new target suggest its own.
+			if (lastPrefill == null) {
+				selectedRoot = null
+				updateRootRow()
+			}
 		}
 		renderOptions()
-		prefillPath(choice)
+		if (remembered == null) {
+			prefillPath(choice)
+		}
 	}
 
 	/**
@@ -1378,18 +1394,21 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 	}
 
 	/** The profile each row stands for, once a folder has been chosen on it. */
-	private fun profileFor(choice: WorkspaceTarget, root: String): WorkspaceProfile =
-		when (choice) {
+	private fun profileFor(choice: WorkspaceTarget, root: String): WorkspaceProfile {
+		// The id is derived in one place — the same function the picker's per-workspace folder memory looks rows up
+		// by — so what gets saved and what gets remembered can never disagree about which workspace this is.
+		val id = WorkspaceStore.profileIdFor(choice)
+		return when (choice) {
 			WorkspaceTarget.Termux ->
 				WorkspaceProfile(
-					id = "workspace-termux",
+					id = id,
 					name = "Termux on this phone",
 					kind = WorkspaceKind.TERMUX,
 					workspaceRoot = root,
 				)
 			is WorkspaceTarget.Distro ->
 				WorkspaceProfile(
-					id = "workspace-proot-${choice.name}",
+					id = id,
 					name = choice.name,
 					kind = WorkspaceKind.PROOT,
 					workspaceRoot = root,
@@ -1399,7 +1418,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 				WorkspaceProfile(
 					// The connection id rides along so [MainActivity] can notice the connection was forgotten and ask for
 					// a new workspace instead of booting against a host that is no longer configured.
-					id = "workspace-ssh-${choice.connection.id}",
+					id = id,
 					name = choice.connection.name,
 					kind = WorkspaceKind.SSH,
 					workspaceRoot = root,
@@ -1409,6 +1428,7 @@ class WorkspaceSelectorActivity : AppCompatActivity() {
 					sshUser = choice.connection.user,
 				)
 		}
+	}
 
 	/** The stored profile mapped back to a row, so the picker opens on the workspace actually in use. */
 	private fun choiceOf(profile: WorkspaceProfile): WorkspaceTarget =

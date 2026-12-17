@@ -37,11 +37,37 @@ class WorkspaceStore(context: Context) {
 		return JSONArray().apply { merged.take(MAX_RECENTS).forEach { put(it.toJson()) } }
 	}
 
+	/**
+	 * The project folder the workspace with [id] most recently used, or null the first time that workspace is chosen.
+	 *
+	 * Per-workspace memory for the picker: rows are keyed by the same deterministic ids a saved profile carries (see
+	 * [profileIdFor]), so switching to another workspace and back reopens each on the folder it last used instead of a
+	 * fresh suggestion over it — which is what used to erase the pick. The workspace in use is checked first, it being
+	 * the truth of what is running, then the recents, most recent first.
+	 */
+	fun lastRootFor(id: String): String? = rememberedRoot(listOfNotNull(active()) + recents(), id)
+
 	companion object {
 		private const val NAME = "workspaces"
 		private const val ACTIVE_KEY = "active"
 		private const val RECENTS_KEY = "recents"
 		private const val MAX_RECENTS = 5
 		private const val TAG = "ClineWorkspace"
+
+		/**
+		 * The id a row for [choice] saves under.
+		 *
+		 * Deterministic per target — the same row always saves under the same id — which is what lets the recents
+		 * remember a project folder per workspace, and what the picker looks a used row up by when it is tapped.
+		 */
+		internal fun profileIdFor(choice: WorkspaceTarget): String = when (choice) {
+			WorkspaceTarget.Termux -> "workspace-termux"
+			is WorkspaceTarget.Distro -> "workspace-proot-${choice.name}"
+			is WorkspaceTarget.Connection -> "workspace-ssh-${choice.connection.id}"
+		}
+
+		/** The pure half of [lastRootFor], so the precedence and the absolute-path rule test without a Context. */
+		internal fun rememberedRoot(saved: List<WorkspaceProfile>, id: String): String? =
+			saved.firstOrNull { it.id == id }?.workspaceRoot?.takeIf { it.startsWith("/") }
 	}
 }
