@@ -100,8 +100,11 @@ val stageWebview by tasks.registering(Sync::class) {
 /**
  * The version metadata the About page shows, baked at build time: the extension version — the same
  * number VS Code's About page shows, because both read `apps/vscode/package.json` (the extension
- * imports it in `src/registry.ts`) — and the Android release tag at HEAD (`git describe --tags
- * --abbrev=0`). Written as an asset beside the staged bundles rather than a BuildConfig field: the
+ * imports it in `src/registry.ts`) — and the Android release tag (`git describe --tags --always
+ * --dirty`: the exact tag when HEAD is tagged, `tag-N-g<sha>[-dirty]` otherwise. `--abbrev=0`
+ * alone silently returns the *previous* tag once HEAD has moved past it — how 17-dec-26-89 shipped
+ * an APK whose About page read 17-dec-26-88). Written as an asset beside the staged bundles
+ * rather than a BuildConfig field: the
  * app has deliberately avoided generated classes for build metadata so far (see
  * `MainActivity.versionName`), and `generatedAssets` is already the assets root for build output.
  */
@@ -121,7 +124,7 @@ val writeBuildInfo by tasks.registering {
 		// key is the dependency's name, never `version`.
 		val extensionVersion = Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(packageText)?.groupValues?.get(1) ?: ""
 		val releaseTag = runCatching {
-			val git = ProcessBuilder("git", "describe", "--tags", "--abbrev=0")
+			val git = ProcessBuilder("git", "describe", "--tags", "--always", "--dirty")
 				.directory(repoRootDir)
 				.redirectErrorStream(true)
 				.start()

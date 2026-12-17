@@ -58,16 +58,24 @@ releases page, and a changelog shape scans where a paragraph does not.
 #    A host/src change without this step ships yesterday's bundle in the APK:
 cd android/host && bun esbuild.mjs
 
-# 2. APK — releases attach the debug APK as app-debug.apk:
+# 2. Tag the release commit BEFORE building the APK. build-info.json bakes
+#    `git describe` at build time — the About page's release label. Tagging
+#    after the build ships an APK that names the previous release; 17-dec-26-89
+#    shipped labelled 17-dec-26-88 exactly this way. The tag stays local until
+#    step 5, so a failed build costs nothing:
+git tag 17-dec-26-79
+
+# 3. APK — releases attach the debug APK as app-debug.apk:
 cd android && ./gradlew :app:assembleDebug
 #    asset: android/app/build/outputs/apk/debug/app-debug.apk
 
-# 3. Verify the APK carries the change, not just the workspace:
+# 4. Verify the APK carries the change, not just the workspace — and that its
+#    About-page label names THIS release:
 unzip -p app-debug.apk assets/host/cline-host.cjs | grep -c '<new host symbol>'
 unzip -p app-debug.apk 'classes*.dex' | grep -ac '<new kotlin string>'
+unzip -p app-debug.apk assets/build-info.json   # → {"androidReleaseTag":"17-dec-26-79",...}
 
-# 4. Tag the release commit, push branch + tag, create the release:
-git tag 17-dec-26-79
+# 5. Push branch + tag, create the release:
 git push origin main && git push origin 17-dec-26-79
 gh release create 17-dec-26-79 android/app/build/outputs/apk/debug/app-debug.apk \
   --title "17-dec-26-79" --notes "<the changelog body above>"
@@ -77,5 +85,11 @@ gh release create 17-dec-26-79 android/app/build/outputs/apk/debug/app-debug.apk
 
 - `versionCode` in `app/build.gradle.kts` is a static `1` — the tag's build
   number is the only build counter that exists; never read it from gradle.
+- `build-info.json` (the About page's release label) is baked at build time from
+  `git describe --tags --always --dirty`. The `--always --dirty` is deliberate:
+  `--abbrev=0` alone returns the *previous* tag whenever HEAD has moved past it,
+  silently — that is how 17-dec-26-89 shipped labelled 17-dec-26-88, and it sent
+  the tester hunting a stale APK. An untagged build now reads `tag-N-g<sha>` or
+  `…-dirty` instead of lying, and the recipe tags before `assembleDebug`.
 - If you verified on a device, the tag goes on the commit that device build was
   made from — nothing uncommitted between them.
