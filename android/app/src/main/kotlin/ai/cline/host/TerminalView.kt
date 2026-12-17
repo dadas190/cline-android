@@ -185,8 +185,14 @@ class TerminalView(context: Context) : View(context) {
 					// Finger down = older content: the buffer walks toward the top of history.
 					val delta = dy / cellHeight + scrollRemainder
 					val whole = delta.toInt()
+					// The remainder is kept on every move, not only the ones that crossed a whole line.
+					// Keeping it inside the `whole != 0` branch threw the fraction away on every short
+					// move — and a drag whose per-move travel is smaller than one cell (any reading-
+					// speed drag, and every injected swipe) then never accumulated a full line: the
+					// finger travelled a screenful and the view stayed parked at offset 0, which read
+					// as "the terminal will not scroll with a finger" while the PgUp/PgDn chips worked.
+					scrollRemainder = delta - whole
 					if (whole != 0) {
-						scrollRemainder = delta - whole
 						val next = (scrollOffset + whole).coerceIn(0, emulator.scrollbackCount)
 						if (next != scrollOffset) {
 							scrollOffset = next
