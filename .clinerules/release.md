@@ -13,8 +13,39 @@ rule is the part that has changed, so read it first.
   `git tag -l | grep -oE '[0-9]+$' | sort -n | tail -1`.
 - The GitHub release **title is exactly the tag — no descriptive text, no
   prefix**. Earlier releases used prose titles ("Fix the chat staying stale
-  after a turn finished with the screen off"); that is retired. A short body
-  saying what the build changes is still welcome.
+  after a turn finished with the screen off"); that is retired. The body is
+  a changelog — the format below.
+
+## The description is a changelog
+
+The body is **not prose paragraphs**. Short bullet points under headings,
+one change per bullet, prefixed with the area it touches when a build spans
+more than one (`**Terminal:**`, `**MCP:**`, …) — end users read this on the
+releases page, and a changelog shape scans where a paragraph does not.
+
+````markdown
+## What changed
+
+### Added
+- **Terminal:** one line per change — what the user gets, present tense.
+
+### Fixed
+- **Terminal:** …
+
+### Verified
+- N unit tests green; <the suite that covers the change>.
+
+---
+
+**Install:** download `app-debug.apk` and install over the previous build.
+````
+
+- Drop the sections a build does not need. `Verified` states the suite count
+  that covered the change — the same gate the recipe requires.
+- The install line is fixed copy: the APK's name and the upgrade story do
+  not change between releases.
+- A bullet that wants a paragraph is usually two changes — split it or drop
+  the second.
 
 ## Recipe
 
@@ -39,7 +70,7 @@ unzip -p app-debug.apk 'classes*.dex' | grep -ac '<new kotlin string>'
 git tag 17-dec-26-79
 git push origin main && git push origin 17-dec-26-79
 gh release create 17-dec-26-79 android/app/build/outputs/apk/debug/app-debug.apk \
-  --title "17-dec-26-79" --notes "<what this build changes>"
+  --title "17-dec-26-79" --notes "<the changelog body above>"
 ```
 
 ## Traps
