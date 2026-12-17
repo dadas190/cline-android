@@ -1,7 +1,9 @@
 package ai.cline.host
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -69,5 +71,18 @@ class CommandClientTest {
 	fun anExplicitTimeoutWins() {
 		val prepared = NativeSshCommandClient.prepare("""{"command":"sleep 9","timeoutMs":1500}""")
 		assertEquals(1_500L, prepared.timeoutMs)
+	}
+
+	@Test
+	fun aFireAndForgetRequestIsRecognisedFromItsBackgroundFlag() {
+		// The engine routes these around the persistent command channel — whose per-request timeout is a real `timeout`
+		// kill and whose one-command-at-a-time contract would stall everything behind it — onto a one-shot task of their
+		// own. Everything else must keep running the way it always has.
+		assertTrue(isFireAndForgetRequest("""{"command":"exec sleep 600","background":true}"""))
+		assertFalse(isFireAndForgetRequest("""{"command":"ls","background":false}"""))
+		assertFalse(isFireAndForgetRequest("""{"command":"ls"}"""))
+		// A malformed request is not a launch: it fails downstream where the command is actually parsed, with the
+		// same message it always had.
+		assertFalse(isFireAndForgetRequest("not json"))
 	}
 }

@@ -49,6 +49,11 @@ const PROBE_TIMEOUT_SLACK_MS = 4_000;
 /**
  * The budget handed to the launch task. Nobody reads its answer — that is what makes it fire-and-forget — so this only
  * bounds how long the transport tracks a request it will never settle. It is the value stdio MCP launches use.
+ *
+ * That is only true because the launch carries `background: true` and Kotlin routes it around the persistent command
+ * channel onto a `RUN_COMMAND` task of its own. On the channel this number would be a real kill: the daemon enforces
+ * every request's `timeoutMs` with `timeout`, so a job launched there dies on its budget — and every command queued
+ * behind it waits out that budget too. See `isFireAndForgetRequest` in `CommandClient.kt`.
  */
 const LAUNCH_TASK_TIMEOUT_MS = 30_000;
 
@@ -86,6 +91,49 @@ export function detachedLaunchTimeoutMs(): number {
 }
 
 /**
+ * The index of the last top-level `&` that actually backgrounds — not `&&`, not the `>&` of an fd duplication, and not
+ * one inside quotes — or -1 when the command has none.
+ *
+ * Shared by the two questions asked of a command's shell syntax: whether it asked to outlive its call
+ * ({@link wantsDetachedRun}) and whether it backgrounded something the detach path will not carry
+ * ({@link unsupportedBackgroundingNote}). One scanner, so the two can never disagree about what a `&` means.
+ */
+function lastTopLevelBackground(command: string): number {
+	let quote: '"' | "'" | null = null;
+	let found = -1;
+	for (let index = 0; index < command.length; index++) {
+		const char = command[index] ?? "";
+		if (quote) {
+			if (char === "\\" && quote === '"') {
+				index++;
+			} else if (char === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (char === "'" || char === '"') {
+			quote = char;
+			continue;
+		}
+		if (char === "\\") {
+			index++;
+			continue;
+		}
+		if (char !== "&") {
+			continue;
+		}
+		const before = command[index - 1] ?? "";
+		const after = command[index + 1] ?? "";
+		// `&&` is a sequence and `>&` / `<&` is an fd duplication. Neither asks for anything to run in the background.
+		if (before === "&" || after === "&" || before === ">" || before === "<") {
+			continue;
+		}
+		found = index;
+	}
+	return found;
+}
+
+/**
  * Did this command ask to keep running after the call returns?
  *
  * Two shapes count, and only these:
@@ -107,39 +155,33 @@ export function wantsDetachedRun(command: string): boolean {
 	if (/^(?:nohup|setsid)(?:\s|$)/u.test(text)) {
 		return true;
 	}
-	let quote: '"' | "'" | null = null;
-	for (let index = 0; index < text.length; index++) {
-		const char = text[index] ?? "";
-		if (quote) {
-			if (char === "\\" && quote === '"') {
-				index++;
-			} else if (char === quote) {
-				quote = null;
-			}
-			continue;
-		}
-		if (char === "'" || char === '"') {
-			quote = char;
-			continue;
-		}
-		if (char === "\\") {
-			index++;
-			continue;
-		}
-		if (char !== "&") {
-			continue;
-		}
-		const before = text[index - 1] ?? "";
-		const after = text[index + 1] ?? "";
-		// `&&` is a sequence and `>&` / `<&` is an fd duplication. Neither asks for anything to run in the background.
-		if (before === "&" || after === "&" || before === ">" || before === "<") {
-			continue;
-		}
-		if (text.slice(index + 1).trim() === "") {
-			return true;
-		}
+	// The text is trimmed, so "nothing real follows the `&`" means the `&` is the last character.
+	return lastTopLevelBackground(text) === text.length - 1;
+}
+
+/**
+ * A sentence for the model when a command backgrounded something this workspace cannot keep alive — and the failure
+ * would otherwise be silent: the command itself exits 0, its output says nothing, and the backgrounded part is simply
+ * gone by the next tool call. Measured in the field: a heartbeat canary died within ~33 ms of the call returning with
+ * no trap firing, and the agent spent turns blaming its own command before the boundary was even suspected.
+ *
+ * Only the shapes the detach path will not carry are noted. A trailing `&` or a leading `nohup`/`setsid` is launched
+ * as its own task and survives ({@link wantsDetachedRun}); `&&`, `>&`/`<&` and quoted `&` are not backgrounding at
+ * all. What is left is a `&` with real work after it — the job is a child of the command's own shell, and on a distro
+ * workspace proot's `--kill-on-exit` takes that whole tree down when the command returns.
+ */
+export function unsupportedBackgroundingNote(command: string): string | null {
+	const text = command.trim();
+	if (!text || wantsDetachedRun(text) || lastTopLevelBackground(text) === -1) {
+		return null;
 	}
-	return false;
+	return (
+		"cline: this command starts something in the background from inside a larger script, and on this workspace " +
+		"that process is killed when the command returns — the command shell's whole process tree is reaped at the " +
+		"call boundary, with no error. To start a job that outlives the call, give it a command of its own: one " +
+		"ending in `&`, or one starting with `nohup` or `setsid`. Those are launched as their own task and survive; " +
+		"the launch answer prints where the job's log goes."
+	);
 }
 
 /**
@@ -148,6 +190,12 @@ export function wantsDetachedRun(command: string): boolean {
  * Leaving them in breaks the recipe: `exec make &` backgrounds the exec instead of running the job, and keeping
  * `setsid` puts its own fork between the pid we record and the process a later `kill` is meant to reach. The user's own
  * redirections stay exactly where they wrote them — someone who typed `>/dev/null 2>&1` meant it.
+ *
+ * A trailing pid grab goes too: `nohup apt-get install -y build-essential > log 2>&1 & echo $!` is the shape people
+ * reach for when they want the pid, but under this recipe the launcher writes its own pid file before it becomes the
+ * job — and a body that still backgrounds the work and echoes a pid exits at once, which is the death this whole path
+ * exists to prevent (measured: the job's log was never even created). Anything else after the `&` is real work, so it
+ * stays and the job's own answer speaks to what happened.
  */
 export function detachedJobBody(command: string): string {
 	let body = command.trim();
@@ -158,8 +206,21 @@ export function detachedJobBody(command: string): string {
 		}
 		body = body.slice(launcher[0].length);
 	}
-	const trimmed = body.replace(/\s+$/u, "");
-	return trimmed.endsWith("&") && !trimmed.endsWith("&&") ? trimmed.slice(0, -1).trim() : trimmed;
+	const ampersand = lastTopLevelBackground(body);
+	if (ampersand === -1) {
+		return body.trim();
+	}
+	const tail = body.slice(ampersand + 1).trim();
+	return tail === "" || isPidGrab(tail) ? body.slice(0, ampersand).trim() : body.trim();
+}
+
+/**
+ * A trailing `echo $!` / `printf '%s\n' $?` — fetching the pid of a background job that, under this recipe, is the
+ * launcher's own business now. Deliberately narrow: it must not match a tail that does real work (`echo hi`), and a
+ * redirect after the `$!` (`echo $! > pid.txt`) means the caller wanted the pid somewhere, so that stays too.
+ */
+function isPidGrab(tail: string): boolean {
+	return /^(?:echo|printf)\b[^&|;]*\$(?:!|\?)[;\s]*$/u.test(tail);
 }
 
 /**

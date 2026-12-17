@@ -23,6 +23,14 @@ export interface ShellChannelRequest {
 	cwd?: string;
 	env?: Record<string, string>;
 	timeoutMs: number;
+	/**
+	 * Fire-and-forget: nobody will read this request's answer — a detached launcher's eventual result belongs to
+	 * Termux's task list, not to a tool call. Kotlin routes these around the persistent command channel, whose
+	 * per-request `timeoutMs` is a real `timeout` kill and whose one-command-at-a-time contract would stall every
+	 * later command behind it, and onto a `RUN_COMMAND` task of their own instead (see `exec/detach.ts`). Absent or
+	 * false means "run this and wait", the channel's normal contract.
+	 */
+	background?: boolean;
 }
 
 export interface ShellChannelResponse {
@@ -77,6 +85,8 @@ export interface TermuxRunCommandBridge {
 		cwd?: string;
 		env?: Record<string, string>;
 		timeoutMs: number;
+		/** Fire-and-forget marker — see {@link ShellChannelRequest.background}. */
+		background?: boolean;
 	}): Promise<{
 		stdout: string;
 		stderr: string;
@@ -103,11 +113,14 @@ export async function launchDetachedOn(
 	const paths = detachedJobPaths();
 	// Fire and forget, exactly as the stdio MCP dial-in does. Waiting for this would wait for the job, which is the
 	// opposite of what was asked for; its eventual answer (or our watchdog giving up on it) lands on nothing.
+	// `background: true` is what makes that true on a phone workspace: Kotlin routes the launch around the
+	// serialized command channel — whose per-request budget is a real `timeout` kill — onto a task of its own.
 	void run({
 		command: detachedLauncherScript(jobCommand, paths),
 		...(options?.cwd ? { cwd: options.cwd } : {}),
 		...(options?.env ? { env: options.env } : {}),
 		timeoutMs: detachedLaunchTimeoutMs(),
+		background: true,
 	}).catch(() => undefined);
 	const answer = await run({ command: detachedProbeScript(paths), timeoutMs: detachedProbeTimeoutMs() });
 	if (answer.unavailable) {
@@ -124,6 +137,9 @@ export function createTermuxChannel(bridge: TermuxRunCommandBridge): ShellChanne
 			...(request.cwd ? { cwd: request.cwd } : {}),
 			...(request.env ? { env: request.env } : {}),
 			timeoutMs: request.timeoutMs,
+			// Rebuilt field by field, so anything not listed here is dropped before it reaches Kotlin — the launch
+			// routing decision lives there, and a flag that dies in this wrapper would silently ride the channel.
+			...(request.background ? { background: true } : {}),
 		});
 		return {
 			stdout: result.stdout ?? "",

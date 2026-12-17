@@ -451,6 +451,10 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
 			timeoutMs: request.timeoutMs,
 			...(wrapped.cwd ? { cwd: wrapped.cwd } : {}),
 			...(wrapped.env ? { env: wrapped.env } : {}),
+			// Rebuilt field by field like everything else here, so the launch marker has to be listed by name:
+			// dropped here it would ride the daemon channel, where the request's own budget is a real `timeout`
+			// kill — and the distro workspace the detach path exists for would keep losing its jobs to it.
+			...(request.background ? { background: true } : {}),
 		};
 		if (transport.kind !== "ssh") {
 			return channel.run(runRequest);
@@ -461,6 +465,14 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
 	return {
 		name: `${channel.name}:${transport.kind}`,
 		run(request) {
+			// Fire-and-forget launches skip the queue: nobody reads their answer, and the answer only arrives when
+			// the job ends (or the launch task's watchdog gives up on it) — chaining it would park every command
+			// behind it for exactly as long as the job runs, which is the lane stall the launch routing removes.
+			// Nothing is lost by dropping the ordering: the probe polls the job's pid file for seconds, and the
+			// pid/log paths carry a random suffix, so concurrent launches cannot collide.
+			if (request.background) {
+				return send(request);
+			}
 			const result = queue.then(() => send(request));
 			// A failed command must not poison the queue; it only has to keep its place in line.
 			queue = result.then(

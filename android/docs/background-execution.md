@@ -158,6 +158,21 @@ echo "$JOBDIR/$ID.log"
 6. **Reap**: delete logs/pidfiles older than N hours on boot, and treat a missing pidfile with a dead pid as "finished,
    exit code unknown" rather than an error.
 
+### The channel era: launches must be routed around it (2026-12-17)
+
+When the persistent command channel (`TermuxChannelClient`) became the command path, every `bridge.runCommand` — detached
+launchers and MCP dial-ins included — started riding the daemon, where the per-request `timeout` is a real kill and one
+`while read` loop answers one command at a time. Detached jobs died at 30 s, concurrent commands stalled behind the
+launch for the same budget, and stdio MCP servers died at 30 s too.
+
+The fix is routing, not protocol: a request marked `background: true` — the marker `dialInRequest` already carried — goes
+to a dedicated one-shot `TermuxRunCommandClient` in `ClineHostEngine`, the shape this recipe was measured with, and
+everything else rides the channel as before. The flag must survive both field-by-field request rebuilds in
+`exec/channel.ts` and `exec/target-transport.ts`, and the transport's serializing queue skips background requests —
+a launch's promise settles when the job ends, and chaining it would park the probe and everything after it for the job's
+whole duration. The probe is unaffected: it polls the pid file for five seconds, and pid/log paths carry a random suffix,
+so concurrent launches cannot collide.
+
 ## One execution model, two targets
 
 `ShellChannel` (`host/src/exec/channel.ts`) is one-shot by design: `{command, cwd, env, timeoutMs} → {stdout, stderr,

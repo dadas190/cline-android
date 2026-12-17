@@ -21,6 +21,7 @@ import {
 	detachedJobPaths,
 	detachedLauncherScript,
 	parseDetachedProbe,
+	unsupportedBackgroundingNote,
 	wantsDetachedRun,
 } from "../src/exec/detach";
 import { createTargetChannel, createTargetTransport } from "../src/exec/target-transport";
@@ -43,6 +44,8 @@ interface Sent {
 	command: string;
 	cwd?: string;
 	timeoutMs: number;
+	/** The fire-and-forget marker, when the request carried one. */
+	background?: boolean;
 }
 
 /** Is this the launcher task, as opposed to the probe that reads its pid file? */
@@ -64,6 +67,7 @@ function scriptedBridge(probeAnswer: string, options: { unavailable?: boolean; h
 				command: request.command,
 				...(request.cwd ? { cwd: request.cwd } : {}),
 				timeoutMs: request.timeoutMs,
+				...(request.background ? { background: true } : {}),
 			});
 			if (options.hangLaunch !== false && isLauncher(request.command)) {
 				return new Promise<Awaited<ReturnType<TermuxRunCommandBridge["runCommand"]>>>(() => undefined);
@@ -109,6 +113,52 @@ describe("detachedJobBody", () => {
 		expect(detachedJobBody("make && make test &")).toBe("make && make test");
 		expect(detachedJobBody("setsid sleep 600 >/dev/null 2>&1 </dev/null")).toBe("sleep 600 >/dev/null 2>&1 </dev/null");
 		expect(detachedJobBody("nohup npm install")).toBe("npm install");
+	});
+
+	test("removes a trailing pid grab too — the launcher writes its own pid file", () => {
+		// The shape people reach for when they want the pid, and the one that died silently on device: with the `&`
+		// left in, the job backgrounds the work, echoes a pid and exits at once — the job's log is never even created.
+		expect(detachedJobBody("nohup apt-get install -y build-essential > /tmp/apt.log 2>&1 & echo $!")).toBe(
+			"apt-get install -y build-essential > /tmp/apt.log 2>&1",
+		);
+		expect(detachedJobBody("setsid npm run dev & echo $?")).toBe("npm run dev");
+		// A quoted `&` inside the job is the job's business, not the detach path's.
+		expect(detachedJobBody("nohup grep 'a & b' notes.txt & echo $!")).toBe("grep 'a & b' notes.txt");
+	});
+
+	test("keeps anything else that follows the background operator", () => {
+		// `echo started` is real work, not a pid grab — dropping it would quietly change what the job does, so it
+		// stays and the job's own answer speaks to what happened.
+		expect(detachedJobBody("nohup sleep 5 & echo started")).toBe("sleep 5 & echo started");
+	});
+});
+
+describe("unsupportedBackgroundingNote", () => {
+	test("stays silent for the shapes the detach path carries", () => {
+		expect(unsupportedBackgroundingNote("npm run dev &")).toBeNull();
+		expect(unsupportedBackgroundingNote("nohup npm install")).toBeNull();
+		expect(unsupportedBackgroundingNote("")).toBeNull();
+		expect(unsupportedBackgroundingNote("echo hello")).toBeNull();
+	});
+
+	test("stays silent for sequencing, redirection and quoted operators", () => {
+		expect(unsupportedBackgroundingNote("make && make test")).toBeNull();
+		expect(unsupportedBackgroundingNote("build > out.log 2>&1")).toBeNull();
+		expect(unsupportedBackgroundingNote("echo 'a & b'")).toBeNull();
+	});
+
+	test("notes a mid-script background job, which dies at the call boundary in silence", () => {
+		// The field report's shape: a heartbeat loop backgrounded inside a larger script. The command itself exits 0,
+		// nothing in the output says the job is gone, and the next tool call finds it dead — the agent spends turns
+		// blaming its own command before the boundary is even suspected.
+		const note = unsupportedBackgroundingNote(
+			"rm -f /tmp/hb; nohup setsid --fork sh -c 'while :; do sleep 1; done' & sleep 3; ps aux | grep sleep",
+		);
+		expect(note).not.toBeNull();
+		expect(note).toContain("killed when the command returns");
+		expect(note).toContain("their own task");
+		// The near-miss shape too: a `&` with real work after it is not the trailing-detach the path carries.
+		expect(unsupportedBackgroundingNote("sleep 5 & echo started")).not.toBeNull();
 	});
 });
 
@@ -212,6 +262,19 @@ describe("a backgrounded run_commands call", () => {
 		expect(sent).toHaveLength(1);
 		expect(sent[0]?.command.startsWith("timeout ")).toBe(true);
 	});
+
+	test("marks the launch fire-and-forget, and only the launch", async () => {
+		const { sent, channel } = scriptedBridge("CLINE_DETACH running 4242\n");
+		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+
+		await backend.exec({ command: "sleep 600 &" });
+
+		// Kotlin routes `background: true` around the persistent command channel — onto a `RUN_COMMAND` task of its
+		// own, where the request's timeout is a tracking budget and not a kill, and where nothing queues behind it.
+		// The probe is an ordinary command that needs an answer, so it stays on the channel.
+		expect(sent.find((request) => isLauncher(request.command))?.background).toBe(true);
+		expect(sent.find((request) => !isLauncher(request.command))?.background).toBeUndefined();
+	});
 });
 
 describe("where a distro job is launched", () => {
@@ -221,7 +284,11 @@ describe("where a distro job is launched", () => {
 		const raw: ShellChannel = {
 			name: "fake-termux",
 			async run(request: ShellChannelRequest): Promise<ShellChannelResponse> {
-				sent.push({ command: request.command, timeoutMs: request.timeoutMs });
+				sent.push({
+					command: request.command,
+					timeoutMs: request.timeoutMs,
+					...(request.background ? { background: true } : {}),
+				});
 				return { stdout: probeAnswer, stderr: "", exitCode: 0 };
 			},
 		};
@@ -265,6 +332,72 @@ describe("where a distro job is launched", () => {
 		const launcher = sent.find((request) => isLauncher(request.command))?.command ?? "";
 		expect(launcher).toContain("npm run dev");
 		expect(launcher).not.toContain("nohup");
+	});
+
+	test("a launch never holds the lane: the probe and everything after it still answer", async () => {
+		// The transport queue serialises commands so framed outputs cannot interleave — but a launch's answer only
+		// arrives when the job ends (or its watchdog gives up), so chaining it would park the probe, and every command
+		// after it, behind a job that runs for minutes. That is the ~30 s lane stall measured on device, and this test
+		// stands guard over the hang: the launcher below never settles, and the call still answers.
+		const sent: Sent[] = [];
+		const raw: ShellChannel = {
+			name: "fake-termux",
+			async run(request: ShellChannelRequest): Promise<ShellChannelResponse> {
+				sent.push({
+					command: request.command,
+					timeoutMs: request.timeoutMs,
+					...(request.background ? { background: true } : {}),
+				});
+				if (isLauncher(request.command)) {
+					// The job runs for minutes. Nobody reads this answer — that is what makes it fire-and-forget.
+					return new Promise<ShellChannelResponse>(() => undefined);
+				}
+				if (request.command.includes("echo second")) {
+					return { stdout: "second\n", stderr: "", exitCode: 0 };
+				}
+				return { stdout: "CLINE_DETACH running 77\n", stderr: "", exitCode: 0 };
+			},
+		};
+		const backend = new TermuxRunCommandBackend({
+			profile: profile("termux-proot"),
+			channel: createTargetChannel(raw, createTargetTransport({ kind: "termux-proot", prootDistro: "alpine" })),
+		});
+
+		const launched = await backend.exec({ command: "sleep 600 &" });
+		expect(launched.stdout).toContain("pid 77");
+		// The marker survived the target channel's field-by-field rebuild, so Kotlin can route the launch around the
+		// channel instead of letting it ride — where the request's own budget is a real kill.
+		expect(sent.find((request) => isLauncher(request.command))?.background).toBe(true);
+
+		const second = await backend.exec({ command: "echo second" });
+		expect(second.stdout.trim()).toBe("second");
+		expect(sent.find((request) => request.command.includes("echo second"))?.background).toBeUndefined();
+	});
+
+	test("says so when a mid-script background job cannot survive the call, instead of letting it die silently", async () => {
+		// The field report's shape, end to end: the command exits 0, nothing in the output says the job is gone, and
+		// the next tool call finds it dead. The note turns that silence into an instruction the model can act on.
+		const { backend } = distroSetup("ok\n");
+
+		const result = await backend.exec({
+			command: "rm -f /tmp/hb; nohup sh -c 'sleep 30' & sleep 1; echo done",
+		});
+
+		expect(result.stdout.trim()).toBe("ok");
+		expect(result.stderr).toContain("killed when the command returns");
+		expect(result.stderr).toContain("their own task");
+	});
+
+	test("stays quiet about backgrounding on bare Termux, where the job is not reaped", async () => {
+		// The note is scoped to the distro kind, where the reaper is measured. Bare Termux reparents the child under a
+		// task that keeps running — warning there would be wrong, not just noisy.
+		const { channel } = scriptedBridge("ok\n");
+		const backend = new TermuxRunCommandBackend({ profile: profile(), channel });
+
+		const result = await backend.exec({ command: "rm -f /tmp/hb; sleep 30 & sleep 1; echo done" });
+
+		expect(result.stderr).toBe("");
+		expect(result.stdout.trim()).toBe("ok");
 	});
 
 	test("advertises backgrounding per channel, so an SSH workspace does not promise it", async () => {

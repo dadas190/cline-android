@@ -337,3 +337,22 @@ internal fun shq(value: String): String = "'" + value.replace("'", "'\\''") + "'
 
 /** The default command budget in milliseconds — the number every client falls back to. */
 internal const val DEFAULT_COMMAND_TIMEOUT_MS = 30_000L
+
+/**
+ * Did this request ask for fire-and-forget — a launch whose answer belongs to nobody?
+ *
+ * The host marks them (`exec/channel.ts`'s `launchDetachedOn`, `exec/pipe.ts`'s `dialInRequest`) with
+ * `background: true`, and `ClineHostEngine` routes them around [TermuxChannelClient]: the persistent command channel
+ * enforces every request's `timeoutMs` as a real `timeout` kill and answers one command at a time, so a launch that
+ * rode it would both die on its budget and stall every command behind it. A one-shot [TermuxRunCommandClient] task is
+ * the shape measured on device to carry a job past the call that started it: the job becomes the task's own program,
+ * so it outlives every shell that introduced it and keeps Termux in its foreground cgroup while it runs.
+ *
+ * A malformed request or an absent flag is simply not a launch — such a request runs the way it always has.
+ */
+internal fun isFireAndForgetRequest(requestJson: String): Boolean =
+	try {
+		JSONObject(requestJson).optBoolean("background", false)
+	} catch (error: Exception) {
+		false
+	}

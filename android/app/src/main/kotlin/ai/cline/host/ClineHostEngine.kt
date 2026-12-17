@@ -146,6 +146,15 @@ class ClineHostEngine(private val context: Context) {
 	 */
 	private var commands: CommandClient? = null
 
+	/**
+	 * Fire-and-forget launches — detached jobs and MCP dial-ins — ride this instead of [termuxChannel], for the two
+	 * reasons [isFireAndForgetRequest] names: the channel's per-request `timeoutMs` is a real kill, and its
+	 * one-command-at-a-time contract would park every later command behind a job that runs for minutes. A dedicated
+	 * instance because those requests must never share the channel's queue; null unless this boot resolved a phone
+	 * workspace, exactly like [termuxChannel].
+	 */
+	private var launchClient: TermuxRunCommandClient? = null
+
 	/** The connection [commands] runs on, so [dispose] can close exactly that session and leave any other alone. */
 	private var sshConnectionId: String? = null
 
@@ -264,6 +273,11 @@ class ClineHostEngine(private val context: Context) {
 		// the EOF, and its trap takes the work dir with it.
 		termuxChannel?.dispose()
 		termuxChannel = null
+		// Launches are tasks of their own rather than a listener, so there is nothing here to close — a job already
+		// running is not ours to kill, and it outlives the restart by design. Forgetting the ids only means a late
+		// answer (which nobody reads) is dropped instead of delivered into the runtime that is about to be replaced.
+		launchClient?.dispose()
+		launchClient = null
 		val connection = nativeSshTarget(targetJson)
 		if (connection == null) {
 			// Cleared, not left over: this engine can be started again for a different workspace, and a stale channel
@@ -276,6 +290,15 @@ class ClineHostEngine(private val context: Context) {
 			)
 			termuxChannel = channel
 			commands = channel
+			// The launch path beside it: `background: true` requests are routed here in `onBeginCommand`, never to
+			// the channel — see [launchClient]. Same settle targets, so a launch answers the runtime exactly as a
+			// channel command would; it just never occupies the channel's queue or its per-request timeout.
+			launchClient = TermuxRunCommandClient(
+				context = context,
+				postToHostThread = { runnable -> hostHandler.post(runnable) },
+				onSettle = { id, resultJson, error -> settleCommand(id, resultJson, error) },
+				onSettleTransfer = { id, resultJson, error -> settleSftp(id, resultJson, error) },
+			)
 			// Bind and launch the daemon now so the first command of the session finds a warm channel. A failure here
 			// is not fatal: every command reports why the daemon never arrived, and the channel relaunches on demand.
 			channel.open()
@@ -393,8 +416,14 @@ class ClineHostEngine(private val context: Context) {
 				onLog = { level, message -> logToLogcat(level, message) },
 				onBeginCommand = { id, requestJson ->
 					val client = commands
+					val launches = launchClient
 					if (client == null) {
 						settleCommand(id, null, "no execution target is configured")
+					} else if (launches != null && client is TermuxChannelClient && isFireAndForgetRequest(requestJson)) {
+						// A launch must not ride the serialized channel: its answer is never read, the channel would kill
+						// it on the request's own `timeoutMs` budget, and every command behind it would wait that budget
+						// out too. Its own `RUN_COMMAND` task is the shape that was measured to carry a job past the call.
+						launches.beginCommand(id, requestJson)
 					} else {
 						client.beginCommand(id, requestJson)
 					}
@@ -859,6 +888,11 @@ class ClineHostEngine(private val context: Context) {
 		// For a phone workspace the command client *is* the channel client, so the line above already closed the
 		// listener and ended the daemon; the field goes with it so a disposed channel cannot be mistaken for a live one.
 		termuxChannel = null
+		// Launches hold no listener — a running job is a Termux task that outlives the engine by design — so this only
+		// forgets the ids, which drops a late answer nobody would read instead of delivering it into a runtime that is
+		// going away.
+		launchClient?.dispose()
+		launchClient = null
 		// Nobody is left to fetch what is staged, and a listener outliving its engine would hold a port and whatever
 		// bytes a slot still carried. The target's curl is long gone: its command ended when the runtime did.
 		transfers.stop()

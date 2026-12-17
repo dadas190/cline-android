@@ -56,6 +56,25 @@ This file is the secret sauce for working effectively in this codebase. It captu
   blocked by SELinux from signalling app-domain processes and reports a live job as dead. SSH deliberately keeps the old
   behaviour — nothing on a real server reaps an orphan, so `cmd >log 2>&1 &` already survives there; only our early answer is
   missing, and `capabilities.backgroundCommands` says so per channel.
+- **The persistent command channel turned every fire-and-forget launch into a 30 s kill — `background: true` now routes
+  around it.** The 2026-11-22 recipe dispatches launches as their own `RUN_COMMAND` task; when `TermuxChannelClient`
+  became the command path, every `bridge.runCommand` — launcher and MCP dial-in included — started riding the daemon,
+  where `timeout "$sec" bash -lc` enforces each request's budget as a real kill and the single `while read` loop answers
+  one command at a time. Three regressions came out of that: detached jobs died at 30 s, a concurrent command stalled
+  ~30 s behind the launch (45 s with the watchdog's slack), and stdio MCP servers died at 30 s too. The fix is routing,
+  not protocol: requests marked `background: true` (the marker `dialInRequest` already used) go to a dedicated
+  `TermuxRunCommandClient` in `ClineHostEngine` — the measured one-shot shape — and only those. Three traps, each silent:
+  the flag must be listed in **both** field-by-field request rebuilds (`createTermuxChannel`'s `send` and
+  `createTargetChannel`'s `send`) or it dies before Kotlin sees it; the transport's serializing queue must **skip**
+  background requests, because a launch's promise settles when the job ends and chaining it parks the probe — and
+  everything after it — for the job's whole duration (safe: the probe polls the pid file for 5 s and pid/log paths carry
+  a random suffix); and `LAUNCH_TASK_TIMEOUT_MS`'s "kills nothing" comment was true only of the one-shot path — on the
+  channel it is exactly what kills the job. Mid-script backgrounding (`cmd & more-stuff`) is not a detach shape and dies
+  silently on a distro; `unsupportedBackgroundingNote` says so in the tool result, scoped to `termux-proot` where the
+  reaper is measured. Also fixed: `nohup X & echo $!` kept its `&`, so the job shell exited at once and the log was never
+  even created — `detachedJobBody` now strips a trailing pid grab too. Pinned by `exec-detach.test.ts` (flag marking,
+  lane-skip with a hanging launcher) and `CommandClientTest` (`isFireAndForgetRequest`). On-device re-verification was
+  still pending when this shipped.
 
 - **`RUN_COMMAND` has no timeout extra, cannot stream, and `background=true` does not detach** — it only selects the headless
   `AppShell` runner (`RunCommandService.java:107-109`). The 45 s ceiling is entirely ours (`DEFAULT_TIMEOUT_MS` 30 s +

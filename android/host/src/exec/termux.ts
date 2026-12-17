@@ -19,7 +19,7 @@
 
 import { randomBytes } from "node:crypto";
 import type { ShellChannel } from "./channel";
-import { wantsDetachedRun } from "./detach";
+import { unsupportedBackgroundingNote, wantsDetachedRun } from "./detach";
 import { DIRECT_TRANSFER_LIMIT_BYTES, preconditionLines, preserveModeLines } from "./transfer";
 import {
 	chunkCount,
@@ -145,9 +145,16 @@ export class TermuxRunCommandBackend implements ExecutionBackend {
 		}
 		// No clipping here: callers budget their own payloads (a read frame reserves
 		// room for its header), and cutting everything at one size hid real truncation.
+		//
+		// A distro workspace reaps everything below the command's own shell when it returns, so a process backgrounded
+		// from inside a larger script dies at the call boundary in silence — the command itself exits 0 and the job is
+		// simply gone by the next tool call. Say so, rather than let the model misattribute the death. Scoped to the
+		// distro kind, where the reaper is measured: bare Termux reparents the child under a task that keeps running,
+		// and an SSH host has no reaper at all — a warning there would be wrong, not just noisy.
+		const note = this.profile.kind === "termux-proot" ? unsupportedBackgroundingNote(request.command) : null;
 		return {
 			stdout: response.stdout,
-			stderr: response.stderr,
+			stderr: note ? (response.stderr ? `${response.stderr}\n${note}` : note) : response.stderr,
 			exitCode: response.exitCode,
 			truncated: Boolean(response.truncated),
 			durationMs: Date.now() - startedAt,
