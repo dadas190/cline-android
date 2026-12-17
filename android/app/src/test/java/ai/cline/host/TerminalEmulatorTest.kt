@@ -548,7 +548,7 @@ class TerminalEmulatorTest {
 	}
 
 	@Test
-	fun resizeGrowingPadsOnTopAndTheCaretStaysWithItsLine() {
+	fun resizeGrowingPadsOnTheBottomAndLeavesTheCaretWhereTheFarSideLeavesIt() {
 		val t = term(cols = 10, rows = 4)
 		feed(t, "a\r\nb\r\nc\r\nd")
 		t.resize(10, 3) // keyboard opens: "a" falls off the top into history, "d" stays at the bottom
@@ -556,13 +556,38 @@ class TerminalEmulatorTest {
 		assertEquals("d", rowText(t, 2))
 		assertEquals(2, t.cursorRow)
 		assertEquals(1, t.scrollbackCount)
-		t.resize(10, 4) // keyboard closes: a blank row returns on top, "d" is back at the bottom
-		assertEquals("", rowText(t, 0))
-		assertEquals("b", rowText(t, 1))
-		assertEquals("d", rowText(t, 3))
-		assertEquals(3, t.cursorRow)
+		t.resize(10, 4) // keyboard closes: the content keeps its rows and the blank row is added at the bottom
+		assertEquals("b", rowText(t, 0))
+		assertEquals("c", rowText(t, 1))
+		assertEquals("d", rowText(t, 2))
+		assertEquals("", rowText(t, 3))
+		// The caret does not move on a grow: the far side's cursor does not move when its window grows either,
+		// and the redraw after the window-change has to land on the row the prompt is actually on. Shifting the
+		// content or the caret down instead would put this grid's rows out of step with the far side's cursor
+		// addressing — the scrambled, duplicated blocks a keyboard toggle used to leave behind.
+		assertEquals(2, t.cursorRow)
 		// Growing adds blanks, never history — the one captured line is still the one captured line.
 		assertEquals(1, t.scrollbackCount)
+	}
+
+	@Test
+	fun keyboardToggleShrinkGrowShrinkDropsThePaddingNotTheScreen() {
+		val t = term(cols = 10, rows = 4)
+		feed(t, "a\r\nb\r\nc\r\nd")
+		t.resize(10, 3) // keyboard opens: "a" falls off the top into history, "d" sits at row 2
+		t.resize(10, 4) // keyboard closes: "d" keeps row 2, the blank row is added at the bottom
+		assertEquals("d", rowText(t, 2))
+		assertEquals("", rowText(t, 3))
+		assertEquals(2, t.cursorRow)
+		t.resize(10, 3) // keyboard opens again with nothing typed in between: the caret (row 2) fits the
+		// three-row screen, so the far side will not clamp its redraw — the content keeps its rows and it is
+		// the blank padding that gives, not the screen. Bottom-anchoring here would shift the content away
+		// from the row the far side redraws on and capture nothing but blanks into history.
+		assertEquals("b", rowText(t, 0))
+		assertEquals("c", rowText(t, 1))
+		assertEquals("d", rowText(t, 2))
+		assertEquals(2, t.cursorRow)
+		assertEquals(1, t.scrollbackCount) // only the first fall is history; the padding was never captured
 	}
 
 	@Test

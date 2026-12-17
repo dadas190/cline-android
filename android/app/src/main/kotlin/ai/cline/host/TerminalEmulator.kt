@@ -741,48 +741,73 @@ class TerminalEmulator(initialCols: Int = 80, initialRows: Int = 24) {
 		decoder.reset()
 	}
 
-	/** Grow or shrink the grid with the content anchored to the bottom edge, the way xterm does it: when the
-	 * window shrinks — the keyboard opening is the common case — the rows that fall off are the oldest ones at
-	 * the top, and the prompt line the caret sits on survives to be typed into. Those falling rows become
-	 * scrollback on the primary screen rather than vanishing: content that was on screen a moment ago is
-	 * history the user can scroll back to, and a keyboard that opens and closes all day must not eat it. The
-	 * alternate screen keeps its promise — its churn is not history, resized or not. The far side learns about
-	 * the change through the window-change the session sends and redraws its prompt at the new size, so the two
-	 * grids have to agree on where the bottom is; anchoring the top instead would drop the prompt locally while
-	 * the shell redraws it, which reads as the screen scrambling itself. The scroll region resets to the full
-	 * screen — a region sized for the old grid would be meaningless. */
+	/** Grow or shrink the grid the way xterm does, so this grid and the far side never disagree about which row
+	 * is which. **Shrink** — the keyboard opening is the common case — drops the oldest rows at the top: the
+	 * content is anchored to the bottom edge and the caret travels with its line, so the prompt line survives to
+	 * be typed into. Those falling rows become scrollback on the primary screen rather than vanishing: content
+	 * that was on screen a moment ago is history the user can scroll back to, and a keyboard that opens and
+	 * closes all day must not eat it. **Grow** — the keyboard closing — is the mirror image: the content keeps
+	 * its rows exactly where they are and the blank rows are added at the bottom, and the caret does not move.
+	 * The far side's cursor does not move when its window grows either — the kernel leaves it alone, and the
+	 * redraw after the window-change puts the prompt back on the row it was on — so shifting the content or the
+	 * caret down here would put this grid's rows out of step with the far side's cursor addressing, and the next
+	 * absolute-addressed write would land on the wrong rows: the blank band on top and the scrambled, duplicated
+	 * blocks a keyboard toggle used to leave behind. One shape of shrink is not a shrink of content at all: the
+	 * caret already fits the new screen — the keyboard opened, closed and opened again with no output in between
+	 * — so the rows a bottom anchor would keep are the blank padding a grow added below the content, and the
+	 * rows it would drop are the screen. That shrink keeps the top rows instead, captures nothing, and leaves
+	 * the caret put. The alternate screen keeps its promise — its churn is not history, resized or not. The far
+	 * side learns about every change through the window-change the session sends, so the two grids have to agree
+	 * on where the bottom is; anchoring a shrink at the top would drop the prompt locally while the shell
+	 * redraws it, which reads as the screen scrambling itself. The scroll region resets to the full screen — a
+	 * region sized for the old grid would be meaningless. */
 	fun resize(newCols: Int, newRows: Int) {
 		val c = newCols.coerceIn(2, 500)
 		val r = newRows.coerceIn(2, 500)
 		if (c == cols && r == rows) return
 		val rowShift = rows - r // positive when shrinking: that many rows fall off the top
+		var keepTopRows = false
 		if (rowShift > 0 && !onAlternate) {
-			// Oldest first: the rows leaving the grid's top are the oldest lines on it, and scrollback is
-			// ordered oldest-first, so they join the deque in the order they fall.
-			for (row in 0 until minOf(rowShift, primary.size)) captureToScrollback(primary[row])
+			if (cursorRow < r) {
+				// The caret fits the new screen: the far side will not clamp its redraw to the bottom, and the
+				// rows a bottom anchor would keep are the blank padding a grow added below the content while
+				// the rows it would drop are the screen. Keep the top rows as they are, capture nothing, and
+				// leave the caret where the far side still believes it is.
+				keepTopRows = true
+			} else {
+				// Oldest first: the rows leaving the grid's top are the oldest lines on it, and scrollback is
+				// ordered oldest-first, so they join the deque in the order they fall.
+				for (row in 0 until minOf(rowShift, primary.size)) captureToScrollback(primary[row])
+			}
 		}
-		val newPrimary = resizeGrid(primary, c, r, rowShift)
-		val newAlternate = resizeGrid(alternate, c, r, rowShift)
+		val newPrimary = resizeGrid(primary, c, r, rowShift, keepTopRows)
+		val newAlternate = resizeGrid(alternate, c, r, rowShift, keepTopRows)
 		cols = c
 		rows = r
 		primary = newPrimary
 		alternate = newAlternate
 		screen = if (onAlternate) newAlternate else newPrimary
-		// The caret travels with its line: up when rows fell off above it, down when blanks appeared above it.
-		cursorRow = (cursorRow - rowShift).coerceIn(0, r - 1)
+		// The caret travels with its content when the shrink dropped rows above it. When the caret fits the new
+		// screen — and on every grow — it stays exactly where it is, because the far side's cursor does not move
+		// in either case, and the two grids have to keep agreeing on the row the prompt lives on.
+		val caretMovesUp = rowShift > 0 && !keepTopRows
+		cursorRow = (if (caretMovesUp) cursorRow - rowShift else cursorRow).coerceIn(0, r - 1)
 		cursorCol = cursorCol.coerceIn(0, c)
 		regionTop = 0
 		regionBottom = r - 1
 	}
 
-	/** Copies the old grid into a [c]×[r] one, bottom-aligned: new row `row` takes old row `row + rowShift`, so the
-	 * last row of both grids line up — shrinking drops rows from the top, growing pads blanks above. Rows wider
-	 * than the new grid are truncated, narrower ones padded, the same rule the renderer applies. */
-	private fun resizeGrid(grid: Array<Line>, c: Int, r: Int, rowShift: Int): Array<Line> {
+	/** Copies the old grid into a [c]×[r] one. A shrink is bottom-aligned — new row `row` takes old row
+	 * `row + rowShift`, so the last row of both grids line up and the rows that fall off are the oldest ones at
+	 * the top — unless [keepTopRows] says the caret fits the new screen and the rows below that anchor are blank
+	 * padding, in which case every row keeps its place and only the blank tail is dropped. A grow is top-aligned:
+	 * the content keeps its rows exactly where they are and the new rows are blank at the bottom. Rows wider than
+	 * the new grid are truncated, narrower ones padded, the same rule the renderer applies. */
+	private fun resizeGrid(grid: Array<Line>, c: Int, r: Int, rowShift: Int, keepTopRows: Boolean): Array<Line> {
 		val out = Array(r) { Line.blank(c) }
 		for (row in 0 until r) {
-			val srcIndex = row + rowShift
-			if (srcIndex !in grid.indices) continue // grown past the old grid: the new top rows stay blank
+			val srcIndex = if (rowShift > 0 && !keepTopRows) row + rowShift else row
+			if (srcIndex !in grid.indices) continue // past the old grid: the new rows stay blank
 			val src = grid[srcIndex]
 			val dst = out[row]
 			val copy = minOf(src.chars.size, c)

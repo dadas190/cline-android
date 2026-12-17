@@ -1370,7 +1370,12 @@ class ShellView(context: Context) : LinearLayout(context) {
 		updateRunningState()
 		generation++
 		val myGeneration = generation
-		commands.run(target, command, SHELL_TIMEOUT_MS) { output ->
+		// The line is wrapped for its target before it leaves the page — the same contract every other screen
+		// keeps through [TargetCommands.wrap]. A bare `ls` sent to a proot-distro workspace would run in Termux's
+		// own shell instead of inside the guest: it lists the wrong tree, or an empty one, and reads as a shell
+		// that does nothing at all. The echoed line above still shows what the user typed — the wrapper is
+		// transport, not the command.
+		commands.run(target, TargetCommands.wrap(target, command), SHELL_TIMEOUT_MS) { output ->
 			if (myGeneration != generation) {
 				// This command was abandoned (ctrl-C) or the page was rebound; a newer state owns the screen.
 				return@run
