@@ -3029,3 +3029,166 @@ describe("reseedForModeSwitch", () => {
 		expect(store.get().turnState).toMatchObject({ phase: "error" });
 	});
 });
+describe("a lost connection to the execution target", () => {
+	// The transport reports a give-up when an ssh command could not be delivered even after its retries:
+	// the connection is gone, and letting the model keep stepping over a dead target produces a transcript
+	// of failures instead of one clear error. The host stops the turn on it, exactly like a Cancel — but
+	// the footer lands on Retry, because the conversation continues where it stopped.
+
+	it("stops the turn, leaves a red error row, and lands the footer on Retry", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+
+		agent.reportTargetConnectionLost("kex_exchange_identification: read: Connection reset by peer");
+
+		// The live session is aborted, not stopped: Retry continues the same conversation.
+		expect(core.aborted).toEqual(["sess-1"]);
+		// The red row goes up immediately — the turn is ending, and the user should see why without
+		// waiting for the abort's teardown. What the target said rides along: it is what tells the user
+		// which side to look at.
+		const messages = store.get().clineMessages as Array<{ say: string; text?: string }>;
+		expect(messages.some((m) => m.say === "error" && (m.text ?? "").includes("Lost the connection to the workspace"))).toBe(
+			true,
+		);
+		expect(messages.some((m) => m.say === "error" && (m.text ?? "").includes("Connection reset by peer"))).toBe(true);
+		// The footer offers Retry — not Start New Task (completed), not the composer (idle), not Resume
+		// (resumable).
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+	});
+
+	it("keeps the error phase through the aborted turn's teardown events", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+
+		agent.reportTargetConnectionLost("Connection reset by peer");
+		// The runtime does not go quiet on an abort: it drains the turn and republishes `running`, then
+		// closes with `idle` and an `ended` whose reason is "aborted". Following any of those would put
+		// Thinking…, Start New Task or Resume back over a turn the host stopped on a dead connection.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		core.emit(endedEvent("aborted"));
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+		// And the error row is never crowned as the turn's completion.
+		const messages = store.get().clineMessages as Array<{ say: string }>;
+		expect(messages.some((m) => m.say === "completion_result")).toBe(false);
+	});
+
+	it("does not crown the transcript's tail as a completion for a stopped turn", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		// The transcript's last word looks like a final answer — a connection can drop after the far
+		// side wrote it — but the turn it belongs to was stopped, so nothing may be promoted.
+		core.transcript = [
+			{ message: { role: "user", content: "do the thing", id: "u1" } },
+			{ message: { role: "assistant", content: "all done", id: "a1" } },
+		];
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		agent.reportTargetConnectionLost("Connection reset by peer");
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+		const messages = store.get().clineMessages as Array<{ say: string }>;
+		expect(messages.some((m) => m.say === "completion_result")).toBe(false);
+	});
+
+	it("is inert outside a turn", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "x" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+		expect(store.get().turnState).toMatchObject({ phase: "idle" });
+
+		// The environment probe, mention search and the like all run commands that can hit a dead
+		// target with no turn to stop: nothing happens but the log line.
+		agent.reportTargetConnectionLost("Connection reset by peer");
+		await agent.flush();
+
+		expect(core.aborted).toEqual([]);
+		expect(store.get().turnState).toMatchObject({ phase: "idle" });
+		const messages = store.get().clineMessages as Array<{ say: string }>;
+		expect(messages.some((m) => m.say === "error")).toBe(false);
+	});
+	it("continues the same conversation when Retry arrives after the loss", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		agent.reportTargetConnectionLost("Connection reset by peer");
+		core.sent.length = 0;
+
+		// The error row's Retry button sends a bare confirmation into the live (aborted, not stopped)
+		// session: the resumption prompt continues the conversation where it stopped.
+		await agent.sendInput("sess-1", "");
+
+		expect(core.sent).toEqual([{ sessionId: "sess-1", prompt: TASK_RESUMPTION_PROMPT }]);
+		// The new turn is not settled onto error by the old loss: once the connection is back and the
+		// retried turn stops cleanly, the footer is the composer's again.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle" } });
+		await agent.flush();
+		expect(store.get().turnState).toMatchObject({ phase: "idle" });
+	});
+
+	it("stops a start whose warm-up was still running, and leaves the footer on Retry", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		let releaseWarmup!: () => void;
+		const warmup = new Promise<void>((resolve) => {
+			releaseWarmup = resolve;
+		});
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig: () => ({}),
+			beforeStart: () => warmup,
+		});
+
+		// A loss reported while the MCP/config snapshot is still running: there is no session to abort,
+		// so the start declines to run — and the phase it leaves is the error one, because the red row
+		// on screen says why. (A Cancel in the same window lands on `idle`: nothing failed, the user
+		// stopped it.)
+		const started = agent.startTask({ text: "write an essay" });
+		await nap(5);
+		agent.reportTargetConnectionLost("Connection reset by peer");
+		releaseWarmup();
+		const sessionId = await started;
+
+		expect(sessionId).toBe("");
+		expect(core.startInputs).toHaveLength(0);
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+		const messages = store.get().clineMessages as Array<{ say: string }>;
+		expect(messages.some((m) => m.say === "error")).toBe(true);
+	});
+
+	it("holds the abort for a start no envelope has revealed yet", async () => {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const agent = createClineCoreAgent({ core, store, tracker, buildConfig: () => ({}) });
+		// `core.start` resolves only when the turn ends, so for the first seconds there is no id to
+		// abort — exactly when a command can hit the dead target.
+		core.startDelayMs = 40;
+
+		const started = agent.startTask({ text: "write an essay" });
+		await nap(5);
+		agent.reportTargetConnectionLost("Connection reset by peer");
+		// Nothing to abort yet: the intent is held, not dropped.
+		expect(core.aborted).toEqual([]);
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+
+		// The first envelope reveals the id, and the held abort fires on it. Following that event's
+		// `running` status would have put Thinking… back over a turn the host had already stopped.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "running" } });
+		await nap(5);
+
+		expect(core.aborted).toEqual(["sess-1"]);
+		expect(store.get().turnState).toMatchObject({ phase: "error" });
+		await started;
+	});
+});

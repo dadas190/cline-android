@@ -436,6 +436,48 @@ describe("a dropped ssh handshake", () => {
 
 		expect(peak).toBe(1);
 	});
+
+	test("reports the connection as lost exactly once when the give-up fires", async () => {
+		// A give-up inside the caller's timeout settles without sleeping out `SSH_RETRY_DELAYS_MS`: the
+		// first transient failure cannot fit even one retry (800ms into a 100ms budget), which is exactly
+		// the shape a real command's small budget produces against a dead target.
+		const { channel, requests } = scriptedChannel([kexReset, kexReset]);
+		const lost: string[] = [];
+		const wrapped = createTargetChannel(channel, sshTarget, { onConnectionLost: (detail) => lost.push(detail) });
+
+		const result = await wrapped.run({ command: "ls", timeoutMs: 100 });
+
+		expect(requests).toHaveLength(1);
+		// Exactly once, with the raw failure — the give-up note is ours, not the server's, and the caller
+		// needs the server's words to tell the phone's network from the host from the key.
+		expect(lost).toEqual([kexReset.stderr]);
+		expect(result.stderr).toContain("could not open a session");
+	});
+
+	test("stays quiet when a retry recovers the command", async () => {
+		// A dropped handshake that the retry clears is a blip, not a lost connection: the command ran and
+		// answered, and stopping a turn on it would punish a working workspace.
+		const { channel } = scriptedChannel([kexReset, { stdout: "notes.md\n", stderr: "", exitCode: 0 }]);
+		const lost: string[] = [];
+		const wrapped = createTargetChannel(channel, sshTarget, { onConnectionLost: (detail) => lost.push(detail) });
+
+		const result = await wrapped.run({ command: "ls", timeoutMs: 30_000 });
+
+		expect(result.exitCode).toBe(0);
+		expect(lost).toEqual([]);
+	});
+
+	test("does not report a loss for a refusal the server answered", async () => {
+		// "Permission denied" is the server answering, not a lost connection: the failure is real
+		// information for the model, and calling it a lost connection would stop the turn on it.
+		const { channel } = scriptedChannel([{ stdout: "", exitCode: 255, stderr: "Permission denied (publickey)." }]);
+		const lost: string[] = [];
+		const wrapped = createTargetChannel(channel, sshTarget, { onConnectionLost: (detail) => lost.push(detail) });
+
+		await wrapped.run({ command: "ls", timeoutMs: 30_000 });
+
+		expect(lost).toEqual([]);
+	});
 });
 describe("environmentLabel", () => {
 	const profile = (overrides: Partial<ExecutionTargetProfile>): ExecutionTargetProfile => ({

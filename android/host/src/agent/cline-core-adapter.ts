@@ -355,6 +355,8 @@ export interface ClineCoreAgent extends AgentClient {
 	refreshTranscript(): Promise<void>;
 	/** Runs any queued refresh (tests, and before showing a snapshot synchronously). */
 	flush(): Promise<void>;
+	/** Narrows the optional [AgentClient.reportTargetConnectionLost]: the adapter always implements it. */
+	reportTargetConnectionLost(detail: string): void;
 }
 
 /**
@@ -375,6 +377,24 @@ export interface ClineCoreAgent extends AgentClient {
  */
 export function phaseForEndReason(reason: string): TurnPhase {
 	return reason === "aborted" || reason === "cancelled" ? "resumable" : "completed";
+}
+
+/**
+ * The red error line a lost workspace connection leaves at the end of the turn it stopped.
+ *
+ * Deliberately short and actionable: what happened, what the target said about it, and the one move that
+ * continues. The raw failure goes underneath because it is what tells the user which side to look at — the
+ * phone's network, the host, or the key — and the line does not claim the command never ran: a connection
+ * can drop after the far side started it.
+ */
+export function connectionLostRowText(detail: string): string {
+	const reason = detail.replace(/\s+/g, " ").trim().slice(0, 300);
+	return [
+		"Lost the connection to the workspace, so this task stopped.",
+		...(reason ? ["", reason] : []),
+		"",
+		"Once the connection is back, tap Retry to continue.",
+	].join("\n");
 }
 
 export function toHostEvent(envelope: CoreSessionEventLike | undefined): AgentEvent | undefined {
@@ -545,6 +565,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * work again (`startTask`, a follow-up) or leaves the conversation (`retireActiveSession`).
 	 */
 	let awaitingResume = false;
+	/**
+	 * The target's transport reported the connection gone mid-turn (`reportTargetConnectionLost`). The
+	 * turn's teardown is then read as a connection failure rather than a completion or a user cancel: the
+	 * footer lands on Retry, no completion box is retro-fitted onto the failure notice, and a trailing
+	 * `running` cannot put Thinking… back over work the user cannot continue. Cleared wherever
+	 * `awaitingResume` is cleared — both mean "the last turn is no longer the one that matters".
+	 */
+	let connectionLostAbort = false;
 	/**
 	 * A Cancel that arrived before there was a session id to abort.
 	 *
@@ -1115,8 +1143,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// gets the "Completed" box. Gated on the turn being genuinely over: mid-stream, blocked on an ask,
 		// cancelled, or ended by the completion tool (which already rendered its own box) must not promote.
 		// A turn that ended on a terminal error must never promote either — its last row is the failure notice,
-		// and crowning it is exactly the "API error rendered as a Completed reply" bug.
-		if (turnEndedQuietly() && !erroredThisTurn) {
+		// and crowning it is exactly the "API error rendered as a Completed reply" bug. The same goes for a turn
+		// the lost connection stopped: its last row is the connection error.
+		if (turnEndedQuietly() && !erroredThisTurn && !connectionLostAbort) {
 			const finalTs = turnFinalTextTs(composed);
 			if (finalTs !== undefined && finalTs !== promotedFinalTsThisTurn) {
 				const say = turnFinalSay(store.get().mode);
@@ -1187,7 +1216,10 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		// A terminal error outranks both: the turn did finish, but on a failure notice, so the footer offers
 		// Retry rather than Start New Task (completed) or nothing (idle). Mirrors desktop, whose turn-state
 		// coordinator lands a seen terminal error on `error` (`wasErrorSeen` -> the `api_req_failed` footer).
-		const next: TurnPhase = erroredThisTurn ? "error" : completionSeenThisTurn ? "completed" : "idle";
+		// A turn the lost connection stopped is the same kind of terminal error — it did not complete, and
+		// Retry is the offer that continues it.
+		const next: TurnPhase =
+			erroredThisTurn || connectionLostAbort ? "error" : completionSeenThisTurn ? "completed" : "idle";
 		if (tracker.current() === next) {
 			return;
 		}
@@ -1221,7 +1253,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				// A compaction divider still open when the session ends never got its terminal
 				// notice (the stop aborted it); close it the way the desktop's `done` handler does.
 				finalizeOpenCompaction("cancelled");
-				if (!awaitingResume) {
+				// A turn the lost connection stopped keeps its error phase: the runtime's own end reason —
+				// usually "aborted", because the host aborted it — describes how it stopped, not why.
+				if (!awaitingResume && !connectionLostAbort) {
 					tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? phaseForEndReason(event.payload.reason));
 				}
 
@@ -1248,9 +1282,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					// is debounced and async. See `settleAfterRead`.
 					settleAfterRead();
 				} else if (status === "running" || status === "starting") {
-					if (awaitingResume) {
-						// A cancelled turn draining, not a new one starting: following it would put
-						// Thinking… and Cancel back over work the user already stopped.
+					if (awaitingResume || connectionLostAbort) {
+						// A cancelled turn draining, or a turn the lost connection already stopped: following
+						// it would put Thinking… and Cancel back over work the user cannot continue.
 						scheduleRefresh();
 						return;
 					}
@@ -1407,8 +1441,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	};
 
 	const retireActiveSession = async (): Promise<void> => {
-		// Leaving a conversation ends any cancel claim on it, wherever the next one starts.
+		// Leaving a conversation ends any claim on it — a cancel, or a turn stopped by a lost connection —
+		// wherever the next one starts.
 		awaitingResume = false;
+		// A start in progress owns the claim, though: `startTask` retires the old conversation *inside*
+		// its warm-up, and a loss reported in that window belongs to the start's refusal, not to the
+		// conversation being left — clearing it here would settle the refusal onto `idle` with the red
+		// row already on screen.
+		if (!startWarmup) {
+			connectionLostAbort = false;
+		}
 
 		pendingStartAbort = false;
 		if (!sessionId) {
@@ -1506,6 +1548,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		erroredThisTurn = false;
 
 		awaitingResume = false;
+		// The Retry, or any typed follow-up, is a new turn: the connection loss that stopped the last one
+		// must not settle this one's boundary onto error.
+		connectionLostAbort = false;
 		// A fresh turn looks for its own final row; the last one's box stays where it is.
 		promotedFinalTsThisTurn = undefined;
 		// A mode switch recorded for this session rides on the model-bound prompt as a <mode_notice>
@@ -1560,7 +1605,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				awaitingResume = false;
 				forgetTranscript();
 				partial.reset();
-				tracker.idle();
+				// A connection loss reported during the warm-up stops the start for the same reason Cancel
+				// does — but the phase it leaves is the error one, because the red row on screen says why.
+				tracker.setPhase(connectionLostAbort ? "error" : "idle");
 				return "";
 			}
 			// Interactive sessions outlive their turn, so the conversation being left still holds a live session.
@@ -1577,7 +1624,8 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				awaitingResume = false;
 				forgetTranscript();
 				partial.reset();
-				tracker.idle();
+				// Same as the early refusal above: a loss stops the start, and leaves the error phase.
+				tracker.setPhase(connectionLostAbort ? "error" : "idle");
 				return "";
 			}
 			// A new session is a new conversation: drop the previous one's cached transcript and row
@@ -1588,6 +1636,9 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			completionSeenThisTurn = false;
 			erroredThisTurn = false;
 			awaitingResume = false;
+			// A new task is a new conversation: whatever the last one ended on — including a lost
+			// connection — must not settle this one's boundary.
+			connectionLostAbort = false;
 
 			// Put the prompt on screen now, the way the desktop does. Until the transcript's first read there
 			// is nothing to anchor a row, so whatever publishes next — an approval card, a streamed paragraph —
@@ -2034,6 +2085,45 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		},
 
 		/**
+		 * The execution target's transport reported its connection gone — an ssh command could not be
+		 * delivered even after the transport's retries ran out. The turn is stopped here rather than handed
+		 * to the model as a tool error: every further step would fail the same way, and the user gets one
+		 * clear error with a Retry instead of a transcript of the model working around a dead workspace.
+		 *
+		 * Inert outside a turn — the environment probe, mention search and the like all run commands that
+		 * can hit a dead target with nothing to stop — and the session is aborted, not stopped, so Retry
+		 * continues the same conversation once the connection is back.
+		 */
+		reportTargetConnectionLost(detail: string): void {
+			warn(`[host-bridge] connection to the execution target was lost${detail ? `: ${detail}` : ""}`);
+			if (!(turnInFlight || turnRequested || startingSession || startWarmup)) {
+				return;
+			}
+			connectionLostAbort = true;
+			// The row goes out immediately, the way a failed compaction's does: the turn is ending, and the
+			// user should see why without waiting for the abort's teardown to settle.
+			putEventRow({ ts: nextTs(), type: "say", say: "error", text: connectionLostRowText(detail) });
+			publishEventRows();
+			// The same two windows `abortTask` covers: a live session is aborted now; a start whose id no
+			// envelope has revealed yet holds the abort for the first one, and a start still in its warm-up
+			// declines to run at all.
+			const target = startWarmup ? "" : sessionId || "";
+			if (target) {
+				void Promise.resolve(core.abort(target)).catch((error: unknown) => {
+					warn(
+						`[host-bridge] aborting the turn after the connection loss failed: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				});
+			} else {
+				pendingStartAbort = true;
+				cancelledStartGeneration = startGeneration;
+			}
+			tracker.turnFailed();
+		},
+
+		/**
 		 * Push the saved provider selection into the live session so the next turn runs on it.
 		 *
 		 * `options.buildConfig()` is the same factory the next `start` would use, so the update
@@ -2113,6 +2203,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			erroredThisTurn = false;
 
 			awaitingResume = false;
+			connectionLostAbort = false;
 			pendingStartAbort = false;
 			// The cleared conversation must not survive in the cache: a later partial patch composes
 

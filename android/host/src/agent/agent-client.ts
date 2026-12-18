@@ -103,6 +103,15 @@ export interface AgentClient {
 	/** Stops the session for good. */
 	stopTask(sessionId: string): Promise<void>;
 	/**
+	 * The execution target's transport has reported its connection is gone — an ssh command could not be
+	 * delivered even after the transport's retries ran out. The turn is stopped with a retryable error
+	 * instead of being handed to the model as a tool failure it would only repeat.
+	 *
+	 * Optional because only an agent that owns turn state can act on it; a host with no turn running has
+	 * nothing to stop, and the failure stays the ordinary tool result it already is.
+	 */
+	reportTargetConnectionLost?(detail: string): void;
+	/**
 	 * Push the saved provider selection into the live session so the next turn runs on it —
 	 * the Android counterpart of the desktop's `SdkController.updateActiveSessionModel`.
 	 *

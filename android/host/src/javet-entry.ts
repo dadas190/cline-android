@@ -693,7 +693,20 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// The same raw door the bulk route runs on: a streamed fetch's curl writes to the app's own storage, which is
 		// inside no workspace root, and a distro's guest path means nothing once you are inside its chroot.
 		rawFilesBackend = rawTermux;
-		const targetChannel = createTargetChannel(termuxChannel, targetTransport);
+		const targetChannel = createTargetChannel(termuxChannel, targetTransport, {
+			// An ssh command that could not be delivered even after the transport's retries is a lost
+			// connection, not a command failure: hand it to the agent so the turn stops with a retryable
+			// error instead of the model stepping over a dead target. Before the agent is attached there is
+			// no turn to stop, and the failure stays the ordinary tool result it already is.
+			onConnectionLost: (detail) => {
+				const agent = host.bridge.currentAgent();
+				if (agent?.reportTargetConnectionLost) {
+					agent.reportTargetConnectionLost(detail);
+				} else {
+					log("warn", `[host] connection to the workspace was lost and no agent was attached to stop: ${detail}`);
+				}
+			},
+		});
 		/**
 		 * The workspace transport with no bulk route of its own: the runner a mover uses to finish its work. An SFTP write
 		 * stages bytes on the server and then needs one command there to check and rename them; handing that back through

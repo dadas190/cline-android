@@ -201,8 +201,16 @@ function sleep(ms: number): Promise<void> {
  * output with exit 255 and no hint that the command never ran — which reads as "the workspace is broken" and
  * sends the agent retrying the same tool call forever. The note is appended rather than replacing stderr, so
  * whatever the server said stays visible.
+ *
+ * When even the retries run out, [TargetChannelOptions.onConnectionLost] is reported with the raw failure: the
+ * connection is not coming back within this command's budget, and the host stops the turn on it rather than
+ * letting the model keep stepping over a dead target.
  */
-async function runWithSshRetry(run: () => Promise<ShellChannelResponse>, timeoutMs: number): Promise<ShellChannelResponse> {
+async function runWithSshRetry(
+	run: () => Promise<ShellChannelResponse>,
+	timeoutMs: number,
+	onConnectionLost?: (detail: string) => void,
+): Promise<ShellChannelResponse> {
 	const startedAt = Date.now();
 	let attempts = 0;
 	for (;;) {
@@ -214,6 +222,10 @@ async function runWithSshRetry(run: () => Promise<ShellChannelResponse>, timeout
 		const delay = SSH_RETRY_DELAYS_MS[attempts - 1];
 		// Never sit out a caller's timeout waiting for a handshake: a command given 10s gets one retry, not three.
 		if (delay === undefined || (timeoutMs > 0 && Date.now() - startedAt + delay >= timeoutMs)) {
+			// Give-up, not an ordinary failure: the retries are spent and the connection is gone. Reported before
+			// the caller receives what looks like a command result, and with the raw failure — the note below is
+			// ours, not the server's.
+			onConnectionLost?.(result.stderr ?? "");
 			const note = connectionFailureNote(attempts);
 			return { ...result, stderr: result.stderr ? `${result.stderr}\n${note}` : note };
 		}
@@ -421,7 +433,22 @@ export function createTargetTransport(target?: TargetDescriptor | null): TargetT
  * unchanged against a distro or a remote host: only the delivery of the script changes. A termux transport returns
  * the channel untouched, so the common case keeps the exact call path it had before this file existed.
  */
-export function createTargetChannel(channel: ShellChannel, transport: TargetTransport): ShellChannel {
+/** Knobs for the wrapped channel. A termux target ignores them entirely — it returns the channel untouched. */
+export interface TargetChannelOptions {
+	/**
+	 * Called exactly once when an ssh command could not be delivered even after the retries in
+	 * [SSH_RETRY_DELAYS_MS] ran out: the connection to the workspace is gone, and this is no longer a command
+	 * failure the model can work around. The host uses it to stop the current turn with a retryable error.
+	 * The detail is the raw failure text from the last attempt, before the give-up note is appended.
+	 */
+	onConnectionLost?: (detail: string) => void;
+}
+
+export function createTargetChannel(
+	channel: ShellChannel,
+	transport: TargetTransport,
+	options?: TargetChannelOptions,
+): ShellChannel {
 	if (transport.kind === "termux") {
 		return channel;
 	}
@@ -459,7 +486,7 @@ export function createTargetChannel(channel: ShellChannel, transport: TargetTran
 		if (transport.kind !== "ssh") {
 			return channel.run(runRequest);
 		}
-		return runWithSshRetry(() => channel.run(runRequest), request.timeoutMs ?? 0);
+		return runWithSshRetry(() => channel.run(runRequest), request.timeoutMs ?? 0, options?.onConnectionLost);
 	};
 
 	return {
