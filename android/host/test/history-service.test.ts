@@ -710,4 +710,80 @@ describe("the resume reseed of an open transcript", () => {
 		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
 		expect(rows()).toHaveLength(2);
 	});
+
+	it("leaves a healthy store alone when the read minted new row ids", async () => {
+		// Every fresh read of the session file mints new ts values. Comparing ids called a cache that
+		// held every row stale on every resume and replaced it for nothing, re-minting the whole
+		// transcript and demoting its completion retags along the way.
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(101, "first"), row(102, "second")]);
+		bridge.store.beginTranscript({ clineMessages: [row(1, "first"), row(2, "second")] });
+		const epochBefore = bridge.store.get().epoch;
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows().map((candidate) => candidate.ts)).toEqual([1, 2]);
+		expect(Number(bridge.store.get().epoch)).toBe(Number(epochBefore));
+	});
+
+	it("keeps a pending approval card the session file cannot carry", async () => {
+		// The card lives only in the store: the session file holds the tool call, not the prompt.
+		// Replacing the transcript wholesale deleted the card under the phase anchored to it, which is
+		// a "has a question" notification over a screen with no question on it.
+		const { bridge, agent, rows } = setup();
+		const card = row(2, "run rm -rf build?", { type: "ask", ask: "command" });
+		agent.transcripts.set("sess-current", [row(11, "do the thing", { say: "task" })]);
+		bridge.store.beginTranscript({
+			clineMessages: [row(1, "do the thing", { say: "task" }), card],
+		});
+		const epochBefore = bridge.store.get().epoch;
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows()).toHaveLength(2);
+		expect(rows()[1]).toMatchObject({ ask: "command" });
+		expect(Number(bridge.store.get().epoch)).toBe(Number(epochBefore));
+	});
+
+	it("does not append the pending card's projected twin beside the card", async () => {
+		// The session file spells the same exchange as a plain `say:command` row while the card waits
+		// for an answer. Comparing the card's `ask` kind against the row's `say` kind called the row
+		// missing and appended it: the same command on screen twice, the card waiting and the twin
+		// already reading "Skipped" — on every resume, for every open approval.
+		const { bridge, agent, rows } = setup();
+		const card = row(2, "echo hello", { type: "ask", ask: "command" });
+		agent.transcripts.set("sess-current", [
+			row(11, "run it", { say: "task" }),
+			row(12, "echo hello", { say: "command" }),
+		]);
+		bridge.store.beginTranscript({
+			clineMessages: [row(1, "run it", { say: "task" }), card],
+		});
+		const epochBefore = bridge.store.get().epoch;
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows()).toHaveLength(2);
+		expect(rows()[1]).toMatchObject({ ask: "command" });
+		expect(Number(bridge.store.get().epoch)).toBe(Number(epochBefore));
+	});
+
+	it("never shrinks a store holding a paragraph the session never persisted", async () => {
+		// An aborted turn leaves its closed paragraph in the store while the session file stops at the
+		// last persisted message. A wholesale replace deleted exactly the rows the user had read.
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(11, "first")]);
+		bridge.store.beginTranscript({ clineMessages: [row(1, "first"), row(2, "the closed paragraph")] });
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(rows().map((candidate) => candidate.text)).toEqual(["first", "the closed paragraph"]);
+	});
+
+	it("appends the missing reply after a divider the file cannot carry", async () => {
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(11, "first"), row(12, "the reply")]);
+		bridge.store.beginTranscript({
+			clineMessages: [row(1, "first"), row(2, "a divider", { say: "compaction" })],
+		});
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(true);
+		expect(rows().map((candidate) => candidate.text)).toEqual(["first", "a divider", "the reply"]);
+	});
 });

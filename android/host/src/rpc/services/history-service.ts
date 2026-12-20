@@ -40,18 +40,59 @@ import type { UiEventBus } from "../ui-events";
 const HISTORY_WINDOW = 500;
 
 /**
- * A transcript row's identity as the resume reseed compares it: `ts` plus the say/ask a reader would
- * recognize, with the display-side completion retag folded onto its underlying `text`. The store holds
- * the retagged row while a fresh read of the session file promotes the tail at publish time, so
- * comparing the raw `say` would call a healthy resume stale over a row that never changed.
+ * The content key of a transcript row: what the user sees, with the display-side completion retag
+ * folded onto its underlying `text`. Deliberately without `ts`: every fresh read of the session
+ * file mints new row ids, so a ts in the key would call a healthy cache stale on every resume —
+ * and the phone logcat of 2026-12-20 15:10 shows exactly that ("the store held 6 rows, the
+ * session holds 6", contents identical) replacing a transcript that was never missing anything.
  */
-const comparableTail = (row: Record<string, unknown> | undefined): string | undefined => {
+const comparableRow = (row: Record<string, unknown> | undefined): string | undefined => {
 	if (!row) {
 		return undefined;
 	}
 	const say = row.say === "completion_result" || row.say === "plan_completion_result" ? "text" : row.say;
-	return `${String(row.ts)}|${String(say)}|${String(row.ask)}`;
+	// The kind follows the row's type: an ask row's kind is its `ask`, a say row's its (retag-folded)
+	// `say`. An approval card is the pending form of the tool row the session file holds for the same
+	// call (`ask:command` there is `say:command` in the session's projection), and a key that kept the
+	// two kinds apart called the twin missing on every resume and appended a duplicate beside the
+	// still-open card — the same command rendered twice, one of them reading "Skipped" while the card
+	// waited for an answer.
+	const kind = row.type === "ask" ? row.ask : say;
+	return `${String(kind)}|${String(row.text ?? "")}`;
 };
+
+/**
+ * The session's rows the store does not hold, in session order. Both lists are walked in
+ * lockstep: a session row that matches the next store row advances both, and one that matches
+ * nothing left in the store is a row the store never got and goes into `missing`.
+ *
+ * A store holding MORE than the session matches nothing as missing, which is the point: cards,
+ * the feedback rows they turn into, compaction dividers, notices and an aborted turn's closed
+ * paragraph live only in the store, so "the session file lacks them" is what those rows are, not
+ * staleness. This repair appends; it never shrinks the transcript.
+ */
+function rowsMissingFromStore(
+	storeRows: readonly Record<string, unknown>[],
+	sessionRows: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+	const missing: Record<string, unknown>[] = [];
+	let cursor = 0;
+	for (const sessionRow of sessionRows) {
+		const key = comparableRow(sessionRow);
+		let matched = false;
+		while (cursor < storeRows.length) {
+			matched = comparableRow(storeRows[cursor]) === key;
+			cursor += 1;
+			if (matched) {
+				break;
+			}
+		}
+		if (!matched) {
+			missing.push(sessionRow as Record<string, unknown>);
+		}
+	}
+	return missing;
+}
 
 /**
  * How long a remote listing is reused. Listing costs two execs on the execution target and the history
@@ -317,10 +358,19 @@ export class HistoryService {
 	 * ([HistoryService.showTaskWithId]); this is the same reseed on resume, so the screen converges
 	 * without the user having to know anything happened.
 	 *
-	 * Gated so it can never fight a live turn or a healthy cache: `streaming` keeps its store (the
-	 * session file is persisted per message and legitimately lags mid-turn), no agent or no open session
-	 * means nothing to reseed from, and a store that already matches the runtime (same length, same tail
-	 * row) is left alone — the common resume then publishes nothing and renders nothing.
+	 * The repair APPENDS: only the rows the session holds and the store never got are published, after
+	 * everything the store already holds. Replacing the transcript wholesale is what this is not — the
+	 * store carries rows the session file cannot know about (approval and question cards and the feedback
+	 * rows they turn into, compaction dividers, notices, an aborted turn's closed paragraph), and a
+	 * wholesale replace deleted them on every resume: the pending card went with the phase that was
+	 * anchored to it (a "has a question" notification over a screen with no question), and a row's
+	 * completion retag was re-derived for the tail alone, demoting every earlier green answer to a plain
+	 * bubble. The comparison is by content, never by `ts`: a fresh read mints new row ids, so a ts in the
+	 * key called a healthy cache stale on every resume and replaced it for nothing.
+	 *
+	 * Gated so it can never fight a live turn: `streaming` keeps its store (the session file is persisted
+	 * per message and legitimately lags mid-turn), and no agent or no open session means nothing to
+	 * reseed from.
 	 */
 	async reseedOpenTranscriptIfStale(): Promise<boolean> {
 		const sessionId = this.deps.currentSessionId?.() ?? null;
@@ -341,16 +391,18 @@ export class HistoryService {
 			this.deps.log?.(`[history] the resume reseed could not read session ${sessionId}: ${String(error)}`);
 			return false;
 		}
-		const storeRows = (this.deps.store.get().clineMessages ?? []) as Array<Record<string, unknown>>;
-		const storeTail = comparableTail(storeRows[storeRows.length - 1]);
-		const runtimeTail = comparableTail(rows[rows.length - 1] as unknown as Record<string, unknown> | undefined);
-		const matches = storeRows.length === rows.length && storeTail !== undefined && storeTail === runtimeTail;
-		if (matches) {
+		const state = this.deps.store.get();
+		const storeRows = (state.clineMessages ?? []) as Array<Record<string, unknown>>;
+		const missing = rowsMissingFromStore(storeRows, rows as unknown as Array<Record<string, unknown>>);
+		if (missing.length === 0) {
 			return false;
 		}
-		this.deps.store.beginTranscript({ clineMessages: [...rows], queuedPrompts: [] });
+		this.deps.store.beginTranscript({
+			clineMessages: [...storeRows, ...missing],
+			queuedPrompts: state.queuedPrompts ?? [],
+		});
 		this.deps.log?.(
-			`[history] reseeded the open transcript from the runtime: the store held ${storeRows.length} rows, the session holds ${rows.length}`,
+			`[history] appended ${missing.length} row(s) the runtime held but the store did not; the store kept its ${storeRows.length}`,
 		);
 		return true;
 	}
