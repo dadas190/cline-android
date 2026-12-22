@@ -83,6 +83,41 @@ describe("startHost", () => {
 		await host.dispose();
 	});
 
+	test("a hard resync raises the fence and re-ships the whole transcript to the page", async () => {
+		const { native, frames } = makeBridge();
+		const host = await startHost({ bridge: native, seed: { version: "1.2.3", platform: "android" } });
+		host.receive(
+			JSON.stringify({
+				type: "grpc_request",
+				grpc_request: {
+					service: "StateService",
+					method: "subscribeToState",
+					message: {},
+					request_id: "sub-1",
+					is_streaming: true,
+				},
+			}),
+		);
+		await waitFor(() => frames().length > 0);
+		// The registration emit carries no epoch yet — the store stamps its fence into the state on
+		// the first patch — so the baseline is 0; any stamped epoch after the resync is above it.
+		const epochBefore = Number(
+			JSON.parse((frames()[0]?.grpc_response?.message as { stateJson: string }).stateJson).epoch ?? 0,
+		);
+
+		// No agent is attached, so the reseed this settles finds no open session and returns false;
+		// the repair still raises the fence, and the page receives a wholesale replacement — the
+		// convergence of reopening a task, without the reload. The row count is unchanged here, so
+		// the epoch on the new frame is the whole assertion.
+		await host.hardResyncState();
+
+		await waitFor(() => frames().length > 1);
+		const last = JSON.parse((frames()[frames().length - 1]?.grpc_response?.message as { stateJson: string }).stateJson);
+		expect(Number(last.epoch)).toBeGreaterThan(epochBefore);
+
+		await host.dispose();
+	});
+
 	test("attaches the agent only when a shell, a target and a core factory are all present", async () => {
 		const starts: Array<Record<string, unknown>> = [];
 		const full = await startHost({

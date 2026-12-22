@@ -1951,6 +1951,25 @@
 			entry.resyncState();
 		},
 
+		/* The resume repair's stronger tier, for when MainActivity.verifyPageCaughtUp finds the page
+		 * behind the store even after the first resync: settle the reseed this resume started (the
+		 * store is a cache of the runtime's session file, and a slow or failed reseed read is how a
+		 * page ends up behind a store the check would otherwise call "current"), then raise the
+		 * transcript fence so the page replaces its replica with exactly what the store holds — what
+		 * reopening a task does, minus the reload. Keyed to `HostEntryPoint.hardResyncState` in
+		 * javet-entry.ts, guarded like [resync] above: a host that has not started has nothing to
+		 * repair, and a bundle older than this call must not throw mid-repair. */
+		hardResync: function () {
+			if (!entry || typeof entry.hardResyncState !== "function") {
+				return;
+			}
+			// Fire-and-forget from Kotlin's side; never let a rejection die unobserved — the repair is
+			// best effort, and the app's own rebuild fallback covers a hard resync that threw.
+			Promise.resolve(entry.hardResyncState()).catch(function (error) {
+				native.log("warn", "[boot] hard resync failed: " + String((error && error.message) || error));
+			});
+		},
+
 		receive: function (json) {
 			if (!entry) {
 				if (disposed) {

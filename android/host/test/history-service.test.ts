@@ -786,4 +786,46 @@ describe("the resume reseed of an open transcript", () => {
 		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(true);
 		expect(rows().map((candidate) => candidate.text)).toEqual(["first", "a divider", "the reply"]);
 	});
+
+	it("retries the session read once when the first attempt fails", async () => {
+		// A transient read failure used to strand the store on stale rows: the resume repair's
+		// caught-up check then compared the page against that stale store, answered "current" (they
+		// agree on the stale rows), and nothing repaired the screen until the user reopened the task.
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(1, "first"), row(2, "the reply the store never got")]);
+		bridge.store.beginTranscript({ clineMessages: [row(1, "first")] });
+		let reads = 0;
+		const original = agent.readSessionTranscript.bind(agent);
+		agent.readSessionTranscript = async (sessionId: string) => {
+			reads += 1;
+			if (reads === 1) {
+				throw new Error("bridge hiccup");
+			}
+			return original(sessionId);
+		};
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(true);
+
+		expect(reads).toBe(2);
+		expect(rows().map((candidate) => candidate.text)).toEqual(["first", "the reply the store never got"]);
+	});
+
+	it("gives up after the retry when the session read keeps failing", async () => {
+		// The retry is one read, not a loop: a target that is genuinely gone must not stall the
+		// resume past it. The store keeps what it holds, and the repair falls through to the page
+		// check — the rebuild cap is the backstop for a page that stays behind after that.
+		const { bridge, agent, rows } = setup();
+		agent.transcripts.set("sess-current", [row(1, "first"), row(2, "the reply")]);
+		bridge.store.beginTranscript({ clineMessages: [row(1, "first")] });
+		let reads = 0;
+		agent.readSessionTranscript = async () => {
+			reads += 1;
+			throw new Error("bridge hiccup");
+		};
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+
+		expect(reads).toBe(2);
+		expect(rows().map((candidate) => candidate.text)).toEqual(["first"]);
+	});
 });

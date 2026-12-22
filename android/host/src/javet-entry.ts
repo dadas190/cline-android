@@ -329,6 +329,15 @@ export interface HostEntryPoint {
 	 * whole snapshot converges the page on what the store holds.
 	 */
 	resyncState(): void;
+	/**
+	 * The resume repair's stronger tier, for when the caught-up check finds the page behind the store:
+	 * settle the reseed this resume started instead of racing it (a slow session-file read would let
+	 * the check compare the page against a store that has not been refreshed yet), then raise the
+	 * transcript fence so the page replaces its replica with exactly what the store holds — what
+	 * reopening a task does, minus the reload. A reseed that appended rows already raised the fence
+	 * and published wholesale; this then has nothing to do but log it.
+	 */
+	hardResyncState(): Promise<void>;
 	/** True once an SDK-backed agent is attached, i.e. task RPCs will start real sessions. */
 	agentAttached(): boolean;
 	/** The provider the next turn will use, redacted — safe to show in a diagnostics surface. */
@@ -898,6 +907,12 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		);
 	}
 
+	// The reseed the current resume started, tracked so the repair ([hardResyncState] below) can
+	// await it instead of racing it: the caught-up check compares the page against the store this
+	// read refreshes, so against a store the reseed has not landed on yet it answers "current" and
+	// stops repairing. Replaced on every resume; a resolved promise between resumes is harmless.
+	let resumeReseed: Promise<boolean> | null = null;
+
 	return {
 		receive: (raw) => {
 			if (!inbound) {
@@ -914,12 +929,40 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			// resync and supersedes it, which is what makes the screen converge on resume the way
 			// reopening a task does — without the user reopening anything. Gated inside (live turn, no
 			// open session, or a store that already matches the session file publish nothing).
-			void host.bridge.history
-				.reseedOpenTranscriptIfStale()
-				.catch((error) => log("warn", `[history] the resume reseed failed: ${String(error)}`));
+			//
+			// The reseed is tracked, not just fired: the repair ([hardResyncState] below) awaits it
+			// instead of racing it, because the app's caught-up check compares the page against the
+			// store this read refreshes.
+			resumeReseed = host.bridge.history.reseedOpenTranscriptIfStale().catch((error) => {
+				log("warn", `[history] the resume reseed failed: ${String(error)}`);
+				return false;
+			});
 			// The store re-emits to every live subscriber; the frames leave through the same bridge
 			// path a patch would take, so ordering against in-flight frames is the normal one.
 			host.bridge.store.resyncFullTranscript();
+		},
+		hardResyncState: async () => {
+			// Settle the reseed this resume started. When it appended rows it already raised the fence
+			// and published wholesale (its `beginTranscript`), so the page converges on its own and a
+			// second bump would only cost a redundant render. When it found nothing — or could not run
+			// — raise the fence here so the page replaces its replica with exactly what the store
+			// holds: the emitter ships the whole transcript when the epoch moves (`SnapshotEmitter`),
+			// and the page's reducer replaces on a new epoch (`resetTo`). That is the convergence of
+			// reopening a task, without reloading the page — draft, view, scroll and expanded rows
+			// survive. A fresh reseed runs when none is in flight; the first resync always starts one,
+			// and this covers the path that reaches here after a rebuild replaced the page in between.
+			const appended = resumeReseed
+				? await resumeReseed
+				: await host.bridge.history.reseedOpenTranscriptIfStale().catch((error) => {
+						log("warn", `[history] the resume reseed failed: ${String(error)}`);
+						return false;
+					});
+			if (appended) {
+				log("info", "[resume] hard resync: the reseed already replaced the transcript; leaving the fence where it landed");
+				return;
+			}
+			const epoch = host.bridge.store.beginTranscript({});
+			log("info", `[resume] hard resync: replaced the page transcript wholesale at epoch ${epoch}`);
 		},
 		agentAttached: () => host.bridge.currentAgent() !== null,
 		providerStatus: () => providerStatus(options.provider?.selection()),

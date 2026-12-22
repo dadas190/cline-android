@@ -598,6 +598,22 @@ class ClineHostEngine(private val context: Context) {
 	}
 
 	/**
+	 * The resume repair's stronger tier: ask the host to settle the reseed this resume started — the
+	 * store is a cache of the runtime's session file, and a turn that settled while the page was
+	 * hidden can leave the cache behind — and then raise the transcript fence, so the page replaces
+	 * its replica with exactly what the store holds. That is what reopening a task does, minus the
+	 * reload: the emitter ships the whole transcript when the epoch moves, and the page's reducer
+	 * replaces on a new epoch. [resyncStateToPage]'s merge resync can only add rows; this one
+	 * converges content too, and is what [MainActivity.verifyPageCaughtUp] reaches for before it
+	 * falls back to rebuilding the page.
+	 */
+	fun hardResyncStateToPage() {
+		postScript(
+			"if (globalThis.__clineHost && typeof globalThis.__clineHost.hardResync === 'function') { globalThis.__clineHost.hardResync(); }",
+		)
+	}
+
+	/**
 	 * Perform an HTTP request for JS and stream the response back to it.
 	 *
 	 * Javet's Node runtime exposes `fetch`, but nothing ever completes on it: the libuv event loop that drives

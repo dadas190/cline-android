@@ -387,9 +387,21 @@ export class HistoryService {
 		let rows: readonly HostClineMessage[];
 		try {
 			rows = await agent.readSessionTranscript(sessionId);
-		} catch (error) {
-			this.deps.log?.(`[history] the resume reseed could not read session ${sessionId}: ${String(error)}`);
-			return false;
+		} catch (firstError) {
+			// One retry before giving up: the resume repair verifies the page against the store this
+			// read just refreshed, so a read that failed on a transient bridge hiccup would otherwise
+			// strand the screen on a stale transcript — the caught-up check compares the page against
+			// that stale store, answers "current" (they agree on the stale rows), and nothing repairs
+			// it until the user reopens the task. The retry costs one read in the rare case it fires.
+			this.deps.log?.(
+				`[history] the resume reseed could not read session ${sessionId} on the first attempt; retrying: ${String(firstError)}`,
+			);
+			try {
+				rows = await agent.readSessionTranscript(sessionId);
+			} catch (error) {
+				this.deps.log?.(`[history] the resume reseed could not read session ${sessionId}: ${String(error)}`);
+				return false;
+			}
 		}
 		const state = this.deps.store.get();
 		const storeRows = (state.clineMessages ?? []) as Array<Record<string, unknown>>;
