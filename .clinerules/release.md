@@ -85,6 +85,17 @@ gh release create 17-dec-26-79 android/app/build/outputs/apk/debug/app-debug.apk
 
 - `versionCode` in `app/build.gradle.kts` is a static `1` — the tag's build
   number is the only build counter that exists; never read it from gradle.
+- **A timed-out `gh release create` can leave the release in draft with the
+  asset already uploaded.** The APK is ~260 MB, and a short tool window can
+  cut gh's create → upload → publish flow between steps: `gh release view`
+  then shows the release and its asset, but the release is `draft: true` and
+  `gh api repos/<owner>/<repo>/releases/tags/<tag>` 404s for drafts. Before
+  re-uploading, check the asset's real state —
+  `gh api repos/<owner>/<repo>/releases -q '.[] | select(.tag_name=="<tag>")
+  | .assets[] | {size, state}'` — `uploaded` with the exact byte count means
+  the bytes are done and only the publish is missing:
+  `gh release edit <tag> --draft=false`. Re-running `gh release upload` over
+  a completed asset needs `--clobber` and pays the upload again.
 - `build-info.json` (the About page's release label) is baked at build time from
   `git describe --tags --always --dirty`. The `--always --dirty` is deliberate:
   `--abbrev=0` alone returns the *previous* tag whenever HEAD has moved past it,
