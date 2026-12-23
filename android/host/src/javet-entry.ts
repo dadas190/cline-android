@@ -945,6 +945,31 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	// stops repairing. Replaced on every resume; a resolved promise between resumes is harmless.
 	let resumeReseed: Promise<boolean> | null = null;
 
+	/**
+	 * The reseed with its retry. A resume's first read can answer "nothing missing" too early — the
+	 * runtime's persist still landing, the execution bridge still coming back from doze — and a
+	 * too-early negative is indistinguishable from a healthy store, which is how a stale tail survived
+	 * every earlier repair on device. Re-ask once after a beat before any caller is allowed to trust
+	 * the negative; a success ends the chain immediately.
+	 */
+	const runReseedWithRetry = async (attempt: number): Promise<boolean> => {
+		const appended = await host.bridge.history.reseedOpenTranscriptIfStale().catch((error) => {
+			log("warn", `[history] the resume reseed failed: ${String(error)}`);
+			return false;
+		});
+		// Only a negative a later read could still change deserves the wait: `skipped` means there is
+		// nothing to reseed from (no open session, a live turn) and retrying would just spend the delay.
+		// A `nothing-missing` that a too-early or flaky read produced is the stale tail this retry exists
+		// for; one re-ask after a beat covers it, and `hardResyncState` gets one more fresh read of its
+		// own when the page is behind.
+		const verdict = host.bridge.history.lastReseedVerdict;
+		if (!appended && verdict !== "skipped" && attempt < 1) {
+			await new Promise((resolve) => setTimeout(resolve, 2500));
+			return runReseedWithRetry(attempt + 1);
+		}
+		return appended;
+	};
+
 	return {
 		receive: (raw) => {
 			if (!inbound) {
@@ -965,10 +990,7 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			// The reseed is tracked, not just fired: the repair ([hardResyncState] below) awaits it
 			// instead of racing it, because the app's caught-up check compares the page against the
 			// store this read refreshes.
-			resumeReseed = host.bridge.history.reseedOpenTranscriptIfStale().catch((error) => {
-				log("warn", `[history] the resume reseed failed: ${String(error)}`);
-				return false;
-			});
+			resumeReseed = runReseedWithRetry(0);
 			// The store re-emits to every live subscriber; the frames leave through the same bridge
 			// path a patch would take, so ordering against in-flight frames is the normal one.
 			host.bridge.store.resyncFullTranscript();
@@ -983,14 +1005,21 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			// reopening a task, without reloading the page — draft, view, scroll and expanded rows
 			// survive. A fresh reseed runs when none is in flight; the first resync always starts one,
 			// and this covers the path that reaches here after a rebuild replaced the page in between.
-			const appended = resumeReseed
-				? await resumeReseed
-				: await host.bridge.history.reseedOpenTranscriptIfStale().catch((error) => {
-						log("warn", `[history] the resume reseed failed: ${String(error)}`);
-						return false;
-					});
+			const appended = resumeReseed ? await resumeReseed : await runReseedWithRetry(0);
 			if (appended) {
 				log("info", "[resume] hard resync: the reseed already replaced the transcript; leaving the fence where it landed");
+				return;
+			}
+			// A negative answer is not proof the store is right: the first read can race a persist that is
+			// still landing or a bridge still coming back from doze, and "nothing missing" from a too-early
+			// read is indistinguishable from a healthy store. Take one more fresh read before replacing the
+			// page with what the store holds — if it appends, its fence bump converges the page on its own.
+			const fresh = await runReseedWithRetry(0);
+			if (fresh) {
+				log(
+					"info",
+					"[resume] hard resync: a fresh reseed read appended rows the first missed; the fence bump converges the page",
+				);
 				return;
 			}
 			const epoch = host.bridge.store.beginTranscript({});

@@ -1213,6 +1213,33 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		}
 	};
 
+	/**
+	 * `doRefresh` with a bounded retry, for the callers that run at a turn boundary, where no further
+	 * event will ever re-trigger the read: the settle read and the `ended` refresh are the last chances
+	 * to carry the turn's tail into the store, and one transient failure — the bridge still waking from
+	 * doze, the target reconnecting mid-minimize — used to strand the store one message behind the
+	 * session file for the rest of the conversation. The screen then came back from a minimized turn
+	 * missing the final reply (a page-side repair compares the page against the store and cannot see a
+	 * stale store, and the resume reseed raced the same flaky read), until the user reopened the task by
+	 * hand. `startTask`'s own read deliberately does NOT use this: a conversation whose first read fails
+	 * is a conversation the caller must know about, and a retry there would hide it behind a resolved
+	 * start.
+	 */
+	const doRefreshWithRetry = async (attempt = 1): Promise<void> => {
+		try {
+			await doRefresh();
+		} catch (error) {
+			warn(
+				`[host-bridge] the turn-boundary transcript read failed (attempt ${attempt}): ${String(error)}`,
+			);
+			if (attempt <= 3) {
+				await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
+				return doRefreshWithRetry(attempt + 1);
+			}
+			warn(`[host-bridge] giving up on the turn-boundary transcript read after ${attempt} attempts`);
+		}
+	};
+
 	/** Coalesce bursts of events into one read, but never drop the last one. */
 	const scheduleRefresh = (): void => {
 		if (refreshTimer !== undefined) {
@@ -1277,7 +1304,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	 * nothing the footer can feel.
 	 */
 	const settleAfterRead = (): void => {
-		void doRefresh().finally(() => settleTurnEnd());
+		void doRefreshWithRetry().finally(() => settleTurnEnd());
 	};
 
 	const handleEvent = (event: AgentEvent): void => {
@@ -1298,7 +1325,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 					tracker.setPhase(options.classifyEnd?.(event.payload.reason) ?? phaseForEndReason(event.payload.reason));
 				}
 
-				void doRefresh();
+				void doRefreshWithRetry();
 				return;
 			case "status": {
 				// An interactive session has no `ended` between turns: it flips `running` → `idle` each time
@@ -2426,13 +2453,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			return records ?? [];
 		},
 
-		async readSessionTranscript(id: string): Promise<readonly HostClineMessage[]> {
+		async readSessionTranscript(
+			id: string,
+			options: { quiet?: boolean } = {},
+		): Promise<readonly HostClineMessage[]> {
 			const display = await core.readDisplayMessages(id);
-			// A fresh identity map — a saved session's message ids have nothing to do with the ones minted for the
-			// conversation being left behind — and then *installed*, because this read is what puts that saved
-			// conversation on screen. Skip the install and continuing it (`continueStoredSession`) projects the same
-			// messages against an empty map, mints a new `ts` for every row, and the webview's same-epoch merge —
-			// which only ever adds — shows the whole transcript twice.
+			// A fresh identity map — a saved session's message ids have nothing to do with the ones minted
+			// for the conversation being left behind — and then, for a read that puts a conversation on
+			// screen, *installed*: continuing it (`continueStoredSession`) against an empty map would mint a
+			// new `ts` for every row, and the webview's same-epoch merge — which only ever adds — would show
+			// the whole transcript twice.
 			const identity = new Map<string, number>();
 			const projected = projectDisplayMessages(display, {
 				baseTs: nextTs(),
@@ -2442,31 +2472,38 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				cwd: primaryWorkspaceRoot(store.get()),
 			});
 			seq = projected.nextSeq;
-			rowIdentity = identity;
-			streamedRows.length = 0;
-			// A new conversation on screen: the previous one's event-minted rows (compaction
-			// dividers, notice info) belong to it, and a stored transcript carries none of its own —
-			// compaction lives in the sidecar, not in the display messages.
-			eventRows = [];
-			openCompactionTs = undefined;
-			// A new conversation, so a fresh set of completion retags — and a saved one ends where it ended: if
-			// its last row is a finished answer, that *was* the final message, and reopening it must show the box
-			// the turn showed live (desktop persists the retag; here it has to be inferred again). A transcript
-			// whose last turn already carries a completion-tool row gets no second box.
-			finalRowRetags = new Map();
-			promotedFinalTsThisTurn = undefined;
-			erroredThisTurn = projected.erroredThisTurn;
-			// A stored conversation that ended on a terminal error keeps its error row exactly as it is:
-			// crowning its last text row would misrepresent a failure as a finished answer — the same rule
-			// `doRefresh` applies to a live turn.
+			// The completion retag a stored conversation's tail carries, inferred the way a reopen infers it
+			// (desktop persists the retag; here it has to be derived from the transcript), so rows published
+			// from this read show the box the turn showed live. A stored conversation that ended on a
+			// terminal error keeps its error row exactly as it is: crowning its last text row would
+			// misrepresent a failure as a finished answer — the same rule `doRefresh` applies to a live turn.
+			const retags = new Map<number, string>();
 			if (!projected.completedThisTurn && !projected.erroredThisTurn) {
 				const storedFinalTs = turnFinalTextTs(projected.messages);
 				if (storedFinalTs !== undefined) {
-					promotedFinalTsThisTurn = storedFinalTs;
-					finalRowRetags.set(storedFinalTs, turnFinalSay(store.get().mode));
+					retags.set(storedFinalTs, turnFinalSay(store.get().mode));
 				}
 			}
-			const messages = retagCompletionRows(projected.messages, finalRowRetags);
+			const messages = retagCompletionRows(projected.messages, retags);
+			if (options.quiet) {
+				// The resume reseed's read: it compares and appends, so it must not touch the live
+				// conversation's bookkeeping. Installing this read's identity map, clearing the streamed-row
+				// adoptions, dropping the event-minted rows (compaction dividers, notice info rows) and the
+				// completion retags all belong to putting a *different* conversation on screen; doing them
+				// for a repair read made the next publish lose those rows, and the fresh ids it minted are
+				// ids the webview never saw before.
+				return messages;
+			}
+			rowIdentity = identity;
+			streamedRows.length = 0;
+			// A new conversation on screen: the previous one's event-minted rows belong to it, and a stored
+			// transcript carries none of its own — compaction lives in the sidecar, not in the display
+			// messages.
+			eventRows = [];
+			openCompactionTs = undefined;
+			finalRowRetags = retags;
+			promotedFinalTsThisTurn = retags.size > 0 ? [...retags.keys()][0] : undefined;
+			erroredThisTurn = projected.erroredThisTurn;
 			if (messages.length > 0) {
 				lastProjected = messages;
 			}

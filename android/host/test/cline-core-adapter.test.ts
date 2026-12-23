@@ -819,6 +819,58 @@ describe("createClineCoreAgent", () => {
 		expect(store.get().clineMessages).toEqual([]);
 	});
 
+	it("retries a transcript read that failed at the turn boundary and converges the store", async () => {
+		const { core, store, agent, warnings } = setup();
+		await agent.startTask({ text: "do the thing" });
+		await agent.flush();
+		// The turn's tail: what the runtime persisted after the last successful read.
+		core.transcript = [
+			...core.transcript,
+			{ message: { role: "assistant", content: "the final reply", id: "a9" } },
+		];
+		const originalRead = core.readDisplayMessages.bind(core);
+		let failed = false;
+		core.readDisplayMessages = async () => {
+			if (!failed) {
+				failed = true;
+				throw new Error("bridge still waking from doze");
+			}
+			return originalRead();
+		};
+
+		// The boundary an interactive turn closes on: its settle read is the only read left to carry the
+		// tail, and after it no further event arrives to re-trigger one.
+		core.emit({ type: "status", payload: { sessionId: "sess-1", status: "idle", ts: 1 } });
+		// The failed read retries on a 750 ms backoff; give it room.
+		await nap(1500);
+		await agent.flush();
+
+		const messages = store.get().clineMessages as Array<{ text?: string }>;
+		expect(messages.some((message) => message.text === "the final reply")).toBe(true);
+		expect(warnings.some((w) => w.includes("turn-boundary transcript read failed"))).toBe(true);
+	});
+
+	it("keeps the live conversation's event rows when the resume reseed reads quietly", async () => {
+		const { core, store, agent } = setup();
+		await agent.startTask({ text: "do the thing" });
+		core.emit(startedNotice());
+		await agent.flush();
+		expect(compactionRowsOf(store)).toHaveLength(1);
+
+		// The reseed's read: it compares and appends, so it must not install this read's identity map,
+		// clear the streamed-row adoptions, or drop the event-minted dividers of the conversation on screen.
+		if (!agent.readSessionTranscript) {
+			throw new Error("the adapter must expose readSessionTranscript");
+		}
+		await agent.readSessionTranscript("sess-1", { quiet: true });
+
+		// A later publish composes from the bookkeeping; the divider must still be in it.
+		core.emit(noticeEnvelope({ noticeType: "status", message: "overflow-recovery-compacted" }));
+		await agent.flush();
+		expect(compactionRowsOf(store)).toHaveLength(1);
+		expect(infoRowsOf(store).some((row) => row.text === "overflow-recovery-compacted")).toBe(true);
+	});
+
 	it("warns once about tool results it deliberately does not render", async () => {
 		const { core, agent, warnings } = setup();
 		core.transcript = [

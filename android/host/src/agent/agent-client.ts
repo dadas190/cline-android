@@ -160,7 +160,15 @@ export interface AgentClient {
 	 */
 	listHistory?(options?: { limit?: number; offset?: number }): Promise<readonly HostSessionHistoryRecord[]>;
 	/** A stored session's transcript, projected into webview rows, for opening a task from history. */
-	readSessionTranscript?(sessionId: string): Promise<readonly HostClineMessage[]>;
+	/**
+	 * The stored conversation projected for the screen. The default puts a *new* conversation on screen
+	 * (installs the row identity, clears the previous one's bookkeeping); `options.quiet` — the resume
+	 * reseed's read — must not disturb the live conversation's state.
+	 */
+	readSessionTranscript?(
+		sessionId: string,
+		options?: { quiet?: boolean },
+	): Promise<readonly HostClineMessage[]>;
 	/**
 	 * Continue a stored conversation that is on screen but no longer resident in the runtime.
 	 *

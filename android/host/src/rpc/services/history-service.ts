@@ -170,6 +170,14 @@ interface ExportChatHistoryShape {
 export class HistoryService {
 	constructor(private readonly deps: HistoryServiceDeps) {}
 
+	/**
+	 * Why the last [reseedOpenTranscriptIfStale] answered what it answered — `skipped` (no open
+	 * session, a live turn, no agent) is a verdict no retry can change; `nothing-missing` from a read
+	 * that ran is the one a too-early or flaky read produces and a later re-ask can fix. Callers that
+	 * retry read this after the await; the boolean stays the contract everybody else uses.
+	 */
+	lastReseedVerdict: "appended" | "nothing-missing" | "skipped" | "failed" = "skipped";
+
 	/** The last remote listing, with when it was read — see `REMOTE_LIST_TTL_MS`. */
 	private remoteCache: { atMs: number; records: HostSessionHistoryRecord[] } | null = null;
 
@@ -375,18 +383,24 @@ export class HistoryService {
 	async reseedOpenTranscriptIfStale(): Promise<boolean> {
 		const sessionId = this.deps.currentSessionId?.() ?? null;
 		if (!sessionId) {
+			this.lastReseedVerdict = "skipped";
 			return false;
 		}
 		if (this.deps.tracker.current() === "streaming") {
+			this.lastReseedVerdict = "skipped";
 			return false;
 		}
 		const agent = this.deps.getAgent();
 		if (!agent?.readSessionTranscript) {
+			this.lastReseedVerdict = "skipped";
 			return false;
 		}
 		let rows: readonly HostClineMessage[];
 		try {
-			rows = await agent.readSessionTranscript(sessionId);
+			// Quiet: this read compares and appends; it must not install a new identity map, clear the
+			// streamed-row adoptions or drop the live conversation's event-minted rows (see the adapter's
+			// `readSessionTranscript`).
+			rows = await agent.readSessionTranscript(sessionId, { quiet: true });
 		} catch (firstError) {
 			// One retry before giving up: the resume repair verifies the page against the store this
 			// read just refreshed, so a read that failed on a transient bridge hiccup would otherwise
@@ -397,9 +411,10 @@ export class HistoryService {
 				`[history] the resume reseed could not read session ${sessionId} on the first attempt; retrying: ${String(firstError)}`,
 			);
 			try {
-				rows = await agent.readSessionTranscript(sessionId);
+				rows = await agent.readSessionTranscript(sessionId, { quiet: true });
 			} catch (error) {
 				this.deps.log?.(`[history] the resume reseed could not read session ${sessionId}: ${String(error)}`);
+				this.lastReseedVerdict = "failed";
 				return false;
 			}
 		}
@@ -407,6 +422,7 @@ export class HistoryService {
 		const storeRows = (state.clineMessages ?? []) as Array<Record<string, unknown>>;
 		const missing = rowsMissingFromStore(storeRows, rows as unknown as Array<Record<string, unknown>>);
 		if (missing.length === 0) {
+			this.lastReseedVerdict = "nothing-missing";
 			return false;
 		}
 		this.deps.store.beginTranscript({
@@ -416,6 +432,7 @@ export class HistoryService {
 		this.deps.log?.(
 			`[history] appended ${missing.length} row(s) the runtime held but the store did not; the store kept its ${storeRows.length}`,
 		);
+		this.lastReseedVerdict = "appended";
 		return true;
 	}
 
