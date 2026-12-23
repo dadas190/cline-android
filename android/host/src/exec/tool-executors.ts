@@ -22,8 +22,18 @@ export interface ReadFileRequest {
 	end_line?: number | null;
 }
 
-/** Mirrors the SDK's string file-read result. */
-export type FileReadResultContent = string;
+/**
+ * Mirrors the SDK's `FileReadResultContent` (`extensions/tools/types.ts`): a string for text reads,
+ * or text + image blocks for an image read by a vision model. The block shapes are structural mirrors
+ * of `@cline/shared`'s `TextContent`/`ImageContent` — this package does not import the SDK, and
+ * `core-factory-conformance.ts` checks the two stay assignable.
+ */
+export type FileReadResultContent =
+	| string
+	| Array<
+			| { type: "text"; text: string }
+			| { type: "image"; data: string; mediaType: string }
+		>;
 
 /** Mirrors `StructuredCommandInput`: run an executable without shell parsing. */
 export interface StructuredCommandInput {
@@ -49,6 +59,14 @@ export interface EditFileInput {
  */
 export interface ToolExecutorContext {
 	cwd?: string;
+	/**
+	 * The SDK's per-call metadata (`AgentToolContext.metadata`), which the runtime orchestrator
+	 * populates with `modelSupportsImages` — the flag the image branch of `readFile` gates on.
+	 * Declared with the SDK's own shape (`Record<string, unknown>`) so `AgentToolContext` stays
+	 * assignable to this interface; the contravariance note above still applies — never add an
+	 * index signature here.
+	 */
+	metadata?: Record<string, unknown>;
 }
 
 /** Mirrors the `ToolExecutors` keys this host implements. */
@@ -83,6 +101,44 @@ export interface RemoteToolExecutors {
 }
 
 const BINARY_NOTE = "[binary file: this tool reads text only; inspect it with a shell command]";
+
+/**
+ * Mirrors the SDK built-in reader's image table (`extensions/tools/executors/file-read.ts`)
+ * extension for extension: the tool description already tells the model "binary files that are not
+ * image ... are not supported", and on desktop that is true because the built-in runs. On Android the
+ * files live on the execution target, so this host's `readFile` replaces the built-in and must carry
+ * the image branch itself — a vision model otherwise gets the binary note for every PNG, whose header
+ * guarantees a NUL byte inside the text path's sniff window. Change one table and the other must
+ * follow.
+ */
+const IMAGE_MEDIA_TYPES: Readonly<Record<string, string>> = {
+	".gif": "image/gif",
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+};
+
+/**
+ * The SDK built-in's image ceiling (`maxFileSizeBytes` default), so both hosts refuse the same files
+ * with the same sentence. The message builder applies its own media budget downstream and omits an
+ * image that does not fit, exactly as it does for a desktop read.
+ */
+const MAX_IMAGE_BYTES = 10_000_000;
+
+/**
+ * `path.extname(...).toLowerCase()` without importing node:path into this module: the extension of
+ * the final segment only, a leading dot treated as part of the name (as `path.extname` does).
+ */
+function imageMediaTypeFor(filePath: string): string | undefined {
+	const base = filePath.slice(Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\")) + 1);
+	const dot = base.lastIndexOf(".");
+	// `dot <= 0`: no dot at all, or a leading dot (".png" is a name, not an extension).
+	if (dot <= 0) {
+		return undefined;
+	}
+	return IMAGE_MEDIA_TYPES[base.slice(dot).toLowerCase()];
+}
 
 function toOptionalLine(value: number | null | undefined): number | undefined {
 	if (value === null || value === undefined) {
@@ -132,10 +188,65 @@ export function createRemoteToolExecutors(
 		return detail;
 	}
 
+	/**
+	 * The SDK built-in's image branch, over the target transport. The text path can never serve an
+	 * image: `readText` sniffs the first 8 KiB for NUL bytes and rejects them, and every PNG/JPEG
+	 * carries NULs in its header — so `read_files` on an image answered "[binary file: this tool
+	 * reads text only]" on every Android workspace while the desktop's built-in (node:fs over the
+	 * local disk) hands the model base64 pixels. The bytes travel byte-exact over `readBytes` — the
+	 * same route `apply_patch` and attachments already use, so an SSH workspace gets the SFTP bulk
+	 * mover where it exists — and leave as the two content blocks the SDK's message builder carries
+	 * to a vision model. Line ranges do not apply to an image, same as the built-in.
+	 */
+	async function readImage(
+		path: string,
+		mediaType: string,
+		context: ToolExecutorContext,
+	): Promise<FileReadResultContent> {
+		const info = await backend.stat(path);
+		if (!info.exists) {
+			return failed("read_files", `File not found: ${path}`);
+		}
+		if (info.isDirectory) {
+			return failed("read_files", `That path is a directory, not a file: ${path}`);
+		}
+		const size = info.sizeBytes ?? 0;
+		if (size > MAX_IMAGE_BYTES) {
+			return failed(
+				"read_files",
+				`Image file too large: ${size} bytes (max: ${MAX_IMAGE_BYTES} bytes).`,
+			);
+		}
+		// Same gate as the built-in: the runtime orchestrator derives this from the model's declared
+		// capabilities (fail-open when a boundary declares none), so a text-only model gets a sentence
+		// instead of pixels the provider would strip.
+		if (context.metadata?.modelSupportsImages !== true) {
+			return failed("read_files", "Current model does not support image input");
+		}
+		const bytes = await backend.readBytes(path, MAX_IMAGE_BYTES);
+		// `Buffer` rather than TextDecoder or btoa: the host bundle runs under Javet's node
+		// environment, where Buffer is guaranteed (the shims and `exec/payload.ts` already rely on
+		// it), and the offset form is what a Uint8Array view over a larger buffer needs.
+		const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+		log?.(`read_files image ${path} (${size} bytes, ${mediaType})`);
+		return [
+			{ type: "text", text: "Successfully read image" },
+			{ type: "image", data, mediaType },
+		];
+	}
+
 	return {
 		// Web content does not come from the execution target, so it is passed in rather than derived.
 		...(options?.webFetch ? { webFetch: options.webFetch } : {}),
-		async readFile(request) {
+		async readFile(request, context) {
+			const mediaType = imageMediaTypeFor(request.path);
+			if (mediaType !== undefined) {
+				try {
+					return await readImage(request.path, mediaType, context);
+				} catch (error) {
+					return failed("read_files", describeError(error, request.path));
+				}
+			}
 			const startLine = toOptionalLine(request.start_line);
 			const endLine = toOptionalLine(request.end_line);
 			try {

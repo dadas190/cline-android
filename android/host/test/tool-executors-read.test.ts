@@ -77,6 +77,95 @@ describe("readFile executor", () => {
 	});
 });
 
+/**
+ * A byte sequence that is unambiguously binary to the NUL sniff and shaped like a PNG header: the
+ * IHDR length field (`00 00 00 0D`) guarantees NULs in the first bytes of every real PNG, which is
+ * exactly what made the text path reject freshly generated images on every Android workspace.
+ */
+const PNG_BYTES = Uint8Array.from([
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR: length 13 + "IHDR"
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1 dimensions
+	0x08, 0x02, 0x00, 0x00, 0x00,
+]);
+
+const visionCtx = { metadata: { modelSupportsImages: true } };
+
+describe("readFile executor — images", () => {
+	test("returns base64 image blocks for a vision model", async () => {
+		const target = new FakeTarget();
+		target.write(`${TEST_WORKSPACE}/shot.png`, PNG_BYTES);
+		const executors = createRemoteToolExecutors(makeBackend(target));
+
+		const result = await executors.readFile({ path: `${TEST_WORKSPACE}/shot.png` }, visionCtx);
+
+		expect(Array.isArray(result)).toBe(true);
+		const blocks = result as Array<Record<string, unknown>>;
+		expect(blocks[0]).toEqual({ type: "text", text: "Successfully read image" });
+		expect(blocks[1]).toEqual({
+			type: "image",
+			data: Buffer.from(PNG_BYTES).toString("base64"),
+			mediaType: "image/png",
+		});
+	});
+
+	test("maps the other image extensions the SDK table carries", async () => {
+		const target = new FakeTarget();
+		target.write(`${TEST_WORKSPACE}/a.jpg`, PNG_BYTES);
+		target.write(`${TEST_WORKSPACE}/b.WEBP`, PNG_BYTES);
+		const executors = createRemoteToolExecutors(makeBackend(target));
+
+		const jpg = await executors.readFile({ path: `${TEST_WORKSPACE}/a.jpg` }, visionCtx);
+		const webp = await executors.readFile({ path: `${TEST_WORKSPACE}/b.WEBP` }, visionCtx);
+
+		expect(Array.isArray(jpg) && jpg[1]).toMatchObject({ type: "image", mediaType: "image/jpeg" });
+		expect(Array.isArray(webp) && webp[1]).toMatchObject({ type: "image", mediaType: "image/webp" });
+	});
+
+	test("refuses image input for a model without image support", async () => {
+		const target = new FakeTarget();
+		target.write(`${TEST_WORKSPACE}/shot.png`, PNG_BYTES);
+		const executors = createRemoteToolExecutors(makeBackend(target));
+
+		const result = await executors.readFile({ path: `${TEST_WORKSPACE}/shot.png` }, ctx);
+
+		expect(result).toBe("Current model does not support image input");
+	});
+
+	test("reports a missing image file the way the text path does", async () => {
+		const executors = createRemoteToolExecutors(makeBackend(new FakeTarget()));
+
+		const result = await executors.readFile({ path: `${TEST_WORKSPACE}/ghost.png` }, visionCtx);
+
+		expect(result).toBe(`File not found: ${TEST_WORKSPACE}/ghost.png`);
+	});
+
+	test("ignores line ranges for an image", async () => {
+		const target = new FakeTarget();
+		target.write(`${TEST_WORKSPACE}/shot.png`, PNG_BYTES);
+		const executors = createRemoteToolExecutors(makeBackend(target));
+
+		const result = await executors.readFile(
+			{ path: `${TEST_WORKSPACE}/shot.png`, start_line: 2, end_line: 3 },
+			visionCtx,
+		);
+
+		expect(Array.isArray(result)).toBe(true);
+		const blocks = result as Array<Record<string, unknown>>;
+		expect(blocks[1]?.type).toBe("image");
+	});
+
+	test("refuses an image over the ceiling instead of reading it", async () => {
+		const target = new FakeTarget();
+		target.write(`${TEST_WORKSPACE}/huge.png`, new Uint8Array(10_000_001));
+		const executors = createRemoteToolExecutors(makeBackend(target));
+
+		const result = await executors.readFile({ path: `${TEST_WORKSPACE}/huge.png` }, visionCtx);
+
+		expect(result).toContain("Image file too large");
+	});
+});
+
 describe("search executor", () => {
 	test("returns matches", async () => {
 		const target = new FakeTarget();
