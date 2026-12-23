@@ -295,6 +295,28 @@ const UNAVAILABLE: ReadonlyArray<{ reason: string; methods: readonly string[] }>
 			"until it is written the RPC should say so rather than pretend a URL has no preview.",
 		methods: ["WebService.checkIsImageUrl", "WebService.fetchOpenGraphData"],
 	},
+	{
+		reason:
+			"Local runtime management (Ollama / LM Studio) — the SDK grew first-class local models upstream, but a " +
+			"phone has no local runtime to start, download, load or unload, and the Android host implements none of " +
+			"these RPCs. The Settings tab and the onboarding option are hidden on Android (`isAndroidHost()` in " +
+			"`SettingsView.tsx` and `data-steps.ts`); the call sites stay in the webview sources, so the parity scan " +
+			"counts them as called.",
+		methods: [
+			"ModelsService.getLocalModelsStatus",
+			"ModelsService.updateLocalModel",
+			"ModelsService.subscribeToLocalModelPulls",
+		],
+	},
+	{
+		reason:
+			"Desktop/CLI host features. Third-party notices are a file bundled with the VSIX and CLI installers — " +
+			"the About link is off in the standalone platform config (`supportsThirdPartyNotices: false`). Workspace " +
+			"trust is an allow-list the desktop/CLI hosts maintain before launching an agent in a folder; Android " +
+			"workspaces come from the picker and the host never publishes `untrustedWorkspacePath`, so the trust " +
+			"view never renders.",
+		methods: ["FileService.openThirdPartyNotices", "StateService.trustWorkspace"],
+	},
 ];
 
 /**

@@ -1,7 +1,10 @@
+import { isAndroidHost } from "@/config/platform.config"
+
 export enum NEW_USER_TYPE {
 	CLINE_PASS = "cline-pass",
 	FREE = "free",
 	POWER = "power",
+	LOCAL = "local",
 	BYOK = "byok",
 }
 
@@ -42,6 +45,13 @@ export const STEP_CONFIG = {
 			{ text: "Back", action: "back", variant: "secondary" },
 		],
 	},
+	[NEW_USER_TYPE.LOCAL]: {
+		title: "Run local model",
+		buttons: [
+			{ text: "Continue", action: "done", variant: "default" },
+			{ text: "Back", action: "back", variant: "secondary" },
+		],
+	},
 	[NEW_USER_TYPE.BYOK]: {
 		title: "Configure your provider",
 		buttons: [
@@ -66,14 +76,21 @@ const CLINE_PASS_USER_TYPE_SELECTION: UserTypeSelection = {
 const BASE_USER_TYPE_SELECTIONS: UserTypeSelection[] = [
 	{ title: "Absolutely Free", description: "Get started at no cost", type: NEW_USER_TYPE.FREE },
 	{ title: "Frontier Model", description: "Claude, GPT Codex, Gemini, etc.", type: NEW_USER_TYPE.POWER },
+	{ title: "Run local model", description: "Free and private, with Ollama or LM Studio", type: NEW_USER_TYPE.LOCAL },
 	{ title: "Bring my own API key", description: "Use Cline with your provider of choice", type: NEW_USER_TYPE.BYOK },
 ]
 
 /** Free leads (and is the default); ClinePass is inserted second when its models are available. */
 export function getUserTypeSelections(hasClinePassModels: boolean): UserTypeSelection[] {
+	// "Run local model" manages Ollama / LM Studio runtimes on the machine Cline runs on. A phone has
+	// none, and the Android host implements none of the local-model RPCs, so the option never appears
+	// there — the Local Models settings tab is hidden for the same reason (`SettingsView.tsx`).
+	const selections = isAndroidHost()
+		? BASE_USER_TYPE_SELECTIONS.filter((selection) => selection.type !== NEW_USER_TYPE.LOCAL)
+		: BASE_USER_TYPE_SELECTIONS
 	if (!hasClinePassModels) {
-		return BASE_USER_TYPE_SELECTIONS
+		return selections
 	}
-	const [free, ...rest] = BASE_USER_TYPE_SELECTIONS
+	const [free, ...rest] = selections
 	return [free, CLINE_PASS_USER_TYPE_SELECTION, ...rest]
 }

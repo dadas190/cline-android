@@ -4,7 +4,7 @@ import McpToolRow from "./McpToolRow"
 
 vi.mock("@/context/ExtensionStateContext", () => ({
 	useExtensionState: () => ({
-		autoApprovalSettings: { actions: { useMcp: true } },
+		autoApprovalSettings: { actions: { useMcp: false } },
 		setMcpServers: vi.fn(),
 	}),
 }))
@@ -31,5 +31,22 @@ describe("McpToolRow", () => {
 
 		expect(screen.queryByText(tool.description)).not.toBeInTheDocument()
 		expect(screen.getByText(tool.name)).toBeInTheDocument()
+	})
+})
+
+describe("McpToolRow hint badge", () => {
+	it("labels a tool the server declares read-only", () => {
+		render(<McpToolRow serverName="jetbrains" tool={{ name: "get_file_text", annotations: { readOnlyHint: true } }} />)
+		expect(screen.getByTestId("tool-hint-badge")).toHaveTextContent("read-only")
+	})
+
+	it("shows no badge for a tool the server declares as modifying", () => {
+		render(<McpToolRow serverName="jetbrains" tool={{ name: "rename_refactoring", annotations: { readOnlyHint: false } }} />)
+		expect(screen.queryByTestId("tool-hint-badge")).toBeNull()
+	})
+
+	it("shows no badge when the server declares nothing", () => {
+		render(<McpToolRow serverName="blender" tool={{ name: "execute_blender_code" }} />)
+		expect(screen.queryByTestId("tool-hint-badge")).toBeNull()
 	})
 })

@@ -10,10 +10,13 @@ import MarketplaceView from "./components/marketplace/MarketplaceView"
 import McpView from "./components/mcp/configuration/McpConfigurationView"
 import { openClinePassSubscriptionIfPending } from "./components/onboarding/clinePassSubscribe"
 import OnboardingView from "./components/onboarding/OnboardingView"
+import ProviderSetupView from "./components/onboarding/ProviderSetupView"
 import SettingsView from "./components/settings/SettingsView"
+import WorkspaceTrustView from "./components/welcome/WorkspaceTrustView"
 import WorktreesView from "./components/worktrees/WorktreesView"
 import { useClineAuth } from "./context/ClineAuthContext"
 import { useExtensionState } from "./context/ExtensionStateContext"
+import { useClineProviderCapabilities } from "./hooks/useClineProviderCapabilities"
 import { useSystemBackNavigation } from "./hooks/useSystemBackNavigation"
 import { Providers } from "./Providers"
 import { subscribeTransferProgress } from "./services/android-native"
@@ -23,6 +26,7 @@ const AppContent = () => {
 	const {
 		didHydrateState,
 		showWelcome,
+		untrustedWorkspacePath,
 		shouldShowAnnouncement,
 		showMarketplace,
 		showMcp,
@@ -44,6 +48,7 @@ const AppContent = () => {
 		closeMarketplaceView,
 		hideAnnouncement,
 	} = useExtensionState()
+	const { canSignUp } = useClineProviderCapabilities()
 
 	const { clineUser, organizations, activeOrganization, accountSwitch, accountSwitchError } = useClineAuth()
 
@@ -91,7 +96,11 @@ const AppContent = () => {
 	}
 
 	if (showWelcome) {
-		return <OnboardingView />
+		return canSignUp ? <OnboardingView /> : <ProviderSetupView />
+	}
+
+	if (untrustedWorkspacePath) {
+		return <WorkspaceTrustView path={untrustedWorkspacePath} />
 	}
 
 	return (

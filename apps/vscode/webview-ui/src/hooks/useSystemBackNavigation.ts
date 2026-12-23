@@ -156,8 +156,10 @@ export function useSystemBackNavigation(): { exitHintVisible: boolean } {
 	const [exitHintVisible, setExitHintVisible] = useState(false)
 
 	// A conversation is on screen when there are rows, or when a turn is in flight before its first row lands
-	// (the transcript for a just-started task is still empty while the user's prompt shows optimistically).
-	const conversationOpen = clineMessages.length > 0 || (turnState !== undefined && turnState.phase !== "idle")
+	// (the transcript for a just-started task is still empty while the user's prompt shows optimistically). The
+	// optional chain is deliberate: hosts and tests that render `App` with a partial state mock must not crash
+	// this hook — a missing transcript means "no conversation open", never "undefined".
+	const conversationOpen = (clineMessages?.length ?? 0) > 0 || (turnState !== undefined && turnState.phase !== "idle")
 
 	// Only an Android host owns a workspace screen of its own, and `ClineAndroid` is what it injects. Anywhere else the
 	// base screen is the last level of the stack, so Back keeps the double-press exit instead of asking for a chooser.

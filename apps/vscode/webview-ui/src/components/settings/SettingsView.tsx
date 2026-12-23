@@ -4,6 +4,7 @@ import { ResetStateRequest } from "@shared/proto/cline/state"
 import type { UserOrganization } from "@shared/proto/index.cline"
 import {
 	CheckCheck,
+	Cpu,
 	FlaskConical,
 	HardDriveDownload,
 	Info,
@@ -30,6 +31,7 @@ import ApiConfigurationSection from "./sections/ApiConfigurationSection"
 import DebugSection from "./sections/DebugSection"
 import FeatureSettingsSection from "./sections/FeatureSettingsSection"
 import GeneralSettingsSection from "./sections/GeneralSettingsSection"
+import LocalModelsSection from "./sections/LocalModelsSection"
 import { RemoteConfigSection } from "./sections/RemoteConfigSection"
 import TerminalSettingsSection from "./sections/TerminalSettingsSection"
 import { getNextSettingsNavigationRequestId, resolveSettingsTarget, type SettingsNavigationRequest } from "./settingsTargets"
@@ -37,7 +39,7 @@ import { getNextSettingsNavigationRequestId, resolveSettingsTarget, type Setting
 const IS_DEV = process.env.IS_DEV
 
 // Tab definitions
-type SettingsTabID = "api-config" | "features" | "terminal" | "general" | "about" | "debug" | "remote-config"
+type SettingsTabID = "api-config" | "local-models" | "features" | "terminal" | "general" | "about" | "debug" | "remote-config"
 interface SettingsTab {
 	id: SettingsTabID
 	name: string
@@ -54,6 +56,18 @@ const SETTINGS_TABS: SettingsTab[] = [
 		tooltipText: "API Configuration",
 		headerText: "API Configuration",
 		icon: SlidersHorizontal,
+	},
+	{
+		id: "local-models",
+		name: "Local Models",
+		tooltipText: "Local Models",
+		headerText: "Local Models",
+		icon: Cpu,
+		// Managing Ollama / LM Studio runtimes is a desktop-and-laptop feature: the phone has no local
+		// runtime to start or download, and the Android host implements none of the local-model RPCs
+		// (see `rpc-surface-parity.test.ts`). The onboarding option is filtered for the same reason in
+		// `data-steps.ts`.
+		hidden: () => isAndroidHost(),
 	},
 	{
 		id: "features",
@@ -137,6 +151,7 @@ const SettingsView = ({ navigationRequest, onDone }: SettingsViewProps) => {
 	const TAB_CONTENT_MAP: Record<SettingsTabID, React.FC<any>> = useMemo(
 		() => ({
 			"api-config": ApiConfigurationSection,
+			"local-models": LocalModelsSection,
 			general: GeneralSettingsSection,
 			features: FeatureSettingsSection,
 			terminal: TerminalSettingsSection,

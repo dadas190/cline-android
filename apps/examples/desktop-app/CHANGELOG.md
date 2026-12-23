@@ -1,5 +1,42 @@
 # Cline Desktop Changelog
 
+## 0.0.52
+
+- Local Models: downloaded models now come first and run from there. Each has a context length slider. You can download any model by name or by pasting a Hugging Face link, and catalog models link to their page
+- Local Models: set a runtime's server URL and API key from the page, under the runtime picker
+- Switching to a local model unloads the previous one first. On Ollama, the app now says when a model didn't load for lack of memory
+- Onboarding has a **Run local model** card that finishes setup and opens the Local Models page
+- Cline now asks before starting in a folder you haven't trusted, since a folder's rules, skills, hooks and plugins load automatically. The app's launch folder only becomes the default workspace if it is already trusted
+- Switching from a reasoning model to one without reasoning support now clears the thinking level. Before, Ollama rejected the run with `"<model>" does not support thinking` until the page was reloaded
+- Skills: the model now sees each skill's description, and can resolve files a skill refers to relative to the skill's folder
+- Compaction summaries keep the output of `run_commands` and `read_files`. Before, the summarizer saw those results as empty
+- Anthropic and Bedrock: prompt caching now advances through tool loops, so long tool runs no longer re-send every turn uncached
+- Security: Next.js updated to 16.4.6
+- Refreshed the model catalog. Adds 8 providers and drops AI21 Labs, Clarifai, Jad AI and LLM Tech. Default models change for 90 providers
+
+## 0.0.51
+
+- Refreshed the model catalog. The OpenAI provider no longer lists ids the upstream catalog marks deprecated, including `gpt-4o`, `gpt-4.1`, `gpt-5`, `gpt-5-mini`, `gpt-5.1`, `gpt-5.3-codex`, `o3` and `o3-pro`. `gpt-5.3-codex-spark` is no longer listed for ChatGPT subscriptions. Adds the Concentrate and Prima Labs providers
+- The third-party notices in Settings → About now cover software that was missing from the list
+- Internal telemetry cleanup
+
+## 0.0.50
+
+- The thinking picker offers **Max** reasoning effort, for models whose top level is max
+- A manual `/compact` can be stopped. Before, it could sit on "Thinking…" with no Stop button when the summarizer stalled
+- With no saved model, the Cline provider now starts on the first free model instead of Claude Sonnet 5.5. Saved selections are untouched
+- The Account view has a Privacy settings link to the Cline web app's data-use preferences
+- Settings → About has a **Third-party notices** entry with the licenses for the open source software included in Cline
+- On macOS, Check for Updates from the menu runs once instead of twice
+- Refreshed colours and typography across the app
+- `read_files` results are no longer cut to 8k characters on the way to the model. A read now arrives in full, up to the tool's own limit of 2000 lines or about 48k characters
+- Reflection Beam no longer fails every turn with `400 Missing required parameter: 'messages[n].reasoning_content'` after a compaction or a model switch
+- Compaction no longer falls back to the basic summary on models the catalog doesn't describe. The summarizer was sending `reasoning_effort: "none"`, which some endpoints reject
+- Turning reasoning off now reaches custom models that have saved Model Configuration overrides. Before, gpt-5.6 and gpt-6 chat-completions endpoints rejected every tool call
+- On the native OpenAI provider, the reasoning level is fitted to what each model supports, so `max` and Extra High are no longer rejected by GPT-5.x and o-series models
+- LiteLLM: the legacy `max_tokens` field is no longer used as the input budget when the model reports `max_output_tokens`
+- Refreshed the model catalog. Adds 94 providers from models.dev and drops Lilac and Tempr. The Cline recommended list adds Muse Ember. The Cline free list drops Reflection Beam, Laguna S 2.1 and Solar Mini 4. ClinePass drops DeepSeek V4.1 Flash, Mimo V2.6 Flash, Mimo V2.6 Pro, MiniMax M3, Qwen3.7 Plus and Qwen3.7 Max. Default models change for 67 other providers, mostly to Kimi K3.1 Pro, Gemini 4 Neon (including the `gemini` and `vertex` providers) or DeepSeek V4.1 Flash 1017
+
 ## 0.0.49
 
 - A new **Changes** button in the session header shows the session's line counts and opens a pane listing the files changed in the last turn or across the whole session, with a diff of each. When a turn finishes, a summary under it lists the files it changed; click it to open the pane on that turn

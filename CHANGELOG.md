@@ -1,5 +1,68 @@
 # Changelog
 
+## [4.1.30]
+
+### Fixed
+
+- Tidied the notice about Cline credits and ClinePass ending. The popup has a smaller title and even spacing, and the refund policy link is now a sentence in the body. The banner is one clickable strip that links to the announcement.
+
+## [4.1.29]
+
+### Added
+
+- Settings has a **Local Models** tab for running models on this machine with Ollama or LM Studio. It shows your hardware, which runtimes are installed and running, your downloaded models, and recommended models with how well each fits. From there you can start the runtime, download, load, unload or delete a model, and switch Cline to it.
+- Local Models: each downloaded model has a context length slider, any model can be downloaded by name or by pasting a Hugging Face link, and the runtime's server URL and API key can be set from the tab.
+- Onboarding has a **Run local model** option.
+- Cline now asks before starting in a folder you haven't trusted, since a folder's rules, skills, hooks and plugins load automatically. In a multi-root window it asks about each folder, and hooks from an untrusted folder are not loaded.
+
+### Changed
+
+- Skills: the model now sees each skill's description, and can resolve files a skill refers to relative to the skill's folder.
+- Refreshed the model catalog. Adds 8 providers and drops AI21 Labs, Clarifai, Jad AI and LLM Tech. Default models change for 90 providers.
+
+### Fixed
+
+- Scrolling up in the chat with the keyboard no longer gets yanked back to the bottom while Cline is working. End turns auto-scroll back on.
+- Compaction summaries keep the output of `run_commands` and `read_files`. Before, the summarizer saw those results as empty.
+- Anthropic and Bedrock: prompt caching now advances through tool loops, so long tool runs no longer re-send every turn uncached.
+
+## [4.1.28]
+
+### Changed
+
+- Refreshed the model catalog. The OpenAI provider no longer lists ids the upstream catalog marks deprecated, including `gpt-4o`, `gpt-4.1`, `gpt-5`, `gpt-5-mini`, `gpt-5.1`, `gpt-5.3-codex`, `o3` and `o3-pro`. `gpt-5.3-codex-spark` is no longer listed for ChatGPT subscriptions. Adds the Concentrate and Prima Labs providers.
+- The third-party license notices in the extension package now cover software that was missing from the list.
+- Internal telemetry cleanup.
+
+## [4.1.27]
+
+### Added
+
+- LM Studio settings have an API key field, for servers with "Require Authentication" turned on.
+- The MCP tab shows a "read-only" badge on tools whose server declares them read-only.
+- The Account view has a Privacy settings link to the Cline web app's data-use preferences.
+- The extension package now includes its third-party license notices.
+
+### Changed
+
+- With no saved model, the Cline provider now starts on the first free model instead of Claude Sonnet 5.5. Saved selections are untouched.
+- The reasoning effort dropdown shows the effort a new task will actually use, and has a Default entry that clears the saved setting.
+- A provider's model list refreshes after you save its API key or base URL, and a failed refresh (such as a rejected key) shows as an error in the model picker.
+- `read_files` results are no longer cut to 8k characters on the way to the model. A read now arrives in full, up to the tool's own limit of 2000 lines or about 48k characters.
+- Refreshed the model catalog. Adds 94 providers from models.dev and drops Lilac and Tempr. The Cline recommended list adds Muse Ember. The Cline free list drops Reflection Beam, Laguna S 2.1 and Solar Mini 4. ClinePass drops DeepSeek V4.1 Flash, Mimo V2.6 Flash, Mimo V2.6 Pro, MiniMax M3, Qwen3.7 Plus and Qwen3.7 Max. Default models change for 67 other providers, mostly to Kimi K3.1 Pro, Gemini 4 Neon (including the `gemini` and `vertex` providers) or DeepSeek V4.1 Flash 1017.
+
+### Fixed
+
+- Picking "None" for reasoning effort is now saved and sent. Before, GPT-6 on Azure kept its default effort and rejected tool calls.
+- Turning reasoning off now reaches custom models that have saved Model Configuration overrides. Before, gpt-5.6 and gpt-6 chat-completions endpoints rejected every tool call.
+- On the native OpenAI provider, the reasoning level is fitted to what each model supports, so `max` and Extra High are no longer rejected by GPT-5.x and o-series models.
+- Reflection Beam no longer fails every turn with `400 Missing required parameter: 'messages[n].reasoning_content'` after a compaction or a model switch.
+- Compaction no longer falls back to the basic summary on models the catalog doesn't describe.
+- LiteLLM: the legacy `max_tokens` field is no longer used as the input budget when the model reports `max_output_tokens`.
+- Reasoning text from a turn that was cancelled or failed no longer shows up at the start of the next turn's reasoning.
+- Commit search passes your query to git as arguments instead of shell text, so a quoted search matches the exact phrase.
+- Security: undici raised to 7.30.1, which fixes two process-crash issues.
+
 ## [4.1.26]
 
 ### Added
