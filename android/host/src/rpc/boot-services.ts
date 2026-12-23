@@ -15,7 +15,7 @@ import { AskCoordinator } from "../agent/approvals";
 import { PartialMessageBus } from "../agent/partial-bus";
 import { partialMessageWire } from "../agent/partial-wire";
 import { isToolAutoApproved } from "../agent/auto-approve";
-import { NoAgentError, type AgentClient } from "../agent/agent-client";
+import { NoAgentError, type AgentClient, type ClineProviderStagePort } from "../agent/agent-client";
 import {
 	apiConfigurationForWebview,
 	mergeProviderSelection,
@@ -224,6 +224,13 @@ export interface BootServiceHooks {
 	 */
 	remoteSessions?: () => RemoteSessionBridge | null;
 	/**
+	 * The Cline provider wind-down port (the core bundle's flags service). On sign-in the extension
+	 * re-polls its flags for the account; here the account identity goes to the same service and the
+	 * fresh stage lands straight in the state frame, so a rollout that targets accounts applies
+	 * without a restart. Omit and the boot-time stage stands until the next launch.
+	 */
+	clineProviderFlags?: ClineProviderStagePort;
+	/**
 	 * Test seam for the history service's remote-listing TTL: 0 makes every listing a fresh probe, which is
 	 * what a connect/disconnect transition needs to show. Production omits it and keeps the default.
 	 */
@@ -270,6 +277,7 @@ export function registerBootServices(
 		onTurnState,
 		remoteSessions,
 		remoteListTtlMs,
+		clineProviderFlags,
 	} = hooks;
 	const store = new HostStateStore(seed);
 	const events = new UiEventBus();
@@ -453,10 +461,27 @@ export function registerBootServices(
 		// A signed-in user has finished setup whether or not they ever tapped past the welcome screen, and this is the
 		// only host-side writer of that flag. Without it, approving in the browser leaves the phone spinning on
 		// "Almost there!" over an app that works — the desktop closes the same step in `SdkAuthService`.
-		onSignedIn: () =>
+		onSignedIn: (user) => {
 			applyWelcomeViewCompleted(store, true, persistWelcomeCompleted, (message) =>
 				logger.warn(`[state] ${message}`),
-			),
+			);
+			// The extension re-polls its feature flags for the signed-in account
+			// (`FeatureFlagsService.poll(userId)`); same here — the account identity goes to the
+			// wind-down flags service and the fresh stage lands straight in the state frame the
+			// webview reads capabilities from. A failed refresh keeps the last known stage: the
+			// service restores it before rethrowing, and the port swallows that into the snapshot.
+			if (clineProviderFlags) {
+				try {
+					clineProviderFlags.setAccount?.({ id: user.uid, email: user.email });
+					void clineProviderFlags
+						.refresh()
+						.then((stage) => store.patch({ clineProviderStage: stage }))
+						.catch((error) => logger.warn(`[flags] sign-in refresh failed: ${String(error)}`));
+				} catch (error) {
+					logger.warn(`[flags] sign-in account context failed: ${String(error)}`);
+				}
+			}
+		},
 		log: (_level, message) => logger.warn(message),
 	});
 	registerAccountService(router, accountService);

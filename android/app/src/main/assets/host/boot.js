@@ -1632,6 +1632,34 @@
 	globalThis.__clineHost = {
 		start: function (seedJson) {
 			const core = loadCoreBundle();
+			/* Cline provider wind-down: the extension retires the Cline provider behind one
+			 * multivariate PostHog flag (`ext-cline-provider-stage` — paused | warning | removed),
+			 * and this is the phone's copy of that mechanism, built on the SDK's own flags service
+			 * inside the core bundle. The stage rides every state frame (`clineProviderStage`), and
+			 * `checkGate` refuses starts, resumes and edits once the flag reaches "removed". Without
+			 * a PostHog key baked into the bundle — or a bundle older than this feature — there is
+			 * no port and the app runs with full functionality, exactly as before the retirement. */
+			let providerFlags;
+			if (core && typeof core.createClineProviderFlags === "function") {
+				try {
+					providerFlags = core.createClineProviderFlags({
+						logger: {
+							log: function (message) {
+								native.log("info", "[flags] " + message);
+							},
+							error: function (message, meta) {
+								var detail =
+									meta && meta.error
+										? " " + String((meta.error && meta.error.message) || meta.error)
+										: "";
+								native.log("error", "[flags] " + message + detail);
+							},
+						},
+					});
+				} catch (error) {
+					native.log("warn", "[flags] feature flags unavailable: " + String(error));
+				}
+			}
 			// Rules, skills and workflows live where this process cannot read; give the SDK a reader that can.
 			installWorkspaceFsReader(core);
 			const mcp = createMcpRuntime(core);
@@ -1875,6 +1903,13 @@
 								},
 							}
 						: {}),
+					/* The wind-down stage + gate. Keyed to `HostStartOptions.clineProviderFlags` in
+					 * javet-entry.ts: the cached stage seeds the first state frame (so onboarding and
+					 * the retirement UI are right from the first paint, offline included), the refresh
+					 * lands the fresh one, and the gate refuses Cline-provider starts once the flag
+					 * reaches "removed". Handed over under any other name it is dropped without a
+					 * word, and the app silently runs ungated. */
+					...(providerFlags ? { clineProviderFlags: providerFlags } : {}),
 					// The MCP runtime only exists when the core bundle does, since that is where its client lives. Without it
 					// the host still serves the MCP panel — an empty list, and a sentence for each edit.
 					...(mcp ? { mcp: mcp } : {}),

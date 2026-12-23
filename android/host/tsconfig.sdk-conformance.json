@@ -12,6 +12,9 @@
 		// The real `ClineCore.create` call site: checked here rather than in the default build so this
 		// package still compiles where the SDK is not built.
 		"src/core-entry.ts",
+		// The wind-down flags port: the SDK's feature-flags services + `@cline/shared`'s stage
+		// resolver, bundled into cline-core.cjs through core-entry.
+		"src/core-feature-flags.ts",
 		// The MCP runtime's SDK half, reachable only through core-entry (see tsconfig.json exclude).
 		"src/mcp/core-runtime.ts"
 	],

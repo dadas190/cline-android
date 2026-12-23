@@ -41,7 +41,15 @@ import {
 import type { HostSessionHistoryRecord } from "./history";
 import { PartialStream } from "./partial-stream";
 import { isPendingAskPhase, type TurnPhase, type TurnTracker } from "./turn-tracker";
-import type { AgentClient, AgentEvent, EditAndRegenerateInput, StartTaskInput } from "./agent-client";
+import {
+	ClineProviderBlockedError,
+	type AgentClient,
+	type AgentEvent,
+	type ClineProviderGateVerdict,
+	type ClineProviderGatePort,
+	type EditAndRegenerateInput,
+	type StartTaskInput,
+} from "./agent-client";
 import { asRecord } from "./tool-row";
 import {
 	extractUserText,
@@ -348,6 +356,12 @@ export interface ClineCoreAgentOptions {
 	 * "Compaction is not supported by this runtime yet" info row instead of compacting.
 	 */
 	manualCompaction?: ManualCompactionPort;
+	/**
+	 * The Cline provider wind-down gate (the core bundle's `checkGate`). Omit — or omit a core
+	 * bundle that cannot fetch flags — and every start, resume and edit runs ungated, exactly as
+	 * builds before the retirement did.
+	 */
+	clineProviderGate?: ClineProviderGatePort;
 }
 
 export interface ClineCoreAgent extends AgentClient {
@@ -993,6 +1007,31 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 	const pushInfoRow = (text: string): void => {
 		putEventRow(buildInfoRow(text, nextTs()));
 		publishEventRows();
+	};
+
+	/**
+	 * The wind-down gate's answer for one config's provider id, or `undefined` when no gate is
+	 * attached — no core bundle, or a build with no PostHog key baked in, which is full
+	 * functionality by design (the desktop sidecar's no-key behavior).
+	 */
+	const gateVerdictFor = (providerId: unknown): ClineProviderGateVerdict | undefined => {
+		if (!options.clineProviderGate) {
+			return undefined;
+		}
+		return options.clineProviderGate(typeof providerId === "string" ? providerId : undefined);
+	};
+
+	/**
+	 * Refuse a start the wind-down gate blocked, the way the extension's blocked start reads: the
+	 * guidance sentence as an error row under whatever is already on screen (the extension's
+	 * `taskErrorText` gives the removal notice no prefix — the sentence *is* the explanation), then
+	 * a throw `TaskService` recognizes to settle the phase without a second, generic note. Never
+	 * returns.
+	 */
+	const refuseBlockedProvider = (verdict: { blocked: true; message: string }): never => {
+		putEventRow({ ts: nextTs(), type: "say", say: "error", text: verdict.message });
+		publishEventRows();
+		throw new ClineProviderBlockedError(verdict.message);
 	};
 
 	/** Take (and clear) the open compaction divider's `ts` — the translator's `takeOpenCompactionTs`. */
@@ -1668,6 +1707,16 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 				retired: false,
 			});
 			store.patch({ clineMessages: composeMessages(lastProjected) });
+			// The wind-down gate runs where the extension's does — after the prompt is on screen,
+			// before any session starts — so a blocked task reads as prompt + guidance row rather
+			// than a session that quietly refused. The prompt row stays up: the extension's blocked
+			// start shows the prompt as the task row with the refusal underneath it.
+			const config = options.buildConfig();
+			const blocked = gateVerdictFor(config.providerId);
+			if (blocked?.blocked) {
+				startWarmup = false;
+				refuseBlockedProvider(blocked);
+			}
 			// Subscribe *before* starting. `core.start` resolves only when the turn ends, so subscribing
 			// afterwards meant nothing reached the screen while the agent worked: the chat sat on
 			// "Thinking…", and an approval card arrived as the transcript's only row — no prompt above it.
@@ -1679,7 +1728,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			unsubscribe ??= core.subscribe(handleEnvelope);
 			const started = await core
 				.start({
-					config: options.buildConfig(),
+					config,
 					prompt: input.text,
 					// A chat, not a one-shot run. Without this the runtime treats the session as a single
 					// turn: `finalizeSingleRun` shuts it down and deletes it the moment the reply ends, so the
@@ -1718,6 +1767,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			if (!core.readMessages) {
 				throw new Error("This runtime cannot read a stored transcript, so the conversation cannot be reopened.");
 			}
+			// The wind-down gate runs before anything else — the extension checks before tearing a
+			// running session down, and the retire below is the teardown. A blocked resume leaves the
+			// conversation on screen untouched, with the guidance row under it.
+			const config: Record<string, unknown> = { ...options.buildConfig(), sessionId: id };
+			const blocked = gateVerdictFor(config.providerId);
+			if (blocked?.blocked) {
+				refuseBlockedProvider(blocked);
+			}
 			// The id this adapter reports names the conversation being retired until the resume start reveals
 			// the new one — a Cancel in that window holds its intent for the start. See `startWarmup`.
 			startWarmup = true;
@@ -1744,7 +1801,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			unsubscribe ??= core.subscribe(handleEnvelope);
 			const started = await core
 				.start({
-					config: { ...options.buildConfig(), sessionId: id },
+					config,
 					initialMessages: stored,
 					interactive: true,
 				})
@@ -1782,6 +1839,14 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 		async editAndRegenerate(input: EditAndRegenerateInput): Promise<string> {
 			if (!core.readMessages) {
 				throw new Error("This runtime cannot read a stored transcript, so the conversation cannot be edited.");
+			}
+			// The wind-down gate, before any teardown — same placement as `continueStoredSession`.
+			// `TaskService` asks `checkProviderGate` before it fences the transcript, so in the RPC
+			// path this is the second line of defense, not the first.
+			const config = options.buildConfig();
+			const blocked = gateVerdictFor(config.providerId);
+			if (blocked?.blocked) {
+				refuseBlockedProvider(blocked);
 			}
 			// The id this adapter reports names the conversation being replaced until the restart reveals the
 			// new one — a Cancel in that window holds its intent for the start. See `startWarmup`.
@@ -1872,7 +1937,7 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 			unsubscribe ??= core.subscribe(handleEnvelope);
 			const started = await core
 				.start({
-					config: options.buildConfig(),
+					config,
 					// An edit of the first message has no prefix to seed; every later one carries the
 					// canonical messages that survive it. No prompt: as with a resume start, the edited
 					// text goes in as a follow-up, which is what puts its row on screen before any
@@ -1916,6 +1981,13 @@ export function createClineCoreAgent(options: ClineCoreAgentOptions): ClineCoreA
 
 		/** The id adopted from the first session event, so asks and follow-ups work mid-turn. */
 		currentSessionId: () => sessionId,
+
+		/**
+		 * The wind-down gate's current answer for the provider a new session would run on.
+		 * `TaskService` asks before fencing an edit, so a blocked edit leaves the conversation (and
+		 * its fence) untouched; `undefined` when no gate is attached.
+		 */
+		checkProviderGate: (): ClineProviderGateVerdict | undefined => gateVerdictFor(options.buildConfig().providerId),
 
 		/**
 		 * Manual context compaction — the Android counterpart of `SdkCompactionCoordinator.compactTask`

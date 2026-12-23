@@ -128,6 +128,12 @@ export function createAndroidHost(options: {
 	 * copy back. Read lazily like `workspaceListing`; omit it and history is this phone's alone.
 	 */
 	remoteSessions?: BootServiceHooks["remoteSessions"];
+	/**
+	 * The Cline provider wind-down port; forwarded to the boot services so a sign-in re-polls the
+	 * flags for the account, the way the extension does. Omit and the boot-time stage stands until
+	 * the next launch.
+	 */
+	clineProviderFlags?: BootServiceHooks["clineProviderFlags"];
 }): AndroidHost {
 	const router = new RpcRouter((frame) => options.transport.postFrame(frame));
 	const bridge = registerBootServices(router, options.seed ?? {}, options.logger ?? defaultLogger, {
@@ -150,6 +156,7 @@ export function createAndroidHost(options: {
 		...(options.uploads ? { uploads: options.uploads } : {}),
 		...(options.onTurnState ? { onTurnState: options.onTurnState } : {}),
 		...(options.remoteSessions ? { remoteSessions: options.remoteSessions } : {}),
+		...(options.clineProviderFlags ? { clineProviderFlags: options.clineProviderFlags } : {}),
 	});
 	if (options.agent) {
 		bridge.attachAgent(options.agent);

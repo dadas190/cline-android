@@ -62,6 +62,13 @@ export async function newCore(options: CoreCreateOptions): Promise<ClineCoreLike
  * testable without the SDK.
  */
 export { createMcpRuntime, type McpRuntime, type McpRuntimeOptions } from "./mcp/core-runtime";
+export {
+	createClineProviderFlags,
+	EXT_CLINE_PROVIDER_STAGE_FLAG,
+	clineProviderRemovedMessage,
+	assertFlagsNonEmpty,
+	type ClineProviderFlagsOptions,
+} from "./core-feature-flags";
 
 /**
  * Cline's own system prompt for a turn, so the model gets the real tool-use contract instead of

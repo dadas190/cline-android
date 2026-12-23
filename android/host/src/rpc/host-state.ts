@@ -98,6 +98,16 @@ export interface HostExtensionState {
 	optOutOfRemoteConfig: boolean;
 	remoteConfigAvailable: boolean;
 	remoteConfigSettings: Record<string, unknown>;
+	/**
+	 * The Cline provider wind-down stage — `{ stage: "paused" | "warning" | "removed", announcement? }`
+	 * or undefined — published from the core bundle's flags port, the same field the extension
+	 * publishes from `getStateToPostToWebview.ts`. The webview derives every retirement UI from it via
+	 * `clineProviderCapabilities` (`useClineProviderCapabilities`), so it is forwarded verbatim; the
+	 * host itself treats it as opaque data and interprets it only through the flags port's `checkGate`.
+	 * Absent when no flags port is attached — a bundle older than the feature, or a build with no
+	 * PostHog key baked in — which is full functionality.
+	 */
+	clineProviderStage?: unknown;
 	backgroundCommandRunning: boolean;
 	foregroundCommandRunning: boolean;
 	backgroundEditEnabled: boolean;

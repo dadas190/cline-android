@@ -25,6 +25,7 @@ import type { CoreCreateOptions } from "./agent/core-factory";
 import { createAndroidAgent } from "./agent/core-factory";
 import { createUserFileLoader } from "./agent/user-file-loader";
 import type { ClineCoreLike, ManualCompactionPort } from "./agent/cline-core-adapter";
+import type { ClineProviderStagePort } from "./agent/agent-client";
 import type { TurnPhase } from "./agent/turn-tracker";
 import {
 	buildTurnConfig,
@@ -213,6 +214,16 @@ export interface HostStartOptions {
 	 * supported by this runtime yet" info row — instead of compacting.
 	 */
 	manualCompaction?: ManualCompactionPort;
+	/**
+	 * The Cline provider wind-down port from the core bundle (`createClineProviderFlags`): its stage
+	 * snapshot seeds the first state frame (`clineProviderStage` — the field the extension publishes
+	 * from `getStateToPostToWebview.ts` and the webview derives every retirement UI from), its
+	 * `refresh()` lands the fresh value a moment later, and its `checkGate` refuses starts, resumes
+	 * and edits once the flag reaches "removed". Omit — a core bundle older than this feature, or a
+	 * build with no PostHog key baked in — and the app runs exactly as it did before the retirement:
+	 * full functionality, ungated.
+	 */
+	clineProviderFlags?: ClineProviderStagePort;
 	/** Provider / model selection for each turn, read from app settings. */
 	buildConfig?: (userMessage?: string) => Record<string, unknown>;
 	/**
@@ -657,6 +668,9 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		...(options.storedProviderAuth ? { storedProviderAuth: options.storedProviderAuth } : {}),
 		// Turn phases go straight to the tracker that decides them; Android is the only host that listens.
 		...(options.onTurnState ? { onTurnState: options.onTurnState } : {}),
+		// The wind-down flags port rides through to the boot services so a sign-in re-polls the
+		// flags for the account, the way the extension does (`FeatureFlagsService.poll(userId)`).
+		...(options.clineProviderFlags ? { clineProviderFlags: options.clineProviderFlags } : {}),
 	});
 
 	// The MCP panel is registered whether or not a runtime came with this build: reads answer an empty list, and edits
@@ -876,6 +890,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				// Manual `/compact` through the same core bundle the turns come from; without it the
 				// RPC answers the desktop's "not supported" info row instead of compacting.
 				...(options.manualCompaction ? { manualCompaction: options.manualCompaction } : {}),
+			// The wind-down gate: a refusal reads as the extension's blocked-start row (prompt +
+			// guidance sentence), never a session that quietly failed. Without the port every start
+			// runs ungated, exactly as builds before the retirement did.
+			...(options.clineProviderFlags ? { clineProviderGate: options.clineProviderFlags.checkGate } : {}),
 				// The first turn waits up to 2.5s for boot's MCP connects so its session is not built from a tool cache that is
 				// still empty; later turns return at once, and an unreachable server costs one capped wait instead of slowing
 				// every message. Measured on device: a reachable server settles well inside this (initialize→tools/list ≈ 0.7s).
@@ -905,6 +923,20 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			"warn",
 			"[host] SDK core factory supplied without an execution target; ignoring it (tools would have nowhere to run)",
 		);
+	}
+
+	// The wind-down stage rides every state frame from the first one: the persistent flag cache
+	// seeds it synchronously — an offline launch still shows the last known stage, and the
+	// onboarding/retirement UI derives from it immediately — while the refresh that follows lands
+	// the fresh value a moment later. The same two beats the desktop sidecar's snapshot gives the
+	// webview, over the same "keep the last known flags when a fetch fails" semantics.
+	if (options.clineProviderFlags) {
+		const flags = options.clineProviderFlags;
+		host.bridge.store.patch({ clineProviderStage: flags.getStage() });
+		void flags
+			.refresh()
+			.then((stage) => host.bridge.store.patch({ clineProviderStage: stage }))
+			.catch((error) => log("warn", `[flags] refresh failed: ${String(error)}`));
 	}
 
 	// The reseed the current resume started, tracked so the repair ([hardResyncState] below) can

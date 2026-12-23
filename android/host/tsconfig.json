@@ -25,6 +25,10 @@
 		"src/agent/cline-core-conformance.ts",
 		"src/agent/core-factory-conformance.ts",
 		"src/core-entry.ts",
+		// The wind-down flags port imports the SDK's feature-flags services and `@cline/shared`'s
+		// stage resolver; same exclusion and same conformance gate as `core-entry.ts` (it reaches
+		// the device through `cline-core.cjs`, never through the host bundle).
+		"src/core-feature-flags.ts",
 		// The MCP runtime reaches the MCP client through `@cline/core`, so it belongs to the core bundle, not this one. Its
 		// host-side half (`src/mcp/types.ts`, `payload.ts`, `service.ts`) stays here and is fully tested without an SDK.
 		"src/mcp/core-runtime.ts",

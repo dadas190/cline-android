@@ -17,7 +17,7 @@
  */
 
 import type { RemoteToolExecutors } from "../exec/tool-executors";
-import type { AgentClient, AgentEvent } from "./agent-client";
+import type { AgentClient, AgentEvent, ClineProviderGatePort } from "./agent-client";
 import type { AskCoordinator, HostToolApprovalRequest, HostToolApprovalResult } from "./approvals";
 import { createClineCoreAgent, type ClineCoreLike, type ManualCompactionPort } from "./cline-core-adapter";
 import type { HostClineMessage } from "./display-mapping";
@@ -248,6 +248,8 @@ export interface AndroidAgentDeps {
 	buildConfig?: (userMessage?: string) => Record<string, unknown>;
 	/** Awaited before the first `start()` of each turn — see `ClineCoreAgentOptions.beforeStart`. */
 	beforeStart?: () => Promise<void>;
+	/** The Cline provider wind-down gate forwarded to the adapter — see `ClineCoreAgentOptions.clineProviderGate`. */
+	clineProviderGate?: ClineProviderGatePort;
 	/**
 	 * The core bundle's manual compaction runner (`compactSessionMessages` in `core-entry.ts`), for
 	 * `/compact` and the header's compact button. Omit it and `compactConversation` answers the
@@ -295,6 +297,7 @@ export async function createAndroidAgent(deps: AndroidAgentDeps): Promise<Androi
 		tracker: deps.bridge.tracker,
 		buildConfig: deps.buildConfig ?? defaultBuildConfig,
 		...(deps.beforeStart ? { beforeStart: deps.beforeStart } : {}),
+		...(deps.clineProviderGate ? { clineProviderGate: deps.clineProviderGate } : {}),
 		// The session on screen, published as soon as the turn reveals it — not only when it ends. The
 		// boot layer treats it like any other session change, so the task header's delete button follows
 		// the new chat from its first event instead of staying grayed out for the whole first turn.

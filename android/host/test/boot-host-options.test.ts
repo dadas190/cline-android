@@ -243,5 +243,28 @@ describe("boot.js -> ClineNative sftp calls", () => {
 		);
 		expect(coreSource, "core-entry.ts hardcodes an environment again").not.toContain("Termux shell over a bridge");
 	});
+
+	it("wires the provider wind-down port from the core bundle to the host entry point", () => {
+		// The stage + gate cross the same untyped seam as everything else: boot.js builds the port
+		// from the core bundle and hands it to `startHost` under the key `HostStartOptions` declares.
+		// A name wrong on either side drops the port silently and the app runs ungated with no error
+		// anywhere — the retirement simply never applies on the phone.
+		expect(hostStartOptionKeys(entrySource)).toContain("clineProviderFlags");
+		expect(bootSource).toContain("core.createClineProviderFlags");
+		expect(bootSource).toMatch(/clineProviderFlags: providerFlags/);
+		expect(coreSource).toMatch(/export \{[\s\S]*?createClineProviderFlags[\s\S]*?\} from "\.\/core-feature-flags"/);
+		const flagsSource = read("../src/core-feature-flags.ts");
+		expect(flagsSource).toMatch(/export function createClineProviderFlags\(/);
+		// The gate the adapter refuses with is the port's own checkGate, wired at the adapter call.
+		expect(entrySource).toMatch(/clineProviderGate: options\.clineProviderFlags\.checkGate/);
+		// The port reads the *extension's* flag, not the desktop's (`code-cline-provider-stage`),
+		// so both Cline clients see one rollout.
+		expect(flagsSource).toContain('"ext-cline-provider-stage"');
+		// The stage lands in the state frame from the first snapshot and again after each refresh.
+		expect(entrySource).toMatch(/store\.patch\(\{ clineProviderStage: flags\.getStage\(\) \}\)/);
+		expect(entrySource).toMatch(/clineProviderStage: stage/);
+		// …and a sign-in re-polls through the boot services, the way the extension polls on login.
+		expect(read("../src/rpc/boot-services.ts")).toMatch(/clineProviderFlags\.setAccount\?\.\(\{ id: user\.uid/);
+	});
 });
 

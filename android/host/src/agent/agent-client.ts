@@ -81,6 +81,33 @@ export interface EditAndRegenerateInput {
 	files?: string[];
 }
 
+/**
+ * The Cline provider wind-down gate's answer for one provider id. Mirrors the extension's
+ * `isClineProviderRemoved` + `clineProviderRemovedMessage` (`apps/vscode/src/sdk/cline-provider-gate.ts`):
+ * blocked only once the stage flag reaches "removed" *and* the provider is one Cline manages.
+ */
+export type ClineProviderGateVerdict = { blocked: false } | { blocked: true; message: string };
+
+/** The port the adapter calls before starting, resuming or regenerating a session. */
+export type ClineProviderGatePort = (providerId: string | undefined) => ClineProviderGateVerdict;
+
+/**
+ * The wind-down stage port the host publishes and refreshes — `clineProviderStage` in the state
+ * frame, the same field the extension publishes from `getStateToPostToWebview.ts`. The stage is
+ * plain JSON (`{ stage, announcement? } | undefined`); the webview derives every retirement UI
+ * from it via `clineProviderCapabilities`, so the host interprets it only through `checkGate`.
+ */
+export interface ClineProviderStagePort {
+	/** The last known stage — hydrated from the persistent flag cache when the port is built. */
+	getStage(): unknown;
+	/** Poll the flag provider and return the fresh stage. Never rejects: a failed fetch keeps the last known one. */
+	refresh(): Promise<unknown>;
+	/** Point the flag service at the signed-in account; the extension re-polls its flags on login the same way. */
+	setAccount?(account: { id?: string; email?: string }): void;
+	/** The removed-provider gate for one provider id. */
+	checkGate(providerId?: string): ClineProviderGateVerdict;
+}
+
 export interface AgentClient {
 	/** Starts a task and returns its session id. */
 	startTask(input: StartTaskInput): Promise<string>;
@@ -216,6 +243,13 @@ export interface AgentClient {
 	 * metadata and a blind write would drop whatever else the runtime recorded there.
 	 */
 	updateSessionMetadata?(sessionId: string, metadata: Record<string, unknown>): Promise<boolean>;
+	/**
+	 * The wind-down gate's current answer for the provider a new session would run on. `TaskService`
+	 * asks before fencing an edit, so a blocked edit leaves the conversation (and its transcript
+	 * fence) untouched. `undefined` when no gate is attached — no core bundle, or a build with no
+	 * PostHog key baked in — which runs ungated exactly as builds before the retirement did.
+	 */
+	checkProviderGate?(): ClineProviderGateVerdict | undefined;
 }
 
 /** Thrown when a task RPC arrives before an agent has been attached to the bridge. */
@@ -223,5 +257,17 @@ export class NoAgentError extends Error {
 	constructor(method: string) {
 		super(`No agent client attached; cannot handle ${method}. Wire one in registerBootServices().`);
 		this.name = "NoAgentError";
+	}
+}
+
+/**
+ * A task start, resume or edit the Cline provider wind-down gate refused. The adapter has already
+ * put the guidance row on screen by the time this is thrown; `TaskService` recognizes it to settle
+ * the phase without stacking a generic failure note over the guidance.
+ */
+export class ClineProviderBlockedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ClineProviderBlockedError";
 	}
 }

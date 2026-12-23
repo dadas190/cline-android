@@ -15,7 +15,7 @@ import {
 	type CoreSessionEventLike,
 	type ManualCompactionPort,
 } from "../src/agent/cline-core-adapter";
-import type { AgentEvent } from "../src/agent/agent-client";
+import { ClineProviderBlockedError, type AgentEvent, type ClineProviderGatePort } from "../src/agent/agent-client";
 import { AskCoordinator } from "../src/agent/approvals";
 import { TASK_RESUMPTION_PROMPT } from "../src/agent/canned-prompts";
 import type { DisplayMessageLike, HostClineMessage } from "../src/agent/display-mapping";
@@ -3190,5 +3190,86 @@ describe("a lost connection to the execution target", () => {
 		expect(core.aborted).toEqual(["sess-1"]);
 		expect(store.get().turnState).toMatchObject({ phase: "error" });
 		await started;
+	});
+});
+
+describe("cline provider wind-down gate", () => {
+	const REMOVED_MESSAGE =
+		"Cline credits and ClinePass ended on January 15, 2027. Choose another provider to continue. Your tasks and settings are not affected.";
+
+	function gatedSetup(gate?: ClineProviderGatePort) {
+		const core = new FakeCore();
+		const store = new HostStateStore({ platform: "android" });
+		const tracker = new TurnTracker(store);
+		const agent = createClineCoreAgent({
+			core,
+			store,
+			tracker,
+			buildConfig: () => ({ providerId: "cline", modelId: "cline-large" }),
+			logger: { warn: () => {} },
+			...(gate ? { clineProviderGate: gate } : {}),
+		});
+		return { core, store, tracker, agent };
+	}
+
+	const rowsOf = (store: HostStateStore, say: string): Array<Record<string, unknown>> =>
+		(store.get().clineMessages as Array<Record<string, unknown>>).filter((row) => row.say === say);
+
+	it("refuses a blocked start with the guidance row on screen and never reaches the runtime", async () => {
+		const { core, store, agent } = gatedSetup(() => ({ blocked: true, message: REMOVED_MESSAGE }));
+		await expect(agent.startTask({ text: "do the thing" })).rejects.toThrow(ClineProviderBlockedError);
+		expect(core.startInputs).toEqual([]);
+		// The extension's blocked start keeps the prompt as the task row with the refusal underneath.
+		expect(rowsOf(store, "task")).toHaveLength(1);
+		const errors = rowsOf(store, "error");
+		expect(errors).toHaveLength(1);
+		expect(errors[0]?.text).toBe(REMOVED_MESSAGE);
+	});
+
+	it("starts normally when the gate allows, and runs ungated when no gate is attached", async () => {
+		const allowed = gatedSetup(() => ({ blocked: false }));
+		expect(await allowed.agent.startTask({ text: "do the thing" })).toBeTruthy();
+		expect(allowed.core.startInputs).toHaveLength(1);
+
+		const ungated = gatedSetup(undefined);
+		expect(await ungated.agent.startTask({ text: "do the thing" })).toBeTruthy();
+		expect(ungated.core.startInputs).toHaveLength(1);
+	});
+
+	it("refuses a blocked resume before anything is retired or started", async () => {
+		const { core, store, agent } = gatedSetup(() => ({ blocked: true, message: REMOVED_MESSAGE }));
+		if (!agent.continueStoredSession) {
+			throw new Error("the adapter must offer continueStoredSession");
+		}
+		await expect(agent.continueStoredSession("old", "and again?")).rejects.toThrow(ClineProviderBlockedError);
+		expect(core.startInputs).toEqual([]);
+		expect(core.stopped).toEqual([]);
+		expect(rowsOf(store, "error")).toHaveLength(1);
+	});
+
+	it("refuses a blocked edit and leaves the conversation's rows alone", async () => {
+		const { core, store, agent } = gatedSetup(() => ({ blocked: true, message: REMOVED_MESSAGE }));
+		if (!agent.editAndRegenerate) {
+			throw new Error("the adapter must offer editAndRegenerate");
+		}
+		core.canonical.set("old", [{ message: { role: "user", content: "do the thing", id: "u1" } }]);
+		await expect(agent.editAndRegenerate({ sessionId: "old", userOrdinal: 1, text: "edited" })).rejects.toThrow(
+			ClineProviderBlockedError,
+		);
+		expect(core.startInputs).toEqual([]);
+		expect(rowsOf(store, "error")).toHaveLength(1);
+	});
+
+	it("answers checkProviderGate with the config's provider id, and undefined without a gate", () => {
+		const seen: Array<string | undefined> = [];
+		const { agent } = gatedSetup((providerId) => {
+			seen.push(providerId);
+			return { blocked: false };
+		});
+		expect(agent.checkProviderGate?.()).toEqual({ blocked: false });
+		expect(seen).toEqual(["cline"]);
+
+		const ungated = setup();
+		expect(ungated.agent.checkProviderGate?.()).toBeUndefined();
 	});
 });

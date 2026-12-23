@@ -6,7 +6,7 @@
  * `askResponse` takes `AskResponseRequest`.
  */
 
-import { NoAgentError, type AgentClient } from "../../agent/agent-client";
+import { ClineProviderBlockedError, NoAgentError, type AgentClient } from "../../agent/agent-client";
 import type { AskCoordinator } from "../../agent/approvals";
 import { isPendingAskPhase, type TurnTracker } from "../../agent/turn-tracker";
 import type { HostStateStore } from "../host-state";
@@ -142,6 +142,14 @@ export class TaskService {
 			this.deps.onSessionChange?.(sessionId);
 			return { value: sessionId };
 		} catch (error) {
+			// The wind-down gate refused the start. The adapter already put the prompt and the
+			// guidance row on screen, so settle the phase and end the RPC the way the cancel path
+			// does — a rejection would land in a webview that swallows it, and a generic "nothing
+			// was sent" note would sit beside a row that explains everything.
+			if (error instanceof ClineProviderBlockedError) {
+				this.deps.tracker.turnFailed();
+				return { value: "" };
+			}
 			this.deps.tracker.turnFailed();
 			throw error;
 		}
@@ -218,6 +226,16 @@ export class TaskService {
 			throw new Error("Cannot edit a message with no conversation to regenerate from");
 		}
 
+		// The wind-down gate before anything is touched: the fence below is what would drop the
+		// rows after the edited message, and a blocked edit must leave the conversation — and its
+		// transcript — exactly as it is, with the guidance row under it.
+		const gate = agent.checkProviderGate?.();
+		if (gate?.blocked) {
+			this.deps.tracker.turnFailed();
+			this.noteInTranscript(gate.message);
+			return {};
+		}
+
 		// Settle whatever the conversation being left is still waiting on before its session is stopped
 		// — the agent loop blocks on an unanswered approval or question, and stopping the session does
 		// not complete until the prompts are settled — and drop the rows those prompts put on screen:
@@ -259,6 +277,11 @@ export class TaskService {
 			return {};
 		} catch (error) {
 			this.deps.tracker.turnFailed();
+			// The wind-down gate refused the edit. The adapter's guidance row already says why; the
+			// generic "could not be edited" note would sit under it saying less.
+			if (error instanceof ClineProviderBlockedError) {
+				return {};
+			}
 			// The transcript was already fenced for the rebuild, so a failure here would otherwise
 			// leave a blank chat with nothing but an editor error. Say the reason in the transcript —
 			// the webview swallows the rejected RPC's details.
@@ -356,6 +379,12 @@ export class TaskService {
 					this.deps.onSessionChange?.(continued);
 				} catch (error) {
 					this.deps.tracker.turnFailed();
+					// The wind-down gate refused the resume. The adapter's guidance row already says
+					// why, and "starting a new task is the way forward" would be wrong — a new task
+					// is gated the same way.
+					if (error instanceof ClineProviderBlockedError) {
+						return {};
+					}
 					this.noteInTranscript(
 						`That conversation could not be reopened: ${error instanceof Error ? error.message : String(error)} ` +
 							"— starting a new task is the way forward from here.",

@@ -196,6 +196,14 @@ if (fs.existsSync(coreEntry) && fs.existsSync(coreLink)) {
 			// to something real on device.
 			"import.meta.url": JSON.stringify("file:///data/data/ai.cline.host/files/host/cline-core.cjs"),
 			"process.env.CLINE_HOST_BUNDLE": JSON.stringify("javet"),
+			// The PostHog project key behind the Cline provider wind-down flag — the same build-time
+			// secret the extension's CI injects (`apps/vscode/esbuild.mjs` defines it from
+			// `TELEMETRY_SERVICE_API_KEY`). Without it the flags port runs the SDK's no-op provider
+			// and the stage stays unset: full functionality, which is the desktop sidecar's no-key
+			// behavior. Build with the env set to mirror the extension's rollout on the phone.
+			...(process.env.TELEMETRY_SERVICE_API_KEY
+				? { "process.env.TELEMETRY_SERVICE_API_KEY": JSON.stringify(process.env.TELEMETRY_SERVICE_API_KEY) }
+				: {}),
 		},
 	});
 	const coreBytes = fs.statSync(path.resolve(__dirname, "dist/cline-core.cjs")).size;
