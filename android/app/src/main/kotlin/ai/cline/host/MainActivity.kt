@@ -42,6 +42,7 @@ import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.File
+import java.util.concurrent.Executors
 import org.json.JSONObject
 
 /**
@@ -340,6 +341,11 @@ class MainActivity : AppCompatActivity() {
 
 	/** Outbound frames produced while the page is still loading, in order, bounded so a dead page cannot balloon. */
 	private val earlyFrames = EarlyFrameQueue()
+
+	/** Where the resume caught-up check reads the store's row count: off the main thread, one at a time. */
+	private val repairExecutor = Executors.newSingleThreadExecutor { runnable ->
+		Thread(runnable, "cline-resume-verify").apply { isDaemon = true }
+	}
 
 	/** The container the WebView lives in; the recovery overlay covers the page inside it, not the window. */
 	private var rootLayout: FrameLayout? = null
@@ -1618,32 +1624,58 @@ class MainActivity : AppCompatActivity() {
 				// No hook (older bundle) or the replica is unreadable: nothing to verify against.
 				return@evaluateJavascript
 			}
-			if (replica >= snap) {
-				behindRebuilds = 0
-				Log.i(TAG, "resume repair check: the page is current (replica=$replica, snapshot=$snap)")
-				return@evaluateJavascript
+			// The store's truth lives on the host thread and reading it costs as much as the host takes
+			// to answer; do it off the main thread and hand the decision back where the escalation
+			// lives. Comparing against the store rather than the page's own last-snapshot count is the
+			// point: a repair frame that never reached the page leaves replica == snap, and a check
+			// that trusts that equality answers "current" over a stale screen.
+			val engineRef = engine
+			repairExecutor.execute {
+				val storeRows = engineRef?.storeTranscriptRowCount() ?: -1
+				val verdict = engineRef?.lastReseedVerdict().orEmpty()
+				Handler(Looper.getMainLooper()).post {
+					decidePageCaughtUp(view, replica, snap, storeRows, verdict, attempt)
+				}
 			}
-			Log.w(TAG, "resume repair check: the page is behind the store (replica=$replica, snapshot=$snap)")
-			if (attempt < 1) {
-				Handler(Looper.getMainLooper()).postDelayed({
-					// The hard resync, not another merge: it settles the resume reseed (a slow or
-					// failed session-file read is how the page ends up behind a store this check then
-					// calls "current") and raises the transcript fence, so the page replaces its
-					// replica with exactly what the store holds — the convergence of reopening the
-					// task, without the reload. The rebuild below stays the true last resort.
-					runCatching { engine?.hardResyncStateToPage() }
-						.onFailure { Log.w(TAG, "the hard resync threw; the rebuild below is the fallback", it) }
-					Handler(Looper.getMainLooper()).postDelayed({ verifyPageCaughtUp(attempt + 1) }, RESYNC_VERIFY_DELAY_MS)
-				}, RESYNC_VERIFY_DELAY_MS)
-				return@evaluateJavascript
-			}
-			if (behindRebuilds < 2) {
-				behindRebuilds++
-				Log.e(TAG, "the page stayed behind after the hard resync; rebuilding it around the running host")
-				rebuildWebView()
-			} else {
-				Log.e(TAG, "the page stayed behind past the rebuild cap; leaving it as it is")
-			}
+		}
+	}
+
+	/**
+	 * The caught-up verdict, on the main thread, against the store's live row count when it is known.
+	 * A mid-turn store legitimately runs ahead of the page by the rows in flight; the cost of a false
+	 * "behind" is one extra wholesale publish, which the page merges idempotently, so this does not
+	 * gate on the phase.
+	 */
+	private fun decidePageCaughtUp(view: WebView, replica: Int, snap: Int, storeRows: Int, verdict: String, attempt: Int) {
+		if (webView !== view || isFinishing || isDestroyed || !pageReady) {
+			return
+		}
+		val truth = if (storeRows >= 0) storeRows else snap
+		if (replica >= truth) {
+			behindRebuilds = 0
+			Log.i(TAG, "resume repair check: the page is current (replica=$replica, store=$truth, snapshot=$snap, reseed=$verdict)")
+			return
+		}
+		Log.w(TAG, "resume repair check: the page is behind the store (replica=$replica, store=$truth, snapshot=$snap, reseed=$verdict)")
+		if (attempt < 1) {
+			Handler(Looper.getMainLooper()).postDelayed({
+				// The hard resync, not another merge: it settles the resume reseed (a slow or
+				// failed session-file read is how the page ends up behind a store this check then
+				// calls "current") and raises the transcript fence, so the page replaces its
+				// replica with exactly what the store holds — the convergence of reopening the
+				// task, without the reload. The rebuild below stays the true last resort.
+				runCatching { engine?.hardResyncStateToPage() }
+					.onFailure { Log.w(TAG, "the hard resync threw; the rebuild below is the fallback", it) }
+				Handler(Looper.getMainLooper()).postDelayed({ verifyPageCaughtUp(attempt + 1) }, RESYNC_VERIFY_DELAY_MS)
+			}, RESYNC_VERIFY_DELAY_MS)
+			return
+		}
+		if (behindRebuilds < 2) {
+			behindRebuilds++
+			Log.e(TAG, "the page stayed behind after the hard resync; rebuilding it around the running host")
+			rebuildWebView()
+		} else {
+			Log.e(TAG, "the page stayed behind past the rebuild cap; leaving it as it is")
 		}
 	}
 

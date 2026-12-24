@@ -118,6 +118,21 @@ describe("startHost", () => {
 		await host.dispose();
 	});
 
+	test("exposes the store's row count and the last reseed verdict for the resume check", async () => {
+		const { native } = makeBridge();
+		const host = await startHost({ bridge: native, seed: { version: "1.2.3", platform: "android" } });
+
+		// The caught-up check (MainActivity.verifyPageCaughtUp) compares the page's replica against
+		// the store's live row count rather than the count of the last snapshot the page applied — a
+		// repair frame that never reached the page leaves those two equal and the check blind. With no
+		// conversation yet the store holds zero rows, and the verdict starts at "skipped": no agent,
+		// nothing to reseed from.
+		expect(host.storeRowCount()).toBe(0);
+		expect(host.lastReseedVerdict()).toBe("skipped");
+
+		await host.dispose();
+	});
+
 	test("attaches the agent only when a shell, a target and a core factory are all present", async () => {
 		const starts: Array<Record<string, unknown>> = [];
 		const full = await startHost({

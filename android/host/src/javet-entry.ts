@@ -349,6 +349,16 @@ export interface HostEntryPoint {
 	 * and published wholesale; this then has nothing to do but log it.
 	 */
 	hardResyncState(): Promise<void>;
+	/**
+	 * The store's live transcript row count. The resume caught-up check compares the page's replica
+	 * against this rather than against the count of the last snapshot the page applied: a repair frame
+	 * that never reached the page leaves those two equal, and a check that trusts that equality
+	 * answers "current" over a stale screen. A caller that gets an unusable answer must treat it as
+	 * "unknown" and fall back to the snapshot count it already has.
+	 */
+	storeRowCount(): number;
+	/** Why the last reseed answered what it answered — carried into the caught-up check's log line. */
+	lastReseedVerdict(): string;
 	/** True once an SDK-backed agent is attached, i.e. task RPCs will start real sessions. */
 	agentAttached(): boolean;
 	/** The provider the next turn will use, redacted — safe to show in a diagnostics surface. */
@@ -1026,6 +1036,12 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			log("info", `[resume] hard resync: replaced the page transcript wholesale at epoch ${epoch}`);
 		},
 		agentAttached: () => host.bridge.currentAgent() !== null,
+		// Read-only diagnostics for the app's resume caught-up check (MainActivity.verifyPageCaughtUp):
+		// the store's live row count, and why the last reseed answered what it answered. The check needs
+		// the store's truth, not the count of the last snapshot the page applied — a repair frame that
+		// never reached the page leaves those two equal and the check blind.
+		storeRowCount: () => ((host.bridge.store.get().clineMessages ?? []) as unknown[]).length,
+		lastReseedVerdict: () => host.bridge.history.lastReseedVerdict,
 		providerStatus: () => providerStatus(options.provider?.selection()),
 		mcpStatus: () => ({
 			attached: options.mcp !== undefined,

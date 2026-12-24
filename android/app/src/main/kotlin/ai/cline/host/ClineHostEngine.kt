@@ -26,7 +26,9 @@ import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
 /**
@@ -611,6 +613,55 @@ class ClineHostEngine(private val context: Context) {
 		postScript(
 			"if (globalThis.__clineHost && typeof globalThis.__clineHost.hardResync === 'function') { globalThis.__clineHost.hardResync(); }",
 		)
+	}
+
+	/**
+	 * The store's live transcript row count, read synchronously on the host thread.
+	 * [MainActivity.verifyPageCaughtUp] compares the page's replica against this: a repair frame that
+	 * never reached the page leaves the page's own last-snapshot count equal to its replica, and a
+	 * check that trusts that equality answers "current" over a stale screen. Must be called off the
+	 * host thread — it hops to it — and off the main thread, which the resume verify's executor is.
+	 */
+	fun storeTranscriptRowCount(): Int =
+		readHostSync(
+			"globalThis.__clineHost && typeof globalThis.__clineHost.storeRowCount === 'function' ? globalThis.__clineHost.storeRowCount() : -1",
+			-1,
+		) { it.toIntOrNull() ?: -1 }
+
+	/** Why the last resume reseed answered what it answered; "" when unavailable. Off the host thread only. */
+	fun lastReseedVerdict(): String =
+		readHostSync(
+			"globalThis.__clineHost && typeof globalThis.__clineHost.lastReseedVerdict === 'function' ? globalThis.__clineHost.lastReseedVerdict() : ''",
+			"",
+		) { it }
+
+	/**
+	 * Run [script] on the host thread and hand its string result back. The latch keeps a background
+	 * caller from touching the runtime directly; the timeout keeps a wedged host from parking that
+	 * caller forever — [fallback] answers as "unknown" and the caller degrades to the check it had
+	 * before this existed.
+	 */
+	private fun <T> readHostSync(script: String, fallback: T, convert: (String) -> T): T {
+		val current = runtime ?: return fallback
+		var value = fallback
+		val done = CountDownLatch(1)
+		hostHandler.post {
+			try {
+				value = convert(current.getExecutor(script).executeString())
+			} catch (error: Exception) {
+				Log.w(TAG, "synchronous host read failed", error)
+			} finally {
+				done.countDown()
+			}
+		}
+		try {
+			// Two seconds: the read is one property fetch in the isolate; anything slower means the
+			// host thread is wedged, and waiting longer only stalls the caller's repair decision.
+			done.await(2_000, TimeUnit.MILLISECONDS)
+		} catch (interrupted: InterruptedException) {
+			Thread.currentThread().interrupt()
+		}
+		return value
 	}
 
 	/**

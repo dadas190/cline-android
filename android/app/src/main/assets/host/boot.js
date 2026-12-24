@@ -2005,6 +2005,26 @@
 			});
 		},
 
+		/* Read-only diagnostics for the resume caught-up check (MainActivity.verifyPageCaughtUp): the
+		 * store's live transcript row count and why the last reseed answered what it answered. The
+		 * check compares the page's replica against the store's truth, not against the count of the
+		 * last snapshot the page applied — a repair frame that never reached the page leaves those
+		 * two equal and the check would answer "current" over a stale screen. Keyed to
+		 * HostEntryPoint in javet-entry.ts and guarded like [resync]: a bundle older than these must
+		 * not throw mid-repair, and -1 / "" are the "unknown" answers the caller falls back on. */
+		storeRowCount: function () {
+			if (!entry || typeof entry.storeRowCount !== "function") {
+				return -1;
+			}
+			return entry.storeRowCount();
+		},
+		lastReseedVerdict: function () {
+			if (!entry || typeof entry.lastReseedVerdict !== "function") {
+				return "";
+			}
+			return String(entry.lastReseedVerdict());
+		},
+
 		receive: function (json) {
 			if (!entry) {
 				if (disposed) {
