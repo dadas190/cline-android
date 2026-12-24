@@ -8,6 +8,7 @@ import android.util.TypedValue
 import android.util.LruCache
 import android.view.Gravity
 import android.view.View
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -15,13 +16,15 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * The project's files, one screen swipe away from the chat.
+ * The project's files, one screen swipe away from the chat — and, bound for picking, the workspace selector's folder
+ * browser.
  *
- * This is the folder picker's job turned inside out: the picker walks the tree to *choose a place to work*, this walks
- * it to *see and open what is there* — same [WorkspaceCommands] transport, same [TargetCommands]-shaped scripts from
- * [FileCommands], so a workspace on Termux, inside a distro, or on a remote machine lists identically here. Rows are
- * built like the picker's (programmatically, on the shared surface, no layout XML), with three things added because
- * this screen is looked at rather than glanced at on the way past:
+ * One browser, two bindings: [bind] points it at a workspace to *browse* (the pager's page — walk the tree to see and
+ * open what is there), [bindForPicking] points it at a folder to *choose* (the picker's browser — walk the tree to
+ * pick a place to work). Both run the same [WorkspaceCommands] transport over the same [FileCommands]-shaped scripts,
+ * so a workspace on Termux, inside a distro, or on a remote machine lists identically in either. Rows are built
+ * programmatically, on the shared surface, no layout XML, with three things added because this screen is looked at
+ * rather than glanced at on the way past:
  *
  *  - an icon per kind, so a folder of mixed files reads at a glance;
  *  - sizes, because "which of these is the big one" is half of why a file manager exists;
@@ -31,14 +34,30 @@ import android.widget.TextView
  * Tapping a file does not open it here: [onOpenFile] hands the path to the host, which slides the [FileViewerView] in
  * over the same pager. Navigation state ([currentPath], [showHidden]) survives page switches because the view does —
  * it is only rebuilt when the workspace itself changes.
+ *
+ * Picking mode is the same screen with the chrome swapped: folders only, a walk up to the nearest folder that exists
+ * when the requested one does not yet, and a *Choose this folder* footer whose button hands the path on screen back
+ * through [onChooseFolder] — see [bindForPicking].
  */
 class FileManagerView(context: Context) : LinearLayout(context) {
 
 	/** Set by the host: a row tap on a file, with the path the viewer should open. */
 	var onOpenFile: ((path: String, entry: FileCommands.FileEntry) -> Unit)? = null
 
+	/** Set by the host in picking mode: the footer's *Choose this folder* was pressed, with the folder on screen. */
+	var onChooseFolder: ((path: String) -> Unit)? = null
+
 	private var ops: WorkspaceFileOps? = null
 	private var target: WorkspaceTarget? = null
+
+	/** True when bound with [bindForPicking]: folders only, walk-up resolution, and the choose footer. */
+	private var picking = false
+
+	/**
+	 * The path a picking session was asked to open that is not a directory yet. The listing walks up from it one
+	 * parent at a time until something exists to list, and the note naming the request is shown when it lands.
+	 */
+	private var unresolvedRequest: String? = null
 
 	/** The directory on screen. Starts at the workspace root and walks from there. */
 	private var currentPath: String = "/"
@@ -54,12 +73,22 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 	/** The image rows of the current listing, in order, with the tile each would fill — what [fetchThumbnails] walks. */
 	private val thumbSlots = mutableListOf<Pair<ImageView, String>>()
 
+	private lateinit var headingView: TextView
 	private lateinit var ledeView: TextView
 	private lateinit var pathView: TextView
 	private lateinit var statusView: TextView
 	private lateinit var upButton: ImageView
 	private lateinit var listContainer: LinearLayout
 	private lateinit var hiddenToggle: CheckBox
+
+	/**
+	 * The picking-mode footer — the hairline and the *Choose this folder* button — GONE unless this view was bound
+	 * with [bindForPicking]. It lives in the view rather than in the Activity that hosts it because its enabled
+	 * state is the listing's own: a folder that is still loading cannot be chosen, and the view is the one that
+	 * knows.
+	 */
+	private lateinit var footer: LinearLayout
+	private lateinit var chooseButton: Button
 
 	init {
 		orientation = VERTICAL
@@ -71,10 +100,12 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 			ScreenUi.dp(context, 12),
 		)
 		buildHeader(context)
+		buildFooter(context)
 	}
 
 	private fun buildHeader(context: Context) {
-		addView(ScreenUi.heading(context, "Files"))
+		headingView = ScreenUi.heading(context, "Files")
+		addView(headingView)
 		ledeView = ScreenUi.lede(context, "The workspace you picked, as its own file system sees it.").apply {
 			setTextColor(ScreenUi.MUTED)
 		}
@@ -160,6 +191,25 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 	}
 
 	/**
+	 * The picking-mode footer: a hairline, then the one filled button [ScreenUi.primaryButton] is for — the action
+	 * that ends the screen. Hidden for the pager's page; [bindForPicking] shows it.
+	 */
+	private fun buildFooter(context: Context) {
+		footer = LinearLayout(context).apply {
+			orientation = VERTICAL
+			visibility = GONE
+			layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+		}
+		footer.addView(ScreenUi.hairline(context))
+		chooseButton = ScreenUi.primaryButton(context, "Choose this folder") { choose() }
+		// primaryButton brings its own MATCH_PARENT/WRAP_CONTENT layout params, which hold in this column; the
+		// margin is what keeps the button off the hairline.
+		(chooseButton.layoutParams as? LayoutParams)?.topMargin = ScreenUi.dp(context, 12)
+		footer.addView(chooseButton)
+		addView(footer)
+	}
+
+	/**
 	 * Point this screen at a workspace. Called once per host instance, from the Activity's create path — a null target
 	 * (no workspace chosen, or one whose connection was forgotten) is a state to explain, not a crash to risk: the
 	 * listing simply has nothing to stand on and says so. The root it opens at is the workspace's own, because that
@@ -168,6 +218,9 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 	fun bind(ops: WorkspaceFileOps, target: WorkspaceTarget?, profile: WorkspaceProfile?) {
 		this.ops = ops
 		this.target = target
+		picking = false
+		unresolvedRequest = null
+		footer.visibility = GONE
 		thumbCache.evictAll()
 		if (target == null || profile == null) {
 			currentPath = "/"
@@ -192,7 +245,62 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 		load(currentPath)
 	}
 
-	/** Read [path] on the target and redraw the rows around whatever comes back. */
+	/**
+	 * Point this screen at a folder to *pick* rather than a workspace to browse — this is the workspace selector's
+	 * folder browser. Same transport, same rows, same toolbar; three things differ:
+	 *
+	 *  - only folders are listed. This chooses where work happens, not which file to open, and a file row that does
+	 *    nothing when tapped is worse than no row. The far side agrees: the listing script drops its file branches
+	 *    entirely ([FileCommands.listScript]'s `directoriesOnly`), so no size is ever computed for a row nobody shows.
+	 *  - a requested path that is not a directory walks up to the nearest folder that is, and says so — the picker
+	 *    suggests `<home>/cline-workspace` before it has been created, and "that folder does not exist" is a dead end
+	 *    in a browser whose whole job is to find one.
+	 *  - the footer's *Choose this folder* button hands [currentPath] back through [onChooseFolder], disabled while a
+	 *    listing is in flight.
+	 *
+	 * A null target is the browser's other dead end — the workspace it was opened for is no longer configured — and
+	 * says so instead of listing anything.
+	 */
+	fun bindForPicking(ops: WorkspaceFileOps, target: WorkspaceTarget?, initialPath: String) {
+		this.ops = ops
+		this.target = target
+		picking = true
+		thumbCache.evictAll()
+		headingView.text = "Choose a folder"
+		ledeView.text =
+			if (target != null) {
+				"Navigating ${TargetCommands.label(target)}. Tap a folder to open it, then choose the one you want to work in."
+			} else {
+				""
+			}
+		footer.visibility = VISIBLE
+		if (target == null) {
+			currentPath = "/"
+			pathView.text = "/"
+			upButton.isEnabled = false
+			upButton.alpha = 0.4f
+			chooseButton.isEnabled = false
+			// No listing to stand on, and nothing to draw in its place: the sentence above is the whole screen.
+			setStatus("The workspace this browser was opened for is no longer configured.", ScreenUi.ERROR)
+			return
+		}
+		unresolvedRequest = initialPath.takeIf { it.startsWith("/") }
+		load(unresolvedRequest ?: "/")
+	}
+
+	/** The footer's button: hand the folder on screen back to whoever bound this view for picking. */
+	private fun choose() {
+		if (loading) {
+			setStatus("Wait for the folder to finish loading.", ScreenUi.MUTED)
+			return
+		}
+		onChooseFolder?.invoke(currentPath)
+	}
+
+	/**
+	 * Read [path] on the target and redraw the rows around whatever comes back. In picking mode a path that is not a
+	 * directory walks up to its parent instead of dead-ending, and the walk's first success says where it landed.
+	 */
 	private fun load(path: String) {
 		val workspace = target
 		val operations = ops
@@ -206,6 +314,7 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 			return
 		}
 		loading = true
+		chooseButton.isEnabled = false
 		generation++
 		val myGeneration = generation
 		listContainer.removeAllViews()
@@ -215,30 +324,52 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 			},
 		)
 		setStatus("", ScreenUi.MUTED)
-		operations.list(workspace, path, showHidden) { listing ->
+		operations.list(workspace, path, showHidden, picking) { listing ->
 			if (myGeneration != generation) {
 				// A newer listing started while this one was in flight; its rows will say the truth.
 				return@list
 			}
 			loading = false
+			chooseButton.isEnabled = true
 			when (listing) {
 				is FileCommands.Listing.Failed -> {
+					unresolvedRequest = null
 					setStatus(listing.message, ScreenUi.ERROR)
 					renderListing(emptyList())
 				}
 				FileCommands.Listing.NotADirectory -> {
-					setStatus("There is no folder at $path any more.", ScreenUi.ERROR)
-					renderListing(emptyList())
+					val parent = TargetCommands.parentPath(path)
+					if (picking && unresolvedRequest != null && parent != path) {
+						// Keep walking up; the note naming the request is shown when a listing finally lands.
+						load(parent)
+					} else {
+						unresolvedRequest = null
+						setStatus("There is no folder at $path any more.", ScreenUi.ERROR)
+						renderListing(emptyList())
+					}
 				}
 				is FileCommands.Listing.Entries -> {
-					setStatus("", ScreenUi.MUTED)
+					val request = unresolvedRequest
+					unresolvedRequest = null
+					setStatus(
+						if (picking && request != null && request != path) {
+							"$request does not exist yet — showing $path."
+						} else {
+							""
+						},
+						ScreenUi.MUTED,
+					)
 					renderListing(listing.entries)
 				}
 			}
 		}
 	}
 
-	/** Redraw the rows. Folders first, hidden last, everything alphabetical — the order a folder listing is read in. */
+	/**
+	 * Redraw the rows. Folders first, hidden last, everything alphabetical — the order a folder listing is read in.
+	 * Picking mode keeps only the folders: an empty one says "No folders here." rather than "This folder is empty.",
+	 * because files may well be in it — they are just not somewhere this screen can choose between.
+	 */
 	private fun renderListing(entries: List<FileCommands.FileEntry>) {
 		listContainer.removeAllViews()
 		generation++
@@ -248,7 +379,7 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 			listContainer.addView(parentRow())
 		}
 		val sorted = entries
-			.filter { it.name != "." && it.name != ".." && !it.name.contains('/') }
+			.filter { it.name != "." && it.name != ".." && !it.name.contains('/') && (!picking || it.isDirectory) }
 			.sortedWith(
 				compareBy(
 					{ if (it.isDirectory) 0 else 1 },
@@ -258,7 +389,7 @@ class FileManagerView(context: Context) : LinearLayout(context) {
 			)
 		if (sorted.isEmpty()) {
 			listContainer.addView(
-				ScreenUi.body(context, "This folder is empty.").apply {
+				ScreenUi.body(context, if (picking) "No folders here." else "This folder is empty.").apply {
 					setPadding(0, ScreenUi.dp(context, 14), 0, 0)
 				},
 			)

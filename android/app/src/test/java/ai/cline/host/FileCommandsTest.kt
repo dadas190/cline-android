@@ -51,6 +51,23 @@ class FileCommandsTest {
 	}
 
 	@Test
+	fun directoriesOnlyListingDropsTheFileBranchesEntirely() {
+		val script = FileCommands.listScript(termux, "/home/cline", false, directoriesOnly = true)
+		// The directory row and the not-a-directory marker are still there...
+		assertTrue(script.contains("${FileCommands.ENTRY_PREFIX}\\tD\\t"))
+		assertTrue(script.contains(FileCommands.NOT_A_DIRECTORY))
+		// ...but the file branches are gone: no `wc -c` fork per entry, no F or L rows. The folder picker walks from
+		// folder to folder, and a size nobody shows is a cost paid per entry per listing.
+		assertFalse(script.contains("wc -c"))
+		assertFalse(script.contains("${FileCommands.ENTRY_PREFIX}\\tF"))
+		assertFalse(script.contains("${FileCommands.ENTRY_PREFIX}\\tL"))
+		// Symlinked directories still list — `[ -d ]` follows the link, the rule the picker's own listing followed.
+		assertTrue(script.contains("[ -d \"\$f\" ]"))
+		// And the shell still gets a closed loop: the `if` the directory row opens is closed by the shared `fi`.
+		assertTrue(script.trim().endsWith("done"))
+	}
+
+	@Test
 	fun parseListingReadsRowsAndDropsWhatItCannot() {
 		val stdout =
 			listOf(

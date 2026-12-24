@@ -62,10 +62,10 @@ sealed class WorkspaceTarget {
  * Every shell command the native screens send to a workspace target, composed in one place.
  *
  * These scripts mirror `android/host/src/exec/target-transport.ts`, which does the same wrapping for the runtime: the
- * picker probes a home directory and creates the project folder, the browser lists directories and makes new ones, and
- * later the agent reads and writes files in that same folder. If the two drifted — say the browser forgot `proot-distro
- * login` — browsing would show Termux's tree while the workspace lives inside the guest, and the path handed back would
- * fail every tool call with "cannot enter workspace".
+ * picker probes a home directory and creates the project folder, the browser lists and makes folders (through
+ * [FileCommands]'s listing and [createDirectory] here), and later the agent reads and writes files in that same folder.
+ * If the two drifted — say the browser forgot `proot-distro login` — browsing would show Termux's tree while the
+ * workspace lives inside the guest, and the path handed back would fail every tool call with "cannot enter workspace".
  *
  * Three constraints carried over from that file:
  *  1. **Nothing runs on the far side but a shell plus coreutils.** No helper binary; the scripts are plain POSIX so they
@@ -76,11 +76,8 @@ sealed class WorkspaceTarget {
  */
 object TargetCommands {
 
-	/** Printed instead of a listing when no existing directory could be found at or above the requested path. */
+	/** Printed instead of a listing when the requested path is not a directory. */
 	const val NOT_A_DIRECTORY = "CLINE_NOT_A_DIRECTORY"
-
-	/** Prefix of the line that reports the directory actually listed, when the request had to walk up to it. */
-	const val RESOLVED_PREFIX = "CLINE_DIR "
 
 	/** proot-distro's name grammar, matching `DISTRO_NAME` in `host/src/exec/target-transport.ts`. */
 	private val DISTRO_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -124,44 +121,6 @@ object TargetCommands {
 	/** Create the workspace folder on the target and prove it can be entered. */
 	fun ensureFolder(target: WorkspaceTarget, root: String): String =
 		wrap(target, "mkdir -p ${shq(root)} && cd ${shq(root)} && pwd")
-
-	/**
-	 * List the directories inside [path], one name per line.
-	 *
-	 * The path is walked upward until a directory exists, and the directory actually listed is reported on its own
-	 * [RESOLVED_PREFIX] line: the picker suggests `<home>/cline-workspace` before it has been created, and "that folder
-	 * does not exist" is a dead end in a browser whose whole job is to find one. Walking costs nothing when the path is
-	 * already there, and doing it shell-side keeps the round trip to one command — over SSH each attempt would be its own
-	 * connection.
-	 *
-	 * Directories only, since this picks where to work; `[ -d ]` follows symlinks, so a linked project directory is
-	 * offered like any other. A name containing a newline cannot survive a line protocol — accepted, because the
-	 * alternative (NUL-delimited output) would make the script unreadable for the sake of a name no workspace uses.
-	 */
-	fun listDirectories(target: WorkspaceTarget, path: String, showHidden: Boolean): String {
-		// `"$p"/*` stays literal in an empty directory and `[ -d ]` then skips it; with hidden entries on, `"$p"/.*`
-		// always matches at least "." and "..", which the case below drops.
-		val globs = if (showHidden) "\"\$p\"/.* \"\$p\"/*" else "\"\$p\"/*"
-		val script =
-			listOf(
-				"p=${shq(path)}",
-				"walked=0",
-				"while [ ! -d \"\$p\" ]; do",
-				"  walked=1",
-				"  if [ \"\$p\" = / ]; then break; fi",
-				"  p=\${p%/*}",
-				"  if [ -z \"\$p\" ]; then p=/; fi",
-				"done",
-				"if [ ! -d \"\$p\" ]; then printf '%s\\n' $NOT_A_DIRECTORY; exit 0; fi",
-				"if [ \"\$walked\" = 1 ]; then printf '%s%s\\n' '$RESOLVED_PREFIX' \"\$p\"; fi",
-				"for f in $globs; do",
-				"  n=\${f##*/}",
-				"  case \"\$n\" in .|..) continue ;; esac",
-				"  if [ -d \"\$f\" ]; then printf '%s\\n' \"\$n\"; fi",
-				"done",
-			).joinToString("\n")
-		return wrap(target, script)
-	}
 
 	/**
 	 * Create one directory inside [parent].

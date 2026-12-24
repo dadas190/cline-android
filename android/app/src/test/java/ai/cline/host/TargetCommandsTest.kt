@@ -14,8 +14,8 @@ import org.junit.Test
  * is to render it here and compare. The cases that matter are the ones where a value the user typed (a path, a folder
  * name, a distro name) meets the shell: an unescaped quote is an injection or a syntax error, and a name that fails the
  * `isDistroName` grammar must never be composed into a command line at all. The scripts also mirror
- * `android/host/src/exec/target-transport.ts`; the constants pinned here (`CLINE_NOT_A_DIRECTORY`, `CLINE_DIR `, exit 17,
- * exit 68) are the seams the host and the picker both read.
+ * `android/host/src/exec/target-transport.ts`; the constants pinned here (`CLINE_NOT_A_DIRECTORY`, exit 17,
+ * exit 68) are the seams the host and the screens both read.
  */
 class TargetCommandsTest {
 
@@ -77,20 +77,6 @@ class TargetCommandsTest {
 		// A root with a quote in it is escaped, not swallowed: the `mkdir` and the `cd` must see the same path.
 		val composed = TargetCommands.ensureFolder(termux, "/data/it's")
 		assertTrue("the quote is escaped: $composed", composed.startsWith("mkdir -p '/data/it'\\''s' && cd '/data/it'\\''s' && pwd"))
-	}
-
-	@Test
-	fun listDirectoriesWalksUpAndReportsWhatItListed() {
-		val script = TargetCommands.listDirectories(termux, "/home/cline/deep", false)
-		// The three markers the host and the picker parse out of the answer.
-		assertTrue(script.contains(TargetCommands.NOT_A_DIRECTORY))
-		assertTrue(script.contains(TargetCommands.RESOLVED_PREFIX))
-		// The upward walk: the listing never fails just because the suggested folder is not there yet.
-		assertTrue(script.contains("while [ ! -d"))
-		// Without hidden entries the glob is the plain one; `.` and `..` are dropped by the case below regardless.
-		assertFalse(script.contains("\"\$p\"/.*"))
-		// One round trip: over SSH each attempt would be its own connection, so the walk and the listing are one script.
-		assertEquals("p='/home/cline/deep'", script.lineSequence().first())
 	}
 
 	@Test

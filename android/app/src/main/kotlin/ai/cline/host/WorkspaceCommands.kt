@@ -74,10 +74,10 @@ class WorkspaceCommands(private val context: Context) {
 	/**
 	 * Run [script] against [target].
 	 *
-	 * [script] arrives already composed for its target by `TargetCommands` (`homeProbe`, `listDirectories`,
-	 * `ensureFolder`, …), which is the one layer that decides where the files live. Wrapping it again here would put a
-	 * second transport inside the first — for a proot distro that means asking for `proot-distro` from inside the guest,
-	 * where it does not exist, and every command dying with 127.
+	 * [script] arrives already composed for its target by `TargetCommands` (`homeProbe`, `ensureFolder`, …) or by
+	 * `FileCommands` (the listing, read, and write scripts), which is the one layer that decides where the files live.
+	 * Wrapping it again here would put a second transport inside the first — for a proot distro that means asking for
+	 * `proot-distro` from inside the guest, where it does not exist, and every command dying with 127.
 	 *
 	 * @param onDone the captured output, on the main thread. A target that cannot run anything answers with a non-zero
 	 *   exit code and the reason on stderr rather than throwing, because every caller already knows how to show that.

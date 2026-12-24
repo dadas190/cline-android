@@ -30,18 +30,23 @@ class WorkspaceFileOps(private val commands: WorkspaceCommands) {
 
 	private val disposed = AtomicBoolean(false)
 
-	/** What [list] came back with, including the two answers that are not rows. */
+	/**
+	 * What [list] came back with, including the two answers that are not rows. [directoriesOnly] is the folder
+	 * picker's listing — the far side skips its file branches, so no size is ever computed for a folder nobody
+	 * shows — but the answer shape is the same either way.
+	 */
 	fun list(
 		target: WorkspaceTarget,
 		path: String,
 		showHidden: Boolean,
+		directoriesOnly: Boolean = false,
 		onDone: (FileCommands.Listing) -> Unit,
 	) {
 		if (!commands.ready(target)) {
 			onDone(FileCommands.Listing.Failed(TERMUX_NOT_READY_MESSAGE))
 			return
 		}
-		commands.run(target, FileCommands.listScript(target, path, showHidden)) { output ->
+		commands.run(target, FileCommands.listScript(target, path, showHidden, directoriesOnly)) { output ->
 			if (disposed.get()) {
 				return@run
 			}
@@ -305,12 +310,12 @@ class WorkspaceFileOps(private val commands: WorkspaceCommands) {
 		private const val TAG = "ClineFileOps"
 
 		/**
-		 * What every operation answers when the target is a phone-side one Termux cannot currently serve. The same
-		 * words the folder picker uses, because the fix is the same four gates and the user should not have to learn
-		 * two phrasings of them.
+		 * What every operation answers when the target is a phone-side one Termux cannot currently serve. One
+		 * phrasing for every file screen — the pager's manager and the picker's browser are the same screen now —
+		 * because the fix is the same four gates and the user should not have to learn two of them.
 		 */
 		const val TERMUX_NOT_READY_MESSAGE =
-			"Termux cannot run commands right now, so nothing can be read. Install Termux and open it once, grant " +
+			"Termux cannot run commands right now, so nothing can be listed or read. Install Termux and open it once, grant " +
 				"Cline its RUN_COMMAND permission, and set allow-external-apps=true in ~/.termux/termux.properties."
 
 		/** A thumbnail tile is ~36dp; 160px covers a 4x screen with room to spare and decodes fast. */

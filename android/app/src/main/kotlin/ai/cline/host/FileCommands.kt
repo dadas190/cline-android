@@ -24,8 +24,7 @@ package ai.cline.host
  *
  * The answer markers below (`CLINE_ENTRY`, `CLINE_FILE`, …) are the seams between the two halves: the script prints
  * them, [parseListing]/[parseReadHeader] read them back, and a name that cannot survive the protocol is accepted as
- * a known limit — a file whose *name* contains a newline cannot be listed by any line-based protocol, the same
- * trade [TargetCommands.listDirectories] already makes.
+ * a known limit — a file whose *name* contains a newline cannot be listed by any line-based protocol.
  */
 object FileCommands {
 
@@ -124,27 +123,34 @@ object FileCommands {
 	 * Sizes come from `wc -c` per file — a fork per entry, which is the honest POSIX cost of a size on a target that
 	 * may have neither GNU `find -printf` nor a busybox `stat` that agrees on format strings. A directory of a few
 	 * hundred entries still lists in about a second on a phone, and the alternative (no sizes at all) is worse.
+	 *
+	 * [directoriesOnly] drops the file branches from the script outright, so no `wc -c` is ever spent: the folder
+	 * picker lists folders and nothing else, and a size nobody shows is a cost paid per entry per listing while the
+	 * user walks from folder to folder. `[ -d ]` still follows symlinks, so a linked project directory is offered
+	 * like any other — the same rule the picker's own listing followed before the two screens shared this script.
 	 */
-	fun listScript(target: WorkspaceTarget, path: String, showHidden: Boolean): String {
+	fun listScript(target: WorkspaceTarget, path: String, showHidden: Boolean, directoriesOnly: Boolean = false): String {
 		val globs = if (showHidden) "\"\$p\"/.* \"\$p\"/*" else "\"\$p\"/*"
-		val script =
-			listOf(
-				"p=${shq(path)}",
-				"if [ ! -d \"\$p\" ]; then printf '%s\\n' $NOT_A_DIRECTORY; exit 0; fi",
-				"set -- $globs",
-				"for f in \"\$@\"; do",
-				"  if [ ! -e \"\$f\" ] && [ ! -L \"\$f\" ]; then continue; fi",
-				"  n=\${f##*/}",
-				"  case \"\$n\" in .|..) continue ;; esac",
-				"  if [ -d \"\$f\" ]; then printf '$ENTRY_PREFIX\\tD\\t%s\\t\\n' \"\$n\"",
+		val lines = mutableListOf(
+			"p=${shq(path)}",
+			"if [ ! -d \"\$p\" ]; then printf '%s\\n' $NOT_A_DIRECTORY; exit 0; fi",
+			"set -- $globs",
+			"for f in \"\$@\"; do",
+			"  if [ ! -e \"\$f\" ] && [ ! -L \"\$f\" ]; then continue; fi",
+			"  n=\${f##*/}",
+			"  case \"\$n\" in .|..) continue ;; esac",
+			"  if [ -d \"\$f\" ]; then printf '$ENTRY_PREFIX\\tD\\t%s\\t\\n' \"\$n\"",
+		)
+		if (!directoriesOnly) {
+			lines += listOf(
 				"  elif [ -f \"\$f\" ]; then",
 				"    s=\$(wc -c < \"\$f\" 2>/dev/null)",
 				"    printf '$ENTRY_PREFIX\\tF\\t%s\\t%s\\n' \"\$n\" \"\${s:-0}\"",
 				"  else printf '$ENTRY_PREFIX\\tL\\t%s\\t\\n' \"\$n\"",
-				"  fi",
-				"done",
-			).joinToString("\n")
-		return TargetCommands.wrap(target, script)
+			)
+		}
+		lines += listOf("  fi", "done")
+		return TargetCommands.wrap(target, lines.joinToString("\n"))
 	}
 
 	/**
