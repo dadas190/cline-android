@@ -7,7 +7,8 @@
  * that actually interprets the script can tell those apart.
  */
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
@@ -31,11 +32,17 @@ const FILE = `${WORKSPACE}/notes.md`;
 /** A bridge whose "server" is the fake shell's filesystem, so a write really lands where the command will look. */
 function fakeSftp(
 	target: FakeTarget,
-	options: { failReadWith?: SftpError; failWriteWith?: SftpError; truncateTo?: number } = {},
+	options: {
+		failReadWith?: SftpError;
+		failWriteWith?: SftpError;
+		truncateTo?: number;
+		/** Leave `writeFile` off the bridge — the shape of an app build from before the op existed. */
+		noWriteFile?: boolean;
+	} = {},
 ): SftpBridge & { reads: string[]; writes: Array<{ path: string; bytes: number }> } {
 	const reads: string[] = [];
 	const writes: Array<{ path: string; bytes: number }> = [];
-	return {
+	const bridge: SftpBridge & { reads: string[]; writes: Array<{ path: string; bytes: number }> } = {
 		reads,
 		writes,
 		async read(path, maxBytes) {
@@ -65,6 +72,20 @@ function fakeSftp(
 			return { bytesWritten: payload.byteLength };
 		},
 	};
+	if (!options.noWriteFile) {
+		// The phone side of a chunked upload is a real file on disk — the op exists to stream one out without
+		// base64 — so the fake reads it the way Kotlin would and lands the same bytes where a `write` would have.
+		bridge.writeFile = async (stagePath, localPath) => {
+			if (options.failWriteWith) {
+				throw options.failWriteWith;
+			}
+			const payload = new Uint8Array(readFileSync(localPath));
+			target.write(stagePath, payload);
+			writes.push({ path: stagePath, bytes: payload.byteLength });
+			return { bytesWritten: payload.byteLength };
+		};
+	}
+	return bridge;
 }
 
 /** The workspace transport, backed by the same fake filesystem the SFTP bridge writes into. */
@@ -121,6 +142,75 @@ describe("sftp staging", () => {
 		expect(existsAt).toBeGreaterThan(-1);
 		expect(sizeAt).toBeGreaterThan(existsAt);
 		expect(renameAt).toBeGreaterThan(sizeAt);
+	});
+});
+
+describe("sftp mover writes from a file already on the phone", () => {
+	/** The phone side of a chunked upload: one temp file holding exactly what the slices accumulated. */
+	function phoneFile(contents: string): string {
+		const dir = mkdtempSync(join(tmpdir(), "cline-upload-test-"));
+		const path = join(dir, "upload-1");
+		writeFileSync(path, contents);
+		return path;
+	}
+
+	it("streams the file out and renames it into place in one command", async () => {
+		const target = new FakeTarget();
+		const sftp = fakeSftp(target);
+		const shell = shellExec(target);
+
+		const moved = await createSftpMover({ sftp, exec: shell.exec }).writeFromFile!(
+			FILE,
+			phoneFile("from the phone's disk"),
+			21,
+		);
+
+		expect(moved).toEqual({ bytesWritten: 21 });
+		expect(textOf(target.read(FILE))).toBe("from the phone's disk");
+		// The temp is gone: the rename consumed it, exactly as a `write` leaves nothing behind.
+		expect(target.list().filter((path) => path.includes(TEMP_PREFIX))).toEqual([]);
+		expect(shell.commands).toHaveLength(1);
+	});
+
+	it("refuses when the build has no writeFile op, rather than paging the file through memory", async () => {
+		const target = new FakeTarget();
+		const sftp = fakeSftp(target, { noWriteFile: true });
+		const shell = shellExec(target);
+
+		const error = await expectFailure(
+			createSftpMover({ sftp, exec: shell.exec }).writeFromFile!(FILE, phoneFile("x"), 1),
+		);
+
+		expect(error.code).toBe("unsupported");
+		expect(error.message).toContain("cannot stream a file");
+	});
+
+	it("will not rename a payload the stream cut short, even when it reports the full count", async () => {
+		const target = new FakeTarget();
+		// Answers the byte count it was told while staging fewer: exactly what a dropped stream looks like.
+		const sftp: SftpBridge = {
+			async read() {
+				throw new SftpError("not_found", "unused");
+			},
+			async write() {
+				throw new SftpError("not_found", "unused");
+			},
+			async writeFile(stagePath) {
+				target.write(stagePath, bytesOf("half"));
+				return { bytesWritten: 12 };
+			},
+		};
+		const shell = shellExec(target);
+
+		const error = await expectFailure(
+			createSftpMover({ sftp, exec: shell.exec }).writeFromFile!(FILE, phoneFile("twelve bytes"), 12),
+		);
+
+		expect(error.code).toBe("failed");
+		// The promote script's own size guard caught the short stage — the destination was never touched and
+		// nothing litters beside it.
+		expect(target.read(FILE)).toBeUndefined();
+		expect(target.list().filter((path) => path.includes(TEMP_PREFIX))).toEqual([]);
 	});
 });
 

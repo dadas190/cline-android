@@ -445,6 +445,7 @@ class ClineHostEngine(private val context: Context) {
 				onTurnState = { phase, notify -> onTurnPhase(phase, notify) },
 				onRunCommandSync = { requestJson -> runCommandSync(requestJson) },
 				onStageBytes = { name, dataBase64 -> transfers.stage(name, dataBase64) },
+				onStageTransferFile = { name, filePath -> transfers.stageFile(name, filePath) },
 				onOpenSlot = { name -> transfers.open(name) },
 				onTakeSlotText = { slot -> transfers.takeText(slot) },
 				onTakeSlotBase64 = { slot -> transfers.takeBase64(slot) },

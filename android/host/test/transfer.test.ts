@@ -5,6 +5,7 @@ import {
 	bulkReadScript,
 	bulkReadText,
 	bulkWrite,
+	bulkWriteFromFile,
 	bulkWriteScript,
 	sweepScript,
 	TEMP_PREFIX,
@@ -252,6 +253,67 @@ describe("bulk transfer", () => {
 		const target = fakeTarget(meta("sent=1"));
 
 		expect(await bulkReadText({ bridge, exec: target.exec }, "/workspace/a.txt", 1024)).toBeNull();
+		expect(target.commands).toHaveLength(0);
+	});
+});
+
+describe("bulkWriteFromFile", () => {
+	/** The file leg is optional on the bridge type — this is the shape a build with the listener carries. */
+	function bridgeServingFiles(onStage?: (name: string, filePath: string) => TransferSlot | null) {
+		const staged: Array<{ name: string; filePath: string }> = [];
+		const bridge = {
+			...fakeBridge(),
+			stageFile(name: string, filePath: string) {
+				staged.push({ name, filePath });
+				return onStage ? onStage(name, filePath) : SLOT;
+			},
+		};
+		return { bridge, staged };
+	}
+
+	it("moves a file already on the phone in one command, carrying no payload in it", async () => {
+		const { bridge, staged } = bridgeServingFiles();
+		const target = fakeTarget(meta("written=123"));
+		const phonePath = "/data/data/ai.cline.host/files/cline-attachments/upload-1";
+
+		const written = await bulkWriteFromFile({ bridge, exec: target.exec }, "/workspace/uploads/big.bin", "big.bin", phonePath, 123);
+
+		expect(written.bytesWritten).toBe(123);
+		expect(staged).toEqual([{ name: "big.bin", filePath: phonePath }]);
+		expect(target.commands).toHaveLength(1);
+		// The command points curl at the slot and checks the size — the bytes themselves never cross it.
+		expect(target.commands[0]).toContain(SLOT.url);
+		expect(target.commands[0]).toContain("123");
+		expect(bridge.dropped).toEqual([SLOT.slot]);
+	});
+
+	it("says plainly when this build cannot serve a file from disk", async () => {
+		const bridge = fakeBridge();
+		const target = fakeTarget(meta("written=1"));
+
+		let message = "";
+		try {
+			await bulkWriteFromFile({ bridge, exec: target.exec }, "/workspace/a.bin", "a.bin", "/phone/a", 1);
+		} catch (error) {
+			message = error instanceof Error ? error.message : String(error);
+		}
+		expect(message).toContain("file transfer listener");
+		// Nothing was served, so there is no token to release and no command to have run.
+		expect(bridge.dropped).toEqual([]);
+		expect(target.commands).toHaveLength(0);
+	});
+
+	it("refuses when the slot server would not stage the path", async () => {
+		const { bridge } = bridgeServingFiles(() => null);
+		const target = fakeTarget(meta("written=1"));
+
+		let message = "";
+		try {
+			await bulkWriteFromFile({ bridge, exec: target.exec }, "/workspace/a.bin", "a.bin", "/phone/a", 1);
+		} catch (error) {
+			message = error instanceof Error ? error.message : String(error);
+		}
+		expect(message).toContain("transfer server");
 		expect(target.commands).toHaveLength(0);
 	});
 });

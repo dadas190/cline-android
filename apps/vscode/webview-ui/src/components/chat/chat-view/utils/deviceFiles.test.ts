@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/services/grpc-client", () => ({
-	FileServiceClient: { uploadFiles: vi.fn() },
+	FileServiceClient: {
+		uploadFiles: vi.fn(),
+		beginUpload: vi.fn(),
+		pushUploadChunk: vi.fn(),
+		endUpload: vi.fn(),
+	},
 }))
 
 import { FileServiceClient } from "@/services/grpc-client"
@@ -15,6 +20,9 @@ import {
 } from "./deviceFiles"
 
 const uploadFiles = vi.mocked(FileServiceClient.uploadFiles)
+const beginUpload = vi.mocked(FileServiceClient.beginUpload)
+const pushUploadChunk = vi.mocked(FileServiceClient.pushUploadChunk)
+const endUpload = vi.mocked(FileServiceClient.endUpload)
 
 function textFile(name: string, contents = "hello"): File {
 	return new File([contents], name, { type: "text/plain" })
@@ -28,17 +36,17 @@ function withSize(file: File, size: number): File {
 
 beforeEach(() => {
 	uploadFiles.mockReset()
+	beginUpload.mockReset()
+	pushUploadChunk.mockReset()
+	endUpload.mockReset()
 })
 
 describe("what the file sheet offers", () => {
-	it("offers pictures only to a model that can see them", () => {
-		const withImages = acceptAttribute(true)
-		expect(withImages).toContain("image/*")
-		expect(withImages).toContain(".md")
-
-		const documentsOnly = acceptAttribute(false)
-		expect(documentsOnly).not.toContain("image")
-		expect(documentsOnly).toContain(".json")
+	it("offers every file, because an attachment becomes a workspace file here rather than inline text", () => {
+		// The desktop narrows its picker to the types it can extract into context; this flow writes the pick into
+		// the workspace and lets the agent's tools read it, so there is no type the sheet should refuse. A curated
+		// list here is exactly what made a .zip unattachable.
+		expect(acceptAttribute()).toBe("*/*")
 	})
 })
 
@@ -92,6 +100,21 @@ describe("attaching a pick", () => {
 		expect(request.files[0].name).toBe("notes.txt")
 		expect(request.files[0].dataBase64).toBe(btoa("hello"))
 		expect(attached.files).toEqual([".cline/uploads/notes.txt"])
+		expect(attached.images).toEqual([])
+		expect(attached.rejected).toEqual([])
+	})
+
+	it("uploads an archive — a type the old curated list left out — into the workspace", async () => {
+		// The reported case. A .zip is on no text-extraction list, and on Android that list does not apply anyway:
+		// the pick lands in the workspace like any other file, for the agent's tools to read.
+		uploadFiles.mockResolvedValue({ values1: [], values2: [".cline/uploads/photos.zip"] } as never)
+		const archive = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "photos.zip", { type: "application/zip" })
+
+		const attached = await attachPickedFiles([archive], true)
+
+		expect(uploadFiles).toHaveBeenCalledTimes(1)
+		expect(uploadFiles.mock.calls[0][0].files[0].name).toBe("photos.zip")
+		expect(attached.files).toEqual([".cline/uploads/photos.zip"])
 		expect(attached.images).toEqual([])
 		expect(attached.rejected).toEqual([])
 	})
@@ -164,5 +187,78 @@ describe("attaching a pick", () => {
 		expect(attached.images).toHaveLength(1)
 		expect(attached.files).toEqual([])
 		expect(attached.rejected).toEqual(["a.txt (disk full)"])
+	})
+})
+
+describe("streaming a large pick", () => {
+	// The threshold is 8 MB: at or below it a pick rides the proven single request; above it, the one frame that
+	// would carry it whole is the thing this app cannot survive, so it goes as begin + slices + end instead.
+	const bigFile = (name: string, megabytes: number) =>
+		new File(["x".repeat(megabytes * 1024 * 1024)], name, { type: "application/octet-stream" })
+
+	it("sends a pick over the threshold in slices and returns the host's path", async () => {
+		const file = bigFile("big.bin", 9)
+		beginUpload.mockResolvedValue({ sessionId: "ups-1" } as never)
+		pushUploadChunk.mockResolvedValue({} as never)
+		endUpload.mockResolvedValue({ values1: [], values2: [".cline/uploads/big.bin"] } as never)
+
+		const attached = await attachPickedFiles([file], true)
+
+		expect(uploadFiles).not.toHaveBeenCalled()
+		expect(beginUpload).toHaveBeenCalledTimes(1)
+		const beginRequest = beginUpload.mock.calls[0][0]
+		expect(beginRequest.name).toBe("big.bin")
+		expect(beginRequest.totalBytes).toBe(file.size)
+		// Every chunk but possibly the last is a whole number of 4-char groups — the cut that survives being
+		// decoded piece by piece — and full chunks are exactly the agreed slice size.
+		const chunks = pushUploadChunk.mock.calls.map((call) => call[0].dataBase64)
+		expect(chunks.length).toBeGreaterThan(1)
+		for (const chunk of chunks.slice(0, -1)) {
+			expect(chunk.length).toBe(768 * 1024)
+			expect(chunk.length % 4).toBe(0)
+		}
+		// The slices rejoin to the file's own encoding: no character dropped or duplicated at a cut.
+		expect(chunks.join("")).toBe(btoa("x".repeat(9 * 1024 * 1024)))
+		expect(endUpload).toHaveBeenCalledTimes(1)
+		expect(endUpload.mock.calls[0][0].sessionId).toBe("ups-1")
+		expect(attached.files).toEqual([".cline/uploads/big.bin"])
+		expect(attached.rejected).toEqual([])
+	})
+
+	it("keeps the single-request path for a pick at or below the threshold", async () => {
+		uploadFiles.mockResolvedValue({ values1: [], values2: [".cline/uploads/notes.txt"] } as never)
+
+		const attached = await attachPickedFiles([textFile("notes.txt")], true)
+
+		expect(uploadFiles).toHaveBeenCalledTimes(1)
+		expect(beginUpload).not.toHaveBeenCalled()
+		expect(attached.files).toEqual([".cline/uploads/notes.txt"])
+	})
+
+	it("ends the session again when a chunk failed, so the host drops the temp", async () => {
+		const file = bigFile("big.bin", 9)
+		beginUpload.mockResolvedValue({ sessionId: "ups-9" } as never)
+		pushUploadChunk.mockRejectedValue(new Error("bridge hiccup") as never)
+		endUpload.mockResolvedValue({ values1: [], values2: [] } as never)
+
+		const attached = await attachPickedFiles([file], true)
+
+		// The cleanup end is the host's refusal channel for a short upload — whatever it answers, the original
+		// error is the one the composer names.
+		expect(attached.files).toEqual([])
+		expect(attached.rejected).toEqual(["big.bin (bridge hiccup)"])
+		expect(endUpload).toHaveBeenCalledTimes(1)
+	})
+
+	it("names a file the host would not open a session for", async () => {
+		const file = bigFile("big.bin", 9)
+		beginUpload.mockRejectedValue(new Error("no execution target is attached") as never)
+
+		const attached = await attachPickedFiles([file], true)
+
+		expect(attached.rejected).toEqual(["big.bin (no execution target is attached)"])
+		expect(pushUploadChunk).not.toHaveBeenCalled()
+		// No session was ever opened, so there is nothing to clean up — and no cleanup to attempt.
+		expect(endUpload).not.toHaveBeenCalled()
 	})
 })

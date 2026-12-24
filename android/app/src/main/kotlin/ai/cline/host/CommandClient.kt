@@ -153,8 +153,8 @@ class NativeSshCommandClient(
 			return
 		}
 		val op = request.optString("op")
-		if ((op != "read" && op != "write" && op != "fetch") || request.optString("path").isEmpty()) {
-			onSettleTransfer(id, sftpErrorJson("failed", "an sftp request needs op=read|write|fetch and a path"), null)
+		if ((op != "read" && op != "write" && op != "fetch" && op != "writeFile") || request.optString("path").isEmpty()) {
+			onSettleTransfer(id, sftpErrorJson("failed", "an sftp request needs op=read|write|fetch|writeFile and a path"), null)
 			return
 		}
 		try {
@@ -220,6 +220,24 @@ class NativeSshCommandClient(
 				val (written, failure) =
 					NativeSsh.sftpFetchToFile(appContext, connection, path, java.io.File(dest), timeoutMs) { sent, total ->
 						onTransferProgress?.invoke(sent, total, fileName)
+					}
+				if (written == null) {
+					sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")
+				} else {
+					JSONObject().put("bytesWritten", written).toString()
+				}
+			}
+		} else if (op == "writeFile") {
+			// The move leg of a chunked upload: the payload already sits on the phone's disk (the attachment-stream
+			// store accumulated it there), so this streams from that file — no base64 and no in-memory ceiling on
+			// either side. The promote command that finishes it is the same `sftpPromoteScript` a `write` ends with.
+			val localPath = request.optString("localPath")
+			if (localPath.isEmpty()) {
+				sftpErrorJson("failed", "a writeFile request needs a localPath to stream from")
+			} else {
+				val (written, failure) =
+					NativeSsh.sftpPutFromFile(appContext, connection, localPath, path, timeoutMs) { sent, total ->
+						onTransferProgress?.invoke(sent, total, null)
 					}
 				if (written == null) {
 					sftpErrorJson(failure?.code ?: "failed", failure?.message ?: "the transfer failed")

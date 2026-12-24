@@ -37,6 +37,7 @@ import { registerHistoryService, type HistoryService } from "./services/history-
 import { registerFileService } from "./services/file-service";
 import { registerFileSearchService, type FileSearchDeps } from "./services/file-search";
 import { registerFileUploadService, type FileUploadDeps } from "./services/file-upload";
+import { registerUploadSessionService, type UploadTempStreams } from "./services/upload-session";
 import { AccountService, registerAccountService, type ClineAccountBridge } from "./services/account-service";
 import {
 	HostStateStore,
@@ -172,9 +173,11 @@ export interface BootServiceHooks {
 	workspaceListing?: Omit<FileSearchDeps, "log">;
 	/**
 	 * Where a file the user picked on the phone gets written so tools can read it (see
-	 * `rpc/services/file-upload.ts`). Same lazy, nullable arrangement as `workspaceListing`.
+	 * `rpc/services/file-upload.ts`). Same lazy, nullable arrangement as `workspaceListing`. `streams` is the
+	 * phone-side temp store the chunked-upload spelling (`rpc/services/upload-session.ts`) accumulates a large
+	 * pick in before moving it into the workspace in one command.
 	 */
-	uploads?: Omit<FileUploadDeps, "log">;
+	uploads?: Omit<FileUploadDeps, "log"> & { streams?: () => UploadTempStreams | undefined };
 	/**
 	 * The SDK's provider registry, from the core bundle (`listProviderListings`). This is what fills the settings
 	 * screen's provider picker; without it the list is empty and no provider can be chosen on the device.
@@ -780,6 +783,18 @@ export function registerBootServices(
 		log: (message) => logger.warn(`[file] ${message}`),
 		// A write into the workspace makes every cached listing stale, and the picker should find the new file on the
 		// very next keystroke rather than after its TTL.
+		onWritten: () => fileSearch.clearListings(),
+	});
+
+	// ...and the chunked spelling of the same delivery, for a pick too large to cross the bridge in one frame: the
+	// page pushes slices, they accumulate on the phone's disk through the attachment-stream store, and `endUpload`
+	// moves the finished file into the workspace in one command. Registered unconditionally like its sibling — with
+	// no target or no stream store it answers why the upload cannot proceed rather than leaving the page waiting.
+	registerUploadSessionService(router, {
+		streams: uploads?.streams ?? (() => undefined),
+		target: uploads?.target ?? (() => null),
+		...(uploads?.workspaceRoot ? { workspaceRoot: uploads.workspaceRoot } : {}),
+		log: (message) => logger.warn(`[file] ${message}`),
 		onWritten: () => fileSearch.clearListings(),
 	});
 

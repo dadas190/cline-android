@@ -1,6 +1,7 @@
 package ai.cline.host
 
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
@@ -157,6 +158,37 @@ class LoopbackTransferServerTest {
 		val response = exchange(portOf(answer), "GET /$token HTTP/1.1")
 		assertEquals(200, response.status)
 		assertArrayEquals(payload, response.body)
+	}
+
+	@Test
+	fun aStagedFileIsServedFromDiskByteExact() {
+		// The same corruption pair that matters for staged bytes — NULs and high-bit — now read back from a file,
+		// which is what a chunked upload's temp file is when the target's curl pulls it into the workspace.
+		val payload = byteArrayOf(0, 1, 0x22, 0x5c, 0x7f, -128, -1)
+		val file = File.createTempFile("cline-stagefile-", ".bin")
+		file.writeBytes(payload)
+		try {
+			val answer = JSONObject(server.stageFile("upload.bin", file.absolutePath))
+
+			assertEquals("", answer.optString("error", ""))
+			// The size is the file's own length, so the host's far-side check compares against what should land.
+			assertEquals(payload.size, answer.getInt("sizeBytes"))
+			assertEquals("http://127.0.0.1:${server.port}/${answer.getString("slot")}", answer.getString("url"))
+
+			val response = exchange(portOf(answer), "GET /${answer.getString("slot")} HTTP/1.1")
+			assertEquals(200, response.status)
+			assertArrayEquals(payload, response.body)
+		} finally {
+			file.delete()
+		}
+	}
+
+	@Test
+	fun aStageFileForAMissingPathIsRefusedBeforeAnyListenerExists() {
+		val answer = JSONObject(server.stageFile("nope.bin", "/definitely/not/a/real/file"))
+		assertTrue("the error names the problem: ${answer.optString("error")}", answer.optString("error").contains("no file"))
+		// A refused stage must not cost a socket and a thread, same contract as a refused base64 payload.
+		assertEquals(-1, server.port)
 	}
 
 	@Test

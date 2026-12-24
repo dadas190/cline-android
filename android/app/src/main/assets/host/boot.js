@@ -167,6 +167,14 @@
 			drop: function (slot) {
 				native.dropSlot(slot);
 			},
+			// Serving a file already on the phone is an optional extra: a build without the callback keeps every
+			// other transfer working, and only the chunked upload's move leg says what is missing.
+			stageFile:
+				typeof native.stageTransferFile === "function"
+					? function (name, filePath) {
+							return parseSlot(native.stageTransferFile(name, filePath));
+						}
+					: undefined,
 		};
 	}
 
@@ -219,6 +227,12 @@
 			},
 			write: function (path, dataBase64) {
 				return sftpCall({ op: "write", path: path, dataBase64: dataBase64 });
+			},
+			// Stream a file already on the phone into a staging path on the remote: the move leg of a chunked
+			// upload, with no base64 and no in-memory ceiling on either side. The promote command that finishes it
+			// is the same `sftpPromoteScript` a `write` ends with.
+			writeFile: function (stagePath, localPath) {
+				return sftpCall({ op: "writeFile", path: stagePath, localPath: localPath });
 			},
 		};
 	}

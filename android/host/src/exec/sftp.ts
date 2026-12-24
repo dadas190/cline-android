@@ -76,6 +76,13 @@ export interface SftpBridge {
 	/** Push bytes to a staging path. The caller renames it into place with [sftpPromoteScript]. */
 	write(path: string, dataBase64: string): Promise<{ bytesWritten: number }>;
 	/**
+	 * Stream a file that already sits on the phone into a staging path — the move leg of a chunked upload, where the
+	 * page's slices accumulated on the phone's disk before this carries them out. No base64 and no in-memory ceiling
+	 * on either side. Optional: an app build from before the `writeFile` op cannot answer it, and the mover says so
+	 * rather than falling back to [write] and paying for the whole file in the heap.
+	 */
+	writeFile?(stagePath: string, localPath: string): Promise<{ bytesWritten: number }>;
+	/**
 	 * Stream one remote file straight into a file on the phone, bypassing [read]'s in-memory ceiling. Optional
 	 * because an app build from before the `fetch` op cannot answer it; callers fall back to [read] with its ceiling.
 	 */
@@ -256,6 +263,61 @@ export function createSftpMover(deps: SftpMoverDeps): BulkMover {
 			} catch (error) {
 				// A guard that refused has already removed the stage itself; this catches everything else, including the
 				// command never reaching the host, so a workspace does not fill with temps after a network drops.
+				await cleanup(stagePath);
+				throw asFailure(error, `Writing ${path}`);
+			}
+		},
+
+		/**
+		 * The same two-step write, except the payload is a file already on the phone: the `writeFile` op streams it
+		 * out through JSch's own buffered reads, so a 100 MB upload costs the heap nothing. A build without that op
+		 * gets a named refusal rather than the in-memory [write] — paging a file this size through base64 is the
+		 * failure mode this route exists to avoid.
+		 */
+		async writeFromFile(path, filePath, expectedBytes, expectations) {
+			const writeFile = deps.sftp.writeFile?.bind(deps.sftp);
+			if (!writeFile) {
+				throw sftpFailure(
+					"unsupported",
+					`Writing ${path}`,
+					"this app build cannot stream a file from this device; update the app to attach a pick this large",
+				);
+			}
+			const stagePath = sftpStagePath(path, randomBytes(6).toString("hex"));
+			let uploaded: { bytesWritten: number };
+			try {
+				uploaded = await writeFile(stagePath, filePath);
+			} catch (error) {
+				throw asFailure(error, `Writing ${path}`);
+			}
+			if (uploaded.bytesWritten !== expectedBytes) {
+				await cleanup(stagePath);
+				throw new ExecutionTargetError(
+					"failed",
+					`Writing ${path}: the server took ${uploaded.bytesWritten} of ${expectedBytes} bytes`,
+				);
+			}
+			try {
+				const result = await deps.exec({
+					command: sftpPromoteScript(stagePath, path, expectedBytes, expectations),
+					timeoutMs: SFTP_MAX_TIME_MS,
+				});
+				const frame = parseFrame(result.stdout);
+				if (!frame || frame.kind === "error") {
+					throw sftpFailure(frame?.fields[0], `Writing ${path}`, `exit ${result.exitCode}`);
+				}
+				const written = reportedBytes(frame.fields);
+				if (!Number.isFinite(written) || written !== expectedBytes) {
+					throw new ExecutionTargetError(
+						"failed",
+						`Writing ${path}: the target reported ${Number.isFinite(written) ? written : "nothing"} of ${expectedBytes} bytes`,
+					);
+				}
+				deps.log?.(`wrote ${written} bytes from ${filePath} to ${path} over sftp`);
+				return { bytesWritten: written };
+			} catch (error) {
+				// Same reasoning as [write]: a guard that refused has removed the stage, and everything else still
+				// needs the cleanup so a dropped network does not leave temps in the workspace.
 				await cleanup(stagePath);
 				throw asFailure(error, `Writing ${path}`);
 			}

@@ -9,29 +9,56 @@
  * and answers a workspace-relative path the composer attaches like any other file.
  */
 import { StringArrays } from "@shared/proto/cline/common"
-import { UploadFilesRequest } from "@shared/proto/cline/file"
+import { BeginUploadRequest, EndUploadRequest, PushUploadChunkRequest, UploadFilesRequest } from "@shared/proto/cline/file"
 import { subscribeTransferProgress } from "@/services/android-native"
 import { FileServiceClient } from "@/services/grpc-client"
 import { attachmentProgress } from "./attachmentProgress"
 
 /**
- * Mirrors the desktop's picker (`src/integrations/misc/process-files.ts`): the same kinds of file, so the `+` button
- * offers what a person expects it to offer on every platform.
+ * The extensions that count as a picture when a pick arrives without a usable MIME type (see [isImageFile]): a
+ * `content://` pick often reports an empty type, and camera photos carry capitalised extensions. This is the only
+ * type list left in this module — the sheet itself offers every file (see [acceptAttribute]).
  */
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"]
-const DOCUMENT_EXTENSIONS = ["xml", "json", "txt", "log", "md", "docx", "ipynb", "pdf", "xlsx", "csv"]
 
 /**
- * Keep in step with `MAX_UPLOAD_BYTES` on the host: reading a 40 MB video into a base64 string stalls a phone with
- * nothing on screen, and the host would refuse it anyway. Catching it here means the file is named in the console
- * instead of disappearing.
+ * Keep in step with `MAX_UPLOAD_BYTES` on the host. A pick is read into a base64 string in the page (in slices,
+ * with progress, so a large file shows movement rather than freezing), so this ceiling is really a memory ceiling:
+ * 100 MB of file is ~133 MB of base64 held while it is read and handed over. Catching an over-limit file here
+ * names it in the composer instead of letting it disappear.
  */
-export const MAX_PICKED_FILE_BYTES = 8 * 1024 * 1024
+export const MAX_PICKED_FILE_BYTES = 100 * 1024 * 1024
 
-/** What an `<input accept>` should offer, given whether the model can see images. */
-export function acceptAttribute(acceptImages: boolean): string {
-	const documents = DOCUMENT_EXTENSIONS.map((extension) => `.${extension}`).join(",")
-	return acceptImages ? `image/*,${IMAGE_EXTENSIONS.map((e) => `.${e}`).join(",")},${documents}` : documents
+/**
+ * Files at or below this size travel in one `uploadFiles` request — the proven path: one round trip, no session
+ * ceremony. Above it the pick streams instead, because the single frame that would carry it whole is the one
+ * thing this app cannot survive: a frame is duplicated across the webview↔host bridge and the heap is 256 MB,
+ * and frames of 21-47 MB crashed it four times in an hour. 8 MB is where the single-request path was already
+ * proven, so nothing that works today changes shape and nothing risky keeps its old one.
+ */
+const STREAM_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
+
+/**
+ * How much base64 one `pushUploadChunk` carries. A multiple of four on purpose — base64 groups are independent
+ * 4-character blocks, so a cut there is the one cut that survives being decoded piece by piece — and the same
+ * size the host's image streams use, so both directions of the bridge move identically.
+ */
+const UPLOAD_CHUNK_CHARS = 768 * 1024
+
+/**
+ * What the `<input accept>` offers: every file type, via the wildcard that matches anything.
+ *
+ * The desktop narrows its picker to the types `extract-text.ts` can turn into inline context, because a desktop
+ * attachment is inlined as text — a type it cannot extract it cannot attach. An Android attachment is not inlined:
+ * it is written into the workspace under `.cline/uploads` and read by the agent's own tools, so a `.zip`, a
+ * `.sqlite` or an `.apk` is exactly as attachable as a `.txt`. Narrowing the sheet would import a constraint this
+ * flow does not have — which is how a `.zip` ended up unattachable.
+ *
+ * The rules that do apply here — the size ceiling, and pictures for a model that cannot see them — are enforced
+ * when the pick is attached ([attachPickedFiles]), where each can name the file it refused.
+ */
+export function acceptAttribute(): string {
+	return "*/*"
 }
 
 /** A picked file the model can be shown directly, rather than pointed at. */
@@ -96,6 +123,64 @@ export interface AttachedPickedFiles {
 	rejected: string[]
 }
 
+/** One `uploadFiles` request for one file: the host answers with the workspace-relative path it wrote. */
+async function uploadOnce(file: File, base64: string): Promise<string[]> {
+	const response = await FileServiceClient.uploadFiles(
+		UploadFilesRequest.create({
+			files: [{ name: file.name, mimeType: file.type, dataBase64: base64 }],
+		}),
+	)
+	const landed = response.values2 ?? []
+	if (landed.length === 0) {
+		throw new Error("the host wrote nothing")
+	}
+	return landed
+}
+
+/**
+ * Push a large pick into the workspace in slices: `beginUpload` opens a session whose temp copy lands on the
+ * phone's disk, each chunk is appended by one small frame (every ack is the backpressure that keeps the queue
+ * from filling), and `endUpload` verifies the file is exactly what was announced, moves it in one command, and
+ * answers its path.
+ *
+ * Progress needs nothing here: the app frames the temp write and the move as transfer progress, and the store
+ * matches those frames to this file by the total size `beginUpload` announced.
+ */
+async function streamUploadFile(file: File, base64: string): Promise<string[]> {
+	const begin = await FileServiceClient.beginUpload(
+		BeginUploadRequest.create({ name: file.name, mimeType: file.type, totalBytes: file.size }),
+	)
+	const sessionId = begin.sessionId
+	if (!sessionId) {
+		throw new Error("the host opened no upload session")
+	}
+	try {
+		for (let offset = 0; offset < base64.length; offset += UPLOAD_CHUNK_CHARS) {
+			await FileServiceClient.pushUploadChunk(
+				PushUploadChunkRequest.create({
+					sessionId,
+					dataBase64: base64.slice(offset, offset + UPLOAD_CHUNK_CHARS),
+				}),
+			)
+		}
+		const done = await FileServiceClient.endUpload(EndUploadRequest.create({ sessionId }))
+		const landed = done.values2 ?? []
+		if (landed.length === 0) {
+			throw new Error("the host wrote nothing")
+		}
+		return landed
+	} catch (error) {
+		// The session's temp file must not outlive the attempt: ending again makes the host drop it — a short
+		// upload is refused there, and that refusal is what cleans up — and the original error is the one to show.
+		try {
+			await FileServiceClient.endUpload(EndUploadRequest.create({ sessionId }))
+		} catch {
+			// Best effort: the host's own prune of old attachment temps is the backstop for a cleanup that cannot land.
+		}
+		throw error
+	}
+}
+
 /**
  * Sort a pick into inline images and uploads, and put the uploads where the agent can reach them.
  *
@@ -106,7 +191,7 @@ export interface AttachedPickedFiles {
  * [attachmentProgress], because the alternative this replaces showed nothing at all until the last byte landed: a
  * large pick read as a dead button, which is how the same file ends up picked three times. Sequential also keeps
  * the progress honest — the composer's percentage always describes the file the wire is actually moving — and keeps
- * one 8 MB payload out of memory while another waits its turn.
+ * one file's payload in memory at a time while the next waits its turn.
  */
 export async function attachPickedFiles(files: readonly File[], acceptImages: boolean): Promise<AttachedPickedFiles> {
 	const images: string[] = []
@@ -150,17 +235,13 @@ export async function attachPickedFiles(files: readonly File[], acceptImages: bo
 					continue
 				}
 				attachmentProgress.beginSending(trackedId)
-				// One request per file: the host answers with the path this file landed at, so a failure names
-				// this file alone instead of taking the batch down with it.
-				const response = await FileServiceClient.uploadFiles(
-					UploadFilesRequest.create({
-						files: [{ name: file.name, mimeType: file.type, dataBase64: base64 }],
-					}),
-				)
-				const landed = response.values2 ?? []
-				if (landed.length === 0) {
-					throw new Error("the host wrote nothing")
-				}
+				// One file per hand-off: the host answers with the path this file landed at, so a failure names
+				// this file alone instead of taking the batch down with it. A large pick streams in slices —
+				// the single frame that would carry it whole is the one thing this app cannot survive.
+				const landed =
+					file.size > STREAM_UPLOAD_THRESHOLD_BYTES
+						? await streamUploadFile(file, base64)
+						: await uploadOnce(file, base64)
 				writtenPaths.push(...landed)
 				attachmentProgress.remove(trackedId)
 			} catch (error) {
@@ -181,12 +262,12 @@ export async function attachPickedFiles(files: readonly File[], acceptImages: bo
  * Chromium fires `cancel` on an abandoned picker; a WebView that does not leaves this pending, which is harmless —
  * nothing awaits it but the click handler, and the next tap builds a fresh input, exactly as any web form behaves.
  */
-export function openDeviceFilePicker(acceptImages: boolean): Promise<File[]> {
+export function openDeviceFilePicker(): Promise<File[]> {
 	return new Promise((resolve) => {
 		const input = document.createElement("input")
 		input.type = "file"
 		input.multiple = true
-		input.accept = acceptAttribute(acceptImages)
+		input.accept = acceptAttribute()
 		// The page has no visible affordance for an input: keep it out of layout and out of the tab order.
 		input.style.position = "fixed"
 		input.style.left = "-9999px"
@@ -217,7 +298,7 @@ export function openDeviceFilePicker(acceptImages: boolean): Promise<File[]> {
  * caller's slot limits and image-first ordering never need to know which picker produced them.
  */
 export async function selectDeviceFilesAndImages(acceptImages: boolean): Promise<StringArrays> {
-	const picked = await openDeviceFilePicker(acceptImages)
+	const picked = await openDeviceFilePicker()
 	if (picked.length === 0) {
 		return StringArrays.create({ values1: [], values2: [] })
 	}

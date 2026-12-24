@@ -20,12 +20,13 @@ const SERVICE = "FileService";
 export const UPLOAD_DIRECTORY = ".cline/uploads";
 
 /**
- * Ceilings. The transfer is base64 through a JSON frame and then chunked writes over Termux's RUN_COMMAND channel,
- * so a huge pick costs seconds of visible nothing on a phone; refusing up front beats that. The numbers are generous
- * for what a person actually attaches — a document, a log, a photo — and far below what would fill a device.
+ * Ceilings. A pick travels as base64 through a JSON frame and then on to the workspace, so a large file costs
+ * seconds of progress on a phone rather than freezing it; these numbers bound that while accepting the documents,
+ * logs, and archives people actually attach. `MAX_BATCH_BYTES` matches the per-file ceiling because the composer
+ * uploads one file per request — raise it here if that ever becomes real batching.
  */
-export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
-export const MAX_BATCH_BYTES = 24 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const MAX_BATCH_BYTES = 100 * 1024 * 1024;
 /** Pickers report names like "Screenshot from 2025-01-01 at 09.41.22.png"; keep them usable in a shell path. */
 export const MAX_NAME_LENGTH = 80;
 
@@ -38,6 +39,13 @@ export interface UploadTarget {
 	 * has a route (a remote SSH host cannot dial the phone), and `writeBytes` stays correct for anything small.
 	 */
 	bulkWrite?(path: string, data: Uint8Array): Promise<{ bytesWritten: number }>;
+	/**
+	 * Move a file that already sits on the phone's disk into `path`, whatever its size — the leg a chunked upload
+	 * (`rpc/services/upload-session.ts`) finishes with, where the page's slices accumulated on the phone before this
+	 * carries them out in one command. Optional for the same reason `bulkWrite` is: not every target has a route that
+	 * can stream from disk, and a caller must name that rather than fall back to the heap.
+	 */
+	bulkWriteFromFile?(path: string, filePath: string, expectedBytes: number): Promise<{ bytesWritten: number }>;
 }
 
 /**

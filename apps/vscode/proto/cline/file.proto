@@ -40,6 +40,16 @@ service FileService {
   // `selectFiles` already gives them paths.
   rpc uploadFiles(UploadFilesRequest) returns (StringArrays);
 
+  // Chunked upload: the same delivery as `uploadFiles` for a pick too large to cross the bridge in one frame.
+  // `beginUpload` opens a session whose temp copy lands on the phone's disk; `pushUploadChunk` appends one
+  // base64 slice cut on a 4-char boundary (each ack is the backpressure); `endUpload` verifies the file is
+  // exactly what was announced, moves it into the workspace in one command, and answers like `uploadFiles` —
+  // StringArrays with values2 carrying the workspace-relative path. An upload that ends short is refused and
+  // its temp dropped, so a truncated file never lands where tools read it.
+  rpc beginUpload(BeginUploadRequest) returns (BeginUploadResponse);
+  rpc pushUploadChunk(PushUploadChunkRequest) returns (Empty);
+  rpc endUpload(EndUploadRequest) returns (StringArrays);
+
   // Convert URIs to workspace-relative paths
   rpc getRelativePaths(RelativePathsRequest) returns (RelativePaths);
 
@@ -151,6 +161,31 @@ message UploadedFile {
 // Files to place into the workspace, in the order the user picked them.
 message UploadFilesRequest {
   repeated UploadedFile files = 1;
+}
+
+// Opens a chunked-upload session. `total_bytes` is the file's exact size so the host can refuse an upload that
+// ends short, and so the app's transfer-progress frames match the in-flight file the way `uploadFiles` ones do.
+message BeginUploadRequest {
+  string name = 1;
+  optional string mime_type = 2;
+  int64 total_bytes = 3;
+}
+
+// The session `beginUpload` opened. Its id is what `pushUploadChunk` and `endUpload` carry.
+message BeginUploadResponse {
+  string session_id = 1;
+}
+
+// One base64 slice of the announced file, cut on a 4-char boundary so every slice decodes on its own.
+message PushUploadChunkRequest {
+  string session_id = 1;
+  string data_base64 = 2;
+}
+
+// Ends a session: the finished temp file is moved into the workspace under `.cline/uploads` (never overwriting
+// an existing pick) and the temp is dropped.
+message EndUploadRequest {
+  string session_id = 1;
 }
 
 // Enum for file search type filtering

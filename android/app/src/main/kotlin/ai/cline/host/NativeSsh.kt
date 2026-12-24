@@ -995,7 +995,74 @@ object NativeSsh {
 		onProgress: ((sent: Long, total: Long) -> Unit)? = null,
 	) {
 		val source: java.io.InputStream =
-			if (onProgress == null) ByteArrayInputStream(bytes) else CountingSource(bytes, onProgress)
+			if (onProgress == null) {
+				ByteArrayInputStream(bytes)
+			} else {
+				CountingSource(ByteArrayInputStream(bytes), bytes.size.toLong(), onProgress)
+			}
+		try {
+			channel.put(source, path, ChannelSftp.OVERWRITE)
+		} catch (error: Exception) {
+			runCatching { channel.rm(path) }
+			throw error
+		}
+	}
+
+	/**
+	 * Stream a file that already sits on the phone into a staging path on the remote workspace.
+	 *
+	 * The move leg of a chunked upload on an SSH target: the page's slices accumulated on the phone's disk through the
+	 * attachment-stream store, and this carries that file out to the remote without ever expanding it into memory — JSch
+	 * pumps a [FileInputStream] through its own buffered reads. Same two-step contract as [sftpWriteTemp]: a staging
+	 * path here, then one command on the target (`sftpPromoteScript`) that re-checks what the caller saw and renames.
+	 *
+	 * [onProgress], when given, is called with `(bytes pushed to the wire, total)` as JSch pulls the file — the same
+	 * accounting [sftpWriteTemp] does for a base64 payload, so the composer's rail reads alike either way.
+	 */
+	fun sftpPutFromFile(
+		context: Context,
+		connection: SshConnection,
+		localPath: String,
+		path: String,
+		timeoutMs: Long = SFTP_TIMEOUT_MS,
+		onProgress: ((sent: Long, total: Long) -> Unit)? = null,
+	): Pair<Long?, SftpFailure?> =
+		withSftp(context, connection, timeoutMs) { channel ->
+			val file = File(localPath)
+			if (!file.isFile) {
+				throw TransferAbort(SftpFailure("not_found", "$localPath is not a readable file on this device"))
+			}
+			ensureParentDirs(channel, connection.id, path)
+			try {
+				putLocalStaged(channel, file, path, onProgress)
+			} catch (error: Exception) {
+				// The same reasoning as [sftpWriteTemp]: a folder that vanished under the session is a cache that is now
+				// known to be wrong, and re-staging the same file at the same path is idempotent, so retrying here is
+				// safe rather than merely tempting.
+				if (!folderVanished(error)) {
+					throw error
+				}
+				Log.w(TAG, "${describe(connection)} lost ${path.substringBeforeLast('/', "")} mid-write; re-creating and staging again")
+				forgetKnownDir(connection.id, path)
+				ensureParentDirs(channel, connection.id, path)
+				putLocalStaged(channel, file, path, onProgress)
+			}
+			file.length()
+		}
+
+	/** One `put` straight from a phone-side file, with the same remove-the-stage-on-failure as [putStaged]. */
+	private fun putLocalStaged(
+		channel: ChannelSftp,
+		file: File,
+		path: String,
+		onProgress: ((sent: Long, total: Long) -> Unit)?,
+	) {
+		val source: java.io.InputStream =
+			if (onProgress == null) {
+				java.io.FileInputStream(file)
+			} else {
+				CountingSource(java.io.FileInputStream(file), file.length(), onProgress)
+			}
 		try {
 			channel.put(source, path, ChannelSftp.OVERWRITE)
 		} catch (error: Exception) {
@@ -1009,20 +1076,21 @@ object NativeSsh {
 	 *
 	 * JSch pumps the payload out of whatever [java.io.InputStream] `put` is given, from its own reader thread — so
 	 * the reads this counts are the ones the wire actually consumed, mid-transfer, without the SFTP layer having to
-	 * know anything about progress.
+	 * know anything about progress. [total] is declared by the caller because the delegate may be a stream that cannot
+	 * answer one: a decoded base64 payload knows its size, and a [java.io.FileInputStream] is measured before the put.
 	 */
 	private class CountingSource(
-		private val bytes: ByteArray,
+		private val delegate: java.io.InputStream,
+		private val total: Long,
 		private val onProgress: (Long, Long) -> Unit,
 	) : java.io.InputStream() {
-		private val delegate = ByteArrayInputStream(bytes)
 		private var sent = 0L
 
 		override fun read(): Int {
 			val value = delegate.read()
 			if (value >= 0) {
 				sent++
-				onProgress(sent, bytes.size.toLong())
+				onProgress(sent, total)
 			}
 			return value
 		}
@@ -1031,7 +1099,7 @@ object NativeSsh {
 			val count = delegate.read(buffer, offset, length)
 			if (count > 0) {
 				sent += count
-				onProgress(sent, bytes.size.toLong())
+				onProgress(sent, total)
 			}
 			return count
 		}

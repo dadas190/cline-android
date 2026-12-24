@@ -518,6 +518,10 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 			return null;
 		}
 		const mover = bulkMover;
+		// The chunked upload's move leg: a file already on the phone's disk, streamed to the workspace by whichever
+		// bulk route this target carries. No in-memory fallback — a payload this size is exactly what the route
+		// exists for, and `writeBytes` would page it through commands or hold it in the heap.
+		const writeFromFile = mover?.writeFromFile?.bind(mover);
 		return {
 			stat: (path) => active.stat(path),
 			writeBytes: (path, data) => active.writeBytes(path, data),
@@ -525,6 +529,17 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 				? {
 						bulkWrite: async (path: string, data: Uint8Array) =>
 							(await mover.write(path, data)) ?? active.writeBytes(path, data),
+					}
+				: {}),
+			...(writeFromFile
+				? {
+						bulkWriteFromFile: async (path: string, filePath: string, expectedBytes: number) => {
+							const moved = await writeFromFile(path, filePath, expectedBytes);
+							if (!moved) {
+								throw new Error(`no bulk route from this device to ${path} for a file of ${expectedBytes} bytes`);
+							}
+							return moved;
+						},
 					}
 				: {}),
 		};
@@ -661,8 +676,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		workspaceListing: { target: () => backend, workspaceRoot: () => workspaceRoot ?? "" },
 		// The `+` button's picker writes through the same transport, into `<workspace>/.cline/uploads`, so a file the
 		// user attached is readable by every tool exactly like one that was already in the project. Big picks go over
-		// loopback rather than chunking — see `uploadTarget`.
-		uploads: { target: () => uploadTarget(), workspaceRoot: () => workspaceRoot ?? "" },
+		// loopback rather than chunking — see `uploadTarget` — and the chunked spelling's slices accumulate through
+		// the same attachment-stream store the image opens use, so the move leg starts from a phone path.
+		uploads: {
+			target: () => uploadTarget(),
+			streams: () => options.bridge.attachmentStreams,
+			workspaceRoot: () => workspaceRoot ?? "",
+		},
 		// The execution target's own Cline install, as a session source: the history list merges its sessions in,
 		// opening one copies it to this device, and a settled turn mirrors this device's copy back. Always supplied —
 		// with no workspace attached the bridge's backend thunk answers null and every operation is a no-op.

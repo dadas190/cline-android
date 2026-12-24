@@ -55,6 +55,13 @@ export interface TransferSlot {
 export interface TransferBridge {
 	/** Register bytes for the target to fetch. Null when this build cannot serve (no loopback server attached). */
 	stage(name: string, dataBase64: string): TransferSlot | null;
+	/**
+	 * Register a file that already sits on the phone for the target to fetch, streamed from disk as curl reads —
+	 * the move leg of a chunked upload, so a 100 MB temp costs the same memory as a 1 MB one. Null when this build
+	 * cannot serve. Optional: an app build from before `stageTransferFile` cannot answer it, and everything but the
+	 * upload leg keeps working without it.
+	 */
+	stageFile?(name: string, filePath: string): TransferSlot | null;
 	/** Open a slot for the target to upload into, holding no bytes yet. */
 	receive(): TransferSlot | null;
 	/** The uploaded text once the command that pushed it has finished, or null if nothing arrived. */
@@ -349,6 +356,53 @@ export async function bulkWrite(
 }
 
 /**
+ * Move a file that already sits on the phone's disk into the target, one command whatever its size.
+ *
+ * The same script, the same far-side size check, and the same drop-when-finished as [bulkWrite] — the only difference
+ * is where the slot's bytes come from: a path on the phone, which the slot server streams as curl reads, instead of
+ * base64 staged in memory. That is what lets the chunked upload's move leg cost the same for 100 MB as for 1 MB.
+ */
+export async function bulkWriteFromFile(
+	deps: BulkTransferDeps,
+	destination: string,
+	slotName: string,
+	filePath: string,
+	expectedBytes: number,
+	expectations?: WriteExpectations,
+): Promise<{ bytesWritten: number }> {
+	const stage = deps.bridge.stageFile;
+	if (!stage) {
+		throw new ExecutionTargetError(
+			"unsupported",
+			"serving a file from this device needs an app build with the file transfer listener",
+		);
+	}
+	const slot = stage(slotName, filePath);
+	if (!slot) {
+		throw new ExecutionTargetError("unsupported", "bulk write needs the app's transfer server, and none is attached");
+	}
+	try {
+		const result = await deps.exec({ command: bulkWriteScript(slot, destination, expectedBytes, expectations) });
+		const frame = parseFrame(result.stdout);
+		if (!frame || frame.kind === "error") {
+			throw transferError(frame?.fields[0], `Writing ${destination}`);
+		}
+		const written = Number(frameFields(frame).written ?? "");
+		if (!Number.isFinite(written) || written !== expectedBytes) {
+			throw new ExecutionTargetError(
+				"failed",
+				`Writing ${destination}: the target reported ${frameFields(frame).written ?? "nothing"} of ${expectedBytes} bytes`,
+			);
+		}
+		deps.log?.(`wrote ${written} bytes from ${filePath} to ${destination} in one transfer`);
+		return { bytesWritten: written };
+	} finally {
+		// The token stops answering the moment the command returns, whether or not it succeeded.
+		deps.bridge.drop(slot.slot);
+	}
+}
+
+/**
  * Pull a target file back over loopback. `as` picks how the bytes are handed to JS: text costs no base64 at all, which
  * is what makes a large read usable — the old path returned it truncated at the shell channel's budget instead.
  */
@@ -421,6 +475,20 @@ export function createLoopbackMover(deps: BulkMoverDeps): BulkMover | null {
 				destination,
 				slotName(path),
 				bytes,
+				expectations,
+			);
+		},
+		async writeFromFile(path, filePath, expectedBytes, expectations) {
+			const destination = route(path);
+			if (destination === undefined) {
+				return null;
+			}
+			return bulkWriteFromFile(
+				{ bridge: deps.bridge, exec: deps.exec, ...(deps.log ? { log: deps.log } : {}) },
+				destination,
+				slotName(path),
+				filePath,
+				expectedBytes,
 				expectations,
 			);
 		},

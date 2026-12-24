@@ -81,6 +81,12 @@ class ClineNativeBridge(
 	 * slot and reading bytes that already arrived are local work, so the host thread is never parked on a socket here.
 	 */
 	private val onStageBytes: (name: String, dataBase64: String) -> String,
+	/**
+	 * Registers a file already on the phone for the target to fetch by streaming it from disk — the chunked-upload
+	 * move leg. Same `{slot,url,sizeBytes}` answer as [onStageBytes], but no base64 and no buffer, so a 100 MB temp
+	 * file costs the same memory as a 1 MB one.
+	 */
+	private val onStageTransferFile: (name: String, filePath: String) -> String,
 	private val onOpenSlot: (name: String) -> String,
 	private val onTakeSlotText: (slot: String) -> String,
 	private val onTakeSlotBase64: (slot: String) -> String,
@@ -238,6 +244,7 @@ class ClineNativeBridge(
 			// curl to dial; `takeSlot*` hand back whatever it pushed once its command returns; `dropSlot` retires the
 			// token early when the turn is abandoned. Names here must match boot.js's `transfer` option exactly.
 			stringResult("stageBytes") { args -> onStageBytes(args.stringAt(0), args.stringAt(1)) },
+			stringResult("stageTransferFile") { args -> onStageTransferFile(args.stringAt(0), args.stringAt(1)) },
 			stringResult("openSlot") { args -> onOpenSlot(args.stringAt(0)) },
 			stringResult("takeSlotText") { args -> onTakeSlotText(args.stringAt(0)) },
 			stringResult("takeSlotBase64") { args -> onTakeSlotBase64(args.stringAt(0)) },

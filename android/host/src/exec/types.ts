@@ -200,6 +200,19 @@ export interface BulkMover {
 		bytes: Uint8Array,
 		expectations?: WriteExpectations,
 	): Promise<{ bytesWritten: number } | null>;
+	/**
+	 * Move a file that already sits on the phone into `path`, whatever its size — the leg a chunked upload finishes
+	 * with, where the page's slices accumulated on the phone's disk before this carries them out. Optional because
+	 * only routes that can stream from disk carry it (loopback's `stageFile` slot, sftp's `writeFile` op); a mover
+	 * without it cannot serve an upload larger than memory allows, and a caller must say so rather than fall back to
+	 * the in-memory [write] and pay for the whole file in the heap.
+	 */
+	writeFromFile?(
+		path: string,
+		filePath: string,
+		expectedBytes: number,
+		expectations?: WriteExpectations,
+	): Promise<{ bytesWritten: number } | null>;
 	readBytes(path: string, maxBytes: number): Promise<Uint8Array | null>;
 	readText(path: string, maxBytes: number): Promise<string | null>;
 }

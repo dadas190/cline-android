@@ -40,8 +40,13 @@ import org.json.JSONObject
  */
 class LoopbackTransferServer {
 
-	/** What a slot holds: bytes waiting to be fetched, the promise that someone will push some, or a file to stream into. */
-	private class Slot(val staged: ByteArray?, val sinkFile: File? = null, val fileName: String? = null) {
+	/** What a slot holds: bytes waiting to be fetched, the promise that someone will push some, a file to stream into, or a file to stream back out of. */
+	private class Slot(
+		val staged: ByteArray?,
+		val sinkFile: File? = null,
+		val fileName: String? = null,
+		val serveFile: File? = null,
+	) {
 		@Volatile var uploaded: ByteArray? = null
 		@Volatile var expiresAtMs: Long = System.currentTimeMillis() + SLOT_TTL_MS
 	}
@@ -78,6 +83,21 @@ class LoopbackTransferServer {
 			return errorJson("a transfer slot holds at most ${MAX_SLOT_BYTES / (1024 * 1024)} MB")
 		}
 		return putSlot(Slot(bytes), name)
+	}
+
+	/**
+	 * Register a file already on the phone for the target to fetch, served by streaming it rather than reading it into
+	 * memory. This is the upload direction for a chunked upload's temp file: the target's curl pulls it into the
+	 * workspace in one command, and the only ceiling left is the disk. Unlike [stage] there is no base64 to decode and
+	 * no ByteArray to size, so a 100 MB file costs the same memory as a 1 MB one — which is the whole reason this sits
+	 * next to [stage]: [MAX_SLOT_BYTES] bounds a buffer, and a 100 MB upload must never become one.
+	 */
+	fun stageFile(name: String, filePath: String): String {
+		val file = File(filePath)
+		if (!file.isFile) {
+			return errorJson("there is no file at ${filePath} to serve")
+		}
+		return putSlot(Slot(null, null, name, file), name)
 	}
 
 	/** Open a slot for the target to push into, holding nothing yet. Same JSON shape as [stage]. */
@@ -143,7 +163,7 @@ class LoopbackTransferServer {
 			// carrying a quote or a path cannot change what the target's curl is asked to do.
 			.put("name", name)
 			.put("url", "http://${LoopbackSockets.LOOPBACK}:${listener.localPort}/$token")
-			.put("sizeBytes", slot.staged?.size ?: 0)
+			.put("sizeBytes", slot.staged?.size ?: slot.serveFile?.length() ?: 0)
 			.toString()
 	}
 
@@ -225,8 +245,12 @@ class LoopbackTransferServer {
 		when (method) {
 			"GET" -> {
 				val payload = slot.staged
-				if (payload == null) write(connection, statusLine(405, "Method Not Allowed"), ByteArray(0), null)
-				else writeServing(connection, statusLine(200, "OK"), payload, "application/octet-stream")
+				val serveFile = slot.serveFile
+				when {
+					payload != null -> writeServing(connection, statusLine(200, "OK"), payload, "application/octet-stream")
+					serveFile != null -> writeServingFile(connection, statusLine(200, "OK"), serveFile, "application/octet-stream")
+					else -> write(connection, statusLine(405, "Method Not Allowed"), ByteArray(0), null)
+				}
 			}
 			"PUT", "POST" -> {
 				val sinkFile = slot.sinkFile
@@ -289,6 +313,34 @@ class LoopbackTransferServer {
 			throw IOException("the body ended after $total of $contentLength bytes")
 		}
 		return total
+	}
+
+	/**
+	 * [writeServing] for a file on disk: streamed in [SERVE_CHUNK_BYTES] pieces so a large upload costs a fraction of
+	 * its size in memory, with [progressListener] called after each piece. The length comes from the file itself, so
+	 * there is no buffer and no ceiling between this and the disk — the property [stageFile] exists for.
+	 */
+	private fun writeServingFile(connection: Socket, status: String, file: File, contentType: String) {
+		val total = file.length()
+		val out = BufferedOutputStream(connection.getOutputStream())
+		val headers = StringBuilder(status)
+			.append("Content-Length: ${total}\r\n")
+			.append("Content-Type: ${contentType}\r\n")
+			.append("Connection: close\r\n\r\n")
+		out.write(headers.toString().toByteArray(Charsets.ISO_8859_1))
+		file.inputStream().use { input ->
+			val buffer = ByteArray(SERVE_CHUNK_BYTES)
+			var sent = 0L
+			while (true) {
+				val read = input.read(buffer)
+				if (read < 0) break
+				out.write(buffer, 0, read)
+				sent += read
+				out.flush()
+				progressListener?.invoke(sent, total, file.name)
+			}
+		}
+		out.flush()
 	}
 
 	/** Slots are dropped by the host when their command returns; this catches the ones whose command never did. */

@@ -174,7 +174,7 @@ describe("boot.js -> ClineNative transfer calls", () => {
 	});
 
 	it("binds every method the host's transfer bridge calls", () => {
-		for (const name of ["stageBytes", "openSlot", "takeSlotText", "takeSlotBase64", "dropSlot"]) {
+		for (const name of ["stageBytes", "stageTransferFile", "openSlot", "takeSlotText", "takeSlotBase64", "dropSlot"]) {
 			expect(bridgeSource, `ClineNativeBridge.kt no longer binds ${name}`).toContain(`"${name}"`);
 			expect(bootSource, `boot.js no longer calls native.${name}`).toContain(`native.${name}(`);
 		}
