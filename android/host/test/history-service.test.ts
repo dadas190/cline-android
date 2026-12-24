@@ -700,6 +700,33 @@ describe("the resume reseed of an open transcript", () => {
 		expect(Number(bridge.store.get().epoch)).toBe(Number(epochBefore));
 	});
 
+	it("flags a nothing-missing verdict whose session tail just settled as recent, so the resume retry re-asks", async () => {
+		// The late persist of device logcat 2026-12-24: the turn settled while the page was hidden and
+		// its last rows landed in the session file seconds after the resume reads. A `nothing-missing`
+		// over a tail that recent can still grow, so the caller must re-ask instead of vouching.
+		const { bridge, agent } = setup();
+		const tail = Date.now();
+		const transcript = [row(tail - 5_000, "first"), row(tail, "the final answer")];
+		agent.transcripts.set("sess-current", transcript);
+		bridge.store.beginTranscript({ clineMessages: transcript.map((candidate) => ({ ...candidate })) });
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(bridge.history.lastReseedVerdict).toBe("nothing-missing");
+		expect(bridge.history.lastReseedTailRecent).toBe(true);
+	});
+
+	it("does not flag an old session tail recent — a healthy store pays no extra read", async () => {
+		const { bridge, agent } = setup();
+		const tail = Date.now() - 10 * 60_000;
+		const transcript = [row(tail - 5_000, "first"), row(tail, "the final answer")];
+		agent.transcripts.set("sess-current", transcript);
+		bridge.store.beginTranscript({ clineMessages: transcript.map((candidate) => ({ ...candidate })) });
+
+		expect(await bridge.history.reseedOpenTranscriptIfStale()).toBe(false);
+		expect(bridge.history.lastReseedVerdict).toBe("nothing-missing");
+		expect(bridge.history.lastReseedTailRecent).toBe(false);
+	});
+
 	it("treats the store's completion retag as the runtime's plain tail", async () => {
 		const { bridge, agent, rows } = setup();
 		agent.transcripts.set("sess-current", [row(1, "first"), row(2, "the final answer")]);

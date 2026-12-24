@@ -767,37 +767,44 @@ class MainActivity : AppCompatActivity() {
 		// so the transcript is current the moment the screen is. A renderer that died while hidden can throw
 		// in either; the resume probe below and the rebuild around it are what sort that page out, queue and all.
 		if (pageReady) {
-			// Resync BEFORE the flush, not after. The whole-snapshot resync converges the page on
-			// everything the queue holds and then some; what matters is the order the page sees them
-			// in. Flushed first, every queued frame is newer than the page's applied version, so
-			// every one passes the reducer's gates and renders: 300 queued frames means 300
-			// sequential full-tree re-renders of a possibly huge transcript, which on a phone CPU
-			// is minutes of main-thread backlog — a stale-looking transcript while the page is in
-			// fact merely behind, and a resume probe that answers "alive and rendering" between
-			// those renders. Flushed after a successful resync, every queued frame is older than
-			// what the resync just applied, so `applyStateSnapshot`'s version gate and
-			// `applyMessage`'s seq gate return the identical state object and React skips the
-			// render: the replay costs marshalling, not re-renders. The flush still runs, because
-			// the queue also holds unary and native responses the resync cannot carry.
+			// Resync BEFORE the flush — and before the flush is even queued on the main thread, which
+			// is the part a straight-line ordering kept missing: `resyncStateToPage` dispatches to the
+			// host thread and the whole snapshot emits synchronously inside that script, so handing the
+			// replay to its callback keeps the replay's runnables behind the resync frame's runnable.
+			// Queued first, every hidden-period frame is newer than the page's applied version and
+			// passes the reducer's gates: 300 queued frames means 300 sequential full-tree re-renders
+			// of a possibly huge transcript — the multi-second main-thread backlog that left the screen
+			// on a stale tail after a long minimize (device logcat 2026-12-24 13:36:51: flush .461,
+			// resync frame .504) while every repair check vouched for a page that was state-current
+			// but renders-behind. Queued after, every replayed frame is older than what the resync
+			// applied, so `applyStateSnapshot`'s version gate and `applyMessage`'s seq gate return the
+			// identical state object and React skips the render: the replay costs marshalling, not
+			// re-renders. The flush still runs, because the queue also holds unary and native responses
+			// the resync cannot carry.
 			Log.i(TAG, "resyncing the page on resume (${earlyFrames.droppedCount} hidden-period frames were evicted)")
-			// The same dead-renderer hazard as the flush: a renderer that died while hidden can throw
-			// out of the resync, and an unwrapped throw here would skip the flush, acknowledgeDrops
-			// and the probe and render-health calls below, and crash the activity mid-resume. The
-			// resync is best effort; a page that cannot take it is the resume probe's to rebuild,
-			// and the flush below is the fallback repair when it cannot.
-			val resynced = runCatching { engine?.resyncStateToPage() }
-			resynced.onFailure {
-				Log.w(TAG, "resyncStateToPage threw on resume; flushing the queue as the repair instead", it)
+			// The replay once the resync frame is queued: flush, acknowledge the drops, schedule the
+			// caught-up verify. A renderer that died while hidden can throw in either half; the resume
+			// probe below and the rebuild around it are what sort that page out, and the flush is the
+			// fallback repair when the resync could not run at all.
+			val replayHiddenPeriodFrames: () -> Unit = {
+				runCatching { flushEarlyFrames() }
+					.onFailure { Log.w(TAG, "flushing hidden-period frames threw; the resume probe will sort the page out", it) }
+				earlyFrames.acknowledgeDrops()
+				// Ask the page whether it actually absorbed the resync, a couple of seconds later: a page
+				// one step behind the store answers every "is it alive" check there are, and was the stale
+				// transcript every recovery path on resume missed. See [verifyPageCaughtUp].
+				Handler(Looper.getMainLooper()).postDelayed({ verifyPageCaughtUp(0) }, RESYNC_VERIFY_DELAY_MS)
 			}
-			// The frames the hidden page was not reading go back out after the resync, so the unary
-			// and native responses the page is waiting on land even when the resync could not.
-			runCatching { flushEarlyFrames() }
-				.onFailure { Log.w(TAG, "flushing hidden-period frames threw; the resume probe will sort the page out", it) }
-			earlyFrames.acknowledgeDrops()
-			// Ask the page whether it actually absorbed the resync, a couple of seconds later: a page
-			// one step behind the store answers every "is it alive" check there are, and was the stale
-			// transcript every recovery path on resume missed. See [verifyPageCaughtUp].
-			Handler(Looper.getMainLooper()).postDelayed({ verifyPageCaughtUp(0) }, RESYNC_VERIFY_DELAY_MS)
+			val engineRef = engine
+			if (engineRef == null) {
+				replayHiddenPeriodFrames()
+			} else {
+				runCatching { engineRef.resyncStateToPage(replayHiddenPeriodFrames) }
+					.onFailure {
+						Log.w(TAG, "resyncStateToPage threw on resume; flushing the queue as the repair instead", it)
+						replayHiddenPeriodFrames()
+					}
+			}
 		}
 		webView?.setBackgroundColor(baseSurface)
 		syncSparkle()

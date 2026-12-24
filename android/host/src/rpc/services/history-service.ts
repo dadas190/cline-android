@@ -177,6 +177,15 @@ export class HistoryService {
 	 * retry read this after the await; the boolean stays the contract everybody else uses.
 	 */
 	lastReseedVerdict: "appended" | "nothing-missing" | "skipped" | "failed" = "skipped";
+	/**
+	 * Whether the session tail the last `nothing-missing` reseed read ended at settled within two
+	 * minutes. A turn that settled while the page was hidden can land its last rows a few seconds
+	 * after the turn ended, so a read at resume time can find nothing missing over a transcript that
+	 * is about to grow (the late persist of device logcat 2026-12-24 landed ~16 s after the turn
+	 * settled); the resume retry re-asks while this is true. An older tail means nothing will land
+	 * later, so a healthy store pays no extra read.
+	 */
+	lastReseedTailRecent = false;
 
 	/** The last remote listing, with when it was read — see `REMOTE_LIST_TTL_MS`. */
 	private remoteCache: { atMs: number; records: HostSessionHistoryRecord[] } | null = null;
@@ -414,6 +423,7 @@ export class HistoryService {
 				rows = await agent.readSessionTranscript(sessionId, { quiet: true });
 			} catch (error) {
 				this.deps.log?.(`[history] the resume reseed could not read session ${sessionId}: ${String(error)}`);
+				this.lastReseedTailRecent = false;
 				this.lastReseedVerdict = "failed";
 				return false;
 			}
@@ -423,6 +433,11 @@ export class HistoryService {
 		const missing = rowsMissingFromStore(storeRows, rows as unknown as Array<Record<string, unknown>>);
 		if (missing.length === 0) {
 			this.lastReseedVerdict = "nothing-missing";
+			// The tail's own recency is what makes a later re-ask worth its read: a session whose last
+			// row settled seconds ago is one a late persist can still grow.
+			const tailTs = rows.length > 0 ? (rows[rows.length - 1] as { ts?: unknown }).ts : undefined;
+			this.lastReseedTailRecent =
+				typeof tailTs === "number" && Number.isFinite(tailTs) && Date.now() - tailTs <= 120_000;
 			return false;
 		}
 		this.deps.store.beginTranscript({
@@ -432,6 +447,7 @@ export class HistoryService {
 		this.deps.log?.(
 			`[history] appended ${missing.length} row(s) the runtime held but the store did not; the store kept its ${storeRows.length}`,
 		);
+		this.lastReseedTailRecent = false;
 		this.lastReseedVerdict = "appended";
 		return true;
 	}

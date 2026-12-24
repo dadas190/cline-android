@@ -593,11 +593,37 @@ class ClineHostEngine(private val context: Context) {
 	 * arriving after the replayed queue, converges the page on what the store holds. Runs like every
 	 * evaluation — posted to the host thread — and its frames leave through the normal bridge path,
 	 * so ordering against in-flight frames is the usual one.
+	 *
+	 * [afterResync] runs on the main thread once the resync script has run on the host thread — i.e.
+	 * after the whole snapshot's frame is already queued for the WebView. A resume that replays its
+	 * hidden-period queue has to hand [afterResync] over instead of flushing right after dispatching
+	 * the resync: the dispatch is a hop to the host thread, and queueing the replay first lets every
+	 * stale frame outvote the repair with a full re-render (the device backlog of 2026-12-24
+	 * 13:36:51: flush .461, resync frame .504). [null] keeps the fire-and-forget shape.
 	 */
-	fun resyncStateToPage() {
-		postScript(
-			"if (globalThis.__clineHost && typeof globalThis.__clineHost.resync === 'function') { globalThis.__clineHost.resync(); }",
-		)
+	fun resyncStateToPage(afterResync: (() -> Unit)? = null) {
+		val script =
+			"if (globalThis.__clineHost && typeof globalThis.__clineHost.resync === 'function') { globalThis.__clineHost.resync(); }"
+		if (afterResync == null) {
+			postScript(script)
+			return
+		}
+		hostHandler.post {
+			val current = runtime
+			if (current == null) {
+				Handler(Looper.getMainLooper()).post(afterResync)
+				return@post
+			}
+			try {
+				evaluate(current, script)
+			} catch (error: Exception) {
+				Log.w(TAG, "resyncStateToPage failed on the host thread; running the follow-up anyway", error)
+			} finally {
+				// The resync emits synchronously inside the script, so its frame's main-thread runnable
+				// is queued by now; posting the follow-up after it keeps every replayed frame behind it.
+				Handler(Looper.getMainLooper()).post(afterResync)
+			}
+		}
 	}
 
 	/**

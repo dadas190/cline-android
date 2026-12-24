@@ -990,11 +990,17 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 		// Only a negative a later read could still change deserves the wait: `skipped` means there is
 		// nothing to reseed from (no open session, a live turn) and retrying would just spend the delay.
 		// A `nothing-missing` that a too-early or flaky read produced is the stale tail this retry exists
-		// for; one re-ask after a beat covers it, and `hardResyncState` gets one more fresh read of its
-		// own when the page is behind.
+		// for — and the late-persist shape (device logcat 2026-12-24: turn idle 13:36:44.85, the resume
+		// reads at 13:36:51-56 found neither the store nor the session holding the reply, it was there
+		// by 13:37:01, and only the user's reopen converged the screen) is exactly a `nothing-missing`
+		// over a tail that settled seconds ago, so re-ask while [HistoryService.lastReseedTailRecent]
+		// says the session can still grow, on a widening backoff. A failed read re-asks too. An old tail
+		// means nothing will land later and the extra read is waste.
 		const verdict = host.bridge.history.lastReseedVerdict;
-		if (!appended && verdict !== "skipped" && attempt < 1) {
-			await new Promise((resolve) => setTimeout(resolve, 2500));
+		const worthReasking =
+			verdict === "failed" || (verdict === "nothing-missing" && host.bridge.history.lastReseedTailRecent);
+		if (!appended && verdict !== "skipped" && attempt < 3 && worthReasking) {
+			await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 2500 : attempt === 1 ? 7500 : 20000));
 			return runReseedWithRetry(attempt + 1);
 		}
 		return appended;
