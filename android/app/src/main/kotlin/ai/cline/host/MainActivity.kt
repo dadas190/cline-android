@@ -183,10 +183,12 @@ class MainActivity : AppCompatActivity() {
 		 * How large (in characters) an outbound frame may get before [deliverFrame] says so in the log. A
 		 * full-transcript snapshot is legitimately this large exactly twice — when the page registers and when a
 		 * long chat is opened from history — and the delta state protocol (`SnapshotEmitter` in
-		 * `host-state.ts`) keeps every other frame small, so one this big is worth a line: `deliverFrame`
-		 * duplicates the string two more times to build the `evaluateJavascript` literal, which on a 256 MB
-		 * heap is the distance between a warning and an `OutOfMemoryError` (logcat of 12-16: 21-47 MB frames
-		 * crashed the app four times in an hour, each with the heap pinned above 90%).
+		 * `host-state.ts`) keeps every other frame small, so one this big is worth a line. Quoting such a
+		 * frame into a single `evaluateJavascript` literal used to duplicate the string twice more in the
+		 * app heap — the distance between a warning and an `OutOfMemoryError` (logcat of 12-16: 21-47 MB
+		 * frames crashed the app four times in an hour; logcat of 12-25: a 26M-char frame OOM'd
+		 * `deliverFrame` itself, twice in thirteen seconds). [FrameDelivery] now quotes it in chunks, so
+		 * the line is the visibility signal it always was: this frame crossed the bridge.
 		 */
 		private const val HUGE_FRAME_CHARS = 8_000_000
 
@@ -1560,17 +1562,23 @@ class MainActivity : AppCompatActivity() {
 		Log.d(TAG, "frame -> webview (${json.length} chars): ${json.take(120)}")
 		if (json.length > HUGE_FRAME_CHARS) {
 			// Not dropped — a state frame this large is a real transcript the page needs (registration,
-			// history open) — but it is the frame shape that killed long chats on device: quoting it for
-			// the webview duplicates the string in the app heap two more times over. Said loudly here so
-			// the next logcat of one shows what crossed the bridge, not just that the heap died.
+			// history open) — but it is the frame shape that killed long chats on device, and the line is
+			// what makes the next logcat of one say what crossed the bridge instead of just that a heap died.
 			Log.w(
 				TAG,
-				"oversized frame (${json.length} chars): a full-transcript snapshot this size is two more " +
-					"copies away from the heap limit once quoted — it should be one-shot (page registration, " +
-					"history open), never per-patch; see SnapshotEmitter in host-state.ts",
+				"oversized frame (${json.length} chars): a full-transcript snapshot this size — delivered in " +
+					"chunks (FrameDelivery); it should be one-shot (page registration, history open), never " +
+					"per-patch; see SnapshotEmitter in host-state.ts",
 			)
 		}
-		webView?.evaluateJavascript("window.__clineDeliverFrame(${JSONObject.quote(json)});", null)
+		// Chunked instead of quoted into one script: on the 26M-char frame that was two ~108 MB allocations
+		// (the quoted copy, the template's StringBuilder) on top of the frame itself, and they OOM'd this
+		// call on a 256 MB heap twice in thirteen seconds (logcat 12-25) — the restart re-delivering the
+		// same registration snapshot into the same wall. Every script [FrameDelivery] builds is a few MB.
+		val view = webView ?: return
+		for (script in FrameDelivery.scripts(json)) {
+			view.evaluateJavascript(script, null)
+		}
 	}
 
 	private fun flushEarlyFrames() {
@@ -1581,10 +1589,11 @@ class MainActivity : AppCompatActivity() {
 			Log.w(TAG, "flushed ${earlyFrames.size} early frames after dropping ${earlyFrames.droppedCount}")
 		}
 		while (!earlyFrames.isEmpty) {
-			view.evaluateJavascript(
-				"window.__clineDeliverFrame(${JSONObject.quote(earlyFrames.removeFirst())});",
-				null,
-			)
+			// The same chunked delivery as [deliverFrame]: a queued frame can itself be megabytes (the
+			// queue's bound is 8 MiB of characters), and the single-script shape is what OOM'd a huge one.
+			for (script in FrameDelivery.scripts(earlyFrames.removeFirst())) {
+				view.evaluateJavascript(script, null)
+			}
 		}
 	}
 
