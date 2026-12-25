@@ -19,6 +19,7 @@
  */
 
 import { createAndroidHost, type AndroidHost, type HostTransport } from "./host";
+import { chunkFrameForBridge } from "./frame-chunks";
 import type { HostAutoApprovalSettings, HostStateSeed, HostUserSettings } from "./rpc/host-state";
 import type { ClineAccountBridge } from "./rpc/services/account-service";
 import type { CoreCreateOptions } from "./agent/core-factory";
@@ -456,7 +457,13 @@ export async function startHost(options: HostStartOptions): Promise<HostEntryPoi
 	const transport: HostTransport = {
 		postFrame: (frame) => {
 			try {
-				options.bridge.postToWebView(JSON.stringify(frame));
+				const json = JSON.stringify(frame);
+				// An oversized frame crosses as pieces the page reassembles (frame-chunks.ts): a 26M-char
+				// snapshot is a 52 MB Java String on the app's heap otherwise — the 12-25/12-26 OOMs.
+				// Kotlin's own chunking (FrameDelivery) stays as the backstop.
+				if (!chunkFrameForBridge(json, (wrapper) => options.bridge.postToWebView(wrapper))) {
+					options.bridge.postToWebView(json);
+				}
 			} catch (error) {
 				// A dead WebView (activity destroyed mid-flush) must not take the router down with it.
 				log("warn", `[host] postToWebView failed: ${String(error)}`);

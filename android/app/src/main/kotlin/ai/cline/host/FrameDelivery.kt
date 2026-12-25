@@ -13,12 +13,17 @@ import org.json.JSONObject
  * down inside `MainActivity.deliverFrame` — twice in thirteen seconds, because the restart re-delivered
  * the same registration snapshot into the same wall.
  *
- * Chunking splits the frame before quoting, so no script holds more than [CHUNK_CHARS] characters plus
- * the quoting overhead (`JSONObject.quote` at worst doubles a chunk — every `"` and `\` gains a backslash,
- * and these frames are dense in both: the transcript rides inside a nested `stateJson`). The page
- * accumulates the chunks in `window.__clineFrameBuffer` and is handed exactly the string a single delivery
- * would have given it. `evaluateJavascript` runs scripts in the order they were posted to the same WebView,
- * and a whole sequence is built inside one main-thread call, so no other frame can land between chunks.
+ * Chunking splits the frame before quoting, so no single script holds more than [CHUNK_CHARS] characters
+ * plus the quoting overhead (`JSONObject.quote` at worst doubles a chunk — every `"` and `\` gains a
+ * backslash, and these frames are dense in both: the transcript rides inside a nested `stateJson`). The
+ * first chunked fix still died on 12-26, one level down: it built every chunk and every quoted script
+ * into a list before delivering any of them, and that list — ~100 MB for this frame — was the heap's
+ * last headroom (255/256 MB live, 36 KB freeable, a 1 MB slice refusing to allocate). Delivery is
+ * streamed instead ([forEachScript]): one script built, emitted, left to die, the next one built — the
+ * peak on top of the frame is a few MB. The page accumulates the chunks in `window.__clineFrameBuffer`
+ * and is handed exactly the string a single delivery would have given it; `evaluateJavascript` runs
+ * scripts in the order they were posted to the same WebView, and a whole sequence is emitted inside one
+ * main-thread call, so no other frame can land between chunks.
  *
  * A document swap mid-sequence loses the accumulator: the final script tolerates a missing buffer, the
  * page's `__clineDeliverFrame` (injected by the document-start script) tolerates anything that reaches it,
@@ -49,40 +54,40 @@ object FrameDelivery {
 			"window.__clineDeliverFrame(b.join(\"\"));window.__clineFrameBuffer=null;})()"
 
 	/**
-	 * The scripts to run, in order, to deliver [json]: the one script every small frame has always had while
-	 * it fits in [CHUNK_CHARS], and a reset, one push per chunk and the join-and-deliver otherwise.
+	 * Emits the scripts that deliver [json], in order: the one script every small frame has always had
+	 * while it fits in [CHUNK_CHARS], and a reset, one push per chunk from [chunks] and the
+	 * join-and-deliver otherwise. Each script is emitted the moment it is built and before the next is
+	 * built — consumers must not accumulate them, because that accumulation is the failure this shape
+	 * exists to prevent (logcat 12-26: a list of the whole frame's scripts OOM'd a heap already holding
+	 * the 26M-char frame).
 	 */
-	fun scripts(json: String): List<String> {
+	fun forEachScript(json: String, emit: (String) -> Unit) {
 		if (json.length <= CHUNK_CHARS) {
-			return listOf("window.__clineDeliverFrame(${JSONObject.quote(json)});")
+			emit("window.__clineDeliverFrame(${JSONObject.quote(json)});")
+			return
 		}
-		val parts = chunks(json)
-		val scripts = ArrayList<String>(parts.size + 2)
-		scripts.add(RESET_SCRIPT)
-		for (chunk in parts) {
-			scripts.add("window.__clineFrameBuffer.push(${JSONObject.quote(chunk)});")
+		emit(RESET_SCRIPT)
+		for (chunk in chunks(json)) {
+			emit("window.__clineFrameBuffer.push(${JSONObject.quote(chunk)});")
 		}
-		scripts.add(DELIVER_SCRIPT)
-		return scripts
+		emit(DELIVER_SCRIPT)
 	}
 
 	/**
-	 * [json] sliced for [scripts]: at most [CHUNK_CHARS] characters per slice, and a slice boundary never
+	 * [json] sliced for delivery: at most [CHUNK_CHARS] characters per slice, and a slice boundary never
 	 * splits a surrogate pair — an emoji landing exactly on the cut moves whole into the next slice, so no
-	 * script carries a lone half and the page's join is plain concatenation. Concatenating the result always
-	 * reproduces [json].
+	 * script carries a lone half and the page's join is plain concatenation. Lazy by design: slices exist
+	 * one at a time as the consumer asks for them, and concatenating them always reproduces [json].
 	 */
-	fun chunks(json: String): List<String> {
-		val chunks = ArrayList<String>(json.length / CHUNK_CHARS + 1)
+	fun chunks(json: String): Sequence<String> = sequence {
 		var start = 0
 		while (start < json.length) {
 			var end = minOf(start + CHUNK_CHARS, json.length)
 			if (end < json.length && Character.isLowSurrogate(json[end])) {
 				end--
 			}
-			chunks.add(json.substring(start, end))
+			yield(json.substring(start, end))
 			start = end
 		}
-		return chunks
 	}
 }

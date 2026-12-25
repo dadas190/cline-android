@@ -187,8 +187,9 @@ class MainActivity : AppCompatActivity() {
 		 * frame into a single `evaluateJavascript` literal used to duplicate the string twice more in the
 		 * app heap — the distance between a warning and an `OutOfMemoryError` (logcat of 12-16: 21-47 MB
 		 * frames crashed the app four times in an hour; logcat of 12-25: a 26M-char frame OOM'd
-		 * `deliverFrame` itself, twice in thirteen seconds). [FrameDelivery] now quotes it in chunks, so
-		 * the line is the visibility signal it always was: this frame crossed the bridge.
+		 * `deliverFrame` itself, twice in thirteen seconds; logcat of 12-26: the first chunked fix OOM'd
+		 * again, holding its own list of every chunk script). [FrameDelivery] now streams the chunks one
+		 * at a time, so the line is the visibility signal it always was: this frame crossed the bridge.
 		 */
 		private const val HUGE_FRAME_CHARS = 8_000_000
 
@@ -217,6 +218,13 @@ class MainActivity : AppCompatActivity() {
 		 * Runs before the webview's own scripts. `ClineAndroid` is installed by [installBridge] — a
 		 * script handler exposing exactly one method on WebViews that support it, and the reflective
 		 * interface only on pre-Chrome-93 fallbacks.
+		 *
+		 * A `cline_frame_chunk` frame is a piece of a frame too big to cross the bridge as one string —
+		 * chunked at the source (frame-chunks.ts), because a 26M-char snapshot would otherwise be a
+		 * 52 MB Java String in the app's 256 MB heap (the 12-25/12-26 OOMs). Reassembly happens here —
+		 * in the renderer, where the assembled document has to exist for parsing anyway — so the app
+		 * process never holds it. The table is bounded: an interrupted sequence (queue eviction,
+		 * document swap) is dropped when four are pending, and resume repair re-delivers the snapshot.
 		 */
 		private const val DOCUMENT_START_SCRIPT = """
 			(() => {
@@ -226,10 +234,35 @@ class MainActivity : AppCompatActivity() {
 					try { window.ClineAndroid.postMessage(json); }
 					catch (error) { console.error("Cline bridge unavailable:", error); }
 				};
+				window.__clineReassembleChunk = (chunk) => {
+					if (!chunk || !chunk.id || !(chunk.count > 0)) { return; }
+					let table = window.__clineFrameChunks;
+					if (!table) { table = window.__clineFrameChunks = {}; }
+					let entry = table[chunk.id];
+					if (!entry) {
+						const ids = Object.keys(table);
+						while (ids.length >= 4) { delete table[ids.shift()]; }
+						entry = table[chunk.id] = { parts: new Array(chunk.count), got: 0 };
+					}
+					if (entry.parts[chunk.index] === undefined) {
+						entry.parts[chunk.index] = chunk.data;
+						entry.got++;
+					}
+					if (entry.got < chunk.count) { return; }
+					delete table[chunk.id];
+					let doc;
+					try { doc = JSON.parse(entry.parts.join("")); }
+					catch (error) { console.error("reassembled frame is not JSON:", error); return; }
+					window.dispatchEvent(new MessageEvent("message", { data: doc }));
+				};
 				window.__clineDeliverFrame = (json) => {
 					let data;
 					try { data = JSON.parse(json); }
 					catch (error) { console.error("host sent a frame that is not JSON:", error); return; }
+					if (data && data.type === "cline_frame_chunk") {
+						window.__clineReassembleChunk(data);
+						return;
+					}
 					window.dispatchEvent(new MessageEvent("message", { data: data }));
 				};
 			})();
@@ -1571,14 +1604,13 @@ class MainActivity : AppCompatActivity() {
 					"per-patch; see SnapshotEmitter in host-state.ts",
 			)
 		}
-		// Chunked instead of quoted into one script: on the 26M-char frame that was two ~108 MB allocations
-		// (the quoted copy, the template's StringBuilder) on top of the frame itself, and they OOM'd this
-		// call on a 256 MB heap twice in thirteen seconds (logcat 12-25) — the restart re-delivering the
-		// same registration snapshot into the same wall. Every script [FrameDelivery] builds is a few MB.
+		// Streamed chunk by chunk instead of quoted into one script: on the 26M-char frame the single
+		// script was two ~108 MB allocations on top of the frame (logcat 12-25), and a list of the whole
+		// frame's chunk scripts was ~100 MB of its own (logcat 12-26 — heap 255/256 MB live, 36 KB
+		// freeable, a 1 MB slice refusing to allocate). [FrameDelivery.forEachScript] holds one chunk at
+		// a time, so the restart that re-delivers the same registration snapshot meets a few MB, not a wall.
 		val view = webView ?: return
-		for (script in FrameDelivery.scripts(json)) {
-			view.evaluateJavascript(script, null)
-		}
+		FrameDelivery.forEachScript(json) { script -> view.evaluateJavascript(script, null) }
 	}
 
 	private fun flushEarlyFrames() {
@@ -1589,9 +1621,10 @@ class MainActivity : AppCompatActivity() {
 			Log.w(TAG, "flushed ${earlyFrames.size} early frames after dropping ${earlyFrames.droppedCount}")
 		}
 		while (!earlyFrames.isEmpty) {
-			// The same chunked delivery as [deliverFrame]: a queued frame can itself be megabytes (the
-			// queue's bound is 8 MiB of characters), and the single-script shape is what OOM'd a huge one.
-			for (script in FrameDelivery.scripts(earlyFrames.removeFirst())) {
+			// The same streamed delivery as [deliverFrame]: a queued frame can itself be megabytes (the
+			// queue's bound is 8 MiB of characters), and holding a huge one's whole script list at once
+			// is what OOM'd the heap.
+			FrameDelivery.forEachScript(earlyFrames.removeFirst()) { script ->
 				view.evaluateJavascript(script, null)
 			}
 		}
